@@ -266,11 +266,44 @@ pub fn escape_swift_lit(s: str) -> str {
     move out
 }
 
+pub fn map_token_expr(expr: str) -> str {
+    if expr.starts_with("color.") { return "StebeColor.${swift_ident(expr[6..expr.len()].clone())}" }
+    if expr.starts_with("space.") { return "StebeSpace.${swift_ident(expr[6..expr.len()].clone())}" }
+    if expr.starts_with("radius.") { return "StebeRadius.${swift_ident(expr[7..expr.len()].clone())}" }
+    if expr.starts_with("hitTarget.") { return "StebeHitTarget.${swift_ident(expr[10..expr.len()].clone())}" }
+    if expr.starts_with("icon.") { return "StebeIcon.${swift_ident(expr[5..expr.len()].clone())}" }
+    expr.clone()
+}
+
+pub fn view_uses_dismiss(node: ViewNode) -> bool {
+    for a in node.args { if a.is_action && (a.action_target == "dismiss" || a.action_dismiss) { return true } }
+    for md in node.mods { for mc in md.children { if view_uses_dismiss(mc) { return true } } }
+    for ch in node.children { if view_uses_dismiss(ch) { return true } }
+    for ec in node.else_children { if view_uses_dismiss(ec) { return true } }
+    for cl in node.extra_closures { for ch in cl.children { if view_uses_dismiss(ch) { return true } } }
+    false
+}
+
 pub fn is_text_tracked_primitive(name: str) -> bool {
-    name == "Text" || name == "Label" || name == "Picker" || name == "TextField" || name == "Toggle" || name == "DatePicker"
+    name == "Text" || name == "Picker" || name == "TextField" || name == "Toggle" || name == "DatePicker"
 }
 
 pub fn format_stebe_text_track(raw_expr: str, mapped_expr: str, copy_keys: Set<str>) -> str {
     let ck = if copy_keys.contains(raw_expr) { ", copyKey: \"${escape_swift_lit(raw_expr)}\"" } else { "" }
     ".stebeTrackText(stebeTextString($mapped_expr)$ck)"
+}
+
+pub fn format_label_with_icon_swift(node: ViewNode, pad: str, copy_keys: Set<str>) -> str {
+    let raw_title = node.args[0].expr
+    let mapped_title = map_token_expr(raw_title)
+    let mapped_icon = map_token_expr(node.args[1].expr)
+    let ttrack = format_stebe_text_track(raw_title, mapped_title, copy_keys)
+    "${pad}Label { Text($mapped_title)$ttrack } icon: { Image(systemName: $mapped_icon) }"
+}
+
+pub fn format_section_header_swift(node: ViewNode, pad: str, copy_keys: Set<str>) -> str {
+    let raw_title = node.args[0].expr
+    let mapped_title = map_token_expr(raw_title)
+    let ttrack = format_stebe_text_track(raw_title, mapped_title, copy_keys)
+    " header: {\n${pad}    Text($mapped_title)$ttrack\n${pad}}"
 }

@@ -437,6 +437,9 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
     }
 
     func isElementPartOfFixedChrome(_ el: ElementBox) -> Bool {
+        if (el.control_id ?? "").contains(".ToolbarButton.") {
+            return true
+        }
         if isNativeBarButtonChrome(el.swift_component_name) {
             return true
         }

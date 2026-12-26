@@ -7,24 +7,6 @@ fn indent(level: u64) -> str {
     move s
 }
 
-pub fn map_token_expr(expr: str) -> str {
-    if expr.starts_with("color.") { return "StebeColor.${swift_ident(expr[6..expr.len()].clone())}" }
-    if expr.starts_with("space.") { return "StebeSpace.${swift_ident(expr[6..expr.len()].clone())}" }
-    if expr.starts_with("radius.") { return "StebeRadius.${swift_ident(expr[7..expr.len()].clone())}" }
-    if expr.starts_with("hitTarget.") { return "StebeHitTarget.${swift_ident(expr[10..expr.len()].clone())}" }
-    if expr.starts_with("icon.") { return "StebeIcon.${swift_ident(expr[5..expr.len()].clone())}" }
-    expr.clone()
-}
-
-pub fn view_uses_dismiss(node: ViewNode) -> bool {
-    for a in node.args { if a.is_action && (a.action_target == "dismiss" || a.action_dismiss) { return true } }
-    for md in node.mods { for mc in md.children { if view_uses_dismiss(mc) { return true } } }
-    for ch in node.children { if view_uses_dismiss(ch) { return true } }
-    for ec in node.else_children { if view_uses_dismiss(ec) { return true } }
-    for cl in node.extra_closures { for ch in cl.children { if view_uses_dismiss(ch) { return true } } }
-    false
-}
-
 pub struct ViewEmitCtx {
     in_flow: bool,
     in_toolbar: bool,
@@ -200,24 +182,32 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         return
     }
 
+    let is_title_section = node.name.text == "Section" && node.args.len() == 1 && node.args[0].label.is_empty() && !node.children.is_empty() && node.extra_closures.is_empty()
+    let is_icon_label = node.name.text == "Label" && node.args.len() == 2 && node.args[0].label.is_empty() && node.args[1].label == "icon" && node.children.is_empty()
     let progress_has_total = node.name.text == "ProgressView" && for a in node.args { if a.label == "total" { break true } } else { false }
-    for a in node.args {
-        if a.is_action {
-            let call_stmt = format_action_stmt(a, ctx.in_flow)
-            rendered_args.push("action: { $call_stmt }")
-        } else {
-            let val = if ctx.in_flow && ctx.flow_acts.contains(a.expr) { "trigger_${a.expr}" } else { map_token_expr(a.expr) }
-            if node.name.text == "Slider" && a.label == "value" {
-                val = "stebeSliderBinding($val)"
-            } else if node.name.text == "ProgressView" && a.label == "value" && !progress_has_total {
-                val = "min(max(Double($val), 0.0), 1.0)"
+    if !is_title_section && !is_icon_label {
+        for a in node.args {
+            if a.is_action {
+                let call_stmt = format_action_stmt(a, ctx.in_flow)
+                rendered_args.push("action: { $call_stmt }")
+            } else {
+                let val = if ctx.in_flow && ctx.flow_acts.contains(a.expr) { "trigger_${a.expr}" } else { map_token_expr(a.expr) }
+                if node.name.text == "Slider" && a.label == "value" {
+                    val = "stebeSliderBinding($val)"
+                } else if node.name.text == "ProgressView" && a.label == "value" && !progress_has_total {
+                    val = "min(max(Double($val), 0.0), 1.0)"
+                }
+                let lbl = if node.name.text == "Label" && a.label == "icon" { "systemImage" } else { a.label.clone() }
+                if lbl.is_empty() { rendered_args.push(move val) }
+                else { rendered_args.push("$lbl: $val") }
             }
-            let lbl = if node.name.text == "Label" && a.label == "icon" { "systemImage" } else { a.label.clone() }
-            if lbl.is_empty() { rendered_args.push(move val) }
-            else { rendered_args.push("$lbl: $val") }
         }
     }
-    if node.name.text.starts_with("Color.") && rendered_args.is_empty() {
+    if is_icon_label {
+        out.push(format_label_with_icon_swift(node, pad, ctx.copy_keys))
+    } else if is_title_section {
+        out.push("${pad}Section")
+    } else if node.name.text.starts_with("Color.") && rendered_args.is_empty() {
         out.push("${pad}${node.name.text}")
     } else {
         out.push("${pad}${node.name.text}(${std.text.join(rendered_args, ", ")})")
@@ -226,6 +216,9 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         out.push(" {\n")
         for ch in node.children { emit_view_node(ch, lvl + 1, child_ctx, mut out) }
         out.push("${pad}}")
+        if is_title_section {
+            out.push(format_section_header_swift(node, pad, ctx.copy_keys))
+        }
         for cl in node.extra_closures {
             out.push(" ${cl.label}: {\n")
             for ch in cl.children { emit_view_node(ch, lvl + 1, child_ctx, mut out) }

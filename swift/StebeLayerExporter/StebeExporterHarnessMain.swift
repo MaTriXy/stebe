@@ -154,7 +154,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
     private var activeMountedStateGroupKey: String = ""
     private let envBox = LiveVariantEnvironmentBox()
-    private let captureCollector = LiveCaptureCollectorBox()
+    private var captureCollector = LiveCaptureCollectorBox()
 
     public func scene(
         _ scene: UIScene,
@@ -361,20 +361,28 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                 let needsFreshMount = (stateGroupKey != activeMountedStateGroupKey) || (window.rootViewController == nil)
 
                 if needsFreshMount {
-                    if window.rootViewController?.presentedViewController != nil {
-                        window.rootViewController?.dismiss(animated: false)
+                    if let rootVC = window.rootViewController {
+                        rootVC.dismiss(animated: false)
                     }
+                    for otherWindow in window.windowScene?.windows ?? [] where otherWindow !== window && !otherWindow.isHidden {
+                        let cls = String(describing: type(of: otherWindow))
+                        if cls.contains("RemoteKeyboard") || cls.contains("TextEffects") { continue }
+                        otherWindow.rootViewController?.dismiss(animated: false)
+                    }
+                    CATransaction.flush()
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.006))
                     window.rootViewController = nil
                     #if !targetEnvironment(simulator)
                     InvisibleCatalystHost.resetIsolatedAppStorageDefaults()
                     #endif
-                    let clearDeadline = Date(timeIntervalSinceNow: 0.25)
+                    let clearDeadline = Date(timeIntervalSinceNow: 0.35)
                     repeat {
-                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.004))
+                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
                     } while hasActiveModalPresentation(on: window) && Date() < clearDeadline
 
                     applyWindowVariantTraits(job, on: window)
-                    captureCollector.reset()
+                    captureCollector = LiveCaptureCollectorBox()
+                    StebeExporterJobRegistry.activeModalCollector = captureCollector.modalCollector
                     let wrappedRoot = LiveVariantEnvironmentHost(
                         box: envBox,
                         collector: captureCollector,
