@@ -4,7 +4,7 @@ namespace stebe
 // that select records, mutate draft/store state, advance flow locals, or run in custom worlds.
 // Shares `emit_journey_replay_steps` with `StebeJourneyRunner.swift` (one executable model).
 
-priv fn is_preview_world(app: AppDecl, world_name: str) -> bool {
+pub fn is_preview_world_name(app: AppDecl, world_name: str) -> bool {
     for pb in app.provides {
         if pb.world_name() == world_name { return pb.env_name.text != "live" && pb.env_name.text != "test" }
     }
@@ -12,7 +12,7 @@ priv fn is_preview_world(app: AppDecl, world_name: str) -> bool {
 }
 
 pub fn journey_needs_step_captures(app: AppDecl, rj: ResolvedJourney, all_irs: Vec<FlowIR>) -> bool {
-    if !is_preview_world(app, rj.world_name) { return true }
+    if !is_preview_world_name(app, rj.world_name) { return true }
     for rs in rj.steps {
         if rs.kind == "edit" || rs.kind == "sheet_tap" { return true }
         if rs.kind == "tap" && !rs.step_value.is_empty() { return true }
@@ -136,8 +136,8 @@ pub fn emit_journey_storyboard_jobs(
         let .Some(start_q) = tab_flows.lookup(rj.start_tab) else { continue }
         let .Some(start_ir) = find_flow_ir(all_irs, start_q) else { continue }
 
-        // If this journey runs in a non-preview world (e.g. `loadError`), also capture its start frame.
-        if !is_preview_world(app, rj.world_name) {
+        // If this journey runs in a non-preview world, also capture its start frame.
+        if !is_preview_world_name(app, rj.world_name) {
             out.push("        for appearance in appearances {\n")
             out.push("            jobs.append(\n")
             out.push("                ScreenRenderJob(\n")
@@ -191,7 +191,7 @@ pub fn emit_journey_storyboard_jobs(
                 out.push("                        let model = $wexpr\n")
                 out.push("                        let store = model; _ = store\n")
             }
-            let res = emit_journey_replay_steps(rj, start_ir, tab_flows, all_irs, modules, "                        ", false, step_idx, mut out)
+            let res = emit_journey_replay_steps(app, bindings, rj, start_ir, tab_flows, all_irs, modules, "                        ", ReplayEmitOpts { check_guards: false, record_expectations: false, stop_after_resolved_idx: step_idx }, mut out)
             emit_replayed_mount(app, bindings, res, mut out)
             out.push("                    }")
             if is_modal {
@@ -220,16 +220,6 @@ pub fn emit_journey_storyboard_jobs(
     }
 }
 
-priv fn world_uses_failing_provider(app: AppDecl, world_name: str) -> bool {
-    for pb in app.provides {
-        if pb.world_name() != world_name { continue }
-        for b in pb.bindings {
-            if b.impl_expr.contains("Failing") { return true }
-        }
-    }
-    false
-}
-
 pub fn encode_journey_capture_expectations_pb(
     app: AppDecl,
     app_mod: StebeModule,
@@ -241,20 +231,13 @@ pub fn encode_journey_capture_expectations_pb(
     let all_irs = lower_project_flow_irs(modules, all_wired)
     let resolved_js = resolve_app_journeys(app, app_mod, modules, all_irs, all_wired)
     let exp_by_site = Map.new<str, (u64, Vec<str>)>()
-    let fail_exp_by_site = Map.new<str, (u64, Vec<str>)>()
     for sp in screen_plans {
-        exp_by_site.insert(sp.screen_site_id.clone(), compute_screen_expectations_for_world(sp, modules, false))
-        fail_exp_by_site.insert(sp.screen_site_id.clone(), compute_screen_expectations_for_world(sp, modules, true))
+        exp_by_site.insert(sp.screen_site_id.clone(), compute_screen_expectations(sp, modules))
     }
     for rj in resolved_js {
         if !journey_needs_step_captures(app, rj, all_irs) { continue }
-        let is_fail_world = world_uses_failing_provider(app, rj.world_name)
-        if !is_preview_world(app, rj.world_name) {
-            let exp = if is_fail_world {
-                fail_exp_by_site.lookup(rj.start_screen_site_id) ?? (0u64, Vec.new<str>())
-            } else {
-                exp_by_site.lookup(rj.start_screen_site_id) ?? (0u64, Vec.new<str>())
-            }
+        if !is_preview_world_name(app, rj.world_name) {
+            let exp = exp_by_site.lookup(rj.start_screen_site_id) ?? (0u64, Vec.new<str>())
             let sb = std.bytes.Bytes.new()
             pb_string(mut sb, 1, "journey.${rj.name}.start")
             pb_string(mut sb, 5, "journey_capture")

@@ -22,10 +22,11 @@ import (
 // PreparedApplication holds staged Swift sources produced by `stebe-lang build`
 // ready for parallel simulator compilation, contract/journey test execution, and storyboard capture.
 type PreparedApplication struct {
-	Name              string
-	AppSource         string
-	BundleDir         string
-	JourneyRunnerPath string
+	Name                   string
+	AppSource              string
+	BundleDir              string
+	JourneyRunnerPath      string
+	ExpectedScreensOutPath string
 }
 
 // PrepareApplicationSwift runs `stebe-lang build` and stages all generated + hand-written Swift sources.
@@ -58,10 +59,11 @@ func PrepareApplicationSwift(source, output, workspace string) (*PreparedApplica
 
 	journeyRunnerPath := locateJourneyRunner(output, workspace)
 	return &PreparedApplication{
-		Name:              name,
-		AppSource:         appSource,
-		BundleDir:         filepath.Join(output, name+".app"),
-		JourneyRunnerPath: journeyRunnerPath,
+		Name:                   name,
+		AppSource:              appSource,
+		BundleDir:              filepath.Join(output, name+".app"),
+		JourneyRunnerPath:      journeyRunnerPath,
+		ExpectedScreensOutPath: filepath.Join(output, "resolved_expected_screens.json"),
 	}, nil
 }
 
@@ -102,7 +104,7 @@ func BuildProductAndRunTestsWithOptions(source string, prep *PreparedApplication
 	}()
 	go func() {
 		defer wg.Done()
-		testErr = runContractTests(source, prep.Name, prep.AppSource, prep.JourneyRunnerPath, allowUnverified)
+		testErr = runContractTests(source, prep.Name, prep.AppSource, prep.JourneyRunnerPath, prep.ExpectedScreensOutPath, allowUnverified)
 	}()
 	wg.Wait()
 	if appErr != nil {
@@ -354,8 +356,56 @@ func resolveCompiledRedlinerBinary(scriptPath string) (string, error) {
 // storyboard screen so `optical_redline.swift` never relies on exporter self-reporting.
 type ExpectedScreenAudit struct {
 	ScreenSiteID       string   `json:"screen_site_id"`
+	StateID            string   `json:"state_id,omitempty"`
 	ExpectedTextCount  uint32   `json:"expected_text_count"`
 	ExpectedComponents []string `json:"expected_components,omitempty"`
+}
+
+// ExpectedScreensManifest wraps compiler/runner-resolved screen expectations alongside the exact
+// list of expected appearances so removing an entire appearance fails the optical audit.
+type ExpectedScreensManifest struct {
+	ExpectedAppearances []string              `json:"expected_appearances,omitempty"`
+	Screens             []ExpectedScreenAudit `json:"screens"`
+}
+
+// LoadResolvedExpectedScreens reads runtime-resolved screen expectations emitted by
+// `StebeJourneyRunner.swift` from actual application state, returning nil if unavailable.
+func LoadResolvedExpectedScreens(path string) []ExpectedScreenAudit {
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []ExpectedScreenAudit
+	if err := json.Unmarshal(raw, &out); err != nil || len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ResolveExpectedAppearances mirrors `StebeStoryboardHostEntry.resolvedAppearances()` so
+// `optical_redline.swift` checks every requested appearance independently of `render_manifest.json`.
+func ResolveExpectedAppearances(defaultAppearance string) []string {
+	if raw := strings.TrimSpace(os.Getenv("STEBE_STORYBOARD_APPEARANCES")); raw != "" {
+		var out []string
+		seen := map[string]bool{}
+		for _, part := range strings.Split(raw, ",") {
+			norm := strings.ToLower(strings.TrimSpace(part))
+			if (norm == "light" || norm == "dark") && !seen[norm] {
+				seen[norm] = true
+				out = append(out, norm)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(defaultAppearance), "dark") {
+		return []string{"dark"}
+	}
+	return []string{"light"}
 }
 
 // ExpectedScreensFromCompiledGraph derives the independent audit expectations list directly from
@@ -409,7 +459,7 @@ func InspectLayoutWithReport(renders, output, buildID string) (*stebev1.LayoutAu
 // InspectLayoutWithExpected runs `optical_redline.swift` against compiler-supplied expectations to
 // produce `layout.png`, `layout.txt`, and the structured binary Protobuf `layout_audit.pb`
 // (plus `layout_audit.json` mirror) decoded directly from structured JSON (zero regex parsing).
-func InspectLayoutWithExpected(renders, output, buildID string, expected []ExpectedScreenAudit) (*stebev1.LayoutAuditReport, error) {
+func InspectLayoutWithExpected(renders, output, buildID string, expected []ExpectedScreenAudit, expectedAppearances ...string) (*stebev1.LayoutAuditReport, error) {
 	script := stebe.EnsureEmbeddedRuntimeScript("lang/optical_redline.swift")
 	binPath, err := resolveCompiledRedlinerBinary(script)
 	if err != nil {
@@ -423,7 +473,11 @@ func InspectLayoutWithExpected(renders, output, buildID string, expected []Expec
 	}
 	if len(expected) > 0 {
 		expectedPath := filepath.Join(output, "expected_screens.json")
-		rawExpected, mErr := json.MarshalIndent(expected, "", "  ")
+		manifest := ExpectedScreensManifest{
+			ExpectedAppearances: expectedAppearances,
+			Screens:             expected,
+		}
+		rawExpected, mErr := json.MarshalIndent(manifest, "", "  ")
 		if mErr != nil {
 			return nil, fmt.Errorf("marshal expected_screens.json: %w", mErr)
 		}
@@ -431,6 +485,9 @@ func InspectLayoutWithExpected(renders, output, buildID string, expected []Expec
 			return nil, fmt.Errorf("write expected_screens.json: %w", wErr)
 		}
 		args = append(args, "--expected-screens", expectedPath)
+	}
+	if len(expectedAppearances) > 0 {
+		args = append(args, "--expected-appearances", strings.Join(expectedAppearances, ","))
 	}
 	c := exec.Command(binPath, args...)
 	var stdoutBuf, stderrBuf strings.Builder

@@ -14,9 +14,10 @@ import (
 )
 
 type contractTestFile struct {
-	path        string
-	hasAtMain   bool
+	path         string
+	hasAtMain    bool
 	extraDefines []string
+	extraEnv     []string
 }
 
 // runContractTests compiles and executes compiled `.stebe` journey runners
@@ -26,7 +27,7 @@ type contractTestFile struct {
 //
 // An app with neither `Tests/` exercises nor a compiled `StebeJourneyRunner.swift` fails
 // with E_MISSING_VERIFICATION unless `allowUnverified` is explicitly set.
-func runContractTests(source, moduleName, appSource, journeyRunnerPath string, allowUnverified bool) error {
+func runContractTests(source, moduleName, appSource, journeyRunnerPath, expectedScreensOutPath string, allowUnverified bool) error {
 	tests, err := discoverContractTests(source)
 	if err != nil {
 		return err
@@ -52,6 +53,9 @@ func runContractTests(source, moduleName, appSource, journeyRunnerPath string, a
 			path:         resolvedJourney,
 			hasAtMain:    swiftHasAtMain(content),
 			extraDefines: []string{"STEBE_JOURNEY_TEST", "STEBE_JOURNEY_RUNNER"},
+		}
+		if expectedScreensOutPath != "" {
+			journeyTest.extraEnv = []string{"STEBE_EXPECTED_SCREENS_OUT=" + expectedScreensOutPath}
 		}
 		// Run compiled .stebe journeys + FlowIR bisimulation first, then hand-written store contract tests.
 		tests = append([]contractTestFile{journeyTest}, tests...)
@@ -244,6 +248,9 @@ func runSingleContractTest(moduleName string, appFiles []string, test contractTe
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	runCmd := exec.CommandContext(ctx, binPath)
+	if len(test.extraEnv) > 0 {
+		runCmd.Env = append(os.Environ(), test.extraEnv...)
+	}
 	out, err := runCmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("contract test %s failed: %w\n%s", filepath.Base(test.path), err, strings.TrimSpace(string(out)))

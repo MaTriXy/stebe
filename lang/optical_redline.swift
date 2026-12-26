@@ -107,8 +107,14 @@ struct ManifestEntry: Decodable {
 
 struct ExpectedScreenSpec: Decodable {
     let screen_site_id: String
+    let state_id: String?
     let expected_text_count: UInt32?
     let expected_components: [String]?
+}
+
+struct ExpectedScreensEnvelope: Decodable {
+    let expected_appearances: [String]?
+    let screens: [ExpectedScreenSpec]
 }
 
 // MARK: - Protobuf JSON Report Schema (stebe.v1.LayoutAuditReport)
@@ -1302,6 +1308,7 @@ func renderRedlineSheet(_ audits: [ScreenAudit], cols: Int, destPath: String) th
 var positionalArgs: [String] = []
 var reportJsonPath: String? = nil
 var expectedScreensPath: String? = nil
+var expectedAppearancesFlag: String? = nil
 var buildId: String = ""
 
 var argIdx = 1
@@ -1317,6 +1324,9 @@ while argIdx < allArgs.count {
     } else if arg == "--expected-screens" && argIdx + 1 < allArgs.count {
         expectedScreensPath = allArgs[argIdx + 1]
         argIdx += 2
+    } else if arg == "--expected-appearances" && argIdx + 1 < allArgs.count {
+        expectedAppearancesFlag = allArgs[argIdx + 1]
+        argIdx += 2
     } else {
         positionalArgs.append(arg)
         argIdx += 1
@@ -1324,7 +1334,7 @@ while argIdx < allArgs.count {
 }
 
 guard positionalArgs.count >= 2 else {
-    fputs("usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>] [--expected-screens <path>]\n", stderr)
+    fputs("usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>] [--expected-screens <path>] [--expected-appearances <csv>]\n", stderr)
     exit(2)
 }
 let exportDir = URL(fileURLWithPath: positionalArgs[0])
@@ -1332,12 +1342,44 @@ let outPng = positionalArgs[1]
 let cols = positionalArgs.count >= 3 ? (Int(positionalArgs[2]) ?? 4) : 4
 
 var expectedScreens: [ExpectedScreenSpec] = []
+var expectedBySiteState: [String: ExpectedScreenSpec] = [:]
 var expectedBySite: [String: ExpectedScreenSpec] = [:]
+var declaredAppearances: [String] = []
 if let expectedScreensPath {
     let expData = try Data(contentsOf: URL(fileURLWithPath: expectedScreensPath))
-    expectedScreens = try JSONDecoder().decode([ExpectedScreenSpec].self, from: expData)
+    if let env = try? JSONDecoder().decode(ExpectedScreensEnvelope.self, from: expData) {
+        expectedScreens = env.screens
+        if let apps = env.expected_appearances {
+            for a in apps {
+                let norm = a.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !norm.isEmpty && !declaredAppearances.contains(norm) {
+                    declaredAppearances.append(norm)
+                }
+            }
+        }
+    } else {
+        expectedScreens = try JSONDecoder().decode([ExpectedScreenSpec].self, from: expData)
+    }
     for spec in expectedScreens {
-        expectedBySite[spec.screen_site_id] = spec
+        let st = (spec.state_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !st.isEmpty {
+            expectedBySiteState["\(spec.screen_site_id)|\(st)"] = spec
+        }
+        if expectedBySite[spec.screen_site_id] == nil {
+            expectedBySite[spec.screen_site_id] = spec
+        }
+    }
+}
+if let flagApps = expectedAppearancesFlag, !flagApps.isEmpty {
+    var parsed: [String] = []
+    for part in flagApps.split(separator: ",") {
+        let norm = part.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !norm.isEmpty && !parsed.contains(norm) {
+            parsed.append(norm)
+        }
+    }
+    if !parsed.isEmpty {
+        declaredAppearances = parsed
     }
 }
 
@@ -1404,16 +1446,18 @@ var totalWarns = 0
 var skippedNoPng = 0
 var validCapturedKeys = Set<String>()
 var reportedMissingKeys = Set<String>()
-var observedAppearances: [String] = []
-for entry in manifest {
-    let app = (entry.appearance ?? "light").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let norm = app.isEmpty ? "light" : app
-    if !observedAppearances.contains(norm) {
-        observedAppearances.append(norm)
+var requiredAppearances: [String] = declaredAppearances
+if requiredAppearances.isEmpty {
+    for entry in manifest {
+        let app = (entry.appearance ?? "light").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let norm = app.isEmpty ? "light" : app
+        if !requiredAppearances.contains(norm) {
+            requiredAppearances.append(norm)
+        }
     }
 }
-if observedAppearances.isEmpty {
-    observedAppearances = ["light"]
+if requiredAppearances.isEmpty {
+    requiredAppearances = ["light"]
 }
 let fm = FileManager.default
 
@@ -1430,7 +1474,9 @@ func emitScreenAudit(_ a: ScreenAudit) {
 
 for entry in manifest {
     let refPng = (entry.reference_png_path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    let isExpected = expectedBySite[entry.screen_site_id] != nil
+    let entryState = (entry.state_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let matchedSpec = expectedBySiteState["\(entry.screen_site_id)|\(entryState)"] ?? expectedBySite[entry.screen_site_id]
+    let isExpected = matchedSpec != nil
     let pngUrl = refPng.isEmpty ? nil : exportDir.appendingPathComponent(refPng)
     let pngValid = pngUrl.map { isNonEmptyFile($0, fm: fm) } ?? false
     let boxesUrl = exportDir.appendingPathComponent(entry.element_boxes_json_path)
@@ -1439,6 +1485,7 @@ for entry in manifest {
     let entryApp = (entry.appearance ?? "light").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let normApp = entryApp.isEmpty ? "light" : entryApp
     let captureKey = "\(entry.screen_site_id)|\(normApp)"
+    let captureStateKey = "\(entry.screen_site_id)|\(entryState)|\(normApp)"
 
     if !pngValid || !boxesValid {
         if isExpected || !refPng.isEmpty {
@@ -1451,9 +1498,10 @@ for entry in manifest {
                 reason = "screen \"\(entry.screen_site_id)\" (\(normApp)) element_boxes file \"\(entry.element_boxes_json_path)\" is missing or 0 bytes"
             }
             reportedMissingKeys.insert(captureKey)
+            reportedMissingKeys.insert(captureStateKey)
             emitScreenAudit(makeMissingCaptureAudit(
                 screenSiteId: entry.screen_site_id,
-                stateId: entry.state_id ?? "",
+                stateId: entryState,
                 deviceProfileId: entry.device_profile_id ?? "iphone-17-pro",
                 appearance: normApp,
                 dynamicTypeSize: entry.dynamic_type_size ?? "default",
@@ -1466,22 +1514,26 @@ for entry in manifest {
         continue
     }
 
-    let a = try auditScreen(entry, baseDir: exportDir, expectedSpec: expectedBySite[entry.screen_site_id])
+    let a = try auditScreen(entry, baseDir: exportDir, expectedSpec: matchedSpec)
     validCapturedKeys.insert(captureKey)
+    validCapturedKeys.insert(captureStateKey)
     emitScreenAudit(a)
 }
 
 for spec in expectedScreens {
-    for app in observedAppearances {
-        let key = "\(spec.screen_site_id)|\(app)"
+    let specState = (spec.state_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    for app in requiredAppearances {
+        let key = specState.isEmpty ? "\(spec.screen_site_id)|\(app)" : "\(spec.screen_site_id)|\(specState)|\(app)"
         if validCapturedKeys.contains(key) || reportedMissingKeys.contains(key) {
             continue
         }
         reportedMissingKeys.insert(key)
+        let stateLabel = specState.isEmpty ? app : "\(specState), \(app)"
         emitScreenAudit(makeMissingCaptureAudit(
             screenSiteId: spec.screen_site_id,
+            stateId: specState,
             appearance: app,
-            reason: "compiler-expected screen \"\(spec.screen_site_id)\" (\(app)) is missing from render_manifest.json"
+            reason: "compiler-expected screen \"\(spec.screen_site_id)\" (\(stateLabel)) is missing from render_manifest.json"
         ))
     }
 }

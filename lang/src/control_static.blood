@@ -55,6 +55,36 @@ priv fn find_top_level_op(s: str, op: str) -> Option<u64> {
     .None
 }
 
+priv fn parse_scaled_num(raw: str) -> Option<i64> {
+    let s = strip_outer_parens(raw)
+    if s.is_empty() { return .None }
+    let neg = false
+    if s.starts_with("-") && s.len() > 1 { neg = true; s = s[1..s.len()].clone() }
+    let dot = s.len()
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 46 { dot = i; break }
+        i += 1
+    }
+    let whole_s = s[0..dot].clone()
+    let whole: u64 = try { std.num.parse_u64(whole_s)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let frac = 0i64
+    if dot < s.len() {
+        let rem = s[dot + 1..s.len()].clone()
+        if rem.is_empty() { return .None }
+        let mult = 1000i64
+        let j = 0u64
+        while j < rem.len() {
+            let c = rem.byte(j)
+            if c < 48 || c > 57 { return .None }
+            if mult > 0 { frac += (c - 48).to_i64() * mult; mult /= 10 }
+            j += 1
+        }
+    }
+    let scaled = whole.to_i64() * 10000 + frac
+    .Some(if neg { -scaled } else { scaled })
+}
+
 priv fn eval_const_int(raw: str) -> Option<i64> {
     let s = strip_outer_parens(raw)
     if s.is_empty() { return .None }
@@ -72,12 +102,7 @@ priv fn eval_const_int(raw: str) -> Option<i64> {
         let v = eval_const_int(s[1..s.len()])?
         return .Some(-v)
     }
-    let parsed: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
-    }
-    if parsed is .Some(u) { return .Some(u.to_i64()) }
-    .None
+    parse_scaled_num(s)
 }
 
 priv fn is_pure_symbolic_expr(s: str) -> bool {
@@ -167,10 +192,29 @@ pub fn node_disabled_expr(node: ViewNode) -> str {
     move out
 }
 
+pub fn node_visibility_guard(node: ViewNode) -> str {
+    let out = ""
+    for md in node.mods {
+        if md.name.text == "hidden" {
+            return "false"
+        }
+        if md.name.text == "opacity" && !md.args.is_empty() {
+            out = combine_guards(out, "(${md.args[0].expr}) > 0")
+        }
+        if md.name.text == "allowsHitTesting" && !md.args.is_empty() {
+            out = combine_guards(out, "(${md.args[0].expr})")
+        }
+    }
+    move out
+}
+
 pub fn is_interactive_control_node(node: ViewNode) -> bool {
     if node.kind == "peerChoices" { return true }
     if node.kind == "view" {
-        if node.name.text == "Button" || node.name.text == "NavigationLink" { return true }
+        let n = node.name.text
+        if n == "Button" || n == "NavigationLink" || n == "TextField" || n == "SecureField"
+            || n == "TextEditor" || n == "Slider" || n == "Toggle" || n == "Picker"
+            || n == "DatePicker" || n == "Stepper" { return true }
         for a in node.args { if a.is_action { return true } }
     }
     false

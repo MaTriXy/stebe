@@ -3,6 +3,13 @@ namespace stebe
 // Helper utilities shared by `journey_replay_emit.blood`, `swift_journey_emit.blood`,
 // and `journey_storyboard_emit.blood`.
 
+@derive(Copy)
+pub struct ReplayEmitOpts {
+    check_guards: bool,
+    record_expectations: bool,
+    stop_after_resolved_idx: i64,
+}
+
 pub struct ReplayResult {
     final_ir: FlowIR,
     machine_var: str,
@@ -214,6 +221,25 @@ pub fn emit_post_push_binding_check(
     let esc_expr = escape_swift_str(wl.1)
     out.push("${pad}if case .${swift_ident(tr.target_state)}(let ${rt.param_name}) = $mvar.path.last {\n")
     out.push("${pad}    precondition(${wl.1} != nil, \"journey $jname: pushed route '${tr.target_state}' binding '$esc_expr' resolved nil for '\\(${rt.param_name})'\")\n")
+    out.push("${pad}}\n")
+}
+
+pub fn emit_edit_bounds_check(pad: str, jname: str, rs: ResolvedJourneyStep, mut out: str) {
+    if rs.field_range_expr.is_empty() && rs.field_step_expr.is_empty() { return }
+    out.push("${pad}do {\n")
+    out.push("${pad}    let stebeVal = Double(${rs.step_value})\n")
+    if !rs.field_range_expr.is_empty() {
+        out.push("${pad}    let stebeLo = Double((${rs.field_range_expr}).lowerBound)\n")
+        out.push("${pad}    let stebeHi = Double((${rs.field_range_expr}).upperBound)\n")
+        out.push("${pad}    precondition(stebeVal >= stebeLo && stebeVal <= stebeHi, \"journey $jname: value ${rs.step_value} for '${rs.action_name}' is outside allowed range ${rs.field_range_expr}\")\n")
+        if !rs.field_step_expr.is_empty() {
+            out.push("${pad}    let stebeStep = Double(${rs.field_step_expr})\n")
+            out.push("${pad}    if stebeStep > 0 { let stebeSteps = (stebeVal - stebeLo) / stebeStep; precondition(abs(stebeSteps - stebeSteps.rounded()) < 1e-6, \"journey $jname: value ${rs.step_value} for '${rs.action_name}' is not aligned to step ${rs.field_step_expr}\") }\n")
+        }
+    } else if !rs.field_step_expr.is_empty() {
+        out.push("${pad}    let stebeStep = Double(${rs.field_step_expr})\n")
+        out.push("${pad}    if stebeStep > 0 { let stebeSteps = stebeVal / stebeStep; precondition(abs(stebeSteps - stebeSteps.rounded()) < 1e-6, \"journey $jname: value ${rs.step_value} for '${rs.action_name}' is not aligned to step ${rs.field_step_expr}\") }\n")
+    }
     out.push("${pad}}\n")
 }
 

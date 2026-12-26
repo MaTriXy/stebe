@@ -13,6 +13,7 @@ pub struct WiredFieldControl {
     guard_expr: str,
     disabled_expr: str,
     range_expr: str,
+    step_expr: str,
     line: u64,
 }
 
@@ -105,18 +106,23 @@ priv fn walk_field_node(
     visited: Set<str>,
     mut out: Vec<WiredFieldControl>,
 ) {
-    let my_dis = combine_or(ctx.disabled_expr, node_disabled_expr(node))
+    let raw_dis = subst_guard_params(node_disabled_expr(node), ctx.subst)
+    let raw_vis = subst_guard_params(node_visibility_guard(node), ctx.subst)
+    let my_dis = combine_or(ctx.disabled_expr, raw_dis)
+    let my_guard = combine_guards(ctx.guard_expr, raw_vis)
     let cur_ctx = FieldWalkCtx {
         owner_qname: ctx.owner_qname.clone(),
-        guard_expr: ctx.guard_expr.clone(),
+        guard_expr: move my_guard,
         disabled_expr: move my_dis,
         subst: ctx.subst.clone(),
     }
 
     if node.kind == "view" && is_input_control(node.name.text) {
         let range_ex = ""
+        let step_ex = ""
         for ra in node.args {
-            if ra.label == "in" { range_ex = ra.expr.clone(); break }
+            if ra.label == "in" { range_ex = subst_guard_params(ra.expr, cur_ctx.subst) }
+            if ra.label == "step" { step_ex = subst_guard_params(ra.expr, cur_ctx.subst) }
         }
         for a in node.args {
             if is_binding_arg_label(node.name.text, a.label) && a.expr.starts_with("$") {
@@ -129,6 +135,7 @@ priv fn walk_field_node(
                     guard_expr: cur_ctx.guard_expr.clone(),
                     disabled_expr: cur_ctx.disabled_expr.clone(),
                     range_expr: range_ex.clone(),
+                    step_expr: step_ex.clone(),
                     line: a.span.line,
                 })
             }
@@ -137,8 +144,12 @@ priv fn walk_field_node(
         if !visited.contains(node.name.text) {
             let child_subst = Map.new<str, str>()
             for a in node.args {
-                if !a.label.is_empty() && a.expr.starts_with("$") {
-                    let mapped = apply_binding_subst(strip_dollar(a.expr), cur_ctx.subst)
+                if !a.label.is_empty() && !a.is_action {
+                    let mapped = if a.expr.starts_with("$") {
+                        apply_binding_subst(strip_dollar(a.expr), cur_ctx.subst)
+                    } else {
+                        subst_guard_params(a.expr, cur_ctx.subst)
+                    }
                     child_subst.insert(a.label.clone(), move mapped)
                 }
             }
@@ -157,15 +168,15 @@ priv fn walk_field_node(
     let then_ctx = cur_ctx.clone()
     let else_ctx = cur_ctx.clone()
     if node.kind == "when" && !node.let_name.is_empty() {
-        let lex = apply_binding_subst(node.let_expr, cur_ctx.subst)
+        let lex = subst_guard_params(node.let_expr, cur_ctx.subst)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) != nil")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) == nil")
     } else if node.kind == "when" && !node.args.is_empty() {
-        let cond = apply_binding_subst(node.args[0].expr, cur_ctx.subst)
+        let cond = subst_guard_params(node.args[0].expr, cur_ctx.subst)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
     } else if node.kind == "unless" && !node.args.is_empty() {
-        let cond = apply_binding_subst(node.args[0].expr, cur_ctx.subst)
+        let cond = subst_guard_params(node.args[0].expr, cur_ctx.subst)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
     } else if node.kind == "foreach" && !node.loop_source.is_empty() {

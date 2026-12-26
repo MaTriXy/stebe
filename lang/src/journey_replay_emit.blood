@@ -5,16 +5,20 @@ namespace stebe
 // `StebeStoryboardHost.swift` (per-step storyboard captures of the exact state reached).
 
 pub fn emit_journey_replay_steps(
+    app: AppDecl,
+    bindings: Vec<AppFlowBinding>,
     rj: ResolvedJourney,
     start_ir: FlowIR,
     tab_flows: Map<str, str>,
     all_irs: Vec<FlowIR>,
     modules: Vec<StebeModule>,
     pad: str,
-    check_guards: bool,
-    stop_after_resolved_idx: i64,
+    opts: ReplayEmitOpts,
     mut out: str,
 ) -> ReplayResult {
+    let check_guards = opts.check_guards
+    let record_expectations = opts.record_expectations
+    let stop_after_resolved_idx = opts.stop_after_resolved_idx
     let cur_ir = start_ir.clone()
     let active_tab = rj.start_tab.clone()
     let m_idx = 0u64
@@ -41,6 +45,10 @@ pub fn emit_journey_replay_steps(
             out.push("${pad}$kw ${swift_ident(lv.name.text)}: ${lv.ty} = ${lv.init_expr}\n")
             out.push("${pad}_ = ${swift_ident(lv.name.text)}\n")
         }
+    }
+    if record_expectations && journey_needs_step_captures(app, rj, all_irs) && !is_preview_world_name(app, rj.world_name) {
+        let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, "")
+        out.push("${pad}recordExpectation(\"journey.${rj.name}.start\", \"${rj.world_name}\", $ecall)\n")
     }
 
     let resolved_seen = 0i64
@@ -74,9 +82,7 @@ pub fn emit_journey_replay_steps(
         } else if rs.kind == "edit" {
             let sc = SheetScopeVars { param_var: cur_param_var.clone(), draft_var: cur_draft_var.clone(), draft_local_name: cur_draft_local_name.clone(), is_new: cur_sheet_is_new.clone() }
             if check_guards { emit_sheet_guard_check(pad, rj.name, rs, sc, mut out) }
-            if check_guards && !rs.field_range_expr.is_empty() {
-                out.push("${pad}precondition((${rs.field_range_expr}).contains(${rs.step_value}), \"journey ${rj.name}: value ${rs.step_value} for '${rs.action_name}' is outside allowed range ${rs.field_range_expr}\")\n")
-            }
+            if check_guards { emit_edit_bounds_check(pad, rj.name, rs, mut out) }
             if !cur_draft_var.is_empty() {
                 let lhs = if !rs.control_action_arg.is_empty() {
                     rewrite_binding_root(rs.control_action_arg, cur_draft_local_name, cur_draft_var)
@@ -110,11 +116,10 @@ pub fn emit_journey_replay_steps(
             let cur_scr = extract_screen_from_site(rs.screen_site_id)
             let rb_parts = split_record_bindings(rs.control_record_binding)
             let has_eq_rb = false
-            let last_eq_var = ""
             let matched_in_var = ""
             for rp in rb_parts {
                 let eqp = split_record_binding_eq(rp)
-                if !eqp.0.is_empty() { has_eq_rb = true; last_eq_var = eqp.0.clone() }
+                if !eqp.0.is_empty() { has_eq_rb = true }
                 let inp = split_record_binding_in(rp)
                 if !inp.0.is_empty() && expr_references_ident(rs.control_action_arg, inp.0) { matched_in_var = inp.0.clone() }
             }
@@ -135,12 +140,15 @@ pub fn emit_journey_replay_steps(
             let rq_opt = cur_ir.find_request(rs.action_name)
             let is_sheet_open = if tr_opt is .Some(t0) { t0.kind == "present_sheet" } else { false }
 
-            // Hoist draft var or request ticket outside `do { ... }` if needed!
+            // Hoist request ticket outside `do { ... }` if needed!
+            // Draft state is extracted strictly from `$mvar.activeModal` AFTER `do { ... }` closes
+            // so the enclosing screen's `when(let ...)` variables can never shadow the real modal payload.
             let next_draft_var = ""
             let next_draft_expr = ""
             let next_sheet_local = "edited"
             let next_sheet_is_new = ""
             let next_modal_case = ""
+            let next_modal_param_name = ""
             let next_modal_has_payload = false
             let next_modal_payload_ty = ""
             let next_draft_ty = ""
@@ -152,6 +160,7 @@ pub fn emit_journey_replay_steps(
                     next_draft_ty = find_sheet_draft_type(modules, t1.target_modal_name)
                     next_sheet_local = find_sheet_local_draft_var(modules, t1.target_modal_name)
                     if cur_ir.find_modal_by_case(t1.target_modal_case) is .Some(md) {
+                        next_modal_param_name = md.param_name.clone()
                         for pa in md.present_args {
                             if pa.label == "draft" { next_draft_expr = pa.expr.clone() }
                             if pa.label == "isNew" { next_sheet_is_new = pa.expr.clone() }
@@ -164,9 +173,6 @@ pub fn emit_journey_replay_steps(
                 }
             }
 
-            if !next_draft_var.is_empty() {
-                out.push("${pad}var ${next_draft_var}_opt: $next_draft_ty? = nil\n")
-            }
             let hoisted_ticket = ""
             if tr_opt.is_none() && rq_opt is .Some(rq0) && need_scope {
                 hoisted_ticket = "ticket_${step_idx}_${rq0.name}"
@@ -208,9 +214,6 @@ pub fn emit_journey_replay_steps(
             }
 
             if tr_opt is .Some(tr) {
-                let bound_var = if need_scope && !matched_in_var.is_empty() { matched_in_var.clone() }
-                    else if need_scope && !last_eq_var.is_empty() { last_eq_var.clone() }
-                    else { "" }
                 let arg = if rs.kind == "tap" && !rs.control_action_arg.is_empty() {
                     rs.control_action_arg.clone()
                 } else if tr.param_ty == "String" && !rs.record_id.is_empty() {
@@ -236,13 +239,6 @@ pub fn emit_journey_replay_steps(
                         out.push("${ip}${tr.emit_effect}(${tr.emit_arg})\n")
                     }
                 }
-                if is_sheet_open && !next_draft_var.is_empty() {
-                    if !tr.param_name.is_empty() && !arg.is_empty() && tr.param_name != bound_var {
-                        out.push("${ip}do { let ${tr.param_name} = $arg; ${next_draft_var}_opt = $next_draft_expr }\n")
-                    } else {
-                        out.push("${ip}${next_draft_var}_opt = $next_draft_expr\n")
-                    }
-                }
             } else if rq_opt is .Some(rq) {
                 let tvar = "ticket_${step_idx}_${rq.name}"
                 if !hoisted_ticket.is_empty() {
@@ -263,23 +259,25 @@ pub fn emit_journey_replay_steps(
                 cur_draft_ty = move next_draft_ty
                 cur_draft_local_name = move next_sheet_local
                 cur_sheet_is_new = move next_sheet_is_new
+                modal_override_expr = ""
                 if !next_draft_var.is_empty() {
                     let pvar = "stebeParam_$draft_idx"
                     let dkw = if has_any_edit { "var" } else { "let" }
-                    out.push("${pad}let $pvar = ${next_draft_var}_opt!\n")
+                    if cur_modal_has_payload && !next_modal_param_name.is_empty() {
+                        let mpay = "stebeModalPayload_$draft_idx"
+                        out.push("${pad}guard case .${swift_ident(cur_modal_case)}(let $mpay) = $mvar.activeModal else { preconditionFailure(\"journey ${rj.name}: expected active modal $cur_modal_case\") }\n")
+                        out.push("${pad}let $pvar: $cur_draft_ty = { let $next_modal_param_name = $mpay; return $next_draft_expr }()\n")
+                    } else {
+                        out.push("${pad}guard case .${swift_ident(cur_modal_case)} = $mvar.activeModal else { preconditionFailure(\"journey ${rj.name}: expected active modal $cur_modal_case\") }\n")
+                        out.push("${pad}let $pvar: $cur_draft_ty = $next_draft_expr\n")
+                    }
                     out.push("${pad}$dkw $next_draft_var = $pvar\n")
                     out.push("${pad}_ = $pvar; _ = $next_draft_var\n")
                     cur_param_var = move pvar
                     cur_draft_var = move next_draft_var
-                    if cur_modal_has_payload && cur_modal_payload_ty == cur_draft_ty {
-                        modal_override_expr = ".${swift_ident(cur_modal_case)}($cur_draft_var)"
-                    } else {
-                        modal_override_expr = ""
-                    }
                 } else {
                     cur_param_var = ""
                     cur_draft_var = ""
-                    modal_override_expr = ""
                 }
             } else if tr_opt is .Some(t2) {
                 if t2.kind == "present_alert" || t2.kind == "present_dialog" { modal_override_expr = "" }
@@ -323,6 +321,10 @@ pub fn emit_journey_replay_steps(
         }
 
         if is_resolved_step {
+            if record_expectations && journey_needs_step_captures(app, rj, all_irs) {
+                let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, modal_override_expr)
+                out.push("${pad}recordExpectation(\"journey.${rj.name}.step_$resolved_seen\", \"${rj.world_name}\", $ecall)\n")
+            }
             if stop_after_resolved_idx >= 0 && resolved_seen == stop_after_resolved_idx { break }
             resolved_seen += 1
         }

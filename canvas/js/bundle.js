@@ -139,22 +139,26 @@ export function journeys({graph, screens, asset, appearance}) {
   const mode = (appearance || 'light').toLowerCase()
   return graph.journeys.map(j => {
     const stops = []
-    function add(site, state, label, path, summary = '') {
+    function add(site, state, label, path, hasDedicatedCapture, summary = '') {
       const match = resolveScreen(screens, site, state, j.worldName)
       // A captured state need not have a preview. Borrow only the site's device geometry.
       const screen = match || (path ? resolveScreen(screens, site) : undefined)
       const title = match?.title || screen?.site.displayTitle || [site, state].filter(Boolean).join(' · ')
       const frame = path ? {
         image: asset(path), device: screen?.device, width: screen?.width || 402, height: screen?.height || 874,
+      } : hasDedicatedCapture ? {
+        image: '', device: screen?.device, width: screen?.width || 402, height: screen?.height || 874,
       } : screen
       stops.push({screen, frame, title, label, summary})
     }
+    const startHasCapture = Boolean(j.startCaptures?.length || j.startRenderedPngPath)
     const startPath = pickJourneyCapture(j.startCaptures, j.startRenderedPngPath, mode)
-    add(j.startScreenSiteId || j.steps[0]?.screenSiteId, j.steps[0]?.stateId, 'Start', startPath)
+    add(j.startScreenSiteId || j.steps[0]?.screenSiteId, j.steps[0]?.stateId, 'Start', startPath, startHasCapture)
     for (const [i, step] of j.steps.entries()) {
+      const stepHasCapture = Boolean(step.captures?.length || step.renderedPngPath)
       const stepPath = pickJourneyCapture(step.captures, step.renderedPngPath, mode)
       add(step.targetScreenSiteId, step.targetStateId || j.steps[i + 1]?.stateId,
-        step.humanLabel || step.actionName, stepPath, step.stateSummary)
+        step.humanLabel || step.actionName, stepPath, stepHasCapture, step.stateSummary)
     }
     return { id: j.journeyId, title: j.displayTitle || j.journeyId, stops }
   })

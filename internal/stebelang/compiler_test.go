@@ -121,7 +121,7 @@ func TestParseCompiledJourneyCountZeroFailsVerification(t *testing.T) {
 	if err := os.WriteFile(runnerPath, []byte(zeroRunner), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := runContractTests(dir, "EmptyApp", dir, runnerPath, false)
+	err := runContractTests(dir, "EmptyApp", dir, runnerPath, "", false)
 	if err == nil || !strings.Contains(err.Error(), "E_MISSING_VERIFICATION") {
 		t.Fatalf("expected E_MISSING_VERIFICATION for 0 compiled journeys + no Tests/, got: %v", err)
 	}

@@ -418,7 +418,55 @@ if [ "$MUT9_RC" -eq 0 ]; then
     echo "FAIL: expected build to reject out-of-range Slider value 999 (range 5...30)" >&2
     exit 1
 fi
-echo "PASS: Astra executable-binding mutations rejected (onSave(draft), deleted TextField, openDetail(item.title/store.loadErrorMessage), conditional TextField, Cancel saves, Preview/alias in live, Slider 999)"
+
+mkdir -p "$WORK/mut_wrong_edit_rec"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_wrong_edit_rec/"
+sed -i '' 's/public func syncUp(id:/public var firstSyncUp: SyncUp { syncUps[0] }\n    public func syncUp(id:/' "$WORK/mut_wrong_edit_rec/SyncUpsStore.swift"
+sed -i '' 's/query syncUps: \[SyncUp\];/query syncUps: [SyncUp];\n    query firstSyncUp: SyncUp;/' "$WORK/mut_wrong_edit_rec/SchemaAndWorld.stebe"
+sed -i '' 's/Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp));/Button(SyncCopy.editLabel, action: openEditSyncUp(store.firstSyncUp));/' "$WORK/mut_wrong_edit_rec/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_wrong_edit_rec" --out "$WORK/mut_wrong_edit_rec_out" --no-render > "$WORK/mut_wrong_edit_rec.txt" 2>&1
+MUT10_RC=$?
+set -e
+if [ "$MUT10_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject Detail Edit button passing store.firstSyncUp instead of syncUp" >&2
+    exit 1
+fi
+
+mkdir -p "$WORK/mut_hidden_title"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_hidden_title/"
+sed -i '' 's/TextField(SyncCopy.titlePlaceholder, text: \$edited.title);/TextField(SyncCopy.titlePlaceholder, text: \$edited.title).hidden();/' "$WORK/mut_hidden_title/SyncUpFormSheet.stebe"
+set +e
+"$WORK/stebe" check "$WORK/mut_hidden_title" > "$WORK/mut_hidden_title.txt" 2>&1
+MUT11_RC=$?
+set -e
+if [ "$MUT11_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject .hidden() TextField" >&2
+    exit 1
+fi
+
+mkdir -p "$WORK/mut_slider_step"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_slider_step/"
+sed -i '' 's/step: 1/step: 5/' "$WORK/mut_slider_step/SyncUpFormControls.stebe"
+sed -i '' 's/edit title = "Platform";/edit durationMinutes = 12; edit title = "Platform";/' "$WORK/mut_slider_step/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_slider_step" --out "$WORK/mut_slider_step_out" --no-render > "$WORK/mut_slider_step.txt" 2>&1
+MUT12_RC=$?
+set -e
+if [ "$MUT12_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject unaligned Slider value 12 with step: 5" >&2
+    exit 1
+fi
+
+mkdir -p "$WORK/mut_corrupt_persist"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_corrupt_persist/"
+for f in "$WORK/mut_corrupt_persist"/*.stebe "$WORK/mut_corrupt_persist"/*.swift "$WORK/mut_corrupt_persist"/Tests/*.swift "$WORK/mut_corrupt_persist"/Adapters/*.swift; do
+    [ -f "$f" ] || continue
+    sed -i '' 's/FailingPersistence/CorruptPersistence/g; s/Persistence\.Failing/Persistence.Corrupt/g' "$f"
+done
+"$WORK/stebe" build "$WORK/mut_corrupt_persist" --out "$WORK/mut_corrupt_persist_out" --no-render > "$WORK/mut_corrupt_persist.txt" 2>&1
+grep -q '"SyncUpsLoadErrorView"' "$WORK/mut_corrupt_persist_out/resolved_expected_screens.json"
+echo "PASS: Astra executable-binding mutations verified (wrong-record Edit, hidden TextField, Slider step 5/12, CorruptPersistence, onSave(draft), deleted/conditional TextField, openDetail wrong arg, Cancel saves, Preview/alias in live, Slider 999)"
 
 echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"

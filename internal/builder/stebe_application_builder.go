@@ -436,8 +436,12 @@ func buildStebeLangApplicationArtifacts(
 
 	if !res.RenderSkipped {
 		if _, mErr := os.Stat(filepath.Join(rendersDir, "render_manifest.json")); mErr == nil {
-			expectedScreens := stebelang.ExpectedScreensFromCompiledGraph(compiledGraph)
-			auditReport, err := stebelang.InspectLayoutWithExpected(rendersDir, stagingDir, buildID, expectedScreens)
+			expectedScreens := stebelang.LoadResolvedExpectedScreens(prep.ExpectedScreensOutPath)
+			if len(expectedScreens) == 0 {
+				expectedScreens = stebelang.ExpectedScreensFromCompiledGraph(compiledGraph)
+			}
+			expectedAppearances := stebelang.ResolveExpectedAppearances(graph.LockedAppearance)
+			auditReport, err := stebelang.InspectLayoutWithExpected(rendersDir, stagingDir, buildID, expectedScreens, expectedAppearances...)
 			if err != nil {
 				diagDir := preserveRedlineArtifacts(stagingDir, absOutDir)
 				return nil, fmt.Errorf("%w (diagnostics preserved at %s and %s)",

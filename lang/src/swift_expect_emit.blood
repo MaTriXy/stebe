@@ -1,0 +1,271 @@
+namespace stebe
+
+// Emits real Swift AST-driven screen expectation evaluators into `StebeJourneyRunner.swift`
+// so `expected_screens.json` is derived directly from actual resolved runtime `(store, machine)`
+// state with zero naming heuristics or exporter self-reporting.
+
+priv fn ex_strip_dollar(expr: str) -> str {
+    if expr.starts_with("$") { expr[1..expr.len()].clone() } else { expr.clone() }
+}
+
+priv fn ex_has_unlabeled_val(node: ViewNode) -> bool {
+    for a in node.args { if !a.is_action && a.label.is_empty() { return true } }
+    false
+}
+
+priv fn ex_is_val_flow_param(f: FlowDecl, label: str) -> bool {
+    if label.is_empty() || label == "model" { return false }
+    for p in f.params { if p.name.text == label && !p.is_effect && !p.is_binding { return true } }
+    false
+}
+
+priv fn ex_comp_call_args(arg_by_label: Map<str, str>, comp: ComponentDecl) -> str {
+    let parts = Vec.new<str>()
+    for p in comp.params {
+        if p.is_effect { continue }
+        if arg_by_label.lookup(p.name.text) is .Some(val) { parts.push("${swift_ident(p.name.text)}: $val") }
+    }
+    parts.push("texts: &texts"); parts.push("comps: &comps")
+    std.text.join(parts, ", ")
+}
+
+priv fn emit_ex_children(children: Vec<ViewNode>, comps: Map<str, ComponentDecl>, pad: str, mut out: str) {
+    for ch in children { emit_ex_node(ch, comps, pad, mut out) }
+}
+
+priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, pad: str, mut out: str) {
+    let vis = node_visibility_guard(node)
+    if is_const_false(vis) { return }
+    let ip = if !vis.is_empty() { "$pad    " } else { pad.clone() }
+    if !vis.is_empty() { out.push("${pad}if $vis {\n") }
+
+    if node.kind == "slot" {
+        emit_ex_children(node.children, comps, ip, mut out)
+    } else if node.kind == "peerChoices" {
+        out.push("${ip}texts += 1\n")
+    } else if node.kind == "foreach" {
+        let src = map_token_expr(ex_strip_dollar(node.loop_source))
+        let item = swift_ident(ex_strip_dollar(node.loop_item))
+        out.push("${ip}for $item in $src {\n${ip}    _ = $item\n")
+        emit_ex_children(node.children, comps, "$ip    ", mut out)
+        out.push("${ip}}\n")
+    } else if node.kind == "when" {
+        if !node.let_name.is_empty() {
+            let lname = swift_ident(node.let_name)
+            out.push("${ip}if let $lname = ${map_token_expr(node.let_expr)} {\n${ip}    _ = $lname\n")
+            emit_ex_children(node.children, comps, "$ip    ", mut out)
+            if !node.else_children.is_empty() { out.push("${ip}} else {\n"); emit_ex_children(node.else_children, comps, "$ip    ", mut out) }
+            out.push("${ip}}\n")
+        } else if !node.args.is_empty() {
+            out.push("${ip}if ${map_token_expr(node.args[0].expr)} {\n")
+            emit_ex_children(node.children, comps, "$ip    ", mut out)
+            if !node.else_children.is_empty() { out.push("${ip}} else {\n"); emit_ex_children(node.else_children, comps, "$ip    ", mut out) }
+            out.push("${ip}}\n")
+        }
+    } else if node.kind == "unless" {
+        if !node.args.is_empty() {
+            out.push("${ip}if !(${map_token_expr(node.args[0].expr)}) {\n")
+            emit_ex_children(node.children, comps, "$ip    ", mut out)
+            if !node.else_children.is_empty() { out.push("${ip}} else {\n"); emit_ex_children(node.else_children, comps, "$ip    ", mut out) }
+            out.push("${ip}}\n")
+        }
+    } else if node.kind == "view" {
+        let nm = node.name.text
+        if nm == "Picker" {
+            out.push("${ip}texts += 1\n")
+        } else {
+            if nm == "Text" || nm == "TextField" || nm == "SecureField" || nm == "TextEditor" || nm == "ContentUnavailableView" {
+                out.push("${ip}texts += 1\n")
+            } else if ((nm == "Label" || nm == "Button") && node.children.is_empty() || nm == "Section") && ex_has_unlabeled_val(node) {
+                out.push("${ip}texts += 1\n")
+            }
+            if comps.lookup(nm) is .Some(comp) {
+                let amap = Map.new<str, str>()
+                for a in node.args {
+                    if !a.label.is_empty() && !a.is_action { amap.insert(a.label.clone(), map_token_expr(ex_strip_dollar(a.expr))) }
+                }
+                out.push("${ip}comps.append(\"$nm\")\n")
+                out.push("${ip}expect_comp_${swift_ident(nm)}(${ex_comp_call_args(amap, comp)})\n")
+            }
+            emit_ex_children(node.children, comps, ip, mut out)
+            for cl in node.extra_closures { emit_ex_children(cl.children, comps, ip, mut out) }
+        }
+        for md in node.mods {
+            if md.name.text == "navigationTitle" { out.push("${ip}texts += 1\n") }
+            if md.name.text == "toolbar" || md.name.text == "safeAreaInset" || md.name.text == "overlay" || md.name.text == "background" {
+                emit_ex_children(md.children, comps, ip, mut out)
+            }
+        }
+    }
+    if !vis.is_empty() { out.push("${pad}}\n") }
+}
+
+priv fn emit_ex_component_fn(c: ComponentDecl, comps: Map<str, ComponentDecl>, mut out: str) {
+    let parts = Vec.new<str>()
+    for p in c.params { if !p.is_effect { parts.push("${swift_ident(p.name.text)}: ${p.ty}") } }
+    parts.push("texts: inout UInt32"); parts.push("comps: inout [String]")
+    out.push("    @MainActor private static func expect_comp_${swift_ident(c.name.text)}(${std.text.join(parts, ", ")}) {\n")
+    for p in c.params { if !p.is_effect { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
+    for lv in c.locals {
+        if !lv.is_focus {
+            out.push("        let ${swift_ident(lv.name.text)}: ${lv.ty} = ${map_token_expr(lv.init_expr)}; _ = ${swift_ident(lv.name.text)}\n")
+        }
+    }
+    emit_ex_node(c.body, comps, "        ", mut out)
+    out.push("    }\n\n")
+}
+
+priv fn emit_ex_flow_fn(f: FlowDecl, ir: FlowIR, comps: Map<str, ComponentDecl>, mut out: str) {
+    let fname = ir.name
+    let sig = Vec.new<str>()
+    for p in f.params { if !p.is_effect && !p.is_binding { sig.push("${swift_ident(p.name.text)}: ${p.ty}") } }
+    sig.push("phase: ${fname}Machine.Phase")
+    if ir.has_routes() { sig.push("path: [${fname}Machine.Route]") }
+    if ir.has_modals() { sig.push("activeModal: ${fname}Machine.ActiveModal?") }
+    for lv in ir.locals { if !lv.is_focus { sig.push("${swift_ident(lv.name.text)}: ${lv.ty}") } }
+    out.push("    @MainActor private static func expect_flow_$fname(${std.text.join(sig, ", ")}) -> (UInt32, [String]) {\n")
+    out.push("        var texts: UInt32 = 0; var comps: [String] = []\n")
+    for p in f.params { if !p.is_effect && !p.is_binding { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
+    for lv in ir.locals { if !lv.is_focus { out.push("        _ = ${swift_ident(lv.name.text)}\n") } }
+
+    if ir.has_modals() {
+        out.push("        if let modal = activeModal {\n            switch modal {\n")
+        for md in ir.modals {
+            if md.kind == "sheet" {
+                let pbind = if md.param_ty.is_empty() { "" } else { "(let ${md.param_name})" }
+                out.push("            case .${swift_ident(md.swift_case)}$pbind:\n                comps.append(\"${md.target_component}\")\n")
+                if comps.lookup(md.target_component) is .Some(comp) {
+                    let amap = Map.new<str, str>()
+                    for a in md.present_args {
+                        if !a.label.is_empty() && !a.is_action {
+                            let ev = if !md.param_ty.is_empty() && a.expr == md.param_name { md.param_name.clone() } else { map_token_expr(ex_strip_dollar(a.expr)) }
+                            amap.insert(a.label.clone(), move ev)
+                        }
+                    }
+                    if !md.param_ty.is_empty() && !md.param_name.is_empty() && !amap.contains(md.param_name) { amap.insert(md.param_name.clone(), md.param_name.clone()) }
+                    out.push("                expect_comp_${swift_ident(md.target_component)}(${ex_comp_call_args(amap, comp)})\n")
+                }
+            } else {
+                let pbind = if md.param_ty.is_empty() { "" } else { "(_)" }
+                let cnt = 1u64 + (if !md.message_expr.is_empty() { 1u64 } else { 0u64 }) + md.buttons.len()
+                out.push("            case .${swift_ident(md.swift_case)}$pbind:\n                texts += $cnt\n")
+            }
+        }
+        out.push("            }\n            return (texts, comps)\n        }\n")
+    }
+
+    let pmap = Map.new<str, str>()
+    for p in ir.phases { if !p.param_ty.is_empty() { pmap.insert(p.name.clone(), p.param_name.clone()) } }
+    for r in ir.routes { if !r.param_ty.is_empty() { pmap.insert(r.name.clone(), r.param_name.clone()) } }
+
+    if ir.has_routes() {
+        out.push("        if let route = path.last {\n            switch route {\n")
+        for vw in f.views {
+            if find_route_by_name(ir, vw.state_name.text).is_none() { continue }
+            let pn = pmap.lookup(vw.state_name.text) ?? ""
+            if pn.is_empty() { out.push("            case .${swift_ident(vw.state_name.text)}:\n") }
+            else { out.push("            case .${swift_ident(vw.state_name.text)}(let $pn): _ = $pn\n") }
+            emit_ex_node(vw.body, comps, "                ", mut out)
+        }
+        out.push("            }\n            return (texts, comps)\n        }\n")
+    }
+
+    out.push("        switch phase {\n")
+    for vw in f.views {
+        if find_route_by_name(ir, vw.state_name.text).is_some() { continue }
+        let pn = pmap.lookup(vw.state_name.text) ?? ""
+        if pn.is_empty() { out.push("        case .${swift_ident(vw.state_name.text)}:\n") }
+        else { out.push("        case .${swift_ident(vw.state_name.text)}(let $pn): _ = $pn\n") }
+        emit_ex_node(vw.body, comps, "            ", mut out)
+    }
+    out.push("        }\n        return (texts, comps)\n    }\n\n")
+}
+
+pub fn emit_expect_flow_call_expr(
+    app: AppDecl,
+    bindings: Vec<AppFlowBinding>,
+    ir: FlowIR,
+    machine_var: str,
+    modal_override_expr: str,
+) -> str {
+    let _ = app
+    let args = Vec.new<str>()
+    for b in bindings {
+        if b.flow_qname != ir.flow_qname { continue }
+        for a in b.args {
+            if ex_is_val_flow_param(b.flow, a.label) {
+                let ev = map_token_expr(a.expr)
+                args.push("${swift_ident(a.label)}: ${if ev == "model" { "store" } else { ev }}")
+            }
+        }
+        break
+    }
+    args.push("phase: $machine_var.phase")
+    if ir.has_routes() { args.push("path: $machine_var.path") }
+    if ir.has_modals() {
+        args.push("activeModal: ${if !modal_override_expr.is_empty() { modal_override_expr.clone() } else { "$machine_var.activeModal" }}")
+    }
+    let m_suffix = if machine_var == "m_0" { "" } else { "_${machine_var[2..machine_var.len()]}" }
+    for lv in ir.locals { if !lv.is_focus { let ln = swift_ident(lv.name.text); args.push("$ln: $ln$m_suffix") } }
+    "expect_flow_${ir.name}(${std.text.join(args, ", ")})"
+}
+
+pub fn emit_expectation_runtime_helpers(
+    app: AppDecl,
+    app_mod: StebeModule,
+    modules: Vec<StebeModule>,
+    all_irs: Vec<FlowIR>,
+    mut out: str,
+) {
+    let comps = Map.new<str, ComponentDecl>()
+    for m in modules { for c in m.components { comps.insert(c.name.text.clone(), c.clone()) } }
+    out.push("    struct StebeResolvedScreenExpectation: Encodable {\n        let screen_site_id: String\n        let state_id: String\n        let expected_text_count: UInt32\n        let expected_components: [String]\n    }\n\n")
+    out.push("    @MainActor private static var resolvedExpectations: [StebeResolvedScreenExpectation] = []\n")
+    out.push("    @MainActor private static var seenExpectationSites: Set<String> = []\n\n")
+    out.push("    @MainActor private static func recordExpectation(_ siteID: String, _ stateID: String, _ pair: (UInt32, [String])) {\n")
+    out.push("        guard seenExpectationSites.insert(\"\\(siteID)|\\(stateID)\").inserted else { return }\n")
+    out.push("        resolvedExpectations.append(StebeResolvedScreenExpectation(screen_site_id: siteID, state_id: stateID, expected_text_count: pair.0, expected_components: pair.1))\n    }\n\n")
+    out.push("    @MainActor private static func writeExpectedScreensIfRequested() {\n")
+    out.push("        guard let path = ProcessInfo.processInfo.environment[\"STEBE_EXPECTED_SCREENS_OUT\"], !path.isEmpty else { return }\n")
+    out.push("        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]\n")
+    out.push("        if let data = try? enc.encode(resolvedExpectations) { try? data.write(to: URL(fileURLWithPath: path), options: .atomic) }\n    }\n\n")
+
+    for m in modules { for c in m.components { emit_ex_component_fn(c, comps, mut out) } }
+    for m in modules {
+        for f in m.flows {
+            if find_flow_ir(all_irs, "${m.name.text}.${f.name.text}") is .Some(ir) { emit_ex_flow_fn(f, ir, comps, mut out) }
+        }
+    }
+
+    let bindings = collect_app_flow_bindings(app, app_mod, modules)
+    let has_model = !app.model_type.text.is_empty()
+    let worlds = Vec.new<(str, str)>()
+    for pb in app.provides {
+        if pb.env_name.text == "live" || pb.env_name.text == "test" { continue }
+        let wn = pb.world_name()
+        if build_provided_model_expr(app, wn, modules) is .Some(pe) { worlds.push((move wn, move pe)) }
+    }
+    if worlds.is_empty() { worlds.push(("default", "")) }
+
+    out.push("    @MainActor private static func collectDeclaredScreenExpectations() {\n")
+    for w in worlds {
+        for binding in bindings {
+            for plan in collect_flow_storyboard_screens(binding.ir) {
+                if !plan.has_storyboard_job { continue }
+                out.push("        do {\n")
+                if has_model && !w.1.is_empty() { out.push("            let model = ${w.1}; let store = model; _ = store\n") }
+                let call_args = Vec.new<str>()
+                for a in binding.args {
+                    if ex_is_val_flow_param(binding.flow, a.label) { call_args.push("${swift_ident(a.label)}: ${map_token_expr(a.expr)}") }
+                }
+                let pex = if !plan.initial_phase_expr.is_empty() { plan.initial_phase_expr.clone() } else { ".${swift_ident(binding.ir.initial_phase)}" }
+                call_args.push("phase: $pex")
+                if binding.ir.has_routes() { call_args.push("path: [${std.text.join(plan.initial_path_exprs, ", ")}]") }
+                if binding.ir.has_modals() { call_args.push("activeModal: ${if !plan.initial_modal_expr.is_empty() { plan.initial_modal_expr.clone() } else { "nil" }}") }
+                for lv in binding.ir.locals { if !lv.is_focus { call_args.push("${swift_ident(lv.name.text)}: ${map_token_expr(lv.init_expr)}") } }
+                out.push("            recordExpectation(\"${plan.screen_site_id}\", \"${w.0}\", expect_flow_${binding.ir.name}(${std.text.join(call_args, ", ")}))\n        }\n")
+            }
+        }
+    }
+    out.push("    }\n\n")
+}

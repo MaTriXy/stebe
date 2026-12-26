@@ -6080,6 +6080,54 @@ public final class LiveLayerToHtmlFragmentExporter {
                         )
                     }
 
+                    // Capture below-the-fold lazily virtualized text elements that materialize on scroll.
+                    let scrollDeltaY = actualY - minY
+                    if scrollDeltaY > 1.0, let stepTexts = activeCollector?.trackedTexts {
+                        for tt in stepTexts {
+                            let trimmed = tt.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { continue }
+                            let shifted = collectorOffset == .zero ? tt.framePt : shiftRect(tt.framePt)
+                            guard shifted.width > 1, shifted.height > 1,
+                                  shifted.minY >= viewportFramePt.minY - 2,
+                                  shifted.maxY <= viewportFramePt.maxY + 2
+                            else { continue }
+                            let unscrolled = CGRect(
+                                x: shifted.minX,
+                                y: shifted.minY + scrollDeltaY,
+                                width: shifted.width,
+                                height: shifted.height
+                            )
+                            guard unscrolled.minY >= window.bounds.height - 8.0 else { continue }
+                            let dup = emittedElementBoxes.contains { ex in
+                                ex.rendered_text == trimmed && abs(ex.frame_pt.y - Double(unscrolled.minY)) <= 8.0
+                            }
+                            if dup { continue }
+                            emittedElementBoxes.append(
+                                ProtoRenderedElementBox(
+                                    node_id: nextNodeId(nil),
+                                    parent_node_id: "",
+                                    frame_pt: ProtoRectPoints(rect: unscrolled),
+                                    swift_component_name: "SwiftUI.Text",
+                                    visual_origin: "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION",
+                                    text_source_kind: tt.copyKey.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA" : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY",
+                                    copy_key: tt.copyKey,
+                                    rendered_text: trimmed,
+                                    intrinsic_text_width_pt: ProtoNumberFormatter.round2(Double(unscrolled.width)),
+                                    is_text_truncated: false,
+                                    corner_radius_pt: 0,
+                                    font_size_pt: ProtoNumberFormatter.round2(Double(min(unscrolled.height * 0.78, 34.0))),
+                                    is_interactive: false,
+                                    horizontal_alignment_mode: classifyHorizontalAlignment(framePt: unscrolled),
+                                    design_token_names: [],
+                                    source_location: nil,
+                                    is_clipped: false,
+                                    component_instance_id: "",
+                                    control_id: ""
+                                )
+                            )
+                        }
+                    }
+
                     if abs(actualY - currentOffsetY) < 1.0 {
                         break
                     }
