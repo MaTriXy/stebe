@@ -2,7 +2,7 @@ import { $, button, escape, icon, mobile } from './ui.js'
 import { discoverApps, journeys, loadBundle } from './bundle.js'
 import { storyboard } from './storyboard.js'
 import { gallery, indexInspections, redline } from './inspection.js'
-import { journeyMenu, sequence, stepList } from './journey.js'
+import { journeyMenu, sequence, stepList, revealStep } from './journey.js'
 import { drawCanvas, rememberOverview, trace, zoomBy } from './viewport.js'
 
 const app = $('#app'), panel = $('#panel'), outline = $('#outline'), notice = $('#notice')
@@ -44,7 +44,6 @@ function restore(params) {
     const index = Number(params.get('step'))
     state.step = journey.stops[index] ? index : 0
     state.focus = params.has('step') ? journey.stops[state.step].screen : null
-    if (mobile() && !state.focus) state.sheet = 'journeys'
   } else if (params.get('view') === 'components') {
     state.mode = 'components'
     state.component = model.components.find(c => c.name === params.get('component')) || model.components[0]
@@ -208,12 +207,16 @@ function toggle(mode) {
   draw()
 }
 
-function visit(i) {
+function visit(i, zoom = true) {
   const {journey} = state
+  if (!zoom && !state.focus) {
+    state.step = i
+    return revealStep(i, true)
+  }
   const screen = journey.stops[i].screen
   state.focus = state.focus && state.step === i ? null : screen
   state.step = i
-  state.sheet = !state.focus && mobile() ? 'journeys' : ''
+  state.sheet = ''
   draw()
 }
 
@@ -233,9 +236,9 @@ function cycle(delta) {
     return draw()
   }
   const n = journey ? journey.stops.length : model.order.length
-  const index = focus ? journey ? state.step : model.order.indexOf(focus) : delta > 0 ? -1 : 0
+  const index = journey ? state.step : focus ? model.order.indexOf(focus) : delta > 0 ? -1 : 0
   const next = (index+delta+n)%n
-  if (journey) visit(next)
+  if (journey) visit(next, false)
   else selectScreen(model.order[next])
 }
 
@@ -255,10 +258,10 @@ document.querySelector('main').onclick = event => {
   }
   if (d.journey !== undefined) {
     if (!state.journey && !state.mode && !state.focus) rememberOverview()
-    state = {...initial(),journey:model.journeys[d.journey],sheet:mobile()?'journeys':''}
+    state = {...initial(),journey:model.journeys[d.journey]}
   } else if (d.component !== undefined) {
     state = {...initial(),mode:'components',component:model.components[d.component]}
-  } else if (d.visit !== undefined) return visit(+d.visit)
+  } else if (d.visit !== undefined) return visit(+d.visit, !target.matches('.waypoint'))
   else if (d.do === 'prev' || d.do === 'next') return cycle(d.do === 'prev'?-1:1)
   else if (d.do === 'close') return reset()
   else if (d.do) state.sheet = state.sheet === d.do ? '' : d.do

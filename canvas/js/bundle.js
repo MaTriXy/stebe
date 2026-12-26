@@ -113,7 +113,7 @@ export async function loadBundle(basePath, preference, signal) {
     }
   }
   return {
-    graph, screens, appearance, live, locked: !!graph.lockedAppearance || appearances.size < 2,
+    graph, screens, asset, appearance, live, locked: !!graph.lockedAppearance || appearances.size < 2,
     auditError: outdated ? 'Audit is from a different build.' : !audit ? 'Layout audit unavailable.' : '',
   }
 }
@@ -127,16 +127,23 @@ export function resolveScreen(screens, siteId, stateId, world) {
   return options.find(s => s.state?.isDefaultState) || options[0]
 }
 
-export function journeys({graph, screens}) {
+export function journeys({graph, screens, asset}) {
   return graph.journeys.map(j => {
     const stops = []
-    function add(site, state, label) {
-      const screen = resolveScreen(screens, site, state, j.worldName)
-      stops.push({screen, title: screen?.title || [site, state].filter(Boolean).join(' · '), label})
+    function add(site, state, label, path, summary = '') {
+      const match = resolveScreen(screens, site, state, j.worldName)
+      // A captured state need not have a preview. Borrow only the site's device geometry.
+      const screen = match || (path ? resolveScreen(screens, site) : undefined)
+      const title = match?.title || screen?.site.displayTitle || [site, state].filter(Boolean).join(' · ')
+      const frame = path ? {
+        image: asset(path), device: screen?.device, width: screen?.width || 402, height: screen?.height || 874,
+      } : screen
+      stops.push({screen, frame, title, label, summary})
     }
-    add(j.startScreenSiteId || j.steps[0]?.screenSiteId, j.steps[0]?.stateId, 'Start')
+    add(j.startScreenSiteId || j.steps[0]?.screenSiteId, j.steps[0]?.stateId, 'Start', j.startRenderedPngPath)
     for (const [i, step] of j.steps.entries()) {
-      add(step.targetScreenSiteId, step.targetStateId || j.steps[i + 1]?.stateId, step.humanLabel || step.actionName)
+      add(step.targetScreenSiteId, step.targetStateId || j.steps[i + 1]?.stateId,
+        step.humanLabel || step.actionName, step.renderedPngPath, step.stateSummary)
     }
     return { id: j.journeyId, title: j.displayTitle || j.journeyId, stops }
   })
