@@ -33,6 +33,7 @@ public actor SteppingClock: Clock {
     }
 
     public func sleepOneSecond() async -> Bool {
+        await Task.yield()
         guard remainingTicks > 0 else { return false }
         remainingTicks -= 1
         return true
@@ -483,10 +484,18 @@ public final class SyncUpsStore {
             ? await speechRecognizer.requestAuthorization()
             : initialStatus
 
+        let speechStream = authorization == .authorized
+            ? await speechRecognizer.startTranscription()
+            : nil
+
         await withTaskGroup(of: Void.self) { group in
-            if authorization == .authorized {
+            if let speechStream {
                 group.addTask {
-                    await self.runSpeechTask(syncUpId: syncUpId, onSpeechFailure: onSpeechFailure)
+                    await self.runSpeechTask(
+                        syncUpId: syncUpId,
+                        stream: speechStream,
+                        onSpeechFailure: onSpeechFailure
+                    )
                 }
             }
             group.addTask {
@@ -502,9 +511,9 @@ public final class SyncUpsStore {
 
     private func runSpeechTask(
         syncUpId: String,
+        stream: AsyncThrowingStream<String, Error>,
         onSpeechFailure: @escaping @MainActor () -> Void
     ) async {
-        let stream = await speechRecognizer.startTranscription()
         do {
             for try await text in stream {
                 guard !Task.isCancelled else { break }
@@ -528,6 +537,7 @@ public final class SyncUpsStore {
         onAutoFinish: @escaping @MainActor () -> Void
     ) async {
         while await clock.sleepOneSecond() {
+            await Task.yield()
             guard !Task.isCancelled else { break }
             if isModalPresented() { continue }
             guard let target = syncUp(id: syncUpId) else { break }
@@ -538,6 +548,7 @@ public final class SyncUpsStore {
                 let completedCount = elapsed / perSpeaker
                 let totalSpeakers = max(target.attendees.count, 1)
                 if completedCount >= totalSpeakers {
+                    await Task.yield()
                     saveMeeting(for: syncUpId)
                     onAutoFinish()
                     break
