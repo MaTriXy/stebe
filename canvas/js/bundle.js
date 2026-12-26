@@ -37,7 +37,7 @@ function directory(path) {
   return url
 }
 
-export async function loadBundle(basePath, preference, signal) {
+export async function loadBundle(basePath, preference, signal, params = new URLSearchParams()) {
   let root = directory(basePath || '.')
   const readGraph = () => binary(new URL('application_screen_graph.pb', root), decodeApplicationScreenGraph, signal)
   let graph = await readGraph()
@@ -58,7 +58,12 @@ export async function loadBundle(basePath, preference, signal) {
   const appearances = new Set(graph.renderedFragments.map(f => f.appearance))
   const appearance = graph.lockedAppearance ||
     (appearances.has(preference) ? preference : appearances.has('light') ? 'light' : [...appearances][0])
-  const refs = graph.renderedFragments.filter(f => f.appearance === appearance)
+  const captures = graph.renderedFragments.filter(f => f.appearance === appearance)
+  const worlds = [...new Set(captures.map(f => f.scenarioId).filter(Boolean))]
+  const requested = graph.journeys.find(j => j.journeyId === params.get('journey'))?.worldName ||
+    params.get('sample') || params.get('state')
+  const world = worlds.includes(requested) ? requested : worlds[0]
+  const refs = captures.filter(f => !f.scenarioId || f.scenarioId === world)
   const screens = []
   for (const site of graph.screenSites) {
     const variants = refs.filter(f => f.screenSiteId === site.screenSiteId)
@@ -67,10 +72,10 @@ export async function loadBundle(basePath, preference, signal) {
     for (const ref of variants) {
       const device = graph.deviceProfiles.find(d => d.profileId === ref.deviceProfileId)
       const state = site.stackedStates.find(s => s.stateId === ref.stateId)
-      const title = [site.displayTitle || site.screenSiteId]
+      const tab = graph.regions.find(r => r.regionKind === 'main_tab' && r.rootScreenSiteIds.includes(site.screenSiteId))
+      const title = [tab?.displayTitle || site.displayTitle || site.screenSiteId]
       if (variants.length > 1) {
         if (variants.some(v => v.stateId !== ref.stateId)) title.push(state?.displayTitle || ref.stateId)
-        if (variants.some(v => v.scenarioId !== ref.scenarioId)) title.push(ref.scenarioId)
         if (variants.some(v => v.deviceProfileId !== ref.deviceProfileId)) title.push(device?.displayName || ref.deviceProfileId)
         if (variants.some(v => v.dynamicTypeSize !== ref.dynamicTypeSize)) title.push(ref.dynamicTypeSize)
       }
@@ -89,14 +94,24 @@ export async function loadBundle(basePath, preference, signal) {
     const { ref, device } = screen
     if (ref.elementBoxesPbPath) {
       const boxes = await measurement(asset(ref.elementBoxesPbPath), decodeRenderedScreenElementBoxes, signal)
-      if (boxes && matches(boxes, ref)) screen.boxes = boxes
+      if (boxes && (ref.screenSiteId ? matches(boxes, ref) : boxes.appearance === ref.appearance)) screen.boxes = boxes
     }
     screen.width = screen.boxes?.logicalWidthPt || device?.logicalWidthPt || 402
     screen.height = screen.boxes?.logicalHeightPt || device?.logicalHeightPt || 874
     screen.scrolls = screen.boxes?.scrollRegions.filter(r => r.viewportFramePt && r.maxOffsetYPt > 0 &&
       (r.fullContentPngPath || r.offsetFrames.some(f => f.framePngPath))) || []
   }
-  const queue = screens.values()
+  // Journey captures have their own scroll heights and fixed bars. A step
+  // that added or removed rows must never borrow the initial geometry.
+  const steps = new Map()
+  for (const j of graph.journeys) {
+    if (world && j.worldName && j.worldName !== world) continue
+    for (const ref of [j.startCaptures, ...j.steps.map(s => s.captures)].flat()) {
+      if (ref?.appearance !== appearance || !ref.elementBoxesPbPath) continue
+      steps.set(ref.renderedPngPath, { ref, asset: path => asset(path, asset(ref.elementBoxesPbPath)) })
+    }
+  }
+  const queue = [...screens, ...steps.values()].values()
   const workers = Array.from({length:4}, async () => {
     for (const screen of queue) await loadScreen(screen)
   })
@@ -113,7 +128,7 @@ export async function loadBundle(basePath, preference, signal) {
     }
   }
   return {
-    graph, screens, asset, appearance, live, locked: !!graph.lockedAppearance || appearances.size < 2,
+    graph, screens, steps, asset, appearance, live, worlds, world, locked: !!graph.lockedAppearance || appearances.size < 2,
     auditError: outdated ? 'Audit is from a different build.' : !audit ? 'Layout audit unavailable.' : '',
   }
 }
@@ -135,7 +150,7 @@ function pickJourneyCapture(captures, fallbackPath, appearance) {
   return appearance === 'light' ? (fallbackPath || '') : ''
 }
 
-export function journeys({graph, screens, asset, appearance}) {
+export function journeys({graph, screens, steps, asset, appearance}) {
   const mode = (appearance || 'light').toLowerCase()
   return graph.journeys.map(j => {
     const stops = []
@@ -146,6 +161,7 @@ export function journeys({graph, screens, asset, appearance}) {
       const title = match?.title || screen?.site.displayTitle || [site, state].filter(Boolean).join(' · ')
       const frame = path ? {
         image: asset(path), device: screen?.device, width: screen?.width || 402, height: screen?.height || 874,
+        ...steps?.get(path),
       } : hasDedicatedCapture ? {
         image: '', device: screen?.device, width: screen?.width || 402, height: screen?.height || 874,
       } : screen
@@ -160,6 +176,6 @@ export function journeys({graph, screens, asset, appearance}) {
       add(step.targetScreenSiteId, step.targetStateId || j.steps[i + 1]?.stateId,
         step.humanLabel || step.actionName, stepPath, stepHasCapture, step.stateSummary)
     }
-    return { id: j.journeyId, title: j.displayTitle || j.journeyId, stops }
+    return { id: j.journeyId, title: j.displayTitle || j.journeyId, world:j.worldName, stops }
   })
 }

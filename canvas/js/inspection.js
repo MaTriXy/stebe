@@ -1,5 +1,5 @@
 import { count, escape } from './ui.js'
-import { crop, badge } from './device.js'
+import { crop, badge, unobscured } from './device.js'
 
 export function indexInspections(model) {
   const components = new Map(), issues = []
@@ -13,12 +13,20 @@ export function indexInspections(model) {
   }
   for (const screen of model.screens) {
     // The same instance can be observed at several successive offsets.
-    const seen = new Set()
+    const seen = new Map()
     for (const instance of screen.boxes?.componentInstances || []) {
       if (instance.instanceId) {
         const key = JSON.stringify([instance.componentName, instance.instanceId, instance.recordId])
-        if (seen.has(key)) continue
-        seen.add(key)
+        const previous = seen.get(key)
+        if (previous) {
+          if (!unobscured(screen,previous) && unobscured(screen,instance)) {
+            const list = component(instance.componentName).instances.get(screen)
+            list[list.indexOf(previous)] = instance
+            seen.set(key,instance)
+          }
+          continue
+        }
+        seen.set(key,instance)
       }
       const group = component(instance.componentName)
       if (!group.instances.has(screen)) group.instances.set(screen, [])
@@ -48,7 +56,7 @@ export function gallery(model, selected) {
   for (const [i,c] of model.components.entries()) {
     let thumbnail = ''
     for (const [screen,instances] of c.instances) {
-      for (const instance of instances) {
+      for (const instance of instances.toSorted((a,b) => Number(unobscured(screen,b))-Number(unobscured(screen,a)))) {
         thumbnail = crop(screen,instance)
         if (thumbnail) break
       }

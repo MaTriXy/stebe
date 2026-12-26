@@ -4,7 +4,7 @@ const transition = kind => 'NAVIGATION_TRANSITION_KIND_' + kind
 
 // A spanning forest keeps the overview legible. Retain all incoming/outgoing
 // edges for inspection, even when a destination has several callers.
-export function storyboard({ graph, screens }) {
+export function storyboard({ graph, screens, world }) {
   const regions = graph.regions.flatMap(r => r.rootScreenSiteIds)
   const entry = resolveScreen(screens, graph.entryScreenSiteId) ||
     resolveScreen(screens, regions[0]) ||
@@ -13,6 +13,7 @@ export function storyboard({ graph, screens }) {
     Object.assign(screen, {index, incoming: [], outgoing: [], children: []})
   }
   for (const edge of graph.transitionEdges) {
+    if (world && edge.scenarioId && edge.scenarioId !== world) continue
     const source = resolveScreen(screens, edge.sourceScreenSiteId, edge.sourceStateId, edge.scenarioId)
     const target = resolveScreen(screens, edge.targetScreenSiteId, edge.targetStateId, edge.scenarioId)
     if (!source || !target || source === target) continue
@@ -32,7 +33,9 @@ export function storyboard({ graph, screens }) {
     }
     const parent = queue[i]
     for (const {target, edge} of parent.outgoing) {
-      if (visited.has(target) || edge.isCycleBackEdge || edge.transitionKind === transition('DISMISS')) continue
+      // Resuming another tab never makes its parked screen a child of this one.
+      if (visited.has(target) || edge.isCycleBackEdge || edge.transitionKind === transition('DISMISS') ||
+        edge.transitionKind === transition('TAB_SWITCH')) continue
       visited.add(target)
       queue.push(target)
       parent.children.push(target)
@@ -78,10 +81,10 @@ export function storyboard({ graph, screens }) {
     }
   }
   for (const root of roots) {
-    if (root !== entry) outline.push({label: graph.regions.find(r => r.rootScreenSiteIds.includes(root.site.screenSiteId))?.displayTitle || 'Other screens'})
+    if (root !== entry && !regions.includes(root.site.screenSiteId)) outline.push({label:'Other screens'})
     list(root, 0)
   }
-  return {entry, outline, ...layout([...roots], screens)}
+  return {entry, roots:[...roots], outline, ...layout([...roots], screens)}
 }
 
 export function bounds(screens) {

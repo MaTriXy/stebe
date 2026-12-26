@@ -47,6 +47,10 @@ function scrollPort(s, r, index) {
     <div class="thumb" data-thumb-top="${thumbTop}" style="left:${v.x+v.width-8}px;top:${thumbTop}px"></div>`
 }
 
+function pinnedRects(s) {
+  return [...(s.boxes?.fixedChromeRectsPt || []), ...s.scrolls.map(r => r.pinnedBottomPt).filter(Boolean)]
+}
+
 export function device(s, interactive = false) {
   if (!s?.image) return '<div class="missing">Capture unavailable</div>'
   const cutout = s.device?.topCutoutKind
@@ -55,7 +59,7 @@ export function device(s, interactive = false) {
     const v = r.viewportFramePt
     return v.x <= 0 && v.y <= 0 && v.width >= s.width && v.height >= s.height
   })
-  const fixed = scroll ? s.boxes.fixedChromeRectsPt.map(r =>
+  const fixed = scroll ? pinnedRects(s).map(r =>
     clip(r, image(s.image,s.width,s.height,-r.x,-r.y))).join('') : ''
   return `<div class="device" style="width:${s.width+20}px;height:${s.height+20}px;--radius:${s.device?.cornerRadiusPt ?? 55}px">
     <div class="display" data-cutout="${escape(cutout || 'none')}">
@@ -68,12 +72,20 @@ export function device(s, interactive = false) {
 const overlaps = (a,b) => a.x < b.x+b.width && a.x+a.width > b.x && a.y < b.y+b.height && a.y+a.height > b.y
 const covers = (a,b) => a.x <= b.x && a.y <= b.y && a.x+a.width >= b.x+b.width && a.y+a.height >= b.y+b.height
 
+// Prefer an observation clear of the system bars over a partially visible
+// row. An app's own inset can legitimately contain a pinned component.
+export function unobscured(s, item) {
+  const r = item.framePt
+  if (!r || r.x < -1 || r.y < -1 || r.x+r.width > s.width+1 || r.y+r.height > s.height+1) return false
+  return !(s.boxes?.fixedChromeRectsPt || []).some(bar => overlaps(bar,r))
+}
+
 // Frames are in screen points at the recorded step. Convert once to the
 // unscrolled position for drawing, cropping and jumping to a finding.
 function anchor(s, item) {
   const r = item.framePt
   if (!r) return null
-  const fixed = s.boxes?.fixedChromeRectsPt.some(c => covers(c,r))
+  const fixed = s.scrolls.some(v => v.pinnedBottomPt && covers(v.pinnedBottomPt,r))
   const region = s.scrolls.find(v => overlaps(v.viewportFramePt,r)) ||
     (s.scrolls.length === 1 && r.y >= s.height ? s.scrolls[0] : null)
   if (!region || (fixed && !item.scrollStepIndex)) return {r}
@@ -89,13 +101,13 @@ export function crop(s, item) {
   if (!(r.width > 0 && r.height > 0)) return ''
   const scale = Math.min(1, 238/r.width, 128/r.height)
   let src = s.image, w = s.width, h = s.height, x = r.x, y = r.y
-  if (frame?.framePngPath) src = s.asset(frame.framePngPath)
-  else if (region?.fullContentPngPath && (offset || r.y+r.height > s.height)) {
+  if (region?.fullContentPngPath && (offset || !unobscured(s,item))) {
     src = s.asset(region.fullContentPngPath)
     w = s.width
     h = s.height + region.maxOffsetYPt
     y += offset
-  } else if (offset) return ''
+  } else if (frame?.framePngPath) src = s.asset(frame.framePngPath)
+  else if (offset) return ''
   return `<div class="specimen"><div class="crop" style="width:${r.width*scale}px;height:${r.height*scale}px">
     ${image(src,w*scale,h*scale,-x*scale,-y*scale)}</div></div>`
 }
@@ -184,7 +196,9 @@ export function inspect(node, s, {redline, selected, component, current}) {
       e.preventDefault()
       setScroll((port._scrollY || 0) + step)
     }
-    const a = selected && anchor(s,selected)
+    const target = selected || (component && !items.some(i => !i.scrollStepIndex && unobscured(s,i)) &&
+      items.find(i => unobscured(s,i)))
+    const a = target && anchor(s,target)
     if (a?.region === region) {
       setScroll(a.offset + a.r.y + a.r.height/2 - v.y - v.height/2)
     } else {

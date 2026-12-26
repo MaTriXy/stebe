@@ -1,6 +1,7 @@
 import { $, button, escape, icon, mobile } from './ui.js'
 import { discoverApps, journeys, loadBundle } from './bundle.js'
 import { storyboard } from './storyboard.js'
+import { branch, overview } from './overview.js'
 import { gallery, indexInspections, redline } from './inspection.js'
 import { journeyMenu, sequence, stepList, revealStep } from './journey.js'
 import { drawCanvas, rememberOverview, trace, zoomBy } from './viewport.js'
@@ -20,6 +21,9 @@ function desk(dark) {
 function locationState() {
   const params = new URLSearchParams()
   if (app.value) params.set('app',app.value)
+  if (model.world && model.world !== model.worlds[0]) params.set('sample',model.world)
+  if (state.branch) params.set('tab',state.branch[0].site.screenSiteId)
+  if (state.fit) params.set('fit','all')
   if (state.journey) params.set('journey',state.journey.id)
   if (state.focus) {
     params.set('screen',state.focus.site.screenSiteId)
@@ -36,6 +40,9 @@ function locationState() {
 
 function restore(params) {
   state = initial()
+  const root = model.tree.roots.find(s => s.site.screenSiteId === params.get('tab'))
+  if (root) state.branch = branch(root)
+  state.fit = params.has('fit')
   state.focus = model.screens.find(s => s.site.screenSiteId === params.get('screen') &&
     (!params.has('state') || s.ref.stateId === params.get('state')))
   const journey = model.journeys.find(j => j.id === params.get('journey'))
@@ -80,7 +87,7 @@ async function load(params = new URLSearchParams(location.search)) {
   notice.textContent = 'Loading screens…'
   $('#appMenu b').textContent = entry?.name || ''
   try {
-    const next = await loadBundle(entry?.basePath,preference,controller.signal)
+    const next = await loadBundle(entry?.basePath,preference,controller.signal,params)
     if (controller.signal.aborted) return
     next.tree = storyboard(next)
     next.order = next.tree.outline.filter(r => r.screen).map(r => r.screen)
@@ -106,7 +113,7 @@ async function load(params = new URLSearchParams(location.search)) {
 
 function outlineRows() {
   return model.tree.outline.map(({screen:s,level,label}) => {
-    if (!s) return `<div class="sectionName">${label}</div>`
+    if (!s) return `<div class="sectionName">${escape(label)}</div>`
     const callers = [...new Set(s.incoming.map(l => l.source.title))]
     const trace = callers.length ? 'From '+callers.join(', ') : s.title
     const active = state.focus === s || state.component?.instances.has(s)
@@ -174,7 +181,7 @@ function draw() {
   renderOutline()
   renderPanel()
   sequence(state)
-  if (!state.journey || state.focus) drawCanvas(model,state)
+  if (!overview(model,state) && (!state.journey || state.focus)) drawCanvas(model,state)
   state.restoreOverview = false
   locationState()
 }
@@ -249,6 +256,11 @@ document.querySelector('main').onclick = event => {
     return
   }
   const d = target.dataset
+  if (d.do === 'home') return reset(true)
+  if (d.branch !== undefined) {
+    state = {...initial(),branch:branch(model.screens[d.branch])}
+    return draw()
+  }
   if (d.issue !== undefined) return chooseIssue(model.issues[+d.issue-1])
   if (d.screen !== undefined) {
     const screen = model.screens[d.screen]
@@ -256,6 +268,10 @@ document.querySelector('main').onclick = event => {
     return selectScreen(screen)
   }
   if (d.journey !== undefined) {
+    const next = model.journeys[d.journey]
+    if (model.worlds.includes(next.world) && next.world !== model.world) {
+      return load(new URLSearchParams({journey:next.id}))
+    }
     if (!state.journey && !state.mode && !state.focus) rememberOverview()
     state = {...initial(),journey:model.journeys[d.journey]}
   } else if (d.component !== undefined) {
@@ -278,7 +294,7 @@ $('#fit').onclick = () => {
   if (state.mode === 'redline') {
     state = {...initial(),mode:'redline'}
     draw()
-  } else reset(true)
+  } else { state = {...initial(),fit:true}; draw() }
 }
 $('#audit').onclick = () => toggle('redline')
 $('#gallery').onclick = () => toggle('components')
@@ -290,13 +306,19 @@ $('#appearance').onclick = () => {
   load(params)
 }
 app.onchange = () => load(new URLSearchParams())
+$('#context').onchange = e => {
+  const params = new URLSearchParams(location.search)
+  params.set('sample',e.target.value)
+  for (const param of ['state','step','journey','issue']) params.delete(param)
+  load(params)
+}
 $('#screensToggle').onclick = () => { railOpen = !railOpen; draw() }
 for (const el of [outline,$('#phones')]) {
   el.onmouseover = e => {
-    if (!model || state.journey || state.mode || state.focus || mobile()) return
+    if (!model || !$('#overview').hidden || state.journey || state.mode || state.focus || mobile()) return
     trace(model.tree,model.screens[e.target.closest('[data-screen]')?.dataset.screen])
   }
-  el.onmouseleave = () => { if (model && !state.journey) trace(model.tree,null) }
+  el.onmouseleave = () => { if (model && !state.journey && $('#overview').hidden) trace(model.tree,null) }
 }
 window.onkeydown = e => {
   if (!model || e.altKey || e.ctrlKey || e.metaKey || e.target.matches('select')) return

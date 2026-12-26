@@ -61,7 +61,7 @@ function phone(s, current, entry, redline, frame = s) {
     node.setAttribute('aria-label',s.title)
     node.innerHTML = `${entry ? '<span class="origin">→ Start</span>' : ''}
       <div class="caption"><span>${escape(s.title)}</span><i class="partial" title="Unverified measurements"></i></div>
-      ${device(frame,frame === s)}<div class="callouts"></div>`
+      ${device(frame,!!frame.scrolls)}<div class="callouts"></div>`
     nodes.set(frame,node)
   }
   const style = `left:${s.x}px;top:${s.y}px;width:${s.width+20}px;height:${s.height+20}px;--size:${s.size}`
@@ -72,19 +72,28 @@ function phone(s, current, entry, redline, frame = s) {
   return node
 }
 
+function comparison(screens, width, height) {
+  const dx = Math.max(...screens.map(s => s.width))+90
+  const dy = Math.max(...screens.map(s => s.height))+176
+  const columns = Math.max(1, Math.min(screens.length, Math.round(Math.sqrt(screens.length*width*dy/(height*dx)))))
+  return screens.map((s,i) => ({...s, size:1, x:i%columns*dx, y:Math.floor(i/columns)*dy,
+    w:s.width+20, h:s.height+20}))
+}
+
 export function drawCanvas(model, state) {
   const {tree, screens} = model
   const {focus, component, selected, journey, mode} = state
   const redline = mode === 'redline'
   const matches = component ? [...component.instances.keys()] : []
-  const group = focus ? [focus] : matches.length ? (mobile() ? matches.slice(0,1) : matches) : screens
+  const group = focus ? [focus] : matches.length ? (mobile() ? matches.slice(0,1) : matches) : state.branch || screens
   const single = group.length === 1
   const subset = !!(focus || matches.length)
   stage.classList.toggle('subset', subset)
   stage.classList.toggle('isolate', single)
   stage.classList.toggle('start', mobile() && single && !mode && group[0] === tree.entry)
-  const {left, right, top, bottom} = bounds(group)
   const w = stage.clientWidth, h = stage.clientHeight
+  const visible = matches.length && !single ? comparison(group,w,h) : group
+  const {left, right, top, bottom} = bounds(visible)
   const reserve = journey ? $('#sequence').offsetHeight : 0
   const margin = redline ? 86 : mobile() ? (single ? 24 : 18) : 74
   const header = single ? 59 : mobile() ? 66 : 85
@@ -95,11 +104,12 @@ export function drawCanvas(model, state) {
   } else move((w-(left+right)*z)/2, (h+reserve+header-28-(top+bottom)*z)/2, z)
   if (!subset && !mode && !journey) overview = {tree,w,h,position:[tx,ty,scale]}
   routes(tree)
-  const visible = subset ? group : screens
-  phones.replaceChildren(...visible.map(s => phone(s,single,s === tree.entry,redline,journey?.stops[state.step].frame)))
+  phones.replaceChildren(...visible.map((s,i) => phone(s,single,group[i] === tree.entry,redline,
+    journey?.stops[state.step].frame || group[i])))
   for (const child of phones.children) {
     const screen = screens[child.dataset.screen]
-    inspect(child, screen, {redline, component, current:single, selected:selected?.screen === screen ? selected : null})
+    inspect(child, journey?.stops[state.step].frame || screen,
+      {redline, component, current:single, selected:selected?.screen === screen ? selected : null})
   }
   // An explicit selection centres the measured element after native scrolling.
   // Leave the numbered callout on screen even in a narrow inspector.
@@ -129,7 +139,7 @@ export function zoomBy(factor) {
 let activeScroller = null
 
 stage.onwheel = e => {
-  if (e.target.closest('#sequence')) return
+  if (e.target.closest('#sequence,#overview')) return
   const rect = stage.getBoundingClientRect()
   if (e.ctrlKey || e.metaKey) {
     e.preventDefault()
@@ -149,7 +159,7 @@ stage.onpointerdown = e => {
   } else {
     activeScroller = null
   }
-  if (e.target.closest('#sequence,button') || e.button !== 0) return
+  if (e.target.closest('#sequence,#overview,button') || e.button !== 0) return
   points.set(e.pointerId, {x:e.clientX, y:e.clientY})
 }
 window.addEventListener('pointermove', e => {

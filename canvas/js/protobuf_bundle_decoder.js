@@ -219,6 +219,7 @@ const RenderedElementBox = {
   17: ['isClipped', 'bool'],
   18: ['componentInstanceId', 'string'],
   19: ['controlId', 'string'],
+  20: ['scrollStepIndex', 'uint32'],
 }
 
 const ComponentInstanceBounds = {
@@ -244,6 +245,7 @@ const ScrollRegionCapture = {
   6: ['contentInsetsPt', EdgeInsetsPoints],
   7: ['offsetFrames', ScrollOffsetFrame, true],
   8: ['fullContentPngPath', 'string'],
+  9: ['pinnedBottomPt', RectPoints],
 }
 
 const RenderedScreenElementBoxes = {
@@ -295,6 +297,7 @@ const SampleDataScenarioManifest = {
 const JourneyStepCaptureRef = {
   1: ['appearance', 'string'],
   2: ['renderedPngPath', 'string'],
+  3: ['elementBoxesPbPath', 'string'],
 }
 
 const CompiledJourneyStepRecord = {
