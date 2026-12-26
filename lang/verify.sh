@@ -148,6 +148,8 @@ fi
 grep -q "E_UNWIRED_ACTION" "$WORK/rewired_check.txt"
 sed -i '' 's/action openEditSyncUp(syncUp: SyncUp) from list, detail/action openEditSyncUp(syncUp: SyncUp) from list/' "$WORK/rewired_syncups/SyncUpsFlow.stebe"
 sed -i '' '/capture detailScreen;/{n;s/tap openEditSyncUp;/tap requestDelete;/;}' "$WORK/rewired_syncups/SyncUpsApp.stebe"
+sed -i '' 's/tap onSave;/dismiss;/g' "$WORK/rewired_syncups/SyncUpsApp.stebe"
+sed -i '' '/journey editSecondSyncUpCancelAndSave/,/}/d' "$WORK/rewired_syncups/SyncUpsApp.stebe"
 set +e
 "$WORK/stebe" compare "$ROOT/examples/syncups" "$WORK/rewired_syncups" > "$WORK/rewired_compare.txt"
 REWIRE_CMP_RC=$?
@@ -163,6 +165,16 @@ mkdir -p "$WORK/reversed_sheet_syncups"
 cp "$ROOT/examples/syncups"/*.stebe "$ROOT/examples/syncups"/*.proto "$ROOT/examples/syncups"/*.textproto "$WORK/reversed_sheet_syncups/"
 sed -i '' 's/Button(SyncCopy.doneLabel, action: onSave(edited), dismiss);/Button(SyncCopy.doneLabel, action: dismiss);/' "$WORK/reversed_sheet_syncups/SyncUpFormSheet.stebe"
 set +e
+"$WORK/stebe" check "$WORK/reversed_sheet_syncups" > "$WORK/sheet_check.txt" 2>&1
+SHEET_CHECK_RC=$?
+set -e
+if [ "$SHEET_CHECK_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject dropped onSave on Done inside SyncUpFormSheet" >&2
+    exit 1
+fi
+grep -q "E_JOURNEY_ILLEGAL" "$WORK/sheet_check.txt"
+sed -i '' 's/tap onSave;/dismiss;/g' "$WORK/reversed_sheet_syncups/SyncUpsApp.stebe"
+set +e
 "$WORK/stebe" compare "$ROOT/examples/syncups" "$WORK/reversed_sheet_syncups" > "$WORK/sheet_compare.txt"
 SHEET_CMP_RC=$?
 set -e
@@ -171,12 +183,63 @@ if [ "$SHEET_CMP_RC" -ne 3 ]; then
     exit 1
 fi
 grep -q "SyncUpFormSheet.SyncUpFormSheet.sheet" "$WORK/sheet_compare.txt"
-echo "PASS: compare caught reversed/broken Done action inside shared SyncUpFormSheet (exit 3)"
+echo "PASS: dropped Done onSave inside shared SyncUpFormSheet caught by both check (E_JOURNEY_ILLEGAL) and compare (exit 3)"
 
-echo "=== 8. Decode compiled graphs with Protobuf schema ==="
+echo "=== 8. Gate 1 compile-time regression checks (catalogue slot bug & speaker-1 cheat) ==="
+mkdir -p "$WORK/empty_delete_reminders"
+cp "$ROOT/examples/apple_reminders"/*.stebe "$ROOT/examples/apple_reminders"/*.proto "$ROOT/examples/apple_reminders"/*.textproto "$WORK/empty_delete_reminders/"
+sed -i '' '/Button(RemindersCopy.deleteReminder/,/\.frame(maxWidth: \.infinity);/d' "$WORK/empty_delete_reminders/ReminderInspectorSheet.stebe"
+set +e
+"$WORK/stebe" check "$WORK/empty_delete_reminders" > "$WORK/empty_delete_check.txt" 2>&1
+EMPTY_DEL_RC=$?
+set -e
+if [ "$EMPTY_DEL_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject empty slot deleteAction in ReminderInspectorSheet" >&2
+    exit 1
+fi
+grep -q "E_EMPTY_SLOT" "$WORK/empty_delete_check.txt"
+grep -q "E_UNUSED_EFFECT" "$WORK/empty_delete_check.txt"
+
+mkdir -p "$WORK/text_delete_reminders"
+cp "$ROOT/examples/apple_reminders"/*.stebe "$ROOT/examples/apple_reminders"/*.proto "$ROOT/examples/apple_reminders"/*.textproto "$WORK/text_delete_reminders/"
+sed -i '' 's/Button(RemindersCopy.deleteReminder, role: .destructive, action: onDelete(edited.id), dismiss)/Text(RemindersCopy.deleteReminder)/' "$WORK/text_delete_reminders/ReminderInspectorSheet.stebe"
+set +e
+"$WORK/stebe" check "$WORK/text_delete_reminders" > "$WORK/text_delete_check.txt" 2>&1
+TEXT_DEL_RC=$?
+set -e
+if [ "$TEXT_DEL_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject Text-only slot deleteAction in ReminderInspectorSheet" >&2
+    exit 1
+fi
+grep -q "E_UNUSED_EFFECT" "$WORK/text_delete_check.txt"
+echo "PASS: catalogue bug caught at compile time (E_EMPTY_SLOT + E_UNUSED_EFFECT)"
+
+mkdir -p "$WORK/cheat_syncups"
+cp "$ROOT/examples/syncups"/*.stebe "$ROOT/examples/syncups"/*.proto "$ROOT/examples/syncups"/*.textproto "$WORK/cheat_syncups/"
+sed -i '' '/tap nextSpeaker;/d' "$WORK/cheat_syncups/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" check "$WORK/cheat_syncups" > "$WORK/cheat_check.txt" 2>&1
+CHEAT_RC=$?
+set -e
+if [ "$CHEAT_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject speaker-1 finishLastSpeaker cheat in SyncUps" >&2
+    exit 1
+fi
+grep -q "E_JOURNEY_GUARD_FALSE" "$WORK/cheat_check.txt"
+grep -q "1 of 6" "$WORK/cheat_check.txt"
+grep -q "Next Speaker" "$WORK/cheat_check.txt"
+echo "PASS: SyncUps speaker-1 finishLastSpeaker cheat rejected at compile time (1 of 6, Next Speaker)"
+
+echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"
 "${PROTOC:-protoc}" -I "$ROOT/proto" --decode=stebe.lang.v1.CompiledApplicationGraph \
-    stebe_lang_graph.proto < "$WORK/gen_syncups/app_graph.pb" > /dev/null
+    stebe_lang_graph.proto < "$WORK/gen_syncups/app_graph.pb" > "$WORK/syncups_graph.txt"
+grep -q "resolved_steps {" "$WORK/syncups_graph.txt"
+grep -q "control_id:" "$WORK/syncups_graph.txt"
+grep -q "guard_expr:" "$WORK/syncups_graph.txt"
+grep -q "record_binding:" "$WORK/syncups_graph.txt"
+grep -q "start_screen_site_id:" "$WORK/syncups_graph.txt"
+grep -q "display_title:" "$WORK/syncups_graph.txt"
 test -s "$WORK/gen_reminders/app_graph.pb"
 "${PROTOC:-protoc}" -I "$ROOT/proto" --decode=stebe.lang.v1.CompiledApplicationGraph \
     stebe_lang_graph.proto < "$WORK/gen_reminders/app_graph.pb" > /dev/null

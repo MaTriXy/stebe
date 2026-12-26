@@ -1,0 +1,93 @@
+namespace stebe
+
+// Screen/state-scoped live effect lifetimes (`session <name> on <state> -> <call>;`).
+// Compiles to SwiftUI `.task(id: ...)` bound to the exact state/route identity so live
+// effects (timers, audio, speech) automatically cancel on exit or dismissal.
+
+pub struct SessionDecl {
+    name: Token,
+    state_name: Token,
+    call_expr: str,
+    span: SourceSpan,
+}
+
+pub fn Parser.parse_focus_var(mut p: Parser) -> LocalVarDecl fails { Problem } {
+    let fname = p.expect_ident()?
+    p.expect(":")?
+    let ty = p.parse_type_name()?
+    p.expect_semi()?
+    LocalVarDecl { name: move fname, ty: move ty, init_expr: "", is_focus: true }
+}
+
+pub fn Parser.parse_set_clause(mut p: Parser) -> (str, str, str) fails { Problem } {
+    let vname = p.expect_ident()?.text
+    let op = p.at().text
+    if op != "=" && op != "+=" && op != "-=" {
+        fail err(p.at().span, "E_PARSE", "expected '=', '+=', or '-=' after 'set $vname', got '$op'")
+    }
+    p.pos += 1
+    let val = p.parse_view_arg()?.expr
+    let _ = p.eat(",")
+    (move vname, move op, move val)
+}
+
+pub fn Parser.parse_flow_session(mut p: Parser) -> SessionDecl fails { Problem } {
+    let sname = p.expect_ident()?
+    p.expect("on")?
+    let st = p.expect_ident()?
+    p.expect("->")?
+    let call = p.parse_view_arg()?
+    p.expect_semi()?
+    let sp = sname.span.clone()
+    SessionDecl { name: move sname, state_name: move st, call_expr: move call.expr, span: move sp }
+}
+
+pub fn check_flow_sessions_and_sets(f: FlowDecl, state_payloads: Map<str, str>) fails { Problem } {
+    let seen = Set.new<str>()
+    for ses in f.sessions {
+        if !seen.insert(ses.name.text.clone()) {
+            fail err(ses.name.span, "E_DUP_SESSION", "duplicate session '${ses.name.text}' in flow '${f.name.text}'")
+        }
+        if !state_payloads.contains(ses.state_name.text) {
+            fail err(ses.state_name.span, "E_STATE",
+                "session '${ses.name.text}' binds to unknown state '${ses.state_name.text}' in flow '${f.name.text}'")
+        }
+    }
+    let local_names = Set.new<str>()
+    for lv in f.locals { let _ = local_names.insert(lv.name.text.clone()) }
+    for act in f.actions {
+        if !act.set_var.is_empty() && !local_names.contains(act.set_var) {
+            fail err(act.name.span, "E_UNKNOWN_LOCAL",
+                "action '${act.name.text}' sets undeclared local '${act.set_var}' in flow '${f.name.text}'")
+        }
+    }
+}
+
+pub fn fmt_flow_sessions(mut w: FmtWriter, sessions: Vec<SessionDecl>) {
+    for ses in sessions {
+        w.flush_comments_to(ses.name.span.line, 1)
+        w.out.push("    session ${ses.name.text} on ${ses.state_name.text} -> ${ses.call_expr};\n")
+    }
+}
+
+pub fn emit_flow_sessions_swift(f: FlowDecl, ir: FlowIR, mut out: str) {
+    for ses in f.sessions {
+        let st = ses.state_name.text
+        let is_rt = ir.is_route_name(st)
+        let pname = ""
+        if is_rt {
+            for r in ir.routes { if r.name == st { pname = r.param_name.clone() } }
+        } else {
+            for p in ir.phases { if p.name == st { pname = p.param_name.clone() } }
+        }
+        out.push("\n        .task(id: machine.currentScreenName == \"$st\") {\n")
+        out.push("            guard machine.currentScreenName == \"$st\" else { return }\n")
+        if is_rt && !pname.is_empty() {
+            out.push("            guard case .${swift_ident(st)}(let $pname) = machine.path.last else { return }\n")
+        } else if !is_rt && !pname.is_empty() {
+            out.push("            guard case .${swift_ident(st)}(let $pname) = machine.phase else { return }\n")
+        }
+        out.push("            await ${ses.call_expr}\n")
+        out.push("        }")
+    }
+}

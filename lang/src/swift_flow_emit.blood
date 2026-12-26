@@ -4,7 +4,7 @@ namespace stebe
 // All state (phase, path, exclusive ActiveModal, activeTicket) lives inside the pure-Foundation
 // `<Flow>Machine`. Every action guards `machine.<action>()` BEFORE running `store.effect()`.
 
-pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, mut out: str) {
+pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, comp_names: Set<str>, mut out: str) {
     let vis = if ir.exported { "public " } else { "internal " }
     let fname = ir.name
     let has_routes = ir.has_routes()
@@ -51,7 +51,10 @@ pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, mut o
     out.push("    @State private var machine: ${fname}Machine\n")
     if uses_motion { out.push("    @Environment(\\.accessibilityReduceMotion) private var stebeReduceMotion\n") }
     if uses_dismiss { out.push("    @Environment(\\.dismiss) private var dismiss\n") }
-    for lv in f.locals { out.push("    @State private var ${swift_ident(lv.name.text)}: ${lv.ty}\n") }
+    for lv in f.locals {
+        if lv.is_focus { out.push("    @FocusState private var ${swift_ident(lv.name.text)}: ${lv.ty}?\n") }
+        else { out.push("    @State private var ${swift_ident(lv.name.text)}: ${lv.ty}\n") }
+    }
     for rq in ir.requests { out.push("    @State private var pending_${rq.name}: Pending_${rq.name}? = nil\n") }
     emit_flow_export_modal_fields(ir, mut out)
 
@@ -87,8 +90,9 @@ pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, mut o
         let call_arg = if machine_needs_param {
             if tr.kind == "present_sheet" { pname.clone() } else { tr.target_arg.clone() }
         } else { "" }
+        let set_stmt = if tr.set_var.is_empty() { "" } else { " ${swift_ident(tr.set_var)} ${tr.set_op} ${tr.set_expr};" }
         let emit_stmt = if tr.emit_effect.is_empty() { "" } else { " ${tr.emit_effect}(${tr.emit_arg})" }
-        let guard_body = "guard machine.${swift_ident(tr.name)}($call_arg) else { return };${clear_pendings}${emit_stmt}"
+        let guard_body = "guard machine.${swift_ident(tr.name)}($call_arg) else { return };${clear_pendings}${set_stmt}${emit_stmt}"
         // Guard machine.<action>() atomically BEFORE running any store effect; never use animation completion!
         if action_motions.lookup(tr.name) is .Some(mname) {
             out.push("    private func trigger_${tr.name}($sig) { withAnimation(StebeMotion.${swift_ident(mname)}(reduceMotion: stebeReduceMotion)) { $guard_body } }\n")
@@ -121,7 +125,11 @@ pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, mut o
         let pname = state_payload_map.lookup(vw.state_name.text) ?? ""
         if pname.is_empty() { out.push("        case .${swift_ident(vw.state_name.text)}:\n") }
         else { out.push("        case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
-        emit_view_swift(vw.body, 3, true, flow_acts, push_routes, mut out)
+        let vctx = ViewEmitCtx {
+            in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
+            comp_names: comp_names.clone(), flow_acts: flow_acts.clone(), push_routes: push_routes.clone(),
+        }
+        emit_view_swift(vw.body, 3, vctx, mut out)
     }
     out.push("        }\n    }\n")
 
@@ -136,7 +144,11 @@ pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, mut o
             let pname = state_payload_map.lookup(vw.state_name.text) ?? ""
             if pname.is_empty() { out.push("                    case .${swift_ident(vw.state_name.text)}:\n") }
             else { out.push("                    case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
-            emit_view_swift(vw.body, 6, true, flow_acts, push_routes, mut out)
+            let vctx = ViewEmitCtx {
+                in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
+                comp_names: comp_names.clone(), flow_acts: flow_acts.clone(), push_routes: push_routes.clone(),
+            }
+            emit_view_swift(vw.body, 6, vctx, mut out)
         }
         out.push("                    }\n                }\n        }")
     } else if ir.use_nav_stack {
@@ -183,6 +195,7 @@ pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, mut o
     if !ir.requests.is_empty() {
         out.push("\n        .onDisappear { machine.invalidateActiveRequest();${clear_pendings} }")
     }
+    emit_flow_sessions_swift(f, ir, mut out)
     emit_flow_export_on_appear(ir, mut out)
     out.push("\n    }\n}\n#sourceLocation()\n\n")
 }

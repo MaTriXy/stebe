@@ -138,17 +138,19 @@ priv fn read_quoted_textproto_str(src: str, start: u64) -> (str, u64) {
     (move out, next)
 }
 
-// Parse top-level repeated message blocks in `.textproto` to extract `id` + `*_id` foreign keys.
-pub fn parse_textproto_refs(src: str) -> Vec<SampleEntityRef> {
+// Parse top-level repeated message blocks in `.textproto` to extract `id`, `*_id` foreign keys,
+// and nested repeated child block counts (e.g. `design.attendees = 6`).
+pub fn parse_textproto_refs(src: str) -> Vec<SampleEntityRef> { parse_textproto_metadata(src).0 }
+pub fn parse_textproto_child_counts(src: str) -> Vec<SampleChildCount> { parse_textproto_metadata(src).1 }
+
+priv fn parse_textproto_metadata(src: str) -> (Vec<SampleEntityRef>, Vec<SampleChildCount>) {
     let out = Vec.new<SampleEntityRef>()
+    let counts = Vec.new<SampleChildCount>()
     let i = 0u64
     let n = src.len()
     while i < n {
         let c = src.byte(i)
-        if c == 35 {
-            while i < n && src.byte(i) != 10 { i += 1 }
-            continue
-        }
+        if c == 35 { while i < n && src.byte(i) != 10 { i += 1 }; continue }
         if !is_ident_byte(c) { i += 1; continue }
         let start = i
         while i < n && is_ident_byte(src.byte(i)) { i += 1 }
@@ -159,31 +161,32 @@ pub fn parse_textproto_refs(src: str) -> Vec<SampleEntityRef> {
         let depth = 1u64
         let cur_id = ""
         let pending_refs = Vec.new<(str, str)>()
+        let child_tally = Map.new<str, u64>()
         while i < n && depth > 0 {
             let bc = src.byte(i)
-            if bc == 35 {
-                while i < n && src.byte(i) != 10 { i += 1 }
-                continue
-            }
+            if bc == 35 { while i < n && src.byte(i) != 10 { i += 1 }; continue }
             if bc == 123 { depth += 1; i += 1; continue }
             if bc == 125 { depth -= 1; i += 1; continue }
-            if bc == 34 {
-                i = read_quoted_textproto_str(src, i).1
-                continue
-            }
+            if bc == 34 { i = read_quoted_textproto_str(src, i).1; continue }
             if depth == 1 && is_ident_byte(bc) {
                 let fs = i
                 while i < n && is_ident_byte(src.byte(i)) { i += 1 }
                 let fname = src[fs..i].clone()
                 while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
+                if i < n && src.byte(i) == 123 {
+                    let prev = child_tally.lookup(fname) ?? 0u64
+                    child_tally.insert(fname.clone(), prev + 1); depth += 1; i += 1; continue
+                }
                 if i < n && src.byte(i) == 58 {
                     i += 1
                     while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
+                    if i < n && src.byte(i) == 123 {
+                        let prev = child_tally.lookup(fname) ?? 0u64
+                        child_tally.insert(fname.clone(), prev + 1); depth += 1; i += 1; continue
+                    }
                     if i < n && src.byte(i) == 34 {
-                        let q = read_quoted_textproto_str(src, i)
-                        i = q.1
-                        if fname == "id" { cur_id = q.0 }
-                        else if fname.ends_with("_id") { pending_refs.push((move fname, q.0)) }
+                        let q = read_quoted_textproto_str(src, i); i = q.1
+                        if fname == "id" { cur_id = q.0 } else if fname.ends_with("_id") { pending_refs.push((move fname, q.0)) }
                     }
                 }
                 continue
@@ -196,22 +199,44 @@ pub fn parse_textproto_refs(src: str) -> Vec<SampleEntityRef> {
                 field_name: pr.0.clone(), target_id: pr.1.clone(),
             })
         }
+        if !cur_id.is_empty() {
+            for fk in child_tally.keys_view() {
+                let cnt = child_tally.lookup(fk) ?? 0u64
+                counts.push(SampleChildCount { entity_id: cur_id.clone(), field_name: fk.clone(), count: cnt })
+            }
+        }
     }
-    move out
+    (move out, move counts)
 }
 
-pub fn enrich_sample_refs(sample: ParsedSampleFile, project_dir: str) -> ParsedSampleFile needs { std.sys.Fs } {
-    if !sample.refs.is_empty() || project_dir.is_empty() { return sample.clone() }
-    let cand = std.path.join(project_dir, sample.path)
-    let raw: Option<str> = try { .Some(std.sys.Fs.read_text(cand)?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
+pub fn enrich_sample_refs(sample: ParsedSampleFile, project_dir: str, out_dir: str) -> ParsedSampleFile needs { std.sys.Fs } {
+    if !sample.child_counts.is_empty() { return sample.clone() }
+    let refs = sample.refs.clone()
+    let ccs = Vec.new<SampleChildCount>()
+    if !project_dir.is_empty() {
+        let cand = std.path.join(project_dir, sample.path)
+        let raw: Option<str> = try { .Some(std.sys.Fs.read_text(cand)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if raw is .Some(src) {
+            if refs.is_empty() { refs = parse_textproto_refs(src) }
+            ccs = parse_textproto_child_counts(src)
+        }
     }
-    let .Some(src) = raw else { return sample.clone() }
-    let refs = parse_textproto_refs(src)
+    if ccs.is_empty() && !out_dir.is_empty() {
+        let sw_path = std.path.join(std.path.join(out_dir, "swift"), "StebeAppData.swift")
+        let sw_raw: Option<str> = try { .Some(std.sys.Fs.read_text(sw_path)?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if sw_raw is .Some(sw_src) {
+            ccs = parse_swift_sample_child_counts(sw_src, sample.name)
+        }
+    }
     ParsedSampleFile {
         name: sample.name.clone(), message: sample.message.clone(), path: sample.path.clone(),
-        summaries: sample.summaries.clone(), refs: move refs,
+        summaries: sample.summaries.clone(), refs: move refs, child_counts: move ccs,
     }
 }
 

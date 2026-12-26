@@ -1,11 +1,38 @@
 namespace stebe
 
+priv fn is_view_binop(tok: str) -> bool {
+    tok == "+" || tok == "-" || tok == ">=" || tok == "<=" || tok == ">" || tok == "<"
+        || tok == "==" || tok == "!=" || tok == "&&" || tok == "||"
+}
+
 pub fn Parser.parse_view_arg(mut p: Parser) -> ViewArg fails { Problem } {
     let label = ""
     if p.at().kind == TokenKind.Ident && p.peek(1).text == ":" {
         label = p.expect_ident()?.text
         p.expect(":")?
     }
+    let lhs = p.parse_view_arg_primary(label)?
+    if lhs.is_action || lhs.is_raw { return move lhs }
+    let full = lhs.expr.clone()
+    let root = lhs.root_ident.clone()
+    let combined = false
+    while is_view_binop(p.at().text) {
+        let op = p.at().text.clone()
+        p.pos += 1
+        let rhs = p.parse_view_arg_primary("")?
+        full.push(" $op ${rhs.expr}")
+        if root.is_empty() && !rhs.root_ident.is_empty() { root = rhs.root_ident.clone() }
+        combined = true
+    }
+    if !combined { return move lhs }
+    ViewArg {
+        label: move lhs.label, expr: move full, root_ident: move root, span: lhs.span,
+        is_string_lit: false, is_hex_lit: false, is_number_lit: false, is_raw: false,
+        is_action: false, action_target: "", action_arg: "", action_dismiss: false,
+    }
+}
+
+priv fn Parser.parse_view_arg_primary(mut p: Parser, move label: str) -> ViewArg fails { Problem } {
     let start = p.at()
     if label == "action" {
         let target_path = p.parse_dotted_path()?

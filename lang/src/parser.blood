@@ -161,7 +161,7 @@ pub fn Parser.parse_local_var(mut p: Parser) -> LocalVarDecl fails { Problem } {
         init_expr = p.parse_dotted_path()?.0
     }
     p.expect_semi()?
-    LocalVarDecl { name: move lname, ty: move ty, init_expr: move init_expr }
+    LocalVarDecl { name: move lname, ty: move ty, init_expr: move init_expr, is_focus: false }
 }
 
 priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) -> ComponentDecl fails { Problem } {
@@ -178,8 +178,9 @@ priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) ->
     }
     p.expect("{")?
     let locals = Vec.new<LocalVarDecl>()
-    while p.eat("local") {
-        locals.push(p.parse_local_var()?)
+    while p.at().text == "local" || p.at().text == "focus" {
+        if p.eat("local") { locals.push(p.parse_local_var()?) }
+        else { p.pos += 1; locals.push(p.parse_focus_var()?) }
     }
     let body = p.parse_view_node(0)?
     p.expect("}")?

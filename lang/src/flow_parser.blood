@@ -106,14 +106,16 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
     let actions = Vec.new<ActionDecl>()
     let alerts = Vec.new<AlertDecl>()
     let requests = Vec.new<RequestDecl>()
+    let sessions = Vec.new<SessionDecl>()
     let views = Vec.new<StateViewDecl>()
 
     while !p.eat("}") {
         if p.at().text == ";" { p.reject_block_semi()?; continue }
         let kw = p.expect_ident()?
-        if kw.text == "local" {
-            locals.push(p.parse_local_var()?)
-        } else if kw.text == "state" || kw.text == "route" || kw.text == "terminal" || kw.text == "recursive" {
+        if kw.text == "local" { locals.push(p.parse_local_var()?) }
+        else if kw.text == "focus" { locals.push(p.parse_focus_var()?) }
+        else if kw.text == "session" { sessions.push(p.parse_flow_session()?) }
+        else if kw.text == "state" || kw.text == "route" || kw.text == "terminal" || kw.text == "recursive" {
             let is_terminal = kw.text == "terminal"
             let is_recursive = kw.text == "recursive"
             if is_terminal { p.expect("state")? }
@@ -170,11 +172,9 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
                 is_route, is_terminal, is_recursive, sample_expr: move sample_expr,
                 after_ms, after_target: move after_target,
             })
-        } else if kw.text == "alert" {
-            alerts.push(p.parse_alert(false)?)
-        } else if kw.text == "dialog" {
-            alerts.push(p.parse_alert(true)?)
-        } else if kw.text == "action" || kw.text == "event" {
+        } else if kw.text == "alert" { alerts.push(p.parse_alert(false)?) }
+        else if kw.text == "dialog" { alerts.push(p.parse_alert(true)?) }
+        else if kw.text == "action" || kw.text == "event" {
             let is_event = kw.text == "event"
             let aname = p.expect_ident()?
             let param_name = ""
@@ -195,11 +195,18 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
             let nav_op = ""
             let emit_eff = ""
             let emit_arg = ""
+            let set_var = ""
+            let set_op = ""
+            let set_expr = ""
             let motion_token: Option<Token> = .None
             let present_sheet: Option<Token> = .None
             let present_args = Vec.new<ViewArg>()
             let present_alert: Option<Token> = .None
             let alert_arg = ""
+            if p.eat("set") {
+                let sc = p.parse_set_clause()?
+                set_var = sc.0; set_op = sc.1; set_expr = sc.2
+            }
             if p.eat("emit") {
                 emit_eff = p.parse_dotted_path()?.0
                 if p.at().text == "(" {
@@ -212,6 +219,10 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
                     emit_arg = std.text.join(rendered, ", ")
                 }
                 let _ = p.eat(",")
+            }
+            if set_var.is_empty() && p.eat("set") {
+                let sc = p.parse_set_clause()?
+                set_var = sc.0; set_op = sc.1; set_expr = sc.2
             }
             if p.eat("present") {
                 if p.eat("alert") || p.eat("dialog") {
@@ -256,7 +267,9 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
                 name: move aname, is_event, when_idle, param_name: move param_name, param_ty: move param_ty,
                 sample_expr: move sample_expr,
                 from_states: move from_states, nav_op: move nav_op, target_state: move target, target_arg: move target_arg,
-                emit_effect: move emit_eff, emit_arg: move emit_arg, motion_token: move motion_token,
+                emit_effect: move emit_eff, emit_arg: move emit_arg,
+                set_var: move set_var, set_op: move set_op, set_expr: move set_expr,
+                motion_token: move motion_token,
                 present_sheet: move present_sheet, present_args: move present_args,
                 present_alert: move present_alert, alert_arg: move alert_arg,
             })
@@ -329,6 +342,6 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
     FlowDecl {
         exported, use_nav_stack, name: move name, params: move params, locals: move locals,
         states: move states, actions: move actions, alerts: move alerts,
-        requests: move requests, views: move views,
+        requests: move requests, sessions: move sessions, views: move views,
     }
 }

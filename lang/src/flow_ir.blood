@@ -68,6 +68,9 @@ pub struct IRTransition {
     target_modal_name: str,
     emit_effect: str,
     emit_arg: str,
+    set_var: str,
+    set_op: str,
+    set_expr: str,
     invalidates_tickets: bool,
     line: u64,
 }
@@ -101,6 +104,7 @@ pub struct FlowIR {
     use_nav_stack: bool,
     line: u64,
     initial_phase: str,
+    locals: Vec<LocalVarDecl>,
     phases: Vec<IRPhase>,
     routes: Vec<IRRoute>,
     modals: Vec<IRModal>,
@@ -277,6 +281,7 @@ pub fn lower_flow_ir(f: FlowDecl, m: StebeModule, modules: Vec<StebeModule>, all
             target_state: move tstate, target_arg: move targ,
             target_modal_case: move tmodal_case, target_modal_name: move tmodal_name,
             emit_effect: act.emit_effect.clone(), emit_arg: act.emit_arg.clone(),
+            set_var: act.set_var.clone(), set_op: act.set_op.clone(), set_expr: act.set_expr.clone(),
             invalidates_tickets: true, line: act.name.span.line,
         })
     }
@@ -310,7 +315,7 @@ pub fn lower_flow_ir(f: FlowDecl, m: StebeModule, modules: Vec<StebeModule>, all
     FlowIR {
         flow_qname: move fq, module_name: m.name.text.clone(), name: f.name.text.clone(),
         file_path: m.file_path.clone(), exported: f.exported, use_nav_stack: f.use_nav_stack,
-        line: f.name.span.line, initial_phase: move init_phase,
+        line: f.name.span.line, initial_phase: move init_phase, locals: f.locals.clone(),
         phases: move phases, routes: move routes, modals: move modals,
         transitions: move transitions, requests: move requests, controls: move flow_controls,
     }

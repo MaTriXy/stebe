@@ -1,8 +1,7 @@
 namespace stebe
 
-// Shift-left Apple SwiftUI Specialist & iOS 27 HIG guardrails.
-// Zero extra syntax: checks standard Stebe ASTs for anti-patterns documented in
-// Apple's SwiftUI Specialist, SDK 27 What's New, and Liquid Glass guides.
+// Apple SDK platform truth (derived from `sdk_swiftui_table.blood`) plus explicit
+// Stebe design-policy guardrails (clearly separated below).
 
 pub fn check_apple_hig(modules: Vec<StebeModule>, design: DesignTable, mut errors: Vec<Problem>) {
     for m in modules {
@@ -35,17 +34,9 @@ pub fn check_apple_hig(modules: Vec<StebeModule>, design: DesignTable, mut error
     }
 }
 
-priv fn soft_deprecated_replacement(name: str) -> str {
-    if name == "cornerRadius" { return ".clipShape(.rect(cornerRadius: ...)) or ConcentricRectangle" }
-    if name == "foregroundColor" { return ".foregroundStyle(...)" }
-    if name == "accentColor" { return ".tint(...)" }
-    if name == "navigationBarTitle" { return ".navigationTitle(...)" }
-    if name == "navigationBarItems" { return ".toolbar { ToolbarItem(...) }" }
-    if name == "navigationBarHidden" { return ".toolbarVisibility(.hidden, for: .navigationBar)" }
-    if name == "tabItem" { return "Tab(title, systemImage:) { ... }" }
-    if name == "statusBarHidden" { return ".toolbarVisibility(.hidden, for: .statusBar)" }
-    if name == "toolbarBackground" { return ".toolbarBackgroundVisibility(...)" }
-    ""
+priv fn is_visibility_literal(expr: str) -> bool {
+    expr == ".visible" || expr == ".hidden" || expr == ".automatic"
+        || expr == "Visibility.visible" || expr == "Visibility.hidden" || expr == "Visibility.automatic"
 }
 
 priv fn check_hig_node(
@@ -89,11 +80,16 @@ priv fn check_hig_node(
     }
 
     for md in node.mods {
-        let repl = soft_deprecated_replacement(md.name.text)
+        // 1. Apple SDK platform deprecations (derived from Xcode iOS SDK symbol graph).
+        let repl = sdk_deprecated_replacement(md.name.text)
         if !repl.is_empty() {
             errors.push(err(md.name.span, "E_SOFT_DEPRECATED",
-                "modifier '.${md.name.text}' is soft-deprecated in SwiftUI/iOS 27; use $repl"))
+                "modifier '.${md.name.text}' is deprecated in the iOS 27 SwiftUI SDK; $repl"))
+        } else if md.name.text == "toolbarBackground" && !md.args.is_empty() && is_visibility_literal(md.args[0].expr) {
+            errors.push(err(md.name.span, "E_SOFT_DEPRECATED",
+                "modifier '.toolbarBackground(${md.args[0].expr}, ...)' is deprecated in iOS 27; use .toolbarBackgroundVisibility(...)"))
         }
+        // 2. Stebe design-policy rules (distinct from Apple SDK platform truth).
         if child_tb && md.name.text == "role" {
             errors.push(err(md.name.span, "E_TOOLBAR_ROLE",
                 "do not attach .role(...) inside a toolbar; let native iOS 27 Liquid Glass style toolbar items"))

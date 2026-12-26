@@ -1,0 +1,332 @@
+namespace stebe
+
+// Control-bound compile-time journey verifier and resolver shared by `check`,
+// `app_graph.pb` encoding, and `StebeJourneyRunner.swift` emission.
+
+pub struct ResolvedJourneyStep {
+    kind: str,
+    screen_site_id: str,
+    state_id: str,
+    action_name: str,
+    human_label: str,
+    control_id: str,
+    target_screen_site_id: str,
+    target_state_id: str,
+    expected_screen_name: str,
+    expected_modal_case: str,
+    record_id: str,
+    step_value: str,
+    sheet_save_effect: str,
+    sheet_draft_expr: str,
+}
+
+pub struct ResolvedJourney {
+    name: str,
+    display_title: str,
+    start_tab: str,
+    world_name: str,
+    start_screen_site_id: str,
+    steps: Vec<ResolvedJourneyStep>,
+}
+
+priv fn strip_quotes(val: str) -> str {
+    if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") { return val[1..val.len() - 1].clone() }
+    ""
+}
+
+priv fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for x in items { if x == target { return true } }
+    false
+}
+
+priv struct ActiveSiteInfo {
+    ir_name: str,
+    cur_scr: str,
+    active_modal: str,
+    modal_kind: str,
+    modal_name: str,
+}
+
+priv fn active_site_id(st: ActiveSiteInfo) -> str {
+    if st.active_modal.is_empty() { return "${st.ir_name}.${st.cur_scr}" }
+    if st.modal_kind == "sheet" { return "${st.ir_name}.sheet.${st.modal_name}" }
+    "${st.ir_name}.alert.${st.modal_name}"
+}
+
+pub fn resolve_and_verify_journey(
+    app: AppDecl,
+    j: JourneyDecl,
+    start_ir: FlowIR,
+    tab_flows: Map<str, str>,
+    all_irs: Vec<FlowIR>,
+    all_controls: Vec<WiredControlEdge>,
+    modules: Vec<StebeModule>,
+) -> ResolvedJourney fails { Problem } {
+    let copy_map = build_copy_text_map(modules)
+    let wsample = build_world_sample(app, j.world_name.text, modules)
+    let cur_ir = start_ir.clone()
+    let phase = cur_ir.initial_phase.clone()
+    let nav = Vec.new<str>()
+    let active_modal = ""
+    let modal_kind = ""
+    let modal_name = ""
+    let modal_sheet_q = ""
+    let modal_bools = Map.new<str, bool>()
+    let modal_present_args = Vec.new<ViewArg>()
+    let pending_req = ""
+    let sel_id = wsample.default_id.clone()
+    let loc_pair = init_flow_locals(cur_ir)
+    let local_ints = move loc_pair.0
+    let local_bools = move loc_pair.1
+    let start_site = "${cur_ir.name}.${cur_ir.initial_phase}"
+    let out_steps = Vec.new<ResolvedJourneyStep>()
+
+    for st in j.steps {
+        let cur_scr = if !nav.is_empty() { nav[nav.len() - 1].clone() } else { phase.clone() }
+        let before_site = active_site_id(ActiveSiteInfo { ir_name: cur_ir.name.clone(), cur_scr: cur_scr.clone(), active_modal: active_modal.clone(), modal_kind: modal_kind.clone(), modal_name: modal_name.clone() })
+
+        if st.kind.text == "tab" {
+            let .Some(qflow) = tab_flows.lookup(st.target) else {
+                fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' switches to unknown tab '${st.target}'")
+            }
+            let .Some(nf) = find_flow_ir(all_irs, qflow) else {
+                fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' tab '${st.target}' has no FlowIR")
+            }
+            cur_ir = move nf; phase = cur_ir.initial_phase.clone(); nav = Vec.new<str>()
+            active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; pending_req = ""
+            let lp = init_flow_locals(cur_ir); local_ints = move lp.0; local_bools = move lp.1
+            let after_site = "${cur_ir.name}.$phase"
+            out_steps.push(ResolvedJourneyStep {
+                kind: "tab", screen_site_id: move before_site, state_id: j.world_name.text.clone(),
+                action_name: st.target.clone(), human_label: humanize_ident(st.target), control_id: "",
+                target_screen_site_id: move after_site, target_state_id: j.world_name.text.clone(),
+                expected_screen_name: phase.clone(), expected_modal_case: "", record_id: sel_id.clone(),
+                step_value: st.value.clone(), sheet_save_effect: "", sheet_draft_expr: "",
+            })
+        } else if st.kind.text == "pop" {
+            if !active_modal.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot 'pop' while modal '$active_modal' is active; dismiss it first") }
+            if nav.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot 'pop' on empty navigation stack in state '$phase'") }
+            nav = drop_last_str(nav); pending_req = ""
+            let nxt_scr = if !nav.is_empty() { nav[nav.len() - 1].clone() } else { phase.clone() }
+            out_steps.push(ResolvedJourneyStep {
+                kind: "pop", screen_site_id: move before_site, state_id: j.world_name.text.clone(),
+                action_name: "pop", human_label: "Back", control_id: "",
+                target_screen_site_id: "${cur_ir.name}.$nxt_scr", target_state_id: j.world_name.text.clone(),
+                expected_screen_name: move nxt_scr, expected_modal_case: "", record_id: sel_id.clone(),
+                step_value: "", sheet_save_effect: "", sheet_draft_expr: "",
+            })
+        } else if st.kind.text == "dismiss" {
+            if active_modal.is_empty() {
+                fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' calls 'dismiss' in state '$cur_scr' when no sheet, alert, or dialog is active")
+            }
+            let cid = ""; let hlbl = "Dismiss"
+            if modal_kind == "sheet" && !modal_sheet_q.is_empty() {
+                for wc in all_controls {
+                    if wc.flow_qname == modal_sheet_q && wc.action_name == "dismiss" {
+                        if eval_guard(wc.guard_expr, local_ints, modal_bools, sel_id, wsample.child_counts) != .Some(false) {
+                            cid = wc.control_id.clone(); hlbl = resolve_label(wc.label_expr, "dismiss", copy_map); break
+                        }
+                    }
+                }
+            }
+            active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; pending_req = ""
+            out_steps.push(ResolvedJourneyStep {
+                kind: "dismiss", screen_site_id: move before_site, state_id: j.world_name.text.clone(),
+                action_name: "dismiss", human_label: move hlbl, control_id: move cid,
+                target_screen_site_id: "${cur_ir.name}.$cur_scr", target_state_id: j.world_name.text.clone(),
+                expected_screen_name: cur_scr.clone(), expected_modal_case: "", record_id: sel_id.clone(),
+                step_value: "", sheet_save_effect: "", sheet_draft_expr: "",
+            })
+        } else if st.kind.text == "tap" && !active_modal.is_empty() && modal_kind == "sheet" {
+            let matched: Option<WiredControlEdge> = .None
+            for wc in all_controls {
+                if wc.flow_qname == modal_sheet_q && wc.action_name == st.target {
+                    if eval_guard(wc.guard_expr, local_ints, modal_bools, sel_id, wsample.child_counts) != .Some(false) {
+                        matched = .Some(wc.clone()); break
+                    }
+                }
+            }
+            let .Some(ctrl) = matched else {
+                fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot tap '${st.target}' inside sheet '$modal_sheet_q' (no enabled control wires it)")
+            }
+            let save_eff = ""; let draft_ex = ""
+            for pa in modal_present_args {
+                if pa.label == st.target { save_eff = pa.expr.clone() }
+                if pa.label == "draft" { draft_ex = pa.expr.clone() }
+            }
+            if ctrl.target_kind == "dismiss" || ctrl.target_name.ends_with("+dismiss") {
+                active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""
+            }
+            let after_site = active_site_id(ActiveSiteInfo { ir_name: cur_ir.name.clone(), cur_scr: cur_scr.clone(), active_modal: active_modal.clone(), modal_kind: modal_kind.clone(), modal_name: modal_name.clone() })
+            out_steps.push(ResolvedJourneyStep {
+                kind: "sheet_tap", screen_site_id: move before_site, state_id: j.world_name.text.clone(),
+                action_name: st.target.clone(), human_label: resolve_label(ctrl.label_expr, st.target, copy_map),
+                control_id: ctrl.control_id.clone(), target_screen_site_id: move after_site,
+                target_state_id: j.world_name.text.clone(), expected_screen_name: cur_scr.clone(),
+                expected_modal_case: active_modal.clone(), record_id: sel_id.clone(),
+                step_value: st.value.clone(), sheet_save_effect: move save_eff, sheet_draft_expr: move draft_ex,
+            })
+        } else if st.kind.text == "tap" || st.kind.text == "emit" {
+            let want_event = st.kind.text == "emit"
+            if !active_modal.is_empty() {
+                fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot ${st.kind.text} '${st.target}' while modal '$active_modal' is active; dismiss it first")
+            }
+            let explicit_rec = strip_quotes(st.value)
+            if !explicit_rec.is_empty() {
+                if !wsample.all_ids.is_empty() && !wsample.all_ids.contains(explicit_rec) {
+                    fail err(st.kind.span, "E_JOURNEY_UNKNOWN_RECORD", "journey '${j.name.text}' selects unknown record '$explicit_rec' in world '${j.world_name.text}'")
+                }
+                sel_id = explicit_rec.clone()
+            }
+            let picked_cid = ""; let picked_lbl = humanize_ident(st.target)
+            if !want_event {
+                let cands = Vec.new<WiredControlEdge>()
+                for wc in cur_ir.controls {
+                    if wc.from_state == cur_scr && wc.action_name == st.target { cands.push(wc.clone()) }
+                }
+                let picked: Option<WiredControlEdge> = .None
+                let failed_guard = ""
+                for cand in cands {
+                    let ev = eval_guard(cand.guard_expr, local_ints, local_bools, sel_id, wsample.child_counts)
+                    if ev == .Some(false) { failed_guard = cand.guard_expr.clone() }
+                    else { picked = .Some(cand.clone()); break }
+                }
+                if picked.is_none() && !failed_guard.is_empty() {
+                    let prog = describe_guard_state(failed_guard, local_ints, sel_id, wsample.child_counts)
+                    let avail = ""
+                    for wc in cur_ir.controls {
+                        if wc.from_state == cur_scr && wc.action_name != st.target && !wc.guard_expr.is_empty() {
+                            if eval_guard(wc.guard_expr, local_ints, local_bools, sel_id, wsample.child_counts) == .Some(true) {
+                                avail = resolve_label(wc.label_expr, wc.action_name, copy_map); break
+                            }
+                        }
+                    }
+                    let state_part = if prog.is_empty() { "guard '$failed_guard' is false" } else { "currently at $prog (guard '$failed_guard' is false)" }
+                    let avail_part = if avail.is_empty() { "" } else { " The available action is $avail." }
+                    fail err(st.kind.span, "E_JOURNEY_GUARD_FALSE",
+                        "Cannot ${humanize_ident(st.target)} in '$cur_scr': $state_part.$avail_part")
+                }
+                if picked is .Some(pc) {
+                    picked_cid = pc.control_id.clone()
+                    picked_lbl = resolve_label(pc.label_expr, st.target, copy_map)
+                }
+            }
+            if cur_ir.find_transition(st.target) is .Some(tr) {
+                if want_event && !tr.is_event { fail err(st.kind.span, "E_JOURNEY_EMIT_ACTION", "journey '${j.name.text}' uses 'emit' on UI action '${st.target}'; use 'tap ${st.target}'") }
+                if !want_event && tr.is_event { fail err(st.kind.span, "E_JOURNEY_TAP_EVENT", "journey '${j.name.text}' cannot 'tap' external event '${st.target}' (no UI control triggers it; use 'emit ${st.target}')") }
+                if !vec_contains_str(tr.from_states, cur_scr) { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' invokes '${st.target}' in state '$cur_scr', where it is illegal") }
+                if !want_event && picked_cid.is_empty() { fail err(st.kind.span, "E_JOURNEY_NO_CONTROL", "journey '${j.name.text}' cannot tap '${st.target}' in '$cur_scr': no rendered control triggers it") }
+                pending_req = ""
+                apply_set_clause(tr, mut local_ints, mut local_bools)
+                if tr.kind == "push" { nav.push(tr.target_state.clone()) }
+                else if tr.kind == "pop" {
+                    if nav.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' pops empty stack via '${st.target}'") }
+                    nav = drop_last_str(nav)
+                } else if tr.kind == "popToRoot" { nav = Vec.new<str>() }
+                else if tr.kind == "stay" { }
+                else if tr.kind == "present_sheet" || tr.kind == "present_alert" || tr.kind == "present_dialog" {
+                    active_modal = tr.target_modal_case.clone()
+                    modal_kind = if tr.kind == "present_sheet" { "sheet" } else { "alert" }
+                    modal_name = if tr.kind == "present_sheet" { tr.name.clone() } else { tr.target_modal_name.clone() }
+                    modal_sheet_q = ""; modal_bools = Map.new<str, bool>(); modal_present_args = Vec.new<ViewArg>()
+                    if tr.kind == "present_sheet" {
+                        for om in modules { for c in om.components { if c.name.text == tr.target_modal_name { modal_sheet_q = "${om.name.text}.${c.name.text}" } } }
+                        if cur_ir.find_modal_by_case(tr.target_modal_case) is .Some(md) {
+                            modal_present_args = md.present_args.clone()
+                            for pa in md.present_args {
+                                if pa.expr == "true" { modal_bools.insert(pa.label.clone(), true) }
+                                else if pa.expr == "false" { modal_bools.insert(pa.label.clone(), false) }
+                            }
+                        }
+                    }
+                } else { phase = tr.target_state.clone(); nav = Vec.new<str>() }
+            } else if !want_event && cur_ir.find_request(st.target) is .Some(rq) {
+                if !vec_contains_str(rq.from_states, cur_scr) { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' starts request '${st.target}' in state '$cur_scr', where it is illegal") }
+                if picked_cid.is_empty() { fail err(st.kind.span, "E_JOURNEY_NO_CONTROL", "journey '${j.name.text}' cannot tap request '${st.target}' in '$cur_scr': no rendered control triggers it") }
+                phase = rq.pending_state.clone(); nav = Vec.new<str>(); pending_req = rq.name.clone()
+            } else {
+                let verb = if want_event { "emits unknown event" } else { "taps unknown action" }
+                fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' $verb '${st.target}' on flow '${cur_ir.name}'")
+            }
+            let nxt_scr = if !nav.is_empty() { nav[nav.len() - 1].clone() } else { phase.clone() }
+            let after_site = active_site_id(ActiveSiteInfo { ir_name: cur_ir.name.clone(), cur_scr: nxt_scr.clone(), active_modal: active_modal.clone(), modal_kind: modal_kind.clone(), modal_name: modal_name.clone() })
+            out_steps.push(ResolvedJourneyStep {
+                kind: st.kind.text.clone(), screen_site_id: move before_site, state_id: j.world_name.text.clone(),
+                action_name: st.target.clone(), human_label: move picked_lbl, control_id: move picked_cid,
+                target_screen_site_id: move after_site, target_state_id: j.world_name.text.clone(),
+                expected_screen_name: move nxt_scr, expected_modal_case: active_modal.clone(), record_id: sel_id.clone(),
+                step_value: st.value.clone(), sheet_save_effect: "", sheet_draft_expr: "",
+            })
+        } else if st.kind.text == "reply" {
+            if !active_modal.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot reply to '${st.target}' while modal '$active_modal' is active") }
+            let .Some(rq) = cur_ir.find_request(st.target) else { fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' replies to unknown request '${st.target}'") }
+            if pending_req != rq.name || phase != rq.pending_state { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' replies to '${st.target}' in state '$cur_scr' (pending='$pending_req'), expected active request '${rq.name}'") }
+            let hit = for arm in rq.arms { if arm.case_name == st.value { phase = arm.target_state.clone(); nav = Vec.new<str>(); pending_req = ""; break true } } else { false }
+            if !hit { fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' uses unknown outcome '${st.value}' for request '${st.target}'") }
+            out_steps.push(ResolvedJourneyStep {
+                kind: "reply", screen_site_id: move before_site, state_id: j.world_name.text.clone(),
+                action_name: "${st.target}(${st.value})", human_label: humanize_ident(st.value), control_id: "",
+                target_screen_site_id: "${cur_ir.name}.$phase", target_state_id: j.world_name.text.clone(),
+                expected_screen_name: phase.clone(), expected_modal_case: "", record_id: sel_id.clone(),
+                step_value: st.value.clone(), sheet_save_effect: "", sheet_draft_expr: "",
+            })
+        } else if st.kind.text == "timeout" {
+            if !active_modal.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot run 'timeout ${st.target}' while modal '$active_modal' is active") }
+            if !nav.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot run 'timeout ${st.target}' while on pushed route '$cur_scr'") }
+            let mt = ""
+            for p in cur_ir.phases { if p.name == st.target && p.after_ms > 0 { mt = p.after_target.clone(); break } }
+            if mt.is_empty() { fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' calls 'timeout ${st.target}' on a state without an 'after' timer") }
+            if phase != st.target { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' calls 'timeout ${st.target}' while in state '$phase'") }
+            phase = move mt; nav = Vec.new<str>(); pending_req = ""
+            out_steps.push(ResolvedJourneyStep {
+                kind: "timeout", screen_site_id: move before_site, state_id: j.world_name.text.clone(),
+                action_name: "timeout_${st.target}", human_label: "Timeout", control_id: "",
+                target_screen_site_id: "${cur_ir.name}.$phase", target_state_id: j.world_name.text.clone(),
+                expected_screen_name: phase.clone(), expected_modal_case: "", record_id: sel_id.clone(),
+                step_value: "", sheet_save_effect: "", sheet_draft_expr: "",
+            })
+        } else if st.kind.text == "capture" {
+            if st.target.is_empty() { fail err(st.kind.span, "E_JOURNEY_STEP", "capture step requires a name") }
+            out_steps.push(ResolvedJourneyStep {
+                kind: "capture", screen_site_id: before_site.clone(), state_id: j.world_name.text.clone(),
+                action_name: st.target.clone(), human_label: humanize_ident(st.target), control_id: "",
+                target_screen_site_id: move before_site, target_state_id: j.world_name.text.clone(),
+                expected_screen_name: cur_scr.clone(), expected_modal_case: active_modal.clone(), record_id: sel_id.clone(),
+                step_value: "", sheet_save_effect: "", sheet_draft_expr: "",
+            })
+        } else {
+            fail err(st.kind.span, "E_JOURNEY_STEP", "unknown journey verb '${st.kind.text}' (expected tap, emit, reply, timeout, tab, pop, dismiss, or capture)")
+        }
+    }
+    ResolvedJourney {
+        name: j.name.text.clone(), display_title: humanize_ident(j.name.text),
+        start_tab: j.start_tab.text.clone(), world_name: j.world_name.text.clone(),
+        start_screen_site_id: move start_site, steps: move out_steps,
+    }
+}
+
+pub fn resolve_app_journeys(
+    app: AppDecl,
+    app_mod: StebeModule,
+    modules: Vec<StebeModule>,
+    all_irs: Vec<FlowIR>,
+    all_controls: Vec<WiredControlEdge>,
+) -> Vec<ResolvedJourney> {
+    let tab_flows = Map.new<str, str>()
+    if app.root_flow is .Some(rf) {
+        if resolve_app_flow(app_mod, modules, rf.text) is .Some(pair) { tab_flows.insert("root", pair.0) }
+    }
+    for t in app.tabs {
+        if resolve_app_flow(app_mod, modules, t.flow_ref.text) is .Some(pair) { tab_flows.insert(t.name.text.clone(), pair.0) }
+    }
+    let out = Vec.new<ResolvedJourney>()
+    for j in app.journeys {
+        let .Some(qflow) = tab_flows.lookup(j.start_tab.text) else { continue }
+        let .Some(start_ir) = find_flow_ir(all_irs, qflow) else { continue }
+        let res: Option<ResolvedJourney> = try {
+            .Some(resolve_and_verify_journey(app, j, start_ir, tab_flows, all_irs, all_controls, modules)?)
+        } catch { Problem { .. } => .None }
+        if res is .Some(rj) { out.push(move rj) }
+    }
+    move out
+}

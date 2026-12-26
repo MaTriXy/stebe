@@ -78,12 +78,20 @@ pub struct SampleEntitySummary {
 }
 
 @derive(std.Json)
+pub struct SampleChildCount {
+    entity_id: str,
+    field_name: str,
+    count: u64,
+}
+
+@derive(std.Json)
 pub struct ParsedSampleFile {
     name: str,
     message: str,
     path: str,
     summaries: Vec<SampleEntitySummary>,
     refs: Vec<SampleEntityRef>,
+    child_counts: Vec<SampleChildCount>,
 }
 
 @derive(std.Json)
@@ -109,13 +117,28 @@ priv struct WireContractIndexV1 {
 }
 
 @derive(std.Json)
+priv struct WireSampleV2 {
+    name: str,
+    message: str,
+    path: str,
+    summaries: Vec<SampleEntitySummary>,
+    refs: Vec<SampleEntityRef>,
+}
+
+@derive(std.Json)
+priv struct WireContractIndexV2 {
+    schemas: Vec<ProtoSchemaFile>,
+    samples: Vec<WireSampleV2>,
+}
+
+@derive(std.Json)
 pub struct ContractIndex {
     schemas: Vec<ProtoSchemaFile>,
     samples: Vec<ParsedSampleFile>,
 }
 
 priv fn decode_contract_index(data: str, path: str) -> ContractIndex fails { ProblemList } {
-    if data.contains("\"enum_decls\"") {
+    if data.contains("\"enum_decls\"") && data.contains("\"child_counts\"") {
         return try { std.json.decode<ContractIndex>(data)? } catch {
             _ => {
                 let errs = Vec.new<Problem>()
@@ -123,6 +146,24 @@ priv fn decode_contract_index(data: str, path: str) -> ContractIndex fails { Pro
                 fail ProblemList { items: move errs }
             }
         }
+    }
+    if data.contains("\"enum_decls\"") && data.contains("\"refs\"") {
+        let w2 = try { std.json.decode<WireContractIndexV2>(data)? } catch {
+            _ => {
+                let errs = Vec.new<Problem>()
+                errs.push(err(span_of(path, 1, 1), "E_PROTO", "invalid compiler contract index"))
+                fail ProblemList { items: move errs }
+            }
+        }
+        let samples = Vec.new<ParsedSampleFile>()
+        for sm in w2.samples {
+            samples.push(ParsedSampleFile {
+                name: sm.name.clone(), message: sm.message.clone(), path: sm.path.clone(),
+                summaries: sm.summaries.clone(), refs: sm.refs.clone(),
+                child_counts: Vec.new<SampleChildCount>(),
+            })
+        }
+        return ContractIndex { schemas: move w2.schemas, samples: move samples }
     }
     let w = try { std.json.decode<WireContractIndexV1>(data)? } catch {
         _ => {
@@ -143,12 +184,13 @@ priv fn decode_contract_index(data: str, path: str) -> ContractIndex fails { Pro
         samples.push(ParsedSampleFile {
             name: sm.name.clone(), message: sm.message.clone(), path: sm.path.clone(),
             summaries: sm.summaries.clone(), refs: Vec.new<SampleEntityRef>(),
+            child_counts: Vec.new<SampleChildCount>(),
         })
     }
     ContractIndex { schemas: move schemas, samples: move samples }
 }
 
-pub fn bind_contracts(mut modules: Vec<StebeModule>, path: str, project_dir: str) needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed } {
+pub fn bind_contracts(mut modules: Vec<StebeModule>, path: str, project_dir: str, out_dir: str) needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed } {
     let has_contracts = for m in modules {
         if !m.proto_imports.is_empty() || !m.sample_imports.is_empty() { break true }
     } else { false }
@@ -175,7 +217,7 @@ pub fn bind_contracts(mut modules: Vec<StebeModule>, path: str, project_dir: str
         for s in modules[i].sample_imports.clone() {
             let found = for f in idx.samples {
                 if s.name.text == f.name && s.message_name.text == f.message && s.rel_path.text == f.path {
-                    let enriched = enrich_sample_refs(f, project_dir)
+                    let enriched = enrich_sample_refs(f, project_dir, out_dir)
                     modules[i].sample_files.push(move enriched)
                     break true
                 }

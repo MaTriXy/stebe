@@ -10,6 +10,8 @@ import RecordMeetingScreen;
 import MeetingTranscriptScreen;
 
 export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
+    local speakerIndex: Int = 0;
+
     state list;
     state loadingSyncUps;
     state listLoadError;
@@ -70,9 +72,12 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     }
     action openMeeting(meetingRef: SyncUpMeetingRef) from detail { push transcript(meetingRef); }
     action requestDelete(syncUpId: String) from detail { present alert deleteConfirm(syncUpId); }
-    action startMeeting(syncUpId: String) from detail { push recording(syncUpId); }
+    action startMeeting(syncUpId: String) from detail { set speakerIndex = 0, push recording(syncUpId); }
     event showSpeechDenied from detail whenIdle { present alert speechDenied; }
     event showSpeechRestricted from detail whenIdle { present alert speechRestricted; }
+    action nextSpeaker(syncUpId: String) from recording {
+        set speakerIndex += 1, emit store.nextSpeaker(syncUpId), stay;
+    }
     action finishLastSpeaker(syncUpId: String) from recording { present alert endMeetingSaveOnly(syncUpId); }
     action requestEndMeeting(syncUpId: String) from recording { present alert endMeeting(syncUpId); }
     event reportSpeechFailure from recording whenIdle { present alert speechFailed; }
@@ -127,9 +132,7 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     view detail {
         when(let syncUp = store.syncUp(id: syncUpId)) {
             List {
-                Section(SyncCopy.sectionInfo) {
-                    SyncUpInfoRows(syncUp: syncUp, onStartMeeting: startMeeting);
-                }
+                SyncUpInfoRows(syncUp: syncUp, onStartMeeting: startMeeting);
                 unless(syncUp.meetings.isEmpty) {
                     Section(SyncCopy.sectionPast) {
                         ForEach(syncUp.meetings) { meeting in
@@ -139,11 +142,7 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
                         }
                     }
                 }
-                Section(SyncCopy.sectionPeople) {
-                    ForEach(syncUp.attendees) { person in
-                        Label(person.name, icon: icon.person).role(rowLabel);
-                    }
-                }
+                SyncUpAttendeesSection(attendees: syncUp.attendees);
                 Section {
                     Button(SyncCopy.deleteLabel, role: .destructive, action: requestDelete(syncUp.id))
                         .frame(maxWidth: .infinity);
@@ -171,8 +170,9 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
             RecordMeetingView(
                 syncUp: syncUp,
                 store: store,
+                isLastSpeaker: speakerIndex + 1 >= syncUp.attendees.count,
                 onEndMeeting: requestEndMeeting,
-                onNextSpeaker: store.nextSpeaker,
+                onNextSpeaker: nextSpeaker,
                 onFinishLastSpeaker: finishLastSpeaker,
             );
         }

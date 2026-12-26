@@ -136,9 +136,17 @@ pub fn lex_source(file: str, src: str) -> LexResult fails { Problem } {
             tokens.push(Token { kind: TokenKind.Arrow, text: "->", span: span_of(file, line, col) })
             continue
         }
+        if i + 1 < n {
+            let two = src[begin..begin + 2].clone()
+            if two == ">=" || two == "<=" || two == "==" || two == "!=" || two == "+=" || two == "-=" || two == "&&" || two == "||" {
+                i += 2
+                tokens.push(Token { kind: TokenKind.Punct, text: move two, span: span_of(file, line, col) })
+                continue
+            }
+        }
         i += 1
         let ch_str = src[begin..i].clone()
-        if c < 128 && "{}(),:.[]=!$$;?-".contains(ch_str) {
+        if c < 128 && "{}(),:.[]=!$$;?-+<>".contains(ch_str) {
             tokens.push(Token { kind: TokenKind.Punct, text: move ch_str, span: span_of(file, line, col) })
             continue
         }

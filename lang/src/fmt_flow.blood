@@ -18,7 +18,8 @@ pub fn fmt_component(mut w: FmtWriter, c: ComponentDecl) {
     }
     for lv in c.locals {
         w.flush_comments_to(lv.name.span.line, 1)
-        w.out.push("    local ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n")
+        if lv.is_focus { w.out.push("    focus ${lv.name.text}: ${lv.ty};\n") }
+        else { w.out.push("    local ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n") }
     }
     if !c.locals.is_empty() { w.out.push("\n") }
     fmt_view_node(mut w, c.body, 1)
@@ -57,7 +58,8 @@ pub fn fmt_flow(mut w: FmtWriter, f: FlowDecl) {
     if !f.locals.is_empty() {
         for lv in f.locals {
             w.flush_comments_to(lv.name.span.line, 1)
-            w.out.push("    local ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n")
+            if lv.is_focus { w.out.push("    focus ${lv.name.text}: ${lv.ty};\n") }
+            else { w.out.push("    local ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n") }
         }
         wrote = true
     }
@@ -98,6 +100,11 @@ pub fn fmt_flow(mut w: FmtWriter, f: FlowDecl) {
             }
             w.out.push("    }\n")
         }
+        wrote = true
+    }
+    if !f.sessions.is_empty() {
+        if wrote { w.out.push("\n") }
+        fmt_flow_sessions(mut w, f.sessions)
         wrote = true
     }
     if !f.requests.is_empty() || !f.actions.is_empty() {
@@ -145,25 +152,27 @@ priv fn fmt_action(mut w: FmtWriter, act: ActionDecl, dialog_names: Set<str>) {
     let wi = if act.when_idle { " whenIdle" } else { "" }
     let smp = if act.sample_expr.is_empty() { "" } else { " sample: ${act.sample_expr}" }
     let hdr = "    $kw ${act.name.text}$prm from ${std.text.join(froms, ", ")}$wi$smp"
+    let st = if act.set_var.is_empty() { "" } else { "set ${act.set_var} ${act.set_op} ${act.set_expr}, " }
     let em = if act.emit_effect.is_empty() { "" }
         else if act.emit_arg.is_empty() { "emit ${act.emit_effect}, " }
         else { "emit ${act.emit_effect}(${act.emit_arg}), " }
+    let pre = "$st$em"
     let mot = if act.motion_token is .Some(mt) { " with motion.${mt.text}" } else { "" }
     let body = if act.present_alert is .Some(at) {
         let akw = if dialog_names.contains(at.text) { "dialog" } else { "alert" }
         let aa = if act.alert_arg.is_empty() { "" } else { "(${act.alert_arg})" }
-        "${em}present $akw ${at.text}$aa$mot;"
+        "${pre}present $akw ${at.text}$aa$mot;"
     } else if act.present_sheet is .Some(sh) {
-        let call = fmt_arg_list("${em}present ${sh.text}", act.present_args, false, 2).0
+        let call = fmt_arg_list("${pre}present ${sh.text}", act.present_args, false, 2).0
         "$call$mot;"
     } else if act.nav_op == "push" {
         let ta = if act.target_arg.is_empty() { "" } else { "(${act.target_arg})" }
-        "${em}push ${act.target_state.text}$ta$mot;"
+        "${pre}push ${act.target_state.text}$ta$mot;"
     } else if !act.nav_op.is_empty() {
-        "${em}${act.nav_op}$mot;"
+        "${pre}${act.nav_op}$mot;"
     } else {
         let ta = if act.target_arg.is_empty() { "" } else { "(${act.target_arg})" }
-        "${em}become ${act.target_state.text}$ta$mot;"
+        "${pre}become ${act.target_state.text}$ta$mot;"
     }
     let single = "$hdr { $body }"
     if !body.contains("\n") && single.len() <= 120 {

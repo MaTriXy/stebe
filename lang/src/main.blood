@@ -39,8 +39,12 @@ fn parse_project(dir: str) -> Vec<StebeModule> needs { std.sys.Fs } fails { Prob
 }
 
 pub fn load_project_dir(dir: str) -> CompiledProject needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed } {
+    load_project_dir_with_out(dir, "")?
+}
+
+pub fn load_project_dir_with_out(dir: str, out_dir: str) -> CompiledProject needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed } {
     let modules = parse_project(dir)?
-    bind_contracts(mut modules, std.path.join(dir, ".stebe-contracts"), dir)?
+    bind_contracts(mut modules, std.path.join(dir, ".stebe-contracts"), dir, out_dir)?
     compile_modules_all(move modules)?
 }
 
@@ -65,6 +69,7 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
     }
     check_sample_relational_integrity(modules, mut errors)
     check_stores(modules, idx, mut errors)
+    check_component_slots_and_effects(modules, mut errors)
     let wired_edges = extract_wired_controls(modules)
     let flow_irs = lower_project_flow_irs(modules, wired_edges)
     check_flows_and_apps(modules, idx, flow_irs, mut errors)
@@ -169,7 +174,7 @@ pub fn main() -> u8 {
                 }
                 let variant = "base"
                 if args.len() >= 5 && args[3] == "--variant" { variant = args[4].clone() }
-                let proj = load_project_dir(args[1])?
+                let proj = load_project_dir_with_out(args[1], args[2])?
                 if variant != "base" {
                     let vfound = for m in proj.modules {
                         let hit = for v in m.variants {
@@ -188,6 +193,7 @@ pub fn main() -> u8 {
                 std.sys.Fs.make_dir_all(swift_dir)?
                 let machines_swift = emit_all_flow_machines_swift(proj.modules, proj.flow_irs)
                 std.sys.write_text(std.path.join(swift_dir, "FlowMachines.swift"), machines_swift)?
+                std.sys.write_text(std.path.join(swift_dir, "StebeViewSupport.swift"), emit_view_support_swift())?
                 for m in proj.modules {
                     let swift_code = emit_module_swift(m, proj.modules, variant)
                     std.sys.write_text(std.path.join(swift_dir, "${m.name.text}.swift"), swift_code)?
