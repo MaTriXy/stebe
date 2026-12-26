@@ -142,6 +142,10 @@ private enum CoreTextCaptureBridge {
         return unsafeBitCast(sym, to: FreeFn.self)
     }()
 
+    static var isAvailable: Bool {
+        beginPtr != nil && endPtr != nil
+    }
+
     static func beginCapture(layerHeightPx: CGFloat, pixelScale: CGFloat) {
         beginPtr?(Double(layerHeightPx), Double(pixelScale))
     }
@@ -332,6 +336,7 @@ public struct ScreenRenderJob {
     public let settleDelaySeconds: TimeInterval
     public let captureReferencePng: Bool
     public let nativeOnly: Bool
+    public let expectedTextCount: UInt32
     public let viewBuilder: @MainActor () -> AnyView
     public let afterMountHook: (@MainActor (UIWindow) -> Void)?
 
@@ -345,6 +350,7 @@ public struct ScreenRenderJob {
         settleDelaySeconds: TimeInterval = 0.25,
         captureReferencePng: Bool = true,
         nativeOnly: Bool = false,
+        expectedTextCount: UInt32 = 0,
         viewBuilder: @escaping @MainActor () -> AnyView,
         afterMountHook: (@MainActor (UIWindow) -> Void)? = nil
     ) {
@@ -357,6 +363,7 @@ public struct ScreenRenderJob {
         self.settleDelaySeconds = settleDelaySeconds
         self.captureReferencePng = captureReferencePng
         self.nativeOnly = nativeOnly
+        self.expectedTextCount = expectedTextCount
         self.viewBuilder = viewBuilder
         self.afterMountHook = afterMountHook
     }
@@ -405,6 +412,75 @@ public struct ScreenRenderJob {
     }
 }
 
+// MARK: - Live SwiftUI Preference Collectors (Text.LayoutKey + Component Anchors)
+
+public struct CapturedTextLayoutEntry: Sendable, Equatable {
+    public let originPt: CGPoint
+    public let typographicRectPt: CGRect
+    public let windowRectPt: CGRect
+    public let lineCount: Int
+    public let isTruncated: Bool
+
+    public init(
+        originPt: CGPoint,
+        typographicRectPt: CGRect,
+        windowRectPt: CGRect,
+        lineCount: Int,
+        isTruncated: Bool
+    ) {
+        self.originPt = originPt
+        self.typographicRectPt = typographicRectPt
+        self.windowRectPt = windowRectPt
+        self.lineCount = lineCount
+        self.isTruncated = isTruncated
+    }
+}
+
+public struct ResolvedComponentInstanceBounds: Sendable, Equatable {
+    public let instanceId: String
+    public let componentName: String
+    public let recordId: String
+    public let framePt: CGRect
+
+    public init(
+        instanceId: String,
+        componentName: String,
+        recordId: String,
+        framePt: CGRect
+    ) {
+        self.instanceId = instanceId
+        self.componentName = componentName
+        self.recordId = recordId
+        self.framePt = framePt
+    }
+}
+
+/// Plain non-@Observable MainActor box holding the latest resolved SwiftUI preference geometry
+/// (`Text.LayoutKey` and `StebeComponentBoundsKey`) without triggering SwiftUI invalidation loops.
+@MainActor
+public final class LiveCaptureCollectorBox {
+    public var textLayouts: [CapturedTextLayoutEntry] = []
+    public var hasReceivedTextLayoutCallback: Bool = false
+    public var componentBounds: [ResolvedComponentInstanceBounds] = []
+
+    public init() {}
+
+    public func reset() {
+        textLayouts = []
+        hasReceivedTextLayoutCallback = false
+        componentBounds = []
+    }
+
+    public func updateTextLayouts(_ entries: [CapturedTextLayoutEntry]) {
+        hasReceivedTextLayoutCallback = true
+        textLayouts = entries
+    }
+
+    public func updateComponentBounds(_ bounds: [ResolvedComponentInstanceBounds]) {
+        componentBounds = bounds
+    }
+}
+
 // MARK: - Protobuf JSON Schema Types (stebe.v1.RenderedScreenElementBoxes)
 
 public struct ProtoRectPoints: Codable, Sendable {
@@ -418,6 +494,85 @@ public struct ProtoRectPoints: Codable, Sendable {
         self.y = ProtoNumberFormatter.round2(rect.origin.y)
         self.width = ProtoNumberFormatter.round2(rect.size.width)
         self.height = ProtoNumberFormatter.round2(rect.size.height)
+    }
+}
+
+public struct ProtoEdgeInsetsPoints: Codable, Sendable {
+    public var top: Double
+    public var leading: Double
+    public var bottom: Double
+    public var trailing: Double
+
+    public init(insets: UIEdgeInsets) {
+        self.top = ProtoNumberFormatter.round2(insets.top)
+        self.leading = ProtoNumberFormatter.round2(insets.left)
+        self.bottom = ProtoNumberFormatter.round2(insets.bottom)
+        self.trailing = ProtoNumberFormatter.round2(insets.right)
+    }
+}
+
+public struct ProtoComponentInstanceBounds: Codable, Sendable {
+    public var instance_id: String
+    public var component_name: String
+    public var record_id: String
+    public var frame_pt: ProtoRectPoints
+    public var scroll_step_index: UInt32
+
+    public init(
+        instance_id: String,
+        component_name: String,
+        record_id: String,
+        frame_pt: ProtoRectPoints,
+        scroll_step_index: UInt32 = 0
+    ) {
+        self.instance_id = instance_id
+        self.component_name = component_name
+        self.record_id = record_id
+        self.frame_pt = frame_pt
+        self.scroll_step_index = scroll_step_index
+    }
+}
+
+public struct ProtoScrollOffsetFrame: Codable, Sendable {
+    public var step_index: UInt32
+    public var offset_y_pt: Double
+    public var frame_png_path: String
+
+    public init(step_index: UInt32, offset_y_pt: Double, frame_png_path: String) {
+        self.step_index = step_index
+        self.offset_y_pt = offset_y_pt
+        self.frame_png_path = frame_png_path
+    }
+}
+
+public struct ProtoScrollRegionCapture: Codable, Sendable {
+    public var scroll_id: String
+    public var viewport_frame_pt: ProtoRectPoints
+    public var content_width_pt: Double
+    public var content_height_pt: Double
+    public var max_offset_y_pt: Double
+    public var content_insets_pt: ProtoEdgeInsetsPoints
+    public var offset_frames: [ProtoScrollOffsetFrame]
+    public var full_content_png_path: String
+
+    public init(
+        scroll_id: String,
+        viewport_frame_pt: ProtoRectPoints,
+        content_width_pt: Double,
+        content_height_pt: Double,
+        max_offset_y_pt: Double,
+        content_insets_pt: ProtoEdgeInsetsPoints,
+        offset_frames: [ProtoScrollOffsetFrame],
+        full_content_png_path: String
+    ) {
+        self.scroll_id = scroll_id
+        self.viewport_frame_pt = viewport_frame_pt
+        self.content_width_pt = content_width_pt
+        self.content_height_pt = content_height_pt
+        self.max_offset_y_pt = max_offset_y_pt
+        self.content_insets_pt = content_insets_pt
+        self.offset_frames = offset_frames
+        self.full_content_png_path = full_content_png_path
     }
 }
 
@@ -460,6 +615,51 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
     public var horizontal_alignment_mode: String
     public var design_token_names: [String]
     public var source_location: ProtoSourceCodeLocation?
+    public var is_clipped: Bool
+    public var component_instance_id: String
+    public var control_id: String
+
+    public init(
+        node_id: String,
+        parent_node_id: String,
+        frame_pt: ProtoRectPoints,
+        swift_component_name: String,
+        visual_origin: String,
+        text_source_kind: String,
+        copy_key: String,
+        rendered_text: String,
+        intrinsic_text_width_pt: Double,
+        is_text_truncated: Bool,
+        corner_radius_pt: Double,
+        font_size_pt: Double,
+        is_interactive: Bool,
+        horizontal_alignment_mode: String,
+        design_token_names: [String],
+        source_location: ProtoSourceCodeLocation?,
+        is_clipped: Bool = false,
+        component_instance_id: String = "",
+        control_id: String = ""
+    ) {
+        self.node_id = node_id
+        self.parent_node_id = parent_node_id
+        self.frame_pt = frame_pt
+        self.swift_component_name = swift_component_name
+        self.visual_origin = visual_origin
+        self.text_source_kind = text_source_kind
+        self.copy_key = copy_key
+        self.rendered_text = rendered_text
+        self.intrinsic_text_width_pt = intrinsic_text_width_pt
+        self.is_text_truncated = is_text_truncated
+        self.corner_radius_pt = corner_radius_pt
+        self.font_size_pt = font_size_pt
+        self.is_interactive = is_interactive
+        self.horizontal_alignment_mode = horizontal_alignment_mode
+        self.design_token_names = design_token_names
+        self.source_location = source_location
+        self.is_clipped = is_clipped
+        self.component_instance_id = component_instance_id
+        self.control_id = control_id
+    }
 }
 
 public struct ProtoRenderedScreenElementBoxes: Codable, Sendable {
@@ -472,6 +672,46 @@ public struct ProtoRenderedScreenElementBoxes: Codable, Sendable {
     public var logical_width_pt: Double
     public var logical_height_pt: Double
     public var elements: [ProtoRenderedElementBox]
+    public var component_instances: [ProtoComponentInstanceBounds]
+    public var scroll_regions: [ProtoScrollRegionCapture]
+    public var fixed_chrome_rects_pt: [ProtoRectPoints]
+    public var text_layout_captured: Bool
+    public var expected_text_count: UInt32
+    public var observed_text_count: UInt32
+
+    public init(
+        screen_site_id: String,
+        state_id: String,
+        device_profile_id: String,
+        appearance: String,
+        dynamic_type_size: String,
+        scenario_id: String,
+        logical_width_pt: Double,
+        logical_height_pt: Double,
+        elements: [ProtoRenderedElementBox],
+        component_instances: [ProtoComponentInstanceBounds] = [],
+        scroll_regions: [ProtoScrollRegionCapture] = [],
+        fixed_chrome_rects_pt: [ProtoRectPoints] = [],
+        text_layout_captured: Bool = false,
+        expected_text_count: UInt32 = 0,
+        observed_text_count: UInt32 = 0
+    ) {
+        self.screen_site_id = screen_site_id
+        self.state_id = state_id
+        self.device_profile_id = device_profile_id
+        self.appearance = appearance
+        self.dynamic_type_size = dynamic_type_size
+        self.scenario_id = scenario_id
+        self.logical_width_pt = logical_width_pt
+        self.logical_height_pt = logical_height_pt
+        self.elements = elements
+        self.component_instances = component_instances
+        self.scroll_regions = scroll_regions
+        self.fixed_chrome_rects_pt = fixed_chrome_rects_pt
+        self.text_layout_captured = text_layout_captured
+        self.expected_text_count = expected_text_count
+        self.observed_text_count = observed_text_count
+    }
 }
 
 public struct ExportedScreenArtifactSummary: Codable, Sendable {
@@ -498,6 +738,7 @@ public struct StebeNodeAccessibilityMetadata: Sendable {
     public var nodeId: String
     public var parentNodeId: String
     public var copyKey: String
+    public var controlId: String
     public var swiftComponentName: String
     public var visualOrigin: String
     public var textSourceKind: String
@@ -512,6 +753,27 @@ public struct StebeNodeAccessibilityMetadata: Sendable {
     public static func parse(fromAccessibilityIdentifier rawIdentifier: String?) -> StebeNodeAccessibilityMetadata? {
         guard let rawIdentifier, !rawIdentifier.isEmpty else { return nil }
         var candidate = rawIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.hasPrefix("stebe-control:") {
+            let cid = String(candidate.dropFirst("stebe-control:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cid.isEmpty {
+                return StebeNodeAccessibilityMetadata(
+                    nodeId: cid,
+                    parentNodeId: "",
+                    copyKey: "",
+                    controlId: cid,
+                    swiftComponentName: "",
+                    visualOrigin: "ELEMENT_VISUAL_ORIGIN_UNSPECIFIED",
+                    textSourceKind: "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED",
+                    sourceFile: "",
+                    sourceLine: 0,
+                    sourceColumn: 0,
+                    endLine: 0,
+                    endColumn: 0,
+                    isInteractive: true,
+                    designTokenNames: []
+                )
+            }
+        }
         if candidate.hasPrefix("stebe-meta:") {
             candidate = String(candidate.dropFirst("stebe-meta:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
         } else if candidate.hasPrefix("stebe:") {
@@ -557,8 +819,9 @@ public struct StebeNodeAccessibilityMetadata: Sendable {
 
         let nodeId = stringValue(["node_id", "nodeId", "id"])
         let copyKey = stringValue(["copy_key", "copyKey"])
+        let controlId = stringValue(["control_id", "controlId"])
         let component = stringValue(["swift_component_name", "swiftComponentName", "componentName", "component_name", "component"])
-        if nodeId.isEmpty && copyKey.isEmpty && component.isEmpty {
+        if nodeId.isEmpty && copyKey.isEmpty && controlId.isEmpty && component.isEmpty {
             return nil
         }
 
@@ -612,6 +875,7 @@ public struct StebeNodeAccessibilityMetadata: Sendable {
             nodeId: nodeId,
             parentNodeId: stringValue(["parent_node_id", "parentNodeId"]),
             copyKey: copyKey,
+            controlId: controlId,
             swiftComponentName: component,
             visualOrigin: normalizeVisualOrigin(rawVisualOrigin),
             textSourceKind: normalizeTextSourceKind(rawTextSourceKind, copyKey: copyKey),
@@ -2690,6 +2954,7 @@ public struct ExportedScreenFragmentResult {
     public let elementBoxes: ProtoRenderedScreenElementBoxes
     public let referencePngData: Data?
     public let referenceImage: UIImage?
+    public let extraPngImages: [(filename: String, image: UIImage)]
     public let missingExpectedTexts: [String]
     public let contentHash: String
     public let vectorTextCount: Int
@@ -2702,6 +2967,7 @@ public struct ExportedScreenFragmentResult {
         elementBoxes: ProtoRenderedScreenElementBoxes,
         referencePngData: Data?,
         referenceImage: UIImage? = nil,
+        extraPngImages: [(filename: String, image: UIImage)] = [],
         missingExpectedTexts: [String],
         contentHash: String,
         vectorTextCount: Int,
@@ -2713,6 +2979,7 @@ public struct ExportedScreenFragmentResult {
         self.elementBoxes = elementBoxes
         self.referencePngData = referencePngData
         self.referenceImage = referenceImage
+        self.extraPngImages = extraPngImages
         self.missingExpectedTexts = missingExpectedTexts
         self.contentHash = contentHash
         self.vectorTextCount = vectorTextCount
@@ -2754,10 +3021,11 @@ public final class LiveLayerToHtmlFragmentExporter {
     public func export(
         window: UIWindow,
         job: ScreenRenderJob,
-        expectedSourceTexts: [String] = []
+        expectedSourceTexts: [String] = [],
+        collector: LiveCaptureCollectorBox? = nil
     ) -> ExportedScreenFragmentResult {
         if job.nativeOnly {
-            return exportNativeOnly(window: window, job: job)
+            return exportNativeOnly(window: window, job: job, collector: collector)
         }
 
         let startTime = Date()
@@ -4578,9 +4846,126 @@ public final class LiveLayerToHtmlFragmentExporter {
         }
     }
 
+    private func collectFixedChromeRects(
+        in activeWindow: UIWindow,
+        primaryWindow: UIWindow
+    ) -> [CGRect] {
+        var rects: [CGRect] = []
+        func rectInPrimary(_ view: UIView, from sourceWindow: UIWindow) -> CGRect {
+            let inActive = view.convert(view.bounds, to: sourceWindow)
+            if sourceWindow === primaryWindow { return inActive }
+            if abs(sourceWindow.bounds.width - primaryWindow.bounds.width) < 1 &&
+               abs(sourceWindow.bounds.height - primaryWindow.bounds.height) < 1
+            {
+                return inActive
+            }
+            return sourceWindow.convert(inActive, to: primaryWindow)
+        }
+        func walk(_ view: UIView, window sourceWindow: UIWindow) {
+            guard !view.isHidden, view.alpha > 0.01, view.bounds.width >= 40, view.bounds.height >= 20 else {
+                return
+            }
+            let cls = String(describing: type(of: view))
+            let isFixedBar = (view is UITabBar)
+                || (view is UIToolbar)
+                || cls.contains("UITabBar")
+                || cls.contains("_UIToolbar")
+                || cls.contains("TabBarPlatter")
+            if isFixedBar {
+                let r = rectInPrimary(view, from: sourceWindow)
+                if r.width >= 40 && r.height >= 20 && r.maxY > 0 && r.minY < primaryWindow.bounds.height + 4 {
+                    let isDup = rects.contains { existing in
+                        abs(existing.minX - r.minX) <= 2 &&
+                        abs(existing.minY - r.minY) <= 2 &&
+                        abs(existing.width - r.width) <= 2 &&
+                        abs(existing.height - r.height) <= 2
+                    }
+                    if !isDup {
+                        rects.append(r)
+                    }
+                }
+                return
+            }
+            for sub in view.subviews {
+                walk(sub, window: sourceWindow)
+            }
+        }
+        walk(activeWindow, window: activeWindow)
+        return rects
+    }
+
+    private func findPrimaryVerticalScrollView(in rootView: UIView) -> UIScrollView? {
+        var best: UIScrollView?
+        var bestScore: CGFloat = 0
+        func walk(_ view: UIView) {
+            guard !view.isHidden, view.alpha > 0.01 else { return }
+            if let sv = view as? UIScrollView,
+               sv.bounds.width >= 100,
+               sv.bounds.height >= 100
+            {
+                let scrollableHeight = sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom + sv.adjustedContentInset.top
+                if scrollableHeight > 4.0 {
+                    let score = sv.bounds.width * sv.bounds.height + scrollableHeight * 10.0
+                    if score > bestScore {
+                        bestScore = score
+                        best = sv
+                    }
+                }
+            }
+            for sub in view.subviews {
+                walk(sub)
+            }
+        }
+        walk(rootView)
+        return best
+    }
+
+    private func stitchScrollContentImage(
+        stepImages: [(offsetY: CGFloat, image: UIImage)],
+        viewportRectPt: CGRect,
+        contentHeightPt: CGFloat,
+        windowSizePt: CGSize,
+        scale: CGFloat
+    ) -> UIImage? {
+        guard let first = stepImages.first else { return nil }
+        let baseOffsetY = first.offsetY
+        let maxDeltaY = stepImages.map { max(0, $0.offsetY - baseOffsetY) }.max() ?? 0
+        let totalHeightPt = min(4096.0, max(windowSizePt.height, max(windowSizePt.height + maxDeltaY, viewportRectPt.minY + contentHeightPt)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: CGSize(width: windowSizePt.width, height: totalHeightPt), format: format).image { ctx in
+            first.image.draw(in: CGRect(origin: .zero, size: windowSizePt))
+            guard stepImages.count > 1 else { return }
+            for step in stepImages.dropFirst() {
+                let deltaY = max(0, step.offsetY - baseOffsetY)
+                let srcCropPx = CGRect(
+                    x: max(0, floor(viewportRectPt.minX * scale)),
+                    y: max(0, floor(viewportRectPt.minY * scale)),
+                    width: min(CGFloat(step.image.cgImage?.width ?? 0), ceil(viewportRectPt.width * scale)),
+                    height: min(CGFloat(step.image.cgImage?.height ?? 0), ceil(viewportRectPt.height * scale))
+                )
+                if let cg = step.image.cgImage,
+                   srcCropPx.width > 1,
+                   srcCropPx.height > 1,
+                   let cropped = cg.cropping(to: srcCropPx)
+                {
+                    let dstRect = CGRect(
+                        x: viewportRectPt.minX,
+                        y: viewportRectPt.minY + deltaY,
+                        width: viewportRectPt.width,
+                        height: viewportRectPt.height
+                    )
+                    UIImage(cgImage: cropped, scale: scale, orientation: .up).draw(in: dstRect)
+                }
+            }
+        }
+    }
+
     private func exportNativeOnly(
         window: UIWindow,
-        job: ScreenRenderJob
+        job: ScreenRenderJob,
+        collector: LiveCaptureCollectorBox? = nil
     ) -> ExportedScreenFragmentResult {
         let startTime = Date()
         let nativeCaptureScale: CGFloat = 2.0
@@ -4596,6 +4981,64 @@ public final class LiveLayerToHtmlFragmentExporter {
         let referenceImage: UIImage? = job.captureReferencePng
             ? compositeNativeWindowsImage(primaryWindow: window, scale: nativeCaptureScale)
             : nil
+
+        let fixedChromeRects = collectFixedChromeRects(in: activeWindow, primaryWindow: window)
+        let initialTextLayouts = collector?.textLayouts ?? []
+        let initialComponentBounds = collector?.componentBounds ?? []
+        var consumedTextLayoutIndices = Set<Int>()
+
+        func matchTextLayout(for rectPt: CGRect) -> CapturedTextLayoutEntry? {
+            var bestIdx: Int?
+            var bestScore: Double = 0
+            let boxArea = max(1.0, Double(rectPt.width * rectPt.height))
+            for (idx, entry) in initialTextLayouts.enumerated() {
+                let candidate = entry.windowRectPt
+                let inter = rectPt.intersection(candidate)
+                if !inter.isNull && inter.width > 0.5 && inter.height > 0.5 {
+                    let interArea = Double(inter.width * inter.height)
+                    let candArea = max(1.0, Double(candidate.width * candidate.height))
+                    let iou = interArea / max(1.0, boxArea + candArea - interArea)
+                    let contain = interArea / min(boxArea, candArea)
+                    let score = iou * 0.6 + contain * 0.4
+                    if score > bestScore && score >= 0.30 {
+                        bestScore = score
+                        bestIdx = idx
+                    }
+                } else {
+                    let dx = abs(rectPt.midX - candidate.midX)
+                    let dy = abs(rectPt.midY - candidate.midY)
+                    if dx <= 8.0 && dy <= 6.0 {
+                        let score = 0.25 / (1.0 + Double(dx + dy))
+                        if score > bestScore {
+                            bestScore = score
+                            bestIdx = idx
+                        }
+                    }
+                }
+            }
+            if let bestIdx {
+                consumedTextLayoutIndices.insert(bestIdx)
+                return initialTextLayouts[bestIdx]
+            }
+            return nil
+        }
+
+        func matchComponentInstanceId(for rectPt: CGRect) -> String {
+            var bestId = ""
+            var bestArea = Double.greatestFiniteMagnitude
+            let center = CGPoint(x: rectPt.midX, y: rectPt.midY)
+            for comp in initialComponentBounds {
+                let expanded = comp.framePt.insetBy(dx: -2.0, dy: -2.0)
+                if expanded.contains(center) {
+                    let area = Double(comp.framePt.width * comp.framePt.height)
+                    if area > 0 && area < bestArea {
+                        bestArea = area
+                        bestId = comp.instanceId
+                    }
+                }
+            }
+            return bestId
+        }
 
         // Harvest UIView + SwiftUI accessibility tree strictly from the active foreground presentation subtree
         // (never mixing dimmed background elements behind a sheet or alert).
@@ -4725,6 +5168,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             var fontSizePt: Double = 0
             var intrinsicWidthPt: Double = Double(windowFramePt.width)
             var isTruncated = false
+            var isClipped = false
             var reportedBoxRect = windowFramePt
 
             if let label = layer.delegate as? UILabel {
@@ -4746,8 +5190,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                       class_getMethodImplementation(type(of: layer), #selector(CALayer.draw(in:)))
                       != class_getMethodImplementation(CALayer.self, #selector(CALayer.draw(in:)))
             {
-                // Fast path: match tight UIKit/SwiftUI accessibility text first to avoid spinning up a
-                // full UIGraphicsPDFRenderer for every SwiftUI text layer on every screen.
+                // Find tight UIKit/SwiftUI accessibility text as a companion fallback for private CTLine
+                // constructors that omit UTF-8 strings on truncated prefix runs.
                 var fastMatchedText = ""
                 var fastFontPt: Double = 0
                 var fastTruncated = false
@@ -4774,12 +5218,11 @@ public final class LiveLayerToHtmlFragmentExporter {
                         fastTruncated = item.uiLabelIsTruncated
                     }
                 }
-                if !fastMatchedText.isEmpty {
-                    resolvedText = fastMatchedText
-                    fontSizePt = fastFontPt > 0 ? fastFontPt : ProtoNumberFormatter.round2(Double(min(windowFramePt.height * 0.78, 34.0)))
-                    isTruncated = fastTruncated || resolvedText.hasSuffix("…")
-                    intrinsicWidthPt = Double(reportedBoxRect.width)
-                } else {
+
+                // Redraw each CGDrawingLayer through the CoreText interposer whenever available so we capture
+                // lossless UTF-8 text runs, exact font size, and ellipsis truncation directly from CTLineDraw.
+                var capturedViaCoreText = false
+                if CoreTextCaptureBridge.isAvailable {
                     let pdfRect = CGRect(x: 0, y: 0, width: layer.bounds.width * pixelScale, height: layer.bounds.height * pixelScale)
                     CoreTextCaptureBridge.beginCapture(layerHeightPx: pdfRect.height, pixelScale: pixelScale)
                     let pdfRenderer = UIGraphicsPDFRenderer(bounds: pdfRect)
@@ -4796,6 +5239,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                     }
                     let rawRuns = CoreTextCaptureBridge.endCapture()
                     if !rawRuns.isEmpty {
+                        capturedViaCoreText = true
                         let directRuns = rawRuns.filter { $0.hasText && !$0.text.isEmpty && !($0.truncated && $0.text == "…") }
                         if !directRuns.isEmpty {
                             resolvedText = directRuns.reduce(into: "") { acc, run in
@@ -4807,6 +5251,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                                     acc += " " + run.text
                                 }
                             }.trimmingCharacters(in: .whitespacesAndNewlines)
+                        } else if !fastMatchedText.isEmpty {
+                            resolvedText = fastMatchedText
                         }
                         if let first = rawRuns.first {
                             fontSizePt = ProtoNumberFormatter.round2(first.fontSizePx / Double(max(1.0, pixelScale)))
@@ -4816,9 +5262,28 @@ public final class LiveLayerToHtmlFragmentExporter {
                                 reportedBoxRect.size.width = max(0, reportedBoxRect.size.width - minGlyphXPt)
                             }
                         }
-                        isTruncated = rawRuns.contains(where: { $0.truncated }) || resolvedText.hasSuffix("…")
-                        intrinsicWidthPt = Double(reportedBoxRect.width)
+                        let maxRunWidthPt = rawRuns.map { $0.widthPx / Double(max(1.0, pixelScale)) }.reduce(0.0, +)
+                        intrinsicWidthPt = max(Double(reportedBoxRect.width), maxRunWidthPt)
+                        isTruncated = rawRuns.contains(where: { $0.truncated }) || fastTruncated || resolvedText.hasSuffix("…")
                     }
+                }
+                if !capturedViaCoreText && !fastMatchedText.isEmpty {
+                    resolvedText = fastMatchedText
+                    fontSizePt = fastFontPt > 0 ? fastFontPt : ProtoNumberFormatter.round2(Double(min(windowFramePt.height * 0.78, 34.0)))
+                    isTruncated = fastTruncated || resolvedText.hasSuffix("…")
+                    intrinsicWidthPt = Double(reportedBoxRect.width)
+                }
+            }
+
+            if !resolvedText.isEmpty, let layoutMatch = matchTextLayout(for: reportedBoxRect) {
+                if layoutMatch.isTruncated {
+                    isTruncated = true
+                }
+                intrinsicWidthPt = max(intrinsicWidthPt, Double(layoutMatch.typographicRectPt.width))
+                if layoutMatch.typographicRectPt.width > reportedBoxRect.width + 1.0
+                    || layoutMatch.typographicRectPt.height > reportedBoxRect.height + 1.0
+                {
+                    isClipped = true
                 }
             }
 
@@ -4898,7 +5363,10 @@ public final class LiveLayerToHtmlFragmentExporter {
                         is_interactive: isInnerTextOfLargerInteractiveControl ? false : isInteractive,
                         horizontal_alignment_mode: classifyHorizontalAlignment(framePt: reportedBoxRect),
                         design_token_names: meta?.designTokenNames ?? [],
-                        source_location: sourceLocation
+                        source_location: sourceLocation,
+                        is_clipped: isClipped,
+                        component_instance_id: matchComponentInstanceId(for: reportedBoxRect),
+                        control_id: meta?.controlId ?? ""
                     )
                 )
                 if hasText {
@@ -4952,10 +5420,188 @@ public final class LiveLayerToHtmlFragmentExporter {
                     is_interactive: item.isInteractive,
                     horizontal_alignment_mode: classifyHorizontalAlignment(framePt: framePt),
                     design_token_names: item.metadata?.designTokenNames ?? [],
-                    source_location: nil
+                    source_location: nil,
+                    is_clipped: false,
+                    component_instance_id: matchComponentInstanceId(for: framePt),
+                    control_id: item.metadata?.controlId ?? ""
                 )
             )
         }
+
+        // Surface any unmatched Text.LayoutKey entries that are truncated so zero SwiftUI truncation is ever missed.
+        for (idx, entry) in initialTextLayouts.enumerated() where !consumedTextLayoutIndices.contains(idx) {
+            let r = entry.windowRectPt
+            guard r.width > 1, r.height > 1,
+                  r.maxY >= 0, r.minY <= window.bounds.height,
+                  entry.isTruncated
+            else { continue }
+            let nodeId = nextNodeId(nil)
+            emittedElementBoxes.append(
+                ProtoRenderedElementBox(
+                    node_id: nodeId,
+                    parent_node_id: "",
+                    frame_pt: ProtoRectPoints(rect: r),
+                    swift_component_name: "SwiftUI.Text",
+                    visual_origin: "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION",
+                    text_source_kind: "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA",
+                    copy_key: "",
+                    rendered_text: "…",
+                    intrinsic_text_width_pt: ProtoNumberFormatter.round2(Double(entry.typographicRectPt.width)),
+                    is_text_truncated: true,
+                    corner_radius_pt: 0,
+                    font_size_pt: ProtoNumberFormatter.round2(Double(min(entry.typographicRectPt.height * 0.78, 34.0))),
+                    is_interactive: false,
+                    horizontal_alignment_mode: classifyHorizontalAlignment(framePt: r),
+                    design_token_names: [],
+                    source_location: nil,
+                    is_clipped: false,
+                    component_instance_id: matchComponentInstanceId(for: r),
+                    control_id: ""
+                )
+            )
+        }
+
+        // Record step 0 component instance bounds and run dynamic multi-offset ScrollGeometry capture when scrollable.
+        var allComponentInstances: [ProtoComponentInstanceBounds] = initialComponentBounds.map { cb in
+            ProtoComponentInstanceBounds(
+                instance_id: cb.instanceId,
+                component_name: cb.componentName,
+                record_id: cb.recordId,
+                frame_pt: ProtoRectPoints(rect: cb.framePt),
+                scroll_step_index: 0
+            )
+        }
+        var scrollRegions: [ProtoScrollRegionCapture] = []
+        var extraPngImages: [(filename: String, image: UIImage)] = []
+
+        if let sv = findPrimaryVerticalScrollView(in: foregroundRootView) {
+            let viewportInActive = sv.convert(sv.bounds, to: activeWindow)
+            let viewportFramePt = (activeWindow === window)
+                ? viewportInActive
+                : activeWindow.convert(viewportInActive, to: window)
+            let minY = -sv.adjustedContentInset.top
+            var currentOffsetY = sv.contentOffset.y
+            var dynamicMaxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            let stepDelta = max(120.0, sv.bounds.height * 0.75)
+            let maxScrollSteps = 20
+
+            if dynamicMaxY > minY + 4.0 {
+                var offsetFrames: [ProtoScrollOffsetFrame] = []
+                var stepImages: [(offsetY: CGFloat, image: UIImage)] = []
+
+                let step0File = "\(job.artifactStem).scroll_step_0.png"
+                if let refImg = referenceImage {
+                    extraPngImages.append((filename: step0File, image: refImg))
+                    stepImages.append((offsetY: currentOffsetY, image: refImg))
+                }
+                offsetFrames.append(
+                    ProtoScrollOffsetFrame(
+                        step_index: 0,
+                        offset_y_pt: ProtoNumberFormatter.round2(Double(max(0, currentOffsetY - minY))),
+                        frame_png_path: referenceImage != nil ? step0File : ""
+                    )
+                )
+
+                var stepIdx: UInt32 = 0
+                while currentOffsetY < dynamicMaxY - 1.0 && Int(stepIdx) < maxScrollSteps {
+                    stepIdx += 1
+                    let targetY = min(dynamicMaxY, currentOffsetY + stepDelta)
+                    sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: targetY), animated: false)
+                    window.setNeedsLayout()
+                    window.layoutIfNeeded()
+                    CATransaction.flush()
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+                    window.layoutIfNeeded()
+                    CATransaction.flush()
+
+                    let actualY = sv.contentOffset.y
+                    dynamicMaxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+
+                    let stepFile = "\(job.artifactStem).scroll_step_\(stepIdx).png"
+                    let stepImg = job.captureReferencePng
+                        ? compositeNativeWindowsImage(primaryWindow: window, scale: nativeCaptureScale)
+                        : nil
+                    if let stepImg {
+                        extraPngImages.append((filename: stepFile, image: stepImg))
+                        stepImages.append((offsetY: actualY, image: stepImg))
+                    }
+                    offsetFrames.append(
+                        ProtoScrollOffsetFrame(
+                            step_index: stepIdx,
+                            offset_y_pt: ProtoNumberFormatter.round2(Double(max(0, actualY - minY))),
+                            frame_png_path: stepImg != nil ? stepFile : ""
+                        )
+                    )
+
+                    if let stepComponents = collector?.componentBounds {
+                        for cb in stepComponents {
+                            allComponentInstances.append(
+                                ProtoComponentInstanceBounds(
+                                    instance_id: cb.instanceId,
+                                    component_name: cb.componentName,
+                                    record_id: cb.recordId,
+                                    frame_pt: ProtoRectPoints(rect: cb.framePt),
+                                    scroll_step_index: stepIdx
+                                )
+                            )
+                        }
+                    }
+
+                    if abs(actualY - currentOffsetY) < 1.0 {
+                        break
+                    }
+                    currentOffsetY = actualY
+                }
+
+                var fullContentPngPath = ""
+                if !stepImages.isEmpty,
+                   let stitched = stitchScrollContentImage(
+                       stepImages: stepImages,
+                       viewportRectPt: viewportFramePt,
+                       contentHeightPt: sv.contentSize.height,
+                       windowSizePt: window.bounds.size,
+                       scale: nativeCaptureScale
+                   )
+                {
+                    fullContentPngPath = "\(job.artifactStem).scroll_full.png"
+                    extraPngImages.append((filename: fullContentPngPath, image: stitched))
+                }
+
+                let finalContentWidth = Double(sv.contentSize.width)
+                let finalContentHeight = Double(sv.contentSize.height)
+                let finalMaxOffsetY = Double(max(0, dynamicMaxY - minY))
+                let finalInsets = sv.adjustedContentInset
+
+                // Reset scroll position cleanly back to top.
+                sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: minY), animated: false)
+                window.layoutIfNeeded()
+                CATransaction.flush()
+
+                scrollRegions.append(
+                    ProtoScrollRegionCapture(
+                        scroll_id: "scroll-0",
+                        viewport_frame_pt: ProtoRectPoints(rect: viewportFramePt),
+                        content_width_pt: ProtoNumberFormatter.round2(finalContentWidth),
+                        content_height_pt: ProtoNumberFormatter.round2(finalContentHeight),
+                        max_offset_y_pt: ProtoNumberFormatter.round2(finalMaxOffsetY),
+                        content_insets_pt: ProtoEdgeInsetsPoints(insets: finalInsets),
+                        offset_frames: offsetFrames,
+                        full_content_png_path: fullContentPngPath
+                    )
+                )
+            }
+        }
+
+        let visibleTextLayouts = initialTextLayouts.filter { entry in
+            let r = entry.windowRectPt
+            return r.maxY >= -4 && r.minY <= window.bounds.height + 4
+                && r.maxX >= -4 && r.minX <= window.bounds.width + 4
+        }
+        let observedTextCount = UInt32(
+            emittedElementBoxes.filter { !$0.rendered_text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+        )
+        let expectedTextCount = max(job.expectedTextCount, UInt32(visibleTextLayouts.count))
+        let textLayoutCaptured = (collector?.hasReceivedTextLayoutCallback ?? false) || !initialTextLayouts.isEmpty
 
         let elementBoxes = ProtoRenderedScreenElementBoxes(
             screen_site_id: job.screenSiteId,
@@ -4966,7 +5612,13 @@ public final class LiveLayerToHtmlFragmentExporter {
             scenario_id: job.scenarioId,
             logical_width_pt: job.deviceProfile.logicalWidthPt,
             logical_height_pt: job.deviceProfile.logicalHeightPt,
-            elements: emittedElementBoxes
+            elements: emittedElementBoxes,
+            component_instances: allComponentInstances,
+            scroll_regions: scrollRegions,
+            fixed_chrome_rects_pt: fixedChromeRects.map { ProtoRectPoints(rect: $0) },
+            text_layout_captured: textLayoutCaptured,
+            expected_text_count: expectedTextCount,
+            observed_text_count: observedTextCount
         )
 
         let elapsedMs = Int(Date().timeIntervalSince(startTime) * 1000)
@@ -4976,6 +5628,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             elementBoxes: elementBoxes,
             referencePngData: nil,
             referenceImage: referenceImage,
+            extraPngImages: extraPngImages,
             missingExpectedTexts: [],
             contentHash: "",
             vectorTextCount: 0,

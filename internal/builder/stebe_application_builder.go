@@ -81,10 +81,35 @@ func ResolveDefaultOutputDirectory(absAppDir, explicitOutDir string) (string, er
 }
 
 func writeExternalBuildStatus(absOutDir string, st ExternalBuildStatusFile) {
-	_ = os.MkdirAll(absOutDir, 0o755)
-	if raw, err := json.MarshalIndent(st, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(absOutDir, "build_status.json"), append(raw, '\n'), 0o644)
+	if _, err := os.Stat(absOutDir); err != nil {
+		return
 	}
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(absOutDir, ".build_status-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	_, wErr := tmp.Write(append(raw, '\n'))
+	cErr := tmp.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, filepath.Join(absOutDir, "build_status.json")); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
+func writeStagingBuildStatus(stagingDir string, st ExternalBuildStatusFile) error {
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(stagingDir, "build_status.json"), append(raw, '\n'), 0o644)
 }
 
 // BuildApplicationArtifacts compiles an untouched SwiftUI application + scenarios into an isolated
@@ -268,16 +293,16 @@ func BuildApplicationArtifacts(opts BuildApplicationOptions) (res *BuildApplicat
 		return nil, fmt.Errorf("write map.txt: %w", err)
 	}
 
-	// 7. Atomically swap stagingDir into absOutDir and record clean build_status.json.
-	if err := atomicSwapPublishedOutput(stagingDir, absOutDir); err != nil {
-		return nil, fmt.Errorf("publish artifacts to %q: %w", absOutDir, err)
-	}
-	writeExternalBuildStatus(absOutDir, ExternalBuildStatusFile{
+	// 7. Write build_status.json inside stagingDir and atomically swap into absOutDir.
+	_ = writeStagingBuildStatus(stagingDir, ExternalBuildStatusFile{
 		Status:          "ok",
 		BuildID:         buildID,
 		SourceTreeHash:  sourceHash,
 		UpdatedAtUnixMs: nowMs,
 	})
+	if err := atomicSwapPublishedOutput(stagingDir, absOutDir); err != nil {
+		return nil, fmt.Errorf("publish artifacts to %q: %w", absOutDir, err)
+	}
 
 	res.Graph = graph
 	res.ScenarioManifest = scenarioManifest
@@ -332,6 +357,7 @@ func buildStebeLangApplicationArtifacts(
 	}()
 
 	var renderErr error
+	usedSimulatorRenderer := false
 	if opts.SkipRender {
 		res.RenderSkipped = true
 	} else if opts.PreRenderedBoxesDir != "" {
@@ -364,6 +390,9 @@ func buildStebeLangApplicationArtifacts(
 			} else if _, statErr := os.Stat(storyboardScript); statErr != nil {
 				renderErr = fmt.Errorf("Stebe storyboard script %q not found: %w", storyboardScript, statErr)
 			} else {
+				if strings.HasSuffix(storyboardScript, "run_stebe_sim_storyboard.sh") {
+					usedSimulatorRenderer = true
+				}
 				cmd := exec.Command(storyboardScript, swiftTarget, storyboardHost, stagingDir)
 				outBytes, execErr := cmd.CombinedOutput()
 				res.ExporterInvoked = true
@@ -391,6 +420,9 @@ func buildStebeLangApplicationArtifacts(
 		nowMs,
 		res.RenderSkipped,
 	)
+	if usedSimulatorRenderer {
+		graph.RenderBackend = "stebe_lang_native_simulator"
+	}
 
 	fragmentRefs, boxCount, boxesBySiteState, err := collectAndConvertRenderedArtifacts(stagingDir, nil)
 	if err != nil {
@@ -404,12 +436,13 @@ func buildStebeLangApplicationArtifacts(
 
 	if !res.RenderSkipped {
 		if _, mErr := os.Stat(filepath.Join(rendersDir, "render_manifest.json")); mErr == nil {
-			if err := stebelang.InspectLayout(rendersDir, stagingDir); err != nil {
-				preserveRedlineArtifacts(stagingDir, absOutDir)
+			if _, err := stebelang.InspectLayoutWithReport(rendersDir, stagingDir, buildID); err != nil {
+				diagDir := preserveRedlineArtifacts(stagingDir, absOutDir)
 				return nil, fmt.Errorf("%w (diagnostics preserved at %s and %s)",
-					err, filepath.Join(absOutDir, "layout.txt"), filepath.Join(absOutDir, "layout.png"))
+					err, filepath.Join(diagDir, "layout.txt"), filepath.Join(diagDir, "layout.png"))
 			}
 			graph.AllScreensContactSheetPath = "layout.png"
+			graph.LayoutAuditPbPath = "layout_audit.pb"
 			res.ContactSheetPath = filepath.Join(absOutDir, "layout.png")
 		}
 	}
@@ -440,15 +473,15 @@ func buildStebeLangApplicationArtifacts(
 		return nil, fmt.Errorf("Stebe sources changed during build")
 	}
 
-	if err := atomicSwapPublishedOutput(stagingDir, absOutDir); err != nil {
-		return nil, fmt.Errorf("publish artifacts to %q: %w", absOutDir, err)
-	}
-	writeExternalBuildStatus(absOutDir, ExternalBuildStatusFile{
+	_ = writeStagingBuildStatus(stagingDir, ExternalBuildStatusFile{
 		Status:          "ok",
 		BuildID:         buildID,
 		SourceTreeHash:  sourceHash,
 		UpdatedAtUnixMs: nowMs,
 	})
+	if err := atomicSwapPublishedOutput(stagingDir, absOutDir); err != nil {
+		return nil, fmt.Errorf("publish artifacts to %q: %w", absOutDir, err)
+	}
 
 	res.Graph = graph
 	res.ScenarioManifest = scenarioManifest
@@ -638,18 +671,38 @@ func collectAndConvertRenderedArtifacts(
 	return refs, len(boxJSONPaths), boxesBySiteState, nil
 }
 
-func preserveRedlineArtifacts(stagingDir, absOutDir string) {
-	if err := os.MkdirAll(absOutDir, 0o755); err != nil {
-		return
+// preserveRedlineArtifacts atomically saves optical failure diagnostics (`layout.txt`, `layout.png`,
+// `layout_audit.pb`, `layout_audit.json`). When `absOutDir` already holds a published snapshot
+// (`application_screen_graph.pb`), it writes diagnostics to `<absOutDir>.failed-layout` so the
+// previous published build inside `absOutDir` is never mutated or mixed with failed artifacts.
+func preserveRedlineArtifacts(stagingDir, absOutDir string) string {
+	targetDir := absOutDir
+	if _, err := os.Stat(filepath.Join(absOutDir, "application_screen_graph.pb")); err == nil {
+		targetDir = absOutDir + ".failed-layout"
 	}
-	for _, name := range []string{"layout.txt", "layout.png"} {
+	diagStage, err := os.MkdirTemp(filepath.Dir(targetDir), ".stebe-diag-*")
+	if err != nil {
+		return targetDir
+	}
+	copiedAny := false
+	for _, name := range []string{"layout.txt", "layout.png", "layout_audit.pb", "layout_audit.json"} {
 		src := filepath.Join(stagingDir, name)
-		data, err := os.ReadFile(src)
-		if err != nil {
+		data, rErr := os.ReadFile(src)
+		if rErr != nil {
 			continue
 		}
-		_ = os.WriteFile(filepath.Join(absOutDir, name), data, 0o644)
+		if wErr := os.WriteFile(filepath.Join(diagStage, name), data, 0o644); wErr == nil {
+			copiedAny = true
+		}
 	}
+	if !copiedAny {
+		_ = os.RemoveAll(diagStage)
+		return targetDir
+	}
+	if err := atomicSwapPublishedOutput(diagStage, targetDir); err != nil {
+		_ = os.RemoveAll(diagStage)
+	}
+	return targetDir
 }
 
 func atomicSwapPublishedOutput(stagingDir, absOutDir string) error {

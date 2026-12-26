@@ -1,8 +1,10 @@
-// CoreText Dynamic Type & Lossless UTF-8 Text Capture interposer for headless Mac Catalyst rendering.
-// Loaded via DYLD_INSERT_LIBRARIES after retagging this dylib from iOS to Catalyst.
+// CoreText Dynamic Type & Lossless UTF-8 Text Capture interposer for iOS Simulator and headless Mac Catalyst.
+// - On iOS Simulator: compiled directly for arm64-apple-ios*-simulator as @rpath/libStebeSimInterposer.dylib
+//   and linked into the storyboard host app (`Frameworks/libStebeSimInterposer.dylib`).
+// - On Mac Catalyst: loaded via DYLD_INSERT_LIBRARIES after retagging from iOS to Catalyst.
 //
-// 1. Dynamic Type interposition: requests platform 0 (iOS) so UIFont, UIFontMetrics, and SwiftUI
-//    text styles follow genuine iPhone Dynamic Type curves under Mac Catalyst.
+// 1. Dynamic Type interposition (Catalyst only, guarded by #if !TARGET_OS_SIMULATOR): requests platform 0
+//    (iOS) so UIFont, UIFontMetrics, and SwiftUI text styles follow genuine iPhone Dynamic Type curves.
 // 2. Lossless CoreText UTF-8 line capture WITH CFRelease eviction: intercepts CTLine/CTTypesetter/
 //    CTFramesetter creation, evicts freed pointers immediately on CFRelease (zero stale-pointer
 //    collisions), and records exact UTF-8 text + font weight/condensed width + truncation on CTLineDraw.
@@ -10,6 +12,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
+#include <TargetConditionals.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -17,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !TARGET_OS_SIMULATOR
 extern CTFontDescriptorRef CTFontDescriptorCreateWithTextStyleAndAttributes(
     CFStringRef style,
     CFStringRef size,
@@ -30,7 +34,7 @@ extern double CTFontDescriptorGetTextStyleSize(
 );
 extern const CFStringRef kCTFontTextStylePlatformAttribute;
 
-// MARK: - 1. iOS Dynamic Type Interposition
+// MARK: - 1. iOS Dynamic Type Interposition (Mac Catalyst only)
 
 static int stebe_ios_dynamic_type_enabled(void) {
     const char *disabled = getenv("STEBE_DISABLE_IOS_DYNAMIC_TYPE");
@@ -85,6 +89,7 @@ static double stebe_ios_get_text_style_size(
     int effective_platform = (stebe_ios_dynamic_type_enabled() && platform == -1) ? 0 : platform;
     return CTFontDescriptorGetTextStyleSize(style, size, effective_platform, out);
 }
+#endif // !TARGET_OS_SIMULATOR
 
 // MARK: - 2. Lossless CoreText UTF-8 Line Capture (with CFRelease Eviction)
 
@@ -332,15 +337,16 @@ static void stebe_record_ctline_draw(CTLineRef line, CGContextRef context) {
         if (run_range.length <= 0) continue;
 
         // Detect native Apple CoreText ellipsis truncation even when created by private SwiftUI constructors:
-        // when CoreText replaces a dropped multi-character tail with a single "…" glyph, glyph_count == 1
-        // while run_range.length >= 4.
+        // when CoreText replaces a dropped multi-character tail with a single "…" glyph without going through
+        // public CTLineCreateWithAttributedString (so full_str is NULL), glyph_count == 1 while run_range.length >= 4.
+        // Guarding with !full_str avoids false positives on multi-codepoint emoji clusters like "👨‍👩‍👧‍👦".
         int run_is_ellipsis_truncated = is_truncated;
-        if (glyph_count == 1 && run_range.length >= 4) {
+        if (!full_str && glyph_count == 1 && run_range.length >= 4) {
             run_is_ellipsis_truncated = 1;
         }
 
         char *utf8 = NULL;
-        if (run_is_ellipsis_truncated && glyph_count == 1 && run_range.length >= 4) {
+        if (!full_str && run_is_ellipsis_truncated && glyph_count == 1 && run_range.length >= 4) {
             utf8 = strdup("\xE2\x80\xA6");
         } else if (full_str) {
             CFIndex rel_start = run_range.location;
@@ -604,8 +610,10 @@ typedef struct {
 __attribute__((used))
 static const stebe_dyld_interpose_entry_t stebe_coretext_interposers[]
     __attribute__((section("__DATA,__interpose"))) = {
+#if !TARGET_OS_SIMULATOR
         { (const void *)stebe_ios_create_font_descriptor_with_text_style, (const void *)CTFontDescriptorCreateWithTextStyleAndAttributes },
         { (const void *)stebe_ios_get_text_style_size, (const void *)CTFontDescriptorGetTextStyleSize },
+#endif
         { (const void *)stebe_CFRelease, (const void *)CFRelease },
         { (const void *)stebe_CTLineCreateWithAttributedString, (const void *)CTLineCreateWithAttributedString },
         { (const void *)stebe_CTTypesetterCreateWithAttributedString, (const void *)CTTypesetterCreateWithAttributedString },

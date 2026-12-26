@@ -220,11 +220,25 @@ EOF
 	if res.Graph.AllScreensContactSheetPath != "layout.png" {
 		t.Fatalf("AllScreensContactSheetPath = %q, want layout.png", res.Graph.AllScreensContactSheetPath)
 	}
+	if res.Graph.LayoutAuditPbPath != "layout_audit.pb" {
+		t.Fatalf("LayoutAuditPbPath = %q, want layout_audit.pb", res.Graph.LayoutAuditPbPath)
+	}
 	if _, err := os.Stat(filepath.Join(outDir, "layout.png")); err != nil {
 		t.Fatalf("expected layout.png to be generated: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(outDir, "layout.txt")); err != nil {
 		t.Fatalf("expected layout.txt to be generated: %v", err)
+	}
+	auditPbBytes, err := os.ReadFile(filepath.Join(outDir, "layout_audit.pb"))
+	if err != nil {
+		t.Fatalf("expected layout_audit.pb to be generated: %v", err)
+	}
+	var auditMsg stebev1.LayoutAuditReport
+	if err := proto.Unmarshal(auditPbBytes, &auditMsg); err != nil {
+		t.Fatalf("unmarshal layout_audit.pb: %v", err)
+	}
+	if auditMsg.TotalScreens != 1 || auditMsg.ErrorCount != 0 {
+		t.Fatalf("unexpected layout_audit.pb summary: %+v", &auditMsg)
 	}
 	if res.SignatureIndexPath != filepath.Join(outDir, "app.sig") {
 		t.Fatalf("SignatureIndexPath = %q, want %q", res.SignatureIndexPath, filepath.Join(outDir, "app.sig"))
@@ -293,6 +307,270 @@ EOF
 		t.Fatalf("GET native PNG failed: err=%v status=%v", err, pngResp)
 	}
 	pngResp.Body.Close()
+
+	auditResp, err := http.Get(ts.URL + "/api/audit")
+	if err != nil || auditResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/audit failed: err=%v status=%v", err, auditResp)
+	}
+	auditResp.Body.Close()
+}
+
+func TestAtomicBuildFailureLeavesPreviousPublishedOutputUntouched(t *testing.T) {
+	root := t.TempDir()
+	appDir := filepath.Join(root, "AtomicApp")
+	if err := os.MkdirAll(filepath.Join(appDir, "Tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "Demo.stebe"), []byte("module DemoFlow\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "Tests", "ExerciseDemo.swift"), []byte("import Foundation\n@main struct ExerciseDemo { static func main() {} }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	graphFixturePath := filepath.Join(root, "fixture_app_graph.pb")
+	if err := os.WriteFile(graphFixturePath, buildMinimalAppGraphPB(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stubCompiler := filepath.Join(root, "fake-stebe-lang.sh")
+	compilerScript := `#!/usr/bin/env bash
+set -euo pipefail
+verb="$1"
+if [[ "$verb" == "dependencies" ]]; then
+    echo '{"Schemas":[],"Samples":[]}'
+    exit 0
+fi
+if [[ "$verb" == "build" ]]; then
+    out="$3"
+    mkdir -p "$out/swift"
+    printf 'DemoApp' > "$out/product-name"
+    cp ` + "`" + `printf '%q' "` + graphFixturePath + `"` + "`" + ` "$out/app_graph.pb"
+    printf 'GOOD MAP V1\n' > "$out/map.txt"
+    cat > "$out/Application.swift" <<'EOF'
+import SwiftUI
+@main struct DemoAppApplication: App {
+    var body: some Scene { WindowGroup { Text("Demo") } }
+}
+EOF
+    cat > "$out/swift/DemoView.swift" <<'EOF'
+import SwiftUI
+struct DemoView: View { var body: some View { Text("Hello") } }
+EOF
+    cat > "$out/StebeStoryboardHost.swift" <<'EOF'
+// Export-only storyboard host
+EOF
+    exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(stubCompiler, []byte(compilerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("STEBE_LANG", stubCompiler)
+
+	pngFixture := filepath.Join(root, "sample.png")
+	writeTinySolidPNG(t, pngFixture, 402, 874, color.RGBA{R: 245, G: 246, B: 250, A: 255})
+
+	goodStoryboard := filepath.Join(root, "good-storyboard.sh")
+	goodScript := `#!/usr/bin/env bash
+set -euo pipefail
+out_dir="$3"
+mkdir -p "$out_dir/renders"
+stem="DemoMainFlow.home__defaultWorld__iphone-17-pro__light__default__defaultWorld"
+cp "` + pngFixture + `" "$out_dir/renders/${stem}.reference.png"
+cat > "$out_dir/renders/${stem}.element_boxes.json" <<'EOF'
+{
+  "appearance": "light",
+  "component_instances": [
+    {
+      "component_name": "DemoCard",
+      "frame_pt": { "height": 80, "width": 362, "x": 20, "y": 100 },
+      "instance_id": "DemoCard#1",
+      "record_id": "rec-1",
+      "scroll_step_index": 0
+    }
+  ],
+  "device_profile_id": "iphone-17-pro",
+  "dynamic_type_size": "default",
+  "elements": [
+    {
+      "component_instance_id": "DemoCard#1",
+      "control_id": "ctrl.home.openSheet",
+      "corner_radius_pt": 0,
+      "design_token_names": [],
+      "font_size_pt": 17,
+      "frame_pt": { "height": 48, "width": 160, "x": 20, "y": 120 },
+      "horizontal_alignment_mode": "leading",
+      "intrinsic_text_width_pt": 90,
+      "is_clipped": false,
+      "is_interactive": true,
+      "is_text_truncated": false,
+      "node_id": "open-sheet-btn",
+      "parent_node_id": "",
+      "rendered_text": "Open Sheet",
+      "swift_component_name": "UIButton",
+      "text_source_kind": "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA",
+      "visual_origin": "ELEMENT_VISUAL_ORIGIN_NATIVE_APPLE_CONTROL"
+    }
+  ],
+  "expected_text_count": 1,
+  "fixed_chrome_rects_pt": [
+    { "height": 83, "width": 402, "x": 0, "y": 791 }
+  ],
+  "logical_height_pt": 874,
+  "logical_width_pt": 402,
+  "observed_text_count": 1,
+  "scenario_id": "defaultWorld",
+  "screen_site_id": "DemoMainFlow.home",
+  "scroll_regions": [
+    {
+      "content_height_pt": 1200,
+      "content_insets_pt": { "bottom": 83, "leading": 0, "top": 0, "trailing": 0 },
+      "content_width_pt": 402,
+      "full_content_png_path": "full.png",
+      "max_offset_y_pt": 409,
+      "offset_frames": [
+        { "frame_png_path": "step0.png", "offset_y_pt": 0, "step_index": 0 }
+      ],
+      "scroll_id": "scroll-0",
+      "viewport_frame_pt": { "height": 754, "width": 402, "x": 0, "y": 120 }
+    }
+  ],
+  "state_id": "defaultWorld",
+  "text_layout_captured": true
+}
+EOF
+cat > "$out_dir/renders/render_manifest.json" <<EOF
+[
+  {
+    "appearance": "light",
+    "device_profile_id": "iphone-17-pro",
+    "dynamic_type_size": "default",
+    "element_boxes_json_path": "${stem}.element_boxes.json",
+    "fragment_html_path": "",
+    "reference_png_path": "${stem}.reference.png",
+    "scenario_id": "defaultWorld",
+    "screen_site_id": "DemoMainFlow.home",
+    "state_id": "defaultWorld"
+  }
+]
+EOF
+`
+	if err := os.WriteFile(goodStoryboard, []byte(goodScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(root, "published-out")
+	res1, err := builder.BuildApplicationArtifacts(builder.BuildApplicationOptions{
+		AppDirectory:       appDir,
+		OutputDirectory:    outDir,
+		ExporterScriptPath: goodStoryboard,
+	})
+	if err != nil {
+		t.Fatalf("initial good build failed: %v", err)
+	}
+
+	// Verify new element_boxes.pb fields survived protojson -> binary protobuf encoding.
+	boxesPbPath := filepath.Join(outDir, filepath.FromSlash(res1.Graph.RenderedFragments[0].ElementBoxesPbPath))
+	rawBoxesPb, err := os.ReadFile(boxesPbPath)
+	if err != nil {
+		t.Fatalf("read element_boxes.pb: %v", err)
+	}
+	var decodedBoxes stebev1.RenderedScreenElementBoxes
+	if err := proto.Unmarshal(rawBoxesPb, &decodedBoxes); err != nil {
+		t.Fatalf("unmarshal element_boxes.pb: %v", err)
+	}
+	if !decodedBoxes.TextLayoutCaptured || decodedBoxes.ExpectedTextCount != 1 || decodedBoxes.ObservedTextCount != 1 ||
+		len(decodedBoxes.ComponentInstances) != 1 || len(decodedBoxes.ScrollRegions) != 1 || len(decodedBoxes.FixedChromeRectsPt) != 1 ||
+		decodedBoxes.Elements[0].ComponentInstanceId != "DemoCard#1" || decodedBoxes.Elements[0].ControlId != "ctrl.home.openSheet" {
+		t.Fatalf("new RenderedScreenElementBoxes fields were not preserved in element_boxes.pb: %+v", &decodedBoxes)
+	}
+
+	// Snapshot every published artifact before attempting a failing build.
+	watchFiles := []string{
+		"application_screen_graph.pb",
+		"layout_audit.pb",
+		"layout.txt",
+		"layout.png",
+		"map.txt",
+	}
+	before := map[string][]byte{}
+	for _, rel := range watchFiles {
+		b, err := os.ReadFile(filepath.Join(outDir, rel))
+		if err != nil {
+			t.Fatalf("snapshot %s before failed build: %v", rel, err)
+		}
+		before[rel] = b
+	}
+
+	// Second build fails optical audit (blind capture with 0 observed texts).
+	badStoryboard := filepath.Join(root, "bad-storyboard.sh")
+	badScript := `#!/usr/bin/env bash
+set -euo pipefail
+out_dir="$3"
+mkdir -p "$out_dir/renders"
+stem="DemoMainFlow.home__defaultWorld__iphone-17-pro__light__default__defaultWorld"
+cp "` + pngFixture + `" "$out_dir/renders/${stem}.reference.png"
+cat > "$out_dir/renders/${stem}.element_boxes.json" <<'EOF'
+{
+  "appearance": "light",
+  "device_profile_id": "iphone-17-pro",
+  "dynamic_type_size": "default",
+  "elements": [],
+  "expected_text_count": 3,
+  "logical_height_pt": 874,
+  "logical_width_pt": 402,
+  "observed_text_count": 0,
+  "scenario_id": "defaultWorld",
+  "screen_site_id": "DemoMainFlow.home",
+  "state_id": "defaultWorld",
+  "text_layout_captured": false
+}
+EOF
+cat > "$out_dir/renders/render_manifest.json" <<EOF
+[
+  {
+    "appearance": "light",
+    "device_profile_id": "iphone-17-pro",
+    "dynamic_type_size": "default",
+    "element_boxes_json_path": "${stem}.element_boxes.json",
+    "fragment_html_path": "",
+    "reference_png_path": "${stem}.reference.png",
+    "scenario_id": "defaultWorld",
+    "screen_site_id": "DemoMainFlow.home",
+    "state_id": "defaultWorld"
+  }
+]
+EOF
+`
+	if err := os.WriteFile(badStoryboard, []byte(badScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = builder.BuildApplicationArtifacts(builder.BuildApplicationOptions{
+		AppDirectory:       appDir,
+		OutputDirectory:    outDir,
+		ExporterScriptPath: badStoryboard,
+	})
+	if err == nil {
+		t.Fatalf("expected second build with blind capture to fail")
+	}
+
+	// Verify EVERY published artifact in outDir is byte-for-byte untouched!
+	for _, rel := range watchFiles {
+		after, rErr := os.ReadFile(filepath.Join(outDir, rel))
+		if rErr != nil {
+			t.Fatalf("read %s after failed build: %v", rel, rErr)
+		}
+		if string(after) != string(before[rel]) {
+			t.Fatalf("atomic build violated: %s was modified by a failing build!", rel)
+		}
+	}
+
+	// Failed diagnostics should be isolated to outDir.failed-layout.
+	if _, err := os.Stat(filepath.Join(outDir+".failed-layout", "layout_audit.pb")); err != nil {
+		t.Fatalf("expected failed diagnostics layout_audit.pb in %s.failed-layout: %v", outDir, err)
+	}
 }
 
 func TestOpticalRedlineErrorsFailStebeBuildAndPreserveArtifacts(t *testing.T) {

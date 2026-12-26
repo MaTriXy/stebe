@@ -316,6 +316,26 @@ public extension String {
 				"Adapters/SneakyAdapter.swift:5: error[E_ADAPTER_EXTENSION]",
 			},
 		},
+		{
+			name:    "Adapters/*Live.swift rejects empty {} and comment-only stub methods",
+			relPath: "Adapters/SettingsLive.swift",
+			source: `import Foundation
+
+public struct SettingsLive {
+    public init() {}
+    public func openSettings() {}
+    public func syncNow() async throws {
+        // TODO: implement
+    }
+    public func helper<T>(_ x: T) -> Void { /* stub */ }
+}
+`,
+			wantHits: []string{
+				"Adapters/SettingsLive.swift:5: error[E_EMPTY_ADAPTER_BODY]",
+				"Adapters/SettingsLive.swift:6: error[E_EMPTY_ADAPTER_BODY]",
+				"Adapters/SettingsLive.swift:9: error[E_EMPTY_ADAPTER_BODY]",
+			},
+		},
 	}
 
 	for _, tc := range cases {

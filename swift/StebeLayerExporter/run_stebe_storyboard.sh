@@ -46,26 +46,36 @@ fi
 TARGET_TRIPLE="arm64-apple-ios${IOS_SDK_VERSION}"
 
 eval "$(python3 - "$SWIFT_DIR" "$STORYBOARD_HOST_SWIFT" "$SCRIPT_DIR" "$IOS_SDK_VERSION" <<'PY'
-import hashlib, pathlib, re, shlex, sys
+import hashlib, pathlib, shlex, sys
 
 swift_dir = pathlib.Path(sys.argv[1]).resolve()
 storyboard_host = pathlib.Path(sys.argv[2]).resolve()
 exp_dir = pathlib.Path(sys.argv[3]).resolve()
 sdk_ver = sys.argv[4]
 
+def file_has_at_main(txt: str) -> bool:
+    for line in txt.splitlines():
+        if line.lstrip().startswith("@main"):
+            return True
+    return False
+
 host_text = storyboard_host.read_text(encoding="utf-8", errors="ignore")
-host_has_main = bool(re.search(r'(?m)^\s*@main\b', host_text))
+host_has_main = file_has_at_main(host_text)
 
 app_swift_files = []
+has_component_bounds_key = False
 for p in sorted(swift_dir.glob("*.swift")):
     rp = p.resolve()
     if rp == storyboard_host or p.name == storyboard_host.name:
         continue
-    if host_has_main and p.name == "Application.swift":
-        txt = p.read_text(encoding="utf-8", errors="ignore")
-        if re.search(r'(?m)^\s*@main\b', txt):
-            continue
+    txt = p.read_text(encoding="utf-8", errors="ignore")
+    if host_has_main and p.name == "Application.swift" and file_has_at_main(txt):
+        continue
+    if "struct StebeComponentBoundsKey" in txt:
+        has_component_bounds_key = True
     app_swift_files.append(str(rp))
+if "struct StebeComponentBoundsKey" in host_text:
+    has_component_bounds_key = True
 
 exp_files = [
     str(exp_dir / "InvisibleCatalystHost.swift"),
@@ -91,13 +101,14 @@ core_hash = hash_files(f"storyboard-core-v2:{sdk_ver}:", exp_files)
 
 app_inputs = app_swift_files + [str(storyboard_host)]
 host_hash = hash_files(
-    f"storyboard-host-v2:{sdk_ver}:{dylib_hash}:{core_hash}:",
+    f"storyboard-host-v2:{sdk_ver}:{dylib_hash}:{core_hash}:{int(has_component_bounds_key)}:",
     app_inputs + [str(exp_dir / "Info.plist")],
 )
 
 print(f"DYLIB_HASH={shlex.quote(dylib_hash)}")
 print(f"CORE_HASH={shlex.quote(core_hash)}")
 print(f"HOST_HASH={shlex.quote(host_hash)}")
+print(f"HAS_COMPONENT_BOUNDS_KEY={1 if has_component_bounds_key else 0}")
 print("EXP_INPUTS=(" + " ".join(shlex.quote(p) for p in exp_files) + ")")
 print("APP_INPUTS=(" + " ".join(shlex.quote(p) for p in app_inputs) + ")")
 PY
@@ -164,6 +175,46 @@ if [[ ! -x "$HOST_BIN" ]]; then
     mkdir -p "$BUILD_TMP/StebeStoryboardHost.app/Contents/MacOS" "$BUILD_TMP/StebeStoryboardHost.app/Contents/Resources"
     cp "$SCRIPT_DIR/Info.plist" "$BUILD_TMP/StebeStoryboardHost.app/Contents/Info.plist"
 
+    EXTRA_HOST_INPUTS=()
+    if [[ "$HAS_COMPONENT_BOUNDS_KEY" -eq 1 ]]; then
+        BRIDGE_SWIFT="$BUILD_TMP/StebeComponentBoundsBridge.swift"
+        cat > "$BRIDGE_SWIFT" <<'SWIFT_EOF'
+#if STEBE_EXPORT_HOST
+import Foundation
+import SwiftUI
+import StebeLayerExporterCore
+
+@MainActor
+@objc(StebeComponentBoundsBridge)
+final class StebeComponentBoundsBridge: NSObject {
+    @objc static func install() {
+        StebeExporterJobRegistry.componentBoundsRootWrapper = { content, onUpdate in
+            AnyView(
+                content.backgroundPreferenceValue(StebeComponentBoundsKey.self) { entries in
+                    GeometryReader { proxy in
+                        let rootOrigin = proxy.frame(in: .global).origin
+                        let resolved = entries.map { entry in
+                            let rect = proxy[entry.anchor].offsetBy(dx: rootOrigin.x, dy: rootOrigin.y)
+                            return ResolvedComponentInstanceBounds(
+                                instanceId: entry.instanceID,
+                                componentName: entry.componentName,
+                                recordId: entry.recordID,
+                                framePt: rect
+                            )
+                        }
+                        let _ = onUpdate(resolved)
+                        Color.clear
+                    }
+                }
+            )
+        }
+    }
+}
+#endif
+SWIFT_EOF
+        EXTRA_HOST_INPUTS+=("$BRIDGE_SWIFT")
+    fi
+
     xcrun --sdk iphoneos swiftc \
         -sdk "$SDK_PATH" \
         -target "$TARGET_TRIPLE" \
@@ -176,6 +227,7 @@ if [[ ! -x "$HOST_BIN" ]]; then
         -Xlinker -stack_size -Xlinker 0x800000 \
         -module-name StebeStoryboardHost \
         "${APP_INPUTS[@]}" \
+        "${EXTRA_HOST_INPUTS[@]}" \
         "$CORE_OBJ" \
         -o "$BUILD_TMP/StebeLayerExporterHostRaw"
 
