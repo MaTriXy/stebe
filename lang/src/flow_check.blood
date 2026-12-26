@@ -1,7 +1,7 @@
 namespace stebe
 
 pub fn check_flows_and_apps(
-    modules: Vec<StebeModule>, idx: SymbolIndex, controls: Vec<WiredControlEdge>,
+    modules: Vec<StebeModule>, idx: SymbolIndex, controls: Vec<WiredControlEdge>, fields: Vec<WiredFieldControl>,
     mut flow_irs: Vec<FlowIR>, mut errors: Vec<Problem>,
 ) -> CheckedApp {
     for m in modules {
@@ -20,13 +20,13 @@ pub fn check_flows_and_apps(
         for a in m.apps {
             if found { errors.push(err(a.name.span, "E_APP", "only one app may be declared per project")); continue }
             found = true
-            try { app = check_single_app(a, m, modules, idx, flow_irs, controls)? }
+            try { app = check_single_app(a, m, modules, idx, mut flow_irs, controls, fields)? }
             catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
         }
     }
+    if !found { check_unmounted_selections(flow_irs, mut errors) }
     move app
 }
-
 priv fn check_single_flow(f: FlowDecl, m: StebeModule, idx: SymbolIndex) fails { Problem } {
     if f.states.is_empty() { fail err(f.name.span, "E_FLOW", "flow '${f.name.text}' must declare at least one state") }
     let state_payloads = Map.new<str, str>()
@@ -100,7 +100,7 @@ priv fn check_single_flow(f: FlowDecl, m: StebeModule, idx: SymbolIndex) fails {
                 fail err(sh_tok.span, "E_SHEET_REF",
                     "action '${act.name.text}' presents unknown sheet or flow '${sh_tok.text}'")
             }
-        } else if act.nav_op == "stay" {
+        } else if act.nav_op == "stay" || act.nav_op == "select" {
             if act.emit_effect.is_empty() && act.set_var.is_empty() && !act.param_ty.is_empty() {
                 fail err(act.name.span, "E_ACTION_ARG", "action '${act.name.text}' declares unused parameter '${act.param_name}: ${act.param_ty}'")
             }
@@ -141,7 +141,7 @@ priv fn check_single_flow(f: FlowDecl, m: StebeModule, idx: SymbolIndex) fails {
                 fail err(fs.span, "E_STATE", "action '${act.name.text}' references unknown state '${fs.text}'")
             }
             let _ = froms.insert(fs.text.clone())
-            if act.present_sheet.is_none() && act.present_alert.is_none() && act.nav_op != "pop" && act.nav_op != "popToRoot" && act.nav_op != "stay" {
+            if act.present_sheet.is_none() && act.present_alert.is_none() && (act.nav_op.is_empty() || act.nav_op == "push") {
                 if adj.lookup(fs.text) is .Some(list) {
                     list.push(act.target_state.text.clone())
                     adj.insert(fs.text.clone(), move list)

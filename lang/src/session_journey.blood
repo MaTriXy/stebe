@@ -170,7 +170,7 @@ pub fn emit_journey_run_session(pad: str, jname: str, mvar: str, m_idx: u64, cur
             "{ $mvar.activeModal != nil }"
         } else if cur_ir.find_transition(a.expr) is .Some(tr) {
             let p_nm = if tr.param_name.is_empty() { "arg" } else { tr.param_name.clone() }
-            let needs_p = !tr.param_ty.is_empty() && (tr.kind == "present_sheet" || !tr.target_arg.is_empty())
+            let needs_p = tr.machine_uses_payload()
             let trig_needs = needs_p || (!tr.param_ty.is_empty() && !tr.emit_arg.is_empty())
             let hdr = if trig_needs { "{ $p_nm in " } else { "{ " }
             let carg = if needs_p { if tr.kind == "present_sheet" { p_nm.clone() } else { tr.target_arg.clone() } } else { "" }
@@ -190,7 +190,9 @@ pub fn emit_journey_run_session(pad: str, jname: str, mvar: str, m_idx: u64, cur
     if !rs.step_value.is_empty() {
         out.push("${pad}    precondition(stebeObservedSessionOutcomes.last == \"${rs.step_value}\", \"journey $jname: session ${ses.name.text} expected outcome '${rs.step_value}', observed \\(stebeObservedSessionOutcomes)\")\n")
     }
-    out.push("${pad}    precondition($mvar.currentScreenName == \"${rs.expected_screen_name}\", \"journey $jname: after session ${ses.name.text}, expected screen ${rs.expected_screen_name}, got \\($mvar.currentScreenName)\")\n")
+    if rs.selected_tab.is_empty() {
+        out.push("${pad}    precondition($mvar.currentScreenName == \"${rs.expected_screen_name}\", \"journey $jname: after session ${ses.name.text}, expected screen ${rs.expected_screen_name}, got \\($mvar.currentScreenName)\")\n")
+    }
     if !rs.expected_modal_case.is_empty() {
         let has_pay = if cur_ir.find_modal_by_case(rs.expected_modal_case) is .Some(md) { !md.param_ty.is_empty() } else { false }
         let pat = if has_pay { ".${swift_ident(rs.expected_modal_case)}(_)" } else { ".${swift_ident(rs.expected_modal_case)}" }

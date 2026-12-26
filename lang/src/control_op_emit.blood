@@ -56,8 +56,8 @@ priv fn emit_transition_append(
 ) {
     let explicit_rec = strip_quotes(ctx.rs.step_value)
     if ctx.tr_opt is .Some(tr) {
-        let needs_param = !tr.param_ty.is_empty() && (tr.kind == "present_sheet" || !tr.target_arg.is_empty())
-        let needs_arg = needs_param || (!tr.emit_effect.is_empty() && !tr.param_name.is_empty())
+        let needs_param = tr.machine_uses_payload()
+        let needs_arg = !tr.param_ty.is_empty()
         if needs_arg && raw_arg_expr.is_empty() {
             out.push("${pad}preconditionFailure(\"journey ${ctx.jname}: control invokes '${tr.name}' without a typed argument\")\n")
             return
@@ -85,7 +85,8 @@ priv fn emit_transition_append(
         }
         if !tr.set_var.is_empty() {
             let lvar = if ctx.m_idx == 0 { swift_ident(tr.set_var) } else { "${swift_ident(tr.set_var)}_${ctx.m_idx}" }
-            out.push("${ap}    $lvar ${tr.set_op} ${tr.set_expr}\n")
+            let stmt = "$lvar ${tr.set_op} ${tr.set_expr}"
+            if has_arg { out.push("${ap}    do { let ${tr.param_name} = stebeArg; _ = ${tr.param_name}; $stmt }\n") } else { out.push("${ap}    $stmt\n") }
         }
         if !tr.emit_effect.is_empty() {
             if tr.emit_arg.is_empty() { out.push("${ap}    ${tr.emit_effect}()\n") }
@@ -145,7 +146,6 @@ priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid
     } else if node.kind == "foreach" {
         let coll = map_token_expr(strip_leading_dollar(node.loop_source))
         let item = strip_leading_dollar(node.loop_item)
-        let inner_for = nodes_contain_foreach(node.children) || mods_contain_foreach(node.mods)
         if item == "_" {
             out.push("${cur_pad}if !($coll).isEmpty {\n")
             for ch in node.children { emit_flow_walk_node(ch, fw, "$cur_pad    ", mut uid, mut out) }
@@ -154,7 +154,7 @@ priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid
         } else {
             let fid = uid; uid += 1
             out.push("${cur_pad}for $item in ($coll) {\n${cur_pad}    _ = $item\n")
-            if !inner_for { out.push("${cur_pad}    if !stebeExplicitRec.isEmpty && stebeRecordID($item) != stebeExplicitRec { continue }\n") }
+            // Match the emitted payload, never the ID of an enclosing row.
             out.push("${cur_pad}    let stebeBeforeFor_$fid = stebeHits.count\n")
             for ch in node.children { emit_flow_walk_node(ch, fw, "$cur_pad    ", mut uid, mut out) }
             for md in node.mods { for mc in md.children { emit_flow_walk_node(mc, fw, "$cur_pad    ", mut uid, mut out) } }
@@ -276,73 +276,6 @@ pub fn emit_tap_candidates(pad: str, controls: Vec<WiredControlEdge>, ctx: TapOp
     let what = if explicit_rec.is_empty() { "'${ctx.rs.action_name}'" } else { "'${ctx.rs.action_name}' (record '$explicit_rec')" }
     emit_match_dispatch(ip, MatchDispatchInfo {
         jname: ctx.jname.clone(), what: move what, where_lbl: ctx.cur_scr.clone(),
-        record_controls: ctx.record_controls, resolved_step_idx: ctx.resolved_step_idx,
-    }, mut out)
-    out.push("${pad}}\n")
-}
-
-priv fn build_sheet_collect_prefix_args(scomp: ComponentDecl, state_var: str, init_args: str) -> Vec<str> {
-    let parts = Vec.new<str>()
-    if !state_var.is_empty() {
-        for p in scomp.params {
-            if !p.is_effect { let pn = swift_ident(p.name.text); parts.push("$pn: $state_var.$pn") }
-        }
-        parts.push("stebeState: $state_var")
-    } else if !init_args.is_empty() {
-        parts.push(init_args.clone())
-    }
-    parts.push("stebeExplicitRec: \"\"")
-    parts.push("stebeHits: stebeHits")
-    move parts
-}
-
-pub fn emit_sheet_tap_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
-    let ip = "$pad    "
-    out.push("${pad}do {\n")
-    out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
-    out.push("${ip}let stebeHits = StebeHitCounter(); _ = stebeHits\n")
-    if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
-        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args)
-        let n_in = 0u64
-        for p in scomp.params {
-            if p.is_effect && p.name.text == ctx.rs.action_name { n_in = count_type_args(p.effect_arg_ty); break }
-        }
-        let abind = if n_in > 0 { ", stebeArg" } else { "" }
-        let has_eff = !ctx.rs.sheet_save_effect.is_empty()
-        let key_s = if has_eff && n_in > 0 { "(stebeDis ? \"d:\" : \"k:\") + String(describing: stebeArg)" } else { "(stebeDis ? \"d:\" : \"k:\")" }
-        let eff_call = if has_eff && n_in > 0 { "${ctx.rs.sheet_save_effect}(stebeArg)" } else if has_eff { "${ctx.rs.sheet_save_effect}()" } else { "" }
-        let cb = "${swift_ident(ctx.rs.action_name)}: { stebeCid, stebeLbl, stebeDis$abind in\n"
-        cb.push("${ip}    stebeHits.count += 1\n")
-        cb.push("${ip}    stebeMatched.append((stebeCid, stebeLbl, $key_s, {\n")
-        if !eff_call.is_empty() { cb.push("${ip}        $eff_call\n") }
-        cb.push("${ip}        if stebeDis { precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: sheet ${ctx.rs.action_name} dismiss failed\") }\n")
-        cb.push("${ip}    }))\n${ip}}")
-        parts.push(move cb)
-        out.push("${ip}stebeCollect_${scomp.name.text}(${std.text.join(parts, ", ")})\n")
-    }
-    emit_match_dispatch(ip, MatchDispatchInfo {
-        jname: ctx.jname.clone(), what: "'${ctx.rs.action_name}'", where_lbl: ctx.sheet_name.clone(),
-        record_controls: ctx.record_controls, resolved_step_idx: ctx.resolved_step_idx,
-    }, mut out)
-    out.push("${pad}}\n")
-}
-
-pub fn emit_sheet_dismiss_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
-    if ctx.sheet_name.is_empty() {
-        out.push("${pad}precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: dismiss failed\")\n")
-        return
-    }
-    let ip = "$pad    "
-    out.push("${pad}do {\n")
-    out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
-    out.push("${ip}let stebeHits = StebeHitCounter(); _ = stebeHits\n")
-    if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
-        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args)
-        parts.push("stebeDismiss: { stebeCid, stebeLbl in stebeHits.count += 1; stebeMatched.append((stebeCid, stebeLbl, \"dismiss\", { precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: dismiss failed\") })) }")
-        out.push("${ip}stebeCollect_${scomp.name.text}(${std.text.join(parts, ", ")})\n")
-    }
-    emit_match_dispatch(ip, MatchDispatchInfo {
-        jname: ctx.jname.clone(), what: "'dismiss'", where_lbl: ctx.sheet_name.clone(),
         record_controls: ctx.record_controls, resolved_step_idx: ctx.resolved_step_idx,
     }, mut out)
     out.push("${pad}}\n")

@@ -21,11 +21,22 @@ priv fn swift_run_tool(cmd: std.sys.Command, file: str, operation: str) -> str
     move output.stdout
 }
 
+@derive(Copy)
+priv enum AppleTarget { Simulator, Catalyst, Device }
+
+priv fn swift_triple(target: AppleTarget) -> str {
+    match target {
+        .Simulator => "arm64-apple-ios27.0-simulator",
+        .Catalyst => "arm64-apple-ios27.0-macabi",
+        .Device => "arm64-apple-ios27.0",
+    }
+}
+
 priv fn swift_simulator_command(frontend: bool) -> std.sys.Command {
     let cmd = std.sys.command("xcrun")
     cmd.args = ["--sdk", "iphonesimulator", "swiftc"]
     if frontend { cmd.args.push("-frontend") }
-    cmd.args.append_move(["-target", "arm64-apple-ios27.0-simulator", "-swift-version", "6"])
+    cmd.args.append_move(["-target", swift_triple(.Simulator), "-swift-version", "6"])
     move cmd
 }
 
@@ -58,7 +69,7 @@ priv fn swift_reserved(name: str) -> bool {
     std.text.ascii_lower_str(name) is "application.swift" | "stebestoryboardhost.swift" | "stebejourneyrunner.swift"
 }
 
-priv fn swift_stage_sources(source: str, dir: str) -> Set<str>
+priv fn swift_stage_sources(source: str, dir: str, products: Vec<str>) -> Set<str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProblemList, std.sys.IoError, std.Malformed } {
     let imports = Set.new<str>()
     let errors = Vec.new<Problem>()
@@ -79,7 +90,7 @@ priv fn swift_stage_sources(source: str, dir: str) -> Set<str>
             for module_name in active { let _ = imports.insert(module_name.clone()) }
             let debug = for tok in tokens { if tok.text == "DEBUG" { break true } } else { false }
             if debug { active.append_move(swift_imports(path, true)?) }
-            swift_check_boundary(file, tokens, !prefix.is_empty(), active, mut errors)
+            swift_check_boundary(file, tokens, !prefix.is_empty(), active, products, mut errors)
         }
     }
     if !errors.is_empty() { fail ProblemList { items: move errors } }
@@ -113,12 +124,13 @@ $capabilities</dict></plist>
 "
 }
 
-pub fn build_swift_product(source: str, out_dir: str, name: str, check_only: bool, journey_count: u64)
+pub fn build_swift_product(source: str, out_dir: str, name: str, check_only: bool, journey_count: u64, render: ViewerRender) -> str
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { ProblemList, std.sys.IoError, std.Malformed } {
     let out = std.sys.Fs.resolve(out_dir)?
     let dir = std.path.join(out, "swift")
-    let modules = swift_stage_sources(source, dir)?
+    let pkg = swift_package(source)?
+    let modules = swift_stage_sources(source, dir, pkg.products)?
     let files = Vec.new<str>()
     for leaf in swift_sources(dir)? {
         if !swift_reserved(leaf) { files.push(std.path.join(dir, leaf)) }
@@ -131,13 +143,15 @@ pub fn build_swift_product(source: str, out_dir: str, name: str, check_only: boo
     }
     let module_name = if name.is_empty() { "StebeApp" } else { name.clone() }
     let cmd = swift_simulator_command(false)
+    let simulator = build_swift_package(pkg, .Simulator)?
+    link_swift_package(mut cmd, simulator, check_only)
     cmd.args.append_move(["-parse-as-library", "-module-name", move module_name])
     cmd.args.append_cloned(files)
     if !name.is_empty() { cmd.args.push(app.clone()) }
     if check_only {
         cmd.args.push("-typecheck")
         let _ = swift_run_tool(cmd, source, "swiftc -typecheck")?
-        return
+        return ""
     }
 
     let sdk_cmd = std.sys.command("xcrun")
@@ -149,9 +163,16 @@ pub fn build_swift_product(source: str, out_dir: str, name: str, check_only: boo
             "app $name needs at least one .stebe journey or a standalone store contract in Tests/Exercise<Store>.swift")
     }
     let env = swift_runner_environment(out)
+    let catalyst = build_swift_package(pkg, .Catalyst)?
     let _ = all {
-        verify_swift_contracts(out, name, sdk, files, tests, env)?,
+        verify_swift_contracts(out, name, sdk, files, tests, env, catalyst)?,
         compile_swift_app(source, out, name, modules, cmd)?,
+    }
+    // The headless host links an iOS device executable before retagging it.
+    match render {
+        .Skipped => "",
+        .Simulator => move simulator,
+        .Catalyst => build_swift_package(pkg, .Device)?,
     }
 }
 
@@ -163,6 +184,7 @@ priv fn compile_swift_app(source: str, out: str, name: str, modules: Set<str>, c
     std.sys.write_text(std.path.join(bundle_dir, "Info.plist"), swift_plist(name, modules))?
     cmd.args.append_move(["-Onone", "-whole-module-optimization", "-o", std.path.join(bundle_dir, name)])
     let _ = swift_run_tool(cmd, source, "compile simulator app")?
+    copy_assets(out, bundle_dir)?
     let sign = std.sys.command("codesign")
     sign.args = ["-s", "-", bundle_dir.clone()]
     let _ = swift_run_tool(sign, bundle_dir, "sign simulator app")?

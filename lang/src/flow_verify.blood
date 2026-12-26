@@ -51,6 +51,12 @@ pub fn verify_flow_ir(ir: FlowIR) -> Vec<CheckedScreenEdge> fails { Problem } {
                         let nxt = ProdState { phase: cur.phase.clone(), nav: cur.nav.clone(), modal: "", pending: "" }
                         let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "dismiss(${md.name})")
                         successors.push(Successor { target: tid, trigger: .Dismiss })
+                        for ci in 0..md.commits.len() {
+                            successors.push(Successor { target: tid, trigger: .Commit { modal: mi, control: ci, rejection: .None } })
+                            for fi in 0..md.commits[ci].feedback.len() {
+                                successors.push(Successor { target: qi, trigger: .Commit { modal: mi, control: ci, rejection: .Some(fi) } })
+                            }
+                        }
                     }
                 } else {
                     for btn in md.buttons {

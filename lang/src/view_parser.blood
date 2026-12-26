@@ -6,6 +6,8 @@ pub struct Parser {
     pos: u64,
     strict_semi: bool,
     for_fmt: bool,
+    collect_value_refs: bool = false,
+    value_refs: Vec<Token> = [],
 }
 
 pub fn make_parser(file: str, move tokens: Vec<Token>) -> Parser {
@@ -97,6 +99,12 @@ pub fn Parser.expect_hex(mut p: Parser) -> Token fails { Problem } {
 
 pub fn Parser.parse_dotted_path(mut p: Parser) -> (str, str, SourceSpan) fails { Problem } {
     let first = p.expect_ident()?
+    // Arguments are flattened for Swift, including nested calls. Keep the
+    // original value uses until component and variant names have resolved.
+    if p.collect_value_refs {
+        if first.text == "self" && p.at().text == "." { p.value_refs.push(p.peek(1)) }
+        else { p.value_refs.push(first.clone()) }
+    }
     let root = first.text.clone()
     let out = first.text.clone()
     while p.eat(".") {
@@ -142,6 +150,13 @@ pub fn Parser.parse_params(mut p: Parser) -> Vec<ParamDecl> fails { Problem } {
             }
             let ty_str = if arg_ty.is_empty() { "() -> Void" } else { "($arg_ty) -> Void" }
             params.push(ParamDecl { name: move pname, ty: move ty_str, is_effect: true, effect_arg_ty: move arg_ty, is_binding: false })
+        } else if p.eat("commit") {
+            if pname.text == "dismiss" { fail err(pname.span, "E_COMMIT_OWNER", "'dismiss' is reserved for closing a sheet") }
+            p.expect("(")?
+            let draft = p.parse_type_name()?
+            p.expect(")")?
+            params.push(ParamDecl { name: move pname, ty: "($draft) throws -> Void",
+                is_effect: true, is_commit: true, effect_arg_ty: move draft, is_binding: false })
         } else if p.eat("binding") {
             p.expect("(")?
             let inner = p.parse_type_name()?
@@ -243,7 +258,7 @@ pub fn Parser.parse_view_node(mut p: Parser, depth: u64) -> ViewNode fails { Pro
             let member = p.expect_ident()?
             node.name.text = "Color.${member.text}"
         }
-        node.args = p.parse_arg_list()?
+        node.args = p.parse_node_args(head.text == "Button")?
         if p.eat("{") {
             node.has_block = true
             while !p.eat("}") { node.children.push(p.parse_view_node(depth + 1)?) }

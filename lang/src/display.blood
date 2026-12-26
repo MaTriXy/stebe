@@ -1,0 +1,184 @@
+namespace stebe
+
+// A display binding says where the layout consumes an input. Visibility on a
+// particular device still requires a capture. Editing and display share the
+// component walk, but only the display paths normalise local row names to [].
+pub struct DisplayBinding {
+    owner: str,
+    expr: str,
+    kind: str,
+    reveal: str,
+}
+
+pub struct ViewBindings {
+    fields: Vec<WiredFieldControl> = [],
+    display: Vec<DisplayBinding> = [],
+}
+
+priv struct DisplayContext {
+    origins: Map<str, str> = Map.new<str, str>(),
+    reveal: str = "",
+    hidden: bool = false,
+}
+
+priv fn bind_display_origin(mut d: DisplayContext, name: str, expr: str, suffix: str) {
+    let source = subst_guard_params(expr, d.origins)
+    d.origins.insert(name.clone(), "$source$suffix")
+}
+
+priv fn child_display_context(d: DisplayContext, node: ViewNode) -> DisplayContext {
+    let child = DisplayContext { reveal: d.reveal.clone(), hidden: d.hidden }
+    for a in node.args {
+        if a.label.is_empty() || a.is_action { continue }
+        child.origins.insert(a.label.clone(), subst_guard_params(strip_dollar(a.expr), d.origins))
+    }
+    move child
+}
+
+priv fn record_display(node: ViewNode, mut ctx: FieldWalkCtx, mut out: Vec<DisplayBinding>) {
+    if ctx.display.hidden { return }
+    for md in node.mods {
+        if md.name.text == "hidden" || (md.name.text == "opacity" && !md.args.is_empty() && md.args[0].expr is "0" | "0.0") {
+            ctx.display.hidden = true
+            return
+        }
+    }
+    if node.kind != "view" { return }
+    for md in node.mods {
+        if md.name.text is "navigationTitle" | "navigationSubtitle" | "badge" {
+            for a in md.args { if a.label.is_empty() { add_display(ctx, a.expr, "text", mut out) } }
+        } else if md.name.text == "searchable" {
+            for a in md.args {
+                if a.label == "prompt" { add_display(ctx, a.expr, "text", mut out) }
+                if a.label == "text" { add_display(ctx, strip_dollar(a.expr), "input", mut out) }
+            }
+        }
+    }
+    let nm = node.name.text
+    for a in node.args {
+        if a.is_action {
+            add_display(ctx, a.action_target, "action", mut out)
+        } else if nm == "NavigationLink" && a.label == "to" {
+            add_display(ctx, a.root_ident, "action", mut out)
+        } else if nm == "LabeledContent" && a.label == "value" {
+            add_display(ctx, a.expr, "text", mut out)
+        } else if is_binding_arg_label(nm, a.label) {
+            add_display(ctx, strip_dollar(a.expr), "input", mut out)
+        } else if a.label.is_empty() && has_visible_label(node) {
+            if nm == "Photo" { add_display(ctx, a.expr, "photo", mut out) }
+            else if is_text_tracked_primitive(nm) || nm is "Label" | "Button" | "Menu" | "Section" | "LabeledContent" | "ContentUnavailableView" | "Stepper" {
+                add_display(ctx, a.expr, "text", mut out)
+            }
+        }
+    }
+}
+
+priv fn add_display(ctx: FieldWalkCtx, expr: str, kind: str, mut out: Vec<DisplayBinding>) {
+    let value = subst_guard_params(expr, ctx.display.origins)
+    if value.is_empty() { return }
+    out.push(DisplayBinding {
+        owner: ctx.owner_qname.clone(), expr: move value, kind: kind.clone(), reveal: ctx.display.reveal.clone(),
+    })
+}
+
+// Compare the easiest way to reach each input or action. Keeping an extra
+// menu shortcut is harmless if the inline control still exists.
+priv fn display_key(d: DisplayBinding) -> str { "${d.owner}|${d.kind}|${d.expr}" }
+
+priv fn compare_display(before: Vec<DisplayBinding>, after: Vec<DisplayBinding>, mut report: str) -> bool {
+    let places = Map.new<str, str>()
+    for d in after {
+        let key = display_key(d)
+        if d.reveal.is_empty() || !places.contains(key) { places.insert(move key, d.reveal.clone()) }
+    }
+    let changes = Set.new<str>()
+    for d in before {
+        let key = display_key(d)
+        if places.lookup(key) is .Some(reveal) {
+            if reveal.is_empty() || !d.reveal.is_empty() { continue }
+            if changes.insert(move key) {
+                report.push("- ${d.owner} moved ${d.kind} '${d.expr}' behind $reveal\n")
+            }
+        } else if changes.insert(move key) {
+            report.push("- ${d.owner} no longer presents ${d.kind} '${d.expr}'\n")
+        }
+    }
+    !changes.is_empty()
+}
+
+priv fn append_display_map(bindings: Vec<DisplayBinding>, mut out: str) {
+    out.push("\nPRESENTATION BY SCREEN AND COMPONENT (including conditional branches)\n")
+    let last = ""
+    let seen = Set.new<str>()
+    for d in bindings {
+        if !seen.insert("${display_key(d)}|${d.reveal}") { continue }
+        if d.owner != last {
+            out.push("\n  ${d.owner}\n   ")
+            last = d.owner.clone()
+        } else { out.push(",") }
+        let where = if d.reveal.is_empty() { "" } else { " (${d.reveal})" }
+        out.push(" ${d.kind} ${d.expr}$where")
+    }
+    out.push("\n")
+}
+
+priv fn encode_display(bindings: Vec<DisplayBinding>, mut root: std.bytes.Bytes) {
+    for d in bindings {
+        let b = std.bytes.Bytes.new()
+        pb_string(mut b, 1, d.owner)
+        pb_string(mut b, 2, d.expr)
+        pb_string(mut b, 3, d.kind)
+        pb_string(mut b, 4, d.reveal)
+        pb_msg(mut root, 18, b)
+    }
+}
+
+priv fn read_display(data: [u8]) -> Vec<DisplayBinding> fails { proto.Error } {
+    let out = Vec.new<DisplayBinding>()
+    let r = proto.Reader.new(data, proto.Options {})?
+    while r.next(data)? is .Some(field) {
+        if field.number() != 18 { continue }
+        let b = r.child(data, field)?
+        let d = DisplayBinding { owner: "", expr: "", kind: "", reveal: "" }
+        while b.next(data)? is .Some(f) {
+            match f.number() {
+                1 => d.owner = b.string(data, f)?,
+                2 => d.expr = b.string(data, f)?,
+                3 => d.kind = b.string(data, f)?,
+                4 => d.reveal = b.string(data, f)?,
+                _ => {},
+            }
+        }
+        out.push(move d)
+    }
+    move out
+}
+
+// A normal rebuild must permit intentional removals. Only the explicit
+// comparison command fails on a change to the previous presentation.
+priv fn report_presentation_changes(output: str, display: Vec<DisplayBinding>)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let graph = std.path.join(output, "app_graph.pb")
+    if !std.sys.Fs.exists(graph)? { return }
+    let data = std.sys.Fs.read(graph)?
+    let previous = try { read_display(data)? } catch {
+        proto.Error { .. } => {
+            std.sys.Stdio.eprintln("warning: unreadable previous app graph, presentation changes unknown")
+            return
+        }
+    }
+    let report = ""
+    if compare_display(previous, display, mut report) {
+        std.sys.Stdio.eprintln("Presentation changes since last build:\n$report")
+    }
+}
+
+priv fn has_visible_label(node: ViewNode) -> bool {
+    if !(node.name.text is "Stepper" | "DatePicker" | "Picker" | "Toggle" | "LabeledContent") { return true }
+    for md in node.mods {
+        if md.name.text == "labelsHidden" { return false }
+        if md.name.text == "labelsVisibility" && !md.args.is_empty() && md.args[0].expr == ".hidden" { return false }
+    }
+    true
+}

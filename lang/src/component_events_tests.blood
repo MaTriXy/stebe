@@ -1,0 +1,88 @@
+namespace stebe
+
+priv fn member_picker(body: str) -> str {
+    "module Directory; component MemberList(members: [Member], others: [Member]) emits { pick from members; } { $body }"
+}
+
+test "row events follow the same member through formatting, navigation, graph and journey dispatch" {
+    let list_src = r#"
+module Directory;
+export component MemberList(members: [Member]) emits { pick from members; } {
+    List {
+        ForEach(members) { member in
+            Button(emit: pick) { Text(member.name); }
+        }
+    }
+}
+"#
+    let flow_src = r#"
+module Team;
+import Directory;
+export flow TeamFlow(store: TeamStore) navigation: stack {
+    state list;
+    route detail(id: String) sample: store.sampleMemberId;
+    action showMember(person: Member) from list { push detail(person.id); }
+    view list { MemberList(members: store.members, pick: showMember); }
+    view detail { Text(id); }
+}
+"#
+    let formatted = format_stebe_source("Directory.stebe", list_src)?
+    assert formatted.contains("pick from members;")
+    assert formatted.contains("Button(emit: pick)")
+    assert format_stebe_source("Directory.stebe", formatted)? == formatted
+    let proj = compile_modules([parse_module("Directory.stebe", formatted)?, parse_module("Team.stebe", flow_src)?])?
+    let controls = proj.flow_irs[0].controls
+    assert controls.len() == 1
+    assert controls[0].record_binding == "member in store.members"
+    assert controls[0].action_name == "showMember"
+    assert controls[0].action_arg == "member"
+    assert controls[0].target_name == "detail"
+    assert controls[0].control_id == proj.controls[0].control_id
+    let list = emit_module_swift(proj.modules[0], proj, "base")
+    let flow = emit_module_swift(proj.modules[1], proj, "base")
+    assert list.contains("action: { pick(member) }")
+    assert flow.contains("pick: trigger_showMember")
+    assert flow.contains("machine.showMember(person)")
+    let collectors = ""
+    emit_component_control_collectors(proj, mut collectors)
+    assert collectors.contains("for member in (members)")
+    assert collectors.contains("false, member)")
+    assert collectors.contains(controls[0].control_id)
+}
+
+test "row events reject arbitrary payloads, wrong collections, shadowed rows and effect escapes" {
+    for bad in ["pick(others.first)", "pick(member)", "pick()", "pick(member.id)"] {
+        let src = member_picker("ForEach(members) { member in Button(member.name, emit: $bad); }")
+        assert compile_error([("Directory.stebe", src)]).contains("E_EVENT_ARGUMENT")
+    }
+    for body in [
+        "ForEach(others) { member in Button(member.name, emit: pick); }",
+        "ForEach(members) { member in ForEach(others) { other in Button(other.name, emit: pick); } }",
+        "Button(emit: pick) { Text(others.count); }",
+        "ForEach(members) { member in Text(member.name); }.toolbar { Button(emit: pick) { Text(others.count); } }",
+    ] {
+        assert compile_error([("Directory.stebe", member_picker(body))]).contains("E_EVENT_ROW")
+    }
+    let shadow = member_picker("ForEach(members) { member in when(let member = others.first) { Button(member.name, emit: pick); } }")
+    assert compile_error([("Directory.stebe", shadow)]).contains("E_EVENT_SHADOW")
+    let bypass = member_picker("ForEach(others) { other in Button(other.name, action: pick(other)); }")
+    assert compile_error([("Directory.stebe", bypass)]).contains("E_EVENT_ARGUMENT")
+    let nested = member_picker("ForEach(members) { member in Button(member.title(using: pick), emit: pick); }")
+    assert compile_error([("Directory.stebe", nested)]).contains("E_EVENT_ARGUMENT")
+    let both = member_picker("ForEach(members) { member in Button(member.name, emit: pick, action: dismiss); }")
+    assert compile_error([("Directory.stebe", both)]).contains("E_BUTTON_ACTION")
+}
+
+test "row events check the handler input before Swift emission" {
+    let picker = member_picker("ForEach(members) { member in Button(member.name, emit: pick); }")
+    let flow = r#"
+flow TeamFlow(store: TeamStore) navigation: stack {
+    state list;
+    route detail(id: String);
+    action showMember(id: String) from list { push detail(id); }
+    view list { MemberList(members: store.members, others: store.others, pick: showMember); }
+    view detail { Text(id); }
+}
+"#
+    assert compile_error([("Directory.stebe", "$picker\n$flow")]).contains("E_EVENT_HANDLER")
+}

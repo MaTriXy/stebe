@@ -16,6 +16,7 @@ priv struct StoryboardBuild {
     output: str,
     id: str,
     simulator: bool,
+    domain: str,
 }
 
 priv fn capture_storyboard(root: str, appearance: str, job: StoryboardBuild)
@@ -26,6 +27,10 @@ priv fn capture_storyboard(root: str, appearance: str, job: StoryboardBuild)
     let script = if job.simulator { "run_stebe_sim_storyboard.sh" } else { "run_stebe_storyboard.sh" }
     let render = std.sys.command("$root/swift/StebeLayerExporter/$script")
     render.args = ["$stage/swift", "$stage/StebeStoryboardHost.swift", stage.clone()]
+    if !job.domain.is_empty() {
+        if job.simulator { render.args.push("") } // optional simulator UDID
+        render.args.push(job.domain.clone())
+    }
     let output = swift_run_tool(render, script, "native storyboard capture")?
     if !output.is_empty() { std.sys.Stdio.write_out(output)? }
 
@@ -64,12 +69,17 @@ priv fn save_layout_failure(job: StoryboardBuild) -> str needs { std.sys.Fs } fa
     let dir = "${job.stage}.diagnostics"
     let destination = "${job.output}.failed-layout"
     std.sys.Fs.make_dir_all(dir)?
-    for file in ["layout.txt", "layout.png", "layout_audit.pb", "layout_audit.json"] {
+    // Keep the original frames with the diagnostics. Redlines can obscure
+    // the very pixels needed to diagnose failures on a narrow device.
+    for file in ["layout.txt", "layout.png", "layout_audit.pb", "layout_audit.json", "renders"] {
         let path = "${job.stage}/$file"
         if std.sys.Fs.exists(path)? { std.sys.Fs.rename(path, "$dir/$file")? }
     }
     if std.sys.Fs.exists(destination)? {
         for entry in std.sys.Fs.list(destination)? {
+            if entry.name == "renders" && entry.kind == .Dir &&
+                std.sys.Fs.exists("$destination/layout_audit.json")? &&
+                std.sys.Fs.exists("$destination/renders/render_manifest.json")? { continue }
             if !(entry.name is "layout.txt" | "layout.png" | "layout_audit.pb" | "layout_audit.json") {
                 fail std.sys.io(.Exists, destination)
             }

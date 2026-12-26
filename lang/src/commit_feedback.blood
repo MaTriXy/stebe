@@ -1,0 +1,58 @@
+namespace stebe
+
+pub struct FailureFeedback {
+    // A dotted name denotes a store failure. Bare validation belongs to the schema.
+    failure: str,
+    copy: str,
+}
+
+pub fn Parser.parse_feedback(mut p: Parser) -> Vec<FailureFeedback> fails { Problem } {
+    if !p.eat("{") { return [FailureFeedback { failure: "", copy: p.parse_dotted_path()?.0 }] }
+    let entries = Vec.new<FailureFeedback>()
+    let seen = Set.new<str>()
+    while !p.eat("}") {
+        let start = p.at()
+        let key = if p.eat("validation") { "validation" } else { p.expect(".")?; ".${p.expect_ident()?.text}" }
+        if !seen.insert(key.clone()) { fail err(start.span, "E_COMMIT_FEEDBACK", "duplicate onFailure case '$key'") }
+        p.expect(":")?
+        entries.push(FailureFeedback { failure: move key, copy: p.parse_dotted_path()?.0 })
+        if !p.eat(",") { p.expect("}")?; break }
+    }
+    if entries.is_empty() { fail err(p.at().span, "E_COMMIT_FEEDBACK", "onFailure needs at least one message") }
+    move entries
+}
+
+pub fn format_feedback(entries: Vec<FailureFeedback>) -> str {
+    if entries.len() == 1 && entries[0].failure.is_empty() { return entries[0].copy.clone() }
+    let parts = Vec.new<str>()
+    for entry in entries { parts.push("${entry.failure}: ${entry.copy}") }
+    "{ ${std.text.join(parts, ", ")} }"
+}
+
+pub fn feedback_copy(entries: Vec<FailureFeedback>, failure: str) -> str {
+    for entry in entries { if entry.failure == failure || entry.failure.is_empty() { return entry.copy.clone() } }
+    ""
+}
+
+pub fn check_feedback(mut e: WiredControlEdge, cases: Vec<str>, copies: Map<str, str>, at: SourceSpan) fails { Problem } {
+    if cases.len() == 1 && e.feedback.len() == 1 && e.feedback[0].failure.is_empty() {
+        e.feedback[0].failure = cases[0].clone()
+    }
+    for entry in e.feedback {
+        if entry.failure.is_empty() || !cases.contains(entry.failure) {
+            fail err(at, "E_COMMIT_FEEDBACK", "'${e.action_name}' needs an onFailure message for each of ${std.text.join(cases, ", ")}")
+        }
+    }
+    let messages = Set.new<str>()
+    for fc in cases {
+        let key = feedback_copy(e.feedback, fc)
+        let text = (copies.lookup(key) ?? "").trim()
+        if text.is_empty() {
+            fail err_fix(at, "E_COMMIT_FEEDBACK", "'${e.action_name}' needs non-empty onFailure copy for '$fc'",
+                "use a declared copy key for '$fc' and let the sheet dismiss on success")
+        }
+        if fc != "validation" && !messages.insert(text.clone()) {
+            fail err(at, "E_COMMIT_FEEDBACK", "'${e.action_name}' uses the same message for '$fc' and another store failure")
+        }
+    }
+}

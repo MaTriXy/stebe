@@ -59,6 +59,7 @@ struct ScrollRegionBox: Decodable {
     let content_insets_pt: EdgeInsetsPt?
     let offset_frames: [ScrollOffsetFrameBox]?
     let full_content_png_path: String?
+    let pinned_bottom_pt: RectPt?
 }
 
 struct ElementBox: Decodable {
@@ -74,6 +75,7 @@ struct ElementBox: Decodable {
     let is_interactive: Bool?
     let component_instance_id: String?
     let control_id: String?
+    let scroll_step_index: UInt32?
 }
 
 struct ScreenBoxes: Decodable {
@@ -364,6 +366,7 @@ func isNativeFormOrSystemInputChrome(_ el: ElementBox, byId: [String: ElementBox
     if cls.contains("UIKitTextField")
         || cls.contains("UITextField")
         || cls.contains("UISlider")
+        || cls.contains("UIStepper")
         || cls.contains("UISwitch")
         || cls.contains("UIKitIconPreferringButton")
     {
@@ -399,9 +402,9 @@ func canScrollClearAboveBar(_ rect: RectPt, bar: RectPt, scrollRegions: [ScrollR
         guard maxOffsetY > 0.5 else { continue }
         let vp = region.viewport_frame_pt
         guard let ov = overlapRect(rect, vp) else { continue }
-        let elemArea = max(1.0, rect.width * rect.height)
-        let inViewportRatio = (ov.width * ov.height) / elemArea
-        guard inViewportRatio >= 0.35 else { continue }
+        // A row just entering the viewport can be almost entirely offscreen.
+        // Check whether there is an offset at which the whole row fits.
+        guard ov.width > 0, ov.height > 0, rect.height <= bar.y - vp.y + 1.0 else { continue }
         let maxYAtMaxScroll = rect.maxY - maxOffsetY
         if maxYAtMaxScroll <= bar.y + 1.0 {
             return true
@@ -480,7 +483,10 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
     let scrollRegions = screen.scroll_regions ?? []
     let componentInstances = screen.component_instances ?? []
 
-    let rawTextBoxes = screen.elements.filter { el in
+    // Measure collisions in a common frame. A lazy row from a later scroll
+    // offset never occupies the same screen as the initial set of rows.
+    let initialElements = screen.elements.filter { ($0.scroll_step_index ?? 0) == 0 }
+    let rawTextBoxes = initialElements.filter { el in
         let t = (el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty && el.frame_pt.width > 2 && el.frame_pt.height > 2
             && el.frame_pt.y >= 0 && el.frame_pt.maxY <= H + 2 else { return false }
@@ -709,7 +715,8 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         }
     }
 
-    // SwiftUI synthesizes a combined interactive AccessibilityNode for multi-text Buttons.
+    // A row's accessibility label includes its child text, often with a
+    // value or hint appended. Its touch rectangle isn't a second glyph box.
     let textBoxes = rawTextBoxes.filter { el in
         guard el.is_interactive == true, el.swift_component_name == "AccessibilityNode" else {
             return true
@@ -719,9 +726,12 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         let enclosedChildren = rawTextBoxes.filter { other in
             guard other.node_id != el.node_id, other.is_interactive != true else { return false }
             let ot = (other.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !ot.isEmpty, ot != combined, combined.contains(ot) else { return false }
+            guard !ot.isEmpty, combined.contains(ot) else { return false }
             return rectContains(f, other.frame_pt, tolerance: 2.0)
         }
+        if enclosedChildren.contains(where: {
+            $0.parent_node_id == el.node_id || (el.control_id?.isEmpty == false && $0.control_id == el.control_id)
+        }) { return false }
         return enclosedChildren.count < 2
     }
 
@@ -860,12 +870,13 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
     }
 
     // 3. Leading icon alignment
-    let iconBoxes = screen.elements.filter { el in
+    let iconBoxes = initialElements.filter { el in
         let t = (el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let f = el.frame_pt
         return t.isEmpty && f.width >= 10 && f.width <= 44 && f.height >= 10 && f.height <= 44
             && abs(f.width - f.height) <= 12 && f.y > 54 && f.y < H - 80
-            && !isNativeBarButtonChrome(el.swift_component_name)
+            && !fixedChromeRects.contains(where: { rectContains($0, f) })
+            && !isElementPartOfFixedChrome(el)
             && !isNativeBackButtonInnerElement(el, allElements: screen.elements)
     }
     for tb in bodyTexts {
@@ -969,8 +980,18 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         return t.isEmpty && f.height > 0 && f.height <= 1.5 && f.width >= 120 && f.width < W - 4 && f.y > 60 && f.y < H - 60
     }
     for dv in dividers {
-        let nearbyTexts = bodyTexts.filter { abs($0.frame_pt.maxY - dv.frame_pt.y) < 36 && $0.frame_pt.x > 40 }
-        if let textRail = nearbyTexts.map({ $0.frame_pt.x }).min(), dv.frame_pt.x > 20 && abs(dv.frame_pt.x - textRail) > 8 {
+        // A centred button label can sit near a separator without defining
+        // the row's leading edge. Require an actual leading icon and label.
+        let iconLabels = bodyTexts.filter { text in
+            let label = text.frame_pt
+            guard abs(label.maxY - dv.frame_pt.y) < 36 else { return false }
+            return iconBoxes.contains { icon in
+                let f = icon.frame_pt
+                return abs(f.midY - label.midY) <= 5 && abs(f.x - dv.frame_pt.x) < 8 &&
+                    (1...28).contains(label.x - f.maxX)
+            }
+        }
+        if let textRail = iconLabels.map({ $0.frame_pt.x }).min(), abs(dv.frame_pt.x - textRail) > 8 {
             findings.append(OpticalFinding(
                 severity: .warn,
                 code: "DIVIDER_OFF_RAIL",
@@ -1047,7 +1068,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
 
     if !bottomFixedBars.isEmpty {
         var reportedBarOverlapNodes = Set<String>()
-        for el in screen.elements {
+        for el in initialElements {
             if isElementPartOfFixedChrome(el) {
                 continue
             }
@@ -1089,6 +1110,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
             let ta = (a.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let tb = (b.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if ta == tb { continue }
+            if (a.scroll_step_index ?? 0) != (b.scroll_step_index ?? 0) { continue }
             if a.parent_node_id == b.node_id || b.parent_node_id == a.node_id { continue }
             if isNativeFormOrSystemInputChrome(a, byId: elementById, datePickerRects: datePickerRects)
                 || isNativeFormOrSystemInputChrome(b, byId: elementById, datePickerRects: datePickerRects)
@@ -1100,6 +1122,13 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
             {
                 continue
             }
+            if scrollRegions.contains(where: { region in
+                guard let bar = region.pinned_bottom_pt else { return false }
+                let pinnedA = rectContains(bar, a.frame_pt)
+                let pinnedB = rectContains(bar, b.frame_pt)
+                guard pinnedA != pinnedB else { return false }
+                return canScrollClearAboveBar(pinnedA ? b.frame_pt : a.frame_pt, bar: bar, scrollRegions: [region])
+            }) { continue }
             if isElementPartOfFixedChrome(a) && canScrollClearAboveBar(b.frame_pt, bar: a.frame_pt, scrollRegions: scrollRegions) {
                 continue
             }

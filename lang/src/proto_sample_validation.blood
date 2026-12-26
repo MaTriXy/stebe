@@ -1,0 +1,124 @@
+namespace stebe
+
+priv fn range_expectation(limit: str, unit: str, lower: bool) -> str {
+    let direction = if lower { "at least" } else { "at most" }
+    let suffix = if limit == "1" && unit.ends_with("s") { unit[0..unit.len() - 1].clone() } else { unit.clone() }
+    "expected $direction $limit$suffix"
+}
+
+priv fn validate_range<T: std.Ord + std.Show>(value: T, bounds: ProtoRange<T>, path: str, unit: str, at: SourceSpan)
+    fails { ProblemList } {
+    if bounds.min is .Some(lo) {
+        if value < lo { fail contract_error(at, "E_SAMPLE", "$path: ${range_expectation("$lo", unit, true)}, got $value") }
+    }
+    if bounds.max is .Some(hi) {
+        if value > hi { fail contract_error(at, "E_SAMPLE", "$path: ${range_expectation("$hi", unit, false)}, got $value") }
+    }
+}
+
+priv fn validate_record(types: AppDataTypes, record: SampleRecord, path: str, at: SourceSpan) fails { ProblemList } {
+    let message = app_message(types, record.message_index)
+    for i in 0..message.fields.len() {
+        let field = message.fields[i]
+        let rules = field.rules
+        let values = record.columns[i]
+        let name = "$path.${field.name}"
+        if rules.required && values.is_empty() {
+            fail contract_error(at, "E_SAMPLE", "$name is required")
+        }
+        let repeated = field.label is .Repeated
+        if repeated { validate_range(values.len(), rules.items, name, " items", at)? }
+        for j in 0..values.len() {
+            let item = if repeated { "$name[$j]" } else { name }
+            let value = values[j]
+            if rules.required && field.label is .Singular {
+                let zero = match value {
+                    .Integer(n) => n == 0, .Unsigned(n) => n == 0, .Real(x) => x == 0.0, .Flag(b) => !b,
+                    _ => false,
+                }
+                if zero { fail contract_error(at, "E_SAMPLE", "$item must have a non-default value") }
+            }
+            match value {
+                .Text(text) => {
+                    if rules.scalars.min.is_some() || rules.scalars.max.is_some() {
+                        let count = 0u64
+                        for _ in text.chars() { count += 1 }
+                        validate_range(count, rules.scalars, item, " Unicode code points", at)?
+                    }
+                    validate_range(text.len(), rules.bytes, item, " UTF-8 bytes", at)?
+                },
+                .Bytes(bytes) => validate_range(bytes.len(), rules.bytes, item, " bytes", at)?,
+                .Integer(n) => validate_range(n, rules.signed, item, "", at)?,
+                .Unsigned(n) => validate_range(n, rules.unsigned, item, "", at)?,
+                .Case { enum_name, member } => {
+                    if rules.excluded_cases.contains(member) {
+                        fail contract_error(at, "E_SAMPLE", "$item excludes $enum_name.$member")
+                    }
+                },
+                .Record(row) => validate_record(types, row, item, at)?,
+                _ => (),
+            }
+        }
+    }
+}
+
+priv struct ValidationField {
+    path: str,
+    indent: str,
+}
+
+priv fn emit_range<T: std.Show>(bounds: ProtoRange<T>, expr: str, field: ValidationField, unit: str, mut out: str) {
+    let path = field.path
+    let pad = field.indent
+    if bounds.min is .Some(lo) {
+        out.push("${pad}if $expr < $lo { return \"$path: ${range_expectation("$lo", unit, true)}, got \\($expr)\" }\n")
+    }
+    if bounds.max is .Some(hi) {
+        out.push("${pad}if $expr > $hi { return \"$path: ${range_expectation("$hi", unit, false)}, got \\($expr)\" }\n")
+    }
+}
+
+priv fn emit_validation(fields: Vec<ProtoFieldDecl>, mut out: str) {
+    out.push("\n    public func stebeValidationError() -> String? {\n")
+    for field in fields {
+        let rules = field.rules
+        let name = field.name
+        let ref = "self.${swift_ident(field.member)}"
+        let repeated = field.label is .Repeated
+        let optional = !repeated && (field.label is .Optional || field.typ is .Message(_))
+        if rules.required {
+            let condition = if optional { "$ref == nil" } else if field.typ is .Scalar(.Bool) { "!$ref" } else { "$ref == 0" }
+            let reason = if optional { "is required" } else { "must have a non-default value" }
+            out.push("        if $condition { return \"$name $reason\" }\n")
+        }
+        if repeated { emit_range(rules.items, "UInt64($ref.count)", ValidationField { path: name.clone(), indent: "        " }, " items", mut out) }
+        let pad = if repeated || optional { "            " } else { "        " }
+        let path = if repeated { "$name[\\(index)]" } else { name.clone() }
+        let value = if repeated || optional { "value" } else { ref.clone() }
+        let checks = ""
+        let target = ValidationField { path: path.clone(), indent: pad.clone() }
+        match field.typ {
+            .Scalar(.String) => {
+                emit_range(rules.scalars, "UInt64($value.unicodeScalars.count)", target, " Unicode code points", mut checks)
+                emit_range(rules.bytes, "UInt64($value.utf8.count)", target, " UTF-8 bytes", mut checks)
+            },
+            .Scalar(.Bytes) => emit_range(rules.bytes, "UInt64($value.count)", target, " bytes", mut checks),
+            .Scalar(_) => {
+                emit_range(rules.signed, value, target, "", mut checks)
+                emit_range(rules.unsigned, value, target, "", mut checks)
+            },
+            .Enum(name) => {
+                for member in rules.excluded_cases {
+                    checks.push("${pad}if $value == .${swift_ident(member)} { return \"$path excludes ${short_type_name(name)}.$member\" }\n")
+                }
+            },
+            .Message(_) => checks.push("${pad}if let error = $value.stebeValidationError() { return \"$path.\\(error)\" }\n"),
+        }
+        if checks.is_empty() { continue }
+        if repeated { out.push("        for (index, value) in $ref.enumerated() {\n") }
+        if optional { out.push("        if let value = $ref {\n") }
+        out.push(checks)
+        if repeated || optional { out.push("        }\n") }
+    }
+    out.push("        return nil\n    }\n")
+}

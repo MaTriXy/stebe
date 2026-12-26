@@ -83,6 +83,10 @@ pub struct ParamDecl {
     is_effect: bool,
     effect_arg_ty: str,
     is_binding: bool,
+    is_commit: bool = false,
+    commit_failures: Vec<str> = [],
+    commit_errors: Vec<str> = [],
+    event_source: str = "",
 }
 
 pub struct LocalVarDecl {
@@ -105,6 +109,7 @@ pub struct ViewArg {
     action_target: str,
     action_arg: str,
     action_dismiss: bool,
+    feedback: Vec<FailureFeedback> = [],
 }
 
 pub struct NamedClosure {
@@ -146,6 +151,8 @@ pub struct ComponentDecl {
     params: Vec<ParamDecl>,
     locals: Vec<LocalVarDecl>,
     required_slots: Vec<Token>,
+    value_refs: Vec<Token>,
+    commit_fields: Vec<str> = [],
     body: ViewNode,
 }
 
@@ -155,6 +162,7 @@ pub struct VariantDecl {
     target_name: Token,
     is_flow_variant: bool,
     demoted_slots: Vec<Token>,
+    value_refs: Vec<Token> = [],
     body: ViewNode,
     flow_views: Vec<StateViewDecl>,
 }
@@ -278,6 +286,7 @@ pub struct JourneyStep {
     kind: Token, // tap | reply | tab | dismiss | capture
     target: str,
     value: str,
+    expected_failure: str = "",
 }
 
 pub struct JourneyDecl {
@@ -292,6 +301,7 @@ pub struct AppDecl {
     model_type: Token,
     model_needs: Vec<Token>,
     appearance: str, // "" | "dark" | "light" | "system"
+    tint: Option<Token> = .None,
     root_flow: Option<Token>,
     root_flow_arg: str,
     root_flow_args: Vec<ViewArg>,

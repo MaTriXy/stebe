@@ -31,7 +31,7 @@ priv fn describe_edge(ir: FlowIR, step: CheckedScreenEdge, copy: Map<str, str>) 
         .Action(i) => {
             let tr = ir.transitions[i]
             edge.action_name = tr.name.clone()
-            edge.transition_kind = navigation_kind(tr.kind)
+            edge.transition_kind = if tr.select_tab.is_some() { .TabSwitch } else { navigation_kind(tr.kind) }
             if tr.is_event {
                 edge.coverage_status = .Unverified
                 edge.verification_source = "unverified_external_event"
@@ -59,6 +59,18 @@ priv fn describe_edge(ir: FlowIR, step: CheckedScreenEdge, copy: Map<str, str>) 
         .Dismiss => {
             edge.action_name = "dismiss"
             edge.transition_kind = .Dismiss
+        },
+        .Commit { modal, control, rejection } => {
+            let button = ir.modals[modal].commits[control]
+            edge.action_name = button.action_name.clone()
+            edge.trigger_node_id = button.control_id.clone()
+            edge.human_label = resolve_label(button.label_expr, button.action_name, copy)
+            edge.transition_kind = if rejection.is_none() { .Dismiss } else { .WithinScreenStateChange }
+            if rejection is .Some(i) {
+                let message = button.feedback[i]
+                edge.human_label.push(" (${resolve_label(message.copy, message.failure, copy)})")
+                edge.model_delta_summary = message.failure.clone()
+            }
         },
         .Confirm { modal, button } => {
             let md = ir.modals[modal]

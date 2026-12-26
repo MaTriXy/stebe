@@ -6,29 +6,10 @@ namespace stebe
 
 pub struct WorldSampleData {
     default_id: str,
-    all_ids: Set<str>,
     ids_by_type: Map<str, Vec<str>>,
     type_order: Vec<str>,
     child_counts: Map<str, u64>,
     entity_titles: Map<str, str>,
-}
-
-priv fn to_ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.new()
-    let i = 0u64
-    while i < s.len() {
-        let c = s.byte(i)
-        if c >= 65 && c <= 90 { b.push_byte(c + 32u8) } else { b.push_byte(c) }
-        i += 1
-    }
-    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
-}
-
-priv fn strip_id_suffix(param_name: str) -> str {
-    let lo = to_ascii_lower(param_name)
-    if lo.ends_with("_id") && lo.len() > 3 { return lo[0..lo.len() - 3].clone() }
-    if lo.ends_with("id") && lo.len() > 2 { return lo[0..lo.len() - 2].clone() }
-    move lo
 }
 
 priv fn extract_type_base(raw_ty: str) -> str {
@@ -85,7 +66,6 @@ pub fn build_world_sample(app: AppDecl, world_name: str, modules: Vec<StebeModul
         if pb.world_name() == world_name { seed_name = pb.seed_sample.clone(); break }
     }
     let default_id = ""
-    let all_ids = Set.new<str>()
     let ids_by_type = Map.new<str, Vec<str>>()
     let type_order = Vec.new<str>()
     let counts = Map.new<str, u64>()
@@ -100,7 +80,6 @@ pub fn build_world_sample(app: AppDecl, world_name: str, modules: Vec<StebeModul
                     let list = ids_by_type.lookup(sum.entity_type) ?? Vec.new<str>()
                     for eid in sum.entity_ids {
                         if default_id.is_empty() { default_id = eid.clone() }
-                        let _ = all_ids.insert(eid.clone())
                         list.push(eid.clone())
                     }
                     ids_by_type.insert(sum.entity_type.clone(), move list)
@@ -112,7 +91,7 @@ pub fn build_world_sample(app: AppDecl, world_name: str, modules: Vec<StebeModul
         }
     }
     WorldSampleData {
-        default_id: move default_id, all_ids: move all_ids, ids_by_type: move ids_by_type,
+        default_id: move default_id, ids_by_type: move ids_by_type,
         type_order: move type_order, child_counts: move counts, entity_titles: move titles,
     }
 }
@@ -150,16 +129,8 @@ pub fn resolve_action_entity_type(
             }
         }
     }
-    if !tr.param_name.is_empty() {
-        let stem = strip_id_suffix(tr.param_name)
-        for et in wsample.type_order {
-            if to_ascii_lower(et) == stem { return et.clone() }
-        }
-        for et in wsample.type_order {
-            let lo = to_ascii_lower(et)
-            if lo.ends_with(stem) || lo.starts_with(stem) { return et.clone() }
-        }
-    }
+    // A parameter name does not prove which collection supplies it.
+    // Swift projections can generate valid rows absent from the sample.
     ""
 }
 
@@ -183,4 +154,9 @@ pub fn guard_requires_static_eval(guard: str, locals: Vec<LocalVarDecl>) -> bool
         }
     }
     false
+}
+
+priv fn accepts_selection(ir: FlowIR, action: str) -> bool {
+    let .Some(tr) = ir.find_transition(action) else { return false }
+    !tr.param_ty.is_empty()
 }

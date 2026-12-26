@@ -13,8 +13,9 @@ pub fn check_single_app(
     m: StebeModule,
     modules: Vec<StebeModule>,
     idx: SymbolIndex,
-    flow_irs: Vec<FlowIR>,
+    mut flow_irs: Vec<FlowIR>,
     all_controls: Vec<WiredControlEdge>,
+    fields: Vec<WiredFieldControl>,
 ) -> CheckedApp fails { Problem } {
     if app.tabs.is_empty() && app.root_flow.is_none() {
         fail err(app.name.span, "E_APP", "app '${app.name.text}' must declare either 'root -> Flow' or at least one 'tab'")
@@ -23,7 +24,7 @@ pub fn check_single_app(
         fail err(app.name.span, "E_APP", "a tab container and a single root cannot both own the same scene")
     }
     let tab_flows = Map.new<str, str>()
-    let mounted = Set.new<str>()
+    let mounted = Map.new<str, str>()
     if app.root_flow is .Some(rf) {
         let resolved = resolve_visible_symbol(idx, m, rf.text, "flow", rf.span)?
         let .Some(qflow) = resolved else {
@@ -39,11 +40,13 @@ pub fn check_single_app(
         let .Some(qflow) = resolved else {
             fail err(t.flow_ref.span, "E_FLOW_REF", "tab '${t.name.text}' references unknown flow '${t.flow_ref.text}'")
         }
-        if !mounted.insert(qflow.clone()) {
+        if mounted.contains(qflow) {
             fail err(t.flow_ref.span, "E_TAB_IDENTITY", "multiple tab roots for '$qflow' would share one capture identity")
         }
+        mounted.insert(qflow.clone(), t.name.text.clone())
         tab_flows.insert(t.name.text.clone(), move qflow)
     }
+    check_tab_selections(mut flow_irs, mounted, tab_flows)?
     for sh in app.sheets {
         let resolved = resolve_visible_symbol(idx, m, sh.flow_ref.text, "flow", sh.flow_ref.span)?
         let sh_comp = resolve_visible_symbol(idx, m, sh.flow_ref.text, "sheet", sh.flow_ref.span)?
@@ -83,7 +86,7 @@ pub fn check_single_app(
         let .Some(fir) = find_flow_ir(flow_irs, qflow) else {
             fail err(j.start_tab.span, "E_FLOW_REF", "no checked flow '$qflow' for journey '${j.name.text}'")
         }
-        journeys.push(resolve_and_verify_journey(app, j, fir, tab_flows, flow_irs, all_controls, modules)?)
+        journeys.push(resolve_and_verify_journey(app, j, fir, tab_flows, flow_irs, all_controls, modules, fields)?)
     }
     CheckedApp {
         tab_flows: move tab_flows, journeys: move journeys,

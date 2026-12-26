@@ -50,7 +50,50 @@ priv fn swift_system_color(sys: str) -> str {
     "Color.primary"
 }
 
-pub fn emit_tokens_swift(td: TokensDecl, mut out: str) {
+priv fn app_tint(modules: Vec<StebeModule>) -> str {
+    for m in modules {
+        for a in m.apps {
+            if a.tint is .Some(tint) {
+                for om in modules {
+                    for td in om.tokens_decls {
+                        for c in td.colors {
+                            if c.name.text == tint.text && c.system_name.is_empty() { return tint.text.clone() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn readable_ink(hex: str) -> str {
+    if contrast_ratio(hex, "#FFFFFF") >= 4.5 { "0xFFFFFF" } else { "0x000000" }
+}
+
+// Native confirmation actions own their white label. Prefer the other
+// appearance's accent over changing its hue if the current one is too pale.
+priv fn confirmation_tint(base: str, other: str) -> str {
+    let hex = if contrast_ratio(base, "#FFFFFF") >= 4.5 { base } else { other }
+    if contrast_ratio(hex, "#FFFFFF") >= 4.5 { return "0x${hex[1..7]}" }
+    // Both accents are pale. Find the lightest darker shade with the
+    // requested contrast, preserving the ratio between RGB components.
+    let rgb = Vec.new<u64>()
+    for i in [1u64, 3u64, 5u64] {
+        rgb.push((hex_nibble(base.byte(i)) * 16 + hex_nibble(base.byte(i+1))).to_u64())
+    }
+    let scale = 255u64
+    while scale > 0 {
+        let bytes = Vec.new<u8>()
+        for channel in rgb { bytes.push((channel * scale / 255).to_u8()) }
+        let candidate = std.enc.hex_str(bytes)
+        if contrast_ratio("#$candidate", "#FFFFFF") >= 4.5 { return "0x$candidate" }
+        scale -= 1
+    }
+    "0x000000"
+}
+
+pub fn emit_tokens_swift(td: TokensDecl, tint: str, mut out: str) {
     out.push("public enum StebeColor {\n")
     out.push("    private static func dynamic(_ light: Int, _ dark: Int) -> Color {\n")
     out.push("        #if canImport(UIKit)\n")
@@ -66,6 +109,14 @@ pub fn emit_tokens_swift(td: TokensDecl, mut out: str) {
         if !c.system_name.is_empty() {
             out.push("    public static let ${swift_ident(c.name.text)} = ${swift_system_color(c.system_name)}\n")
         } else {
+            if tint == c.name.text {
+                let light = readable_ink(c.light_hex.text)
+                let dark = readable_ink(c.dark_hex.text)
+                out.push("    static let stebeProminentInk = dynamic($light, $dark)\n")
+                let day = confirmation_tint(c.light_hex.text, c.dark_hex.text)
+                let night = confirmation_tint(c.dark_hex.text, c.light_hex.text)
+                out.push("    static let stebeConfirmationTint = dynamic($day, $night)\n")
+            }
             let lh = c.light_hex.text[1..7]
             let dh = c.dark_hex.text[1..7]
             out.push("    public static let ${swift_ident(c.name.text)} = dynamic(0x$lh, 0x$dh)\n")

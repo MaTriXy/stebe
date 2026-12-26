@@ -48,7 +48,7 @@ pub fn format_present_args_from_state(
     for a in md.present_args {
         if !a.label.is_empty() {
             let ev = if flow_acts.contains(a.expr) { "trigger_${a.expr}" } else { map_token_expr(a.expr) }
-            eff_by_label.insert(a.label.clone(), move ev)
+            eff_by_label.insert(a.label.clone(), swift_sheet_argument(md, a, ev))
         }
     }
     let parts = Vec.new<str>()
@@ -108,24 +108,20 @@ pub fn build_sheet_init_call_args(c: ComponentDecl, md: IRModal, payload_var: st
 }
 
 pub fn sample_arg_for_transition(ir: FlowIR, tr: IRTransition) -> str {
-    let needs_param = !tr.param_ty.is_empty() && (
-        tr.kind == "present_sheet"
-        || ((tr.kind == "present_alert" || tr.kind == "present_dialog") && !tr.target_arg.is_empty())
-        || ((tr.kind == "push" || tr.kind == "become") && !tr.target_arg.is_empty())
-    )
+    let needs_param = tr.machine_uses_payload()
     if !needs_param { return "" }
     if !tr.sample_expr.is_empty() { return map_token_expr(tr.sample_expr) }
     if tr.kind == "push" {
         for r in ir.routes {
-            if r.name == tr.target_state && !r.sample_expr.is_empty() { return map_token_expr(r.sample_expr) }
+            if r.name == tr.target_state && r.param_ty == tr.param_ty && !r.sample_expr.is_empty() { return map_token_expr(r.sample_expr) }
         }
     } else if tr.kind == "become" {
         for p in ir.phases {
-            if p.name == tr.target_state && !p.sample_expr.is_empty() { return map_token_expr(p.sample_expr) }
+            if p.name == tr.target_state && p.param_ty == tr.param_ty && !p.sample_expr.is_empty() { return map_token_expr(p.sample_expr) }
         }
     } else if tr.kind == "present_alert" || tr.kind == "present_dialog" {
         for md in ir.modals {
-            if md.swift_case == tr.target_modal_case && !md.sample_expr.is_empty() { return map_token_expr(md.sample_expr) }
+            if md.swift_case == tr.target_modal_case && md.param_ty == tr.param_ty && !md.sample_expr.is_empty() { return map_token_expr(md.sample_expr) }
         }
     }
     if tr.param_ty == "String" { return "\"stebe-sample\"" }
@@ -203,8 +199,22 @@ pub fn journey_mutates_local(rj: ResolvedJourney, ir: FlowIR, local_name: str) -
     false
 }
 
-pub fn journey_has_edit(rj: ResolvedJourney) -> bool {
-    for rs in rj.steps { if rs.kind == "edit" { return true } }
+// A capture only replays the prefix up to this frame. Edits after dismissal
+// belong to a fresh invocation, even when it opens the same record.
+pub fn mutates_open_sheet(rj: ResolvedJourney, start: u64, resolved: i64, stop: i64, modal: Option<IRModal>) -> bool {
+    let index = resolved
+    for i in start..rj.steps.len() {
+        let step = rj.steps[i]
+        if step.kind == "capture" || step.kind == "assert" { continue }
+        index += 1
+        if stop >= 0 && index > stop { break }
+        if step.kind == "edit" { return true }
+        if step.kind != "sheet_tap" { break }
+        if modal is .Some(md) {
+            for commit in md.commits { if commit.action_name == step.action_name { return true } }
+        }
+        if step.expected_modal_case.is_empty() { break }
+    }
     false
 }
 

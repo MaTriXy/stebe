@@ -58,6 +58,7 @@ pub fn emit_flow_swift(
         out.push("    public let run_${rq.name}: @Sendable ($pty) async -> ${fname}Machine.${rq.name}Outcome\n")
     }
     out.push("    @State private var machine: ${fname}Machine\n")
+    if ir.selects_tab() { out.push("    @Binding private var stebeTab: StebeTab\n") }
     if uses_motion { out.push("    @Environment(\\.accessibilityReduceMotion) private var stebeReduceMotion\n") }
     if uses_dismiss { out.push("    @Environment(\\.dismiss) private var dismiss\n") }
     for lv in f.locals {
@@ -81,6 +82,7 @@ pub fn emit_flow_swift(
         let pty = if rq.param_ty.is_empty() { "" } else { rq.param_ty }
         init_params.push("run_${rq.name}: @escaping @Sendable ($pty) async -> ${fname}Machine.${rq.name}Outcome")
     }
+    if ir.selects_tab() { init_params.push("stebeTab: Binding<StebeTab>") }
     init_params.push("initialPhase: ${fname}Machine.Phase = $init_case")
     if has_routes { init_params.push("initialPath: [Route] = []") }
     emit_flow_inits(f, ir, init_params, sheet_states, mut out)
@@ -89,20 +91,21 @@ pub fn emit_flow_swift(
     for rq in ir.requests { clear_pendings.push(" pending_${rq.name} = nil;") }
 
     for tr in ir.transitions {
-        let machine_needs_param = !tr.param_ty.is_empty() && (
-            tr.kind == "present_sheet"
-            || ((tr.kind == "present_alert" || tr.kind == "present_dialog") && !tr.target_arg.is_empty())
-            || ((tr.kind == "push" || tr.kind == "become") && !tr.target_arg.is_empty())
-        )
-        let trigger_needs_param = machine_needs_param || (!tr.param_ty.is_empty() && !tr.emit_arg.is_empty())
+        let machine_needs_param = tr.machine_uses_payload()
+        let trigger_needs_param = !tr.param_ty.is_empty()
         let pname = if tr.param_name.is_empty() { "item" } else { tr.param_name.clone() }
         let sig = if trigger_needs_param { "_ $pname: ${tr.param_ty}" } else { "" }
-        let call_arg = if machine_needs_param {
-            if tr.kind == "present_sheet" { pname.clone() } else { tr.target_arg.clone() }
-        } else { "" }
+        // The machine applies the destination projection (e.g. member.id).
+        let call_arg = if machine_needs_param { pname.clone() } else { "" }
         let set_stmt = if tr.set_var.is_empty() { "" } else { " ${swift_ident(tr.set_var)} ${tr.set_op} ${tr.set_expr};" }
         let emit_stmt = if tr.emit_effect.is_empty() { "" } else { " ${tr.emit_effect}(${tr.emit_arg})" }
-        let guard_body = "guard machine.${swift_ident(tr.name)}($call_arg) else { return };${clear_pendings}${set_stmt}${emit_stmt}"
+        // A late tap or session callback cannot switch away from a different tab.
+        let source_guard = if tr.select_tab.is_some() { "stebeTab == .tab_${ir.tab_name}, " } else { "" }
+        let guard_body = "guard ${source_guard}machine.${swift_ident(tr.name)}($call_arg) else { return };${clear_pendings}${set_stmt}${emit_stmt}"
+        if tr.select_tab is .Some(tab) {
+            if !emit_stmt.is_empty() { guard_body.push(";") }
+            guard_body.push(" stebeTab = .tab_${tab.text}")
+        }
         // Guard machine.<action>() atomically BEFORE running any store effect; never use animation completion!
         if action_motions.lookup(tr.name) is .Some(mname) {
             out.push("    private func trigger_${tr.name}($sig) { withAnimation(StebeMotion.${swift_ident(mname)}(reduceMotion: stebeReduceMotion)) { $guard_body } }\n")
@@ -136,7 +139,7 @@ pub fn emit_flow_swift(
         if pname.is_empty() { out.push("        case .${swift_ident(vw.state_name.text)}:\n") }
         else { out.push("        case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
         let vctx = ViewEmitCtx {
-            in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
+            app_ink: !app_tint(all_modules).is_empty(), in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
             flow_qname: ir.flow_qname.clone(), state_name: vw.state_name.text.clone(),
             comp_names: comp_names.clone(), flow_acts: flow_acts.clone(), push_routes: push_routes.clone(),
             control_map: control_map.clone(), copy_keys: copy_keys.clone(),
@@ -153,7 +156,7 @@ pub fn emit_flow_swift(
             if pname.is_empty() { out.push("        case .${swift_ident(vw.state_name.text)}:\n") }
             else { out.push("        case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
             let vctx = ViewEmitCtx {
-                in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
+                app_ink: !app_tint(all_modules).is_empty(), in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
                 flow_qname: ir.flow_qname.clone(), state_name: vw.state_name.text.clone(),
                 comp_names: comp_names.clone(), flow_acts: flow_acts.clone(), push_routes: push_routes.clone(),
                 control_map: control_map.clone(), copy_keys: copy_keys.clone(),
@@ -187,7 +190,7 @@ pub fn emit_flow_swift(
             out.push("                #if STEBE_EXPORT_HOST\n")
             if has_state {
                 let st_args = format_present_args_from_state(md, all_modules, flow_acts, "stebeSt")
-                out.push("                if let stebeSt = stebeSheetState_${swift_ident(md.target_component)} {\n")
+                out.push("                if let stebeSt = stebeSheetState_${swift_ident(md.target_component)}?.value {\n")
                 out.push("                    ${md.target_component}($st_args)\n")
                 out.push("                        .stebeTrackComponent(\"${md.target_component}\", instanceID: \"$inst_id\")\n")
                 out.push("                        .stebeWrapExportSheet()\n")
@@ -258,7 +261,7 @@ priv fn format_present_args_ir(md: IRModal, item_var: str, flow_acts: Set<str>) 
                 parts.push(move ev)
             }
         } else {
-            parts.push("${a.label}: $ev")
+            parts.push("${a.label}: ${swift_sheet_argument(md, a, ev)}")
         }
     }
     std.text.join(parts, ", ")
@@ -276,16 +279,18 @@ pub fn emit_flow_alerts_ir_swift(modals: Vec<IRModal>, mut out: str) {
             } else {
                 out.push("\n        .alert(${md.title_expr}, isPresented: $bind_expr, presenting: machine.alertPayload_$aname) { ${md.param_name} in\n")
             }
-            emit_alert_buttons_ir_swift(md, mut out)
-            out.push("        } message: { _ in\n            Text(${md.message_expr})\n        }")
         } else {
             if md.kind == "dialog" {
                 out.push("\n        .confirmationDialog(${md.title_expr}, isPresented: $bind_expr, titleVisibility: .visible) {\n")
             } else {
                 out.push("\n        .alert(${md.title_expr}, isPresented: $bind_expr) {\n")
             }
-            emit_alert_buttons_ir_swift(md, mut out)
-            out.push("        } message: {\n            Text(${md.message_expr})\n        }")
+        }
+        emit_alert_buttons_ir_swift(md, mut out)
+        out.push("        }")
+        if !md.message_expr.is_empty() {
+            let item = if md.param_ty.is_empty() { "" } else { " _ in" }
+            out.push(" message: {$item\n            Text(${md.message_expr})\n        }")
         }
     }
 }

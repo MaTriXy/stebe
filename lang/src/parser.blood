@@ -167,6 +167,10 @@ pub fn Parser.parse_local_var(mut p: Parser) -> LocalVarDecl fails { Problem } {
 priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) -> ComponentDecl fails { Problem } {
     let name = p.expect_ident()?
     let params = p.parse_params()?
+    if !is_sheet && p.eat("emits") {
+        p.parse_component_events(mut params)?
+        p.collect_value_refs = true
+    }
     let slots = Vec.new<Token>()
     if p.eat("requires") {
         p.expect("{")?
@@ -186,7 +190,7 @@ priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) ->
     p.expect("}")?
     ComponentDecl {
         exported, is_sheet, name: move name, params: move params,
-        locals: move locals, required_slots: move slots, body: move body,
+        locals: move locals, required_slots: move slots, value_refs: p.take_value_refs(), body: move body,
     }
 }
 
@@ -223,10 +227,11 @@ priv fn Parser.parse_variant(mut p: Parser, exported: bool) -> VariantDecl fails
             demoted_slots: move demoted, body: move empty_view, flow_views: move fviews,
         }
     }
+    p.collect_value_refs = true
     let body = p.parse_view_node(0)?
     p.expect("}")?
     VariantDecl {
         exported, name: move name, target_name: move target, is_flow_variant: false,
-        demoted_slots: move demoted, body: move body, flow_views: Vec.new<StateViewDecl>(),
+        demoted_slots: move demoted, value_refs: p.take_value_refs(), body: move body, flow_views: Vec.new<StateViewDecl>(),
     }
 }

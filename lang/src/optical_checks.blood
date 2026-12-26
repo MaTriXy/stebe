@@ -138,6 +138,24 @@ priv fn verify(tool: str, png: str)
     let overlap = bars.screens[0].findings[0]
     assert overlap.code == "BAR_OVERLAP" && overlap.affected_component_name == "Button" && overlap.scroll_step_index == 1
 
+    // At a scroll boundary the tab glyph can overlap a row's accessibility
+    // bounds. It is not the row's icon. An actual inset divider still fails.
+    let chrome = audit(tool, png, "scrolling-row", exit: 0,
+        extra: r#""fixed_chrome_rects_pt":[{"x":0,"y":745,"width":402,"height":129}],
+                  "scroll_regions":[{"viewport_frame_pt":{"x":0,"y":0,"width":402,"height":874},"max_offset_y_pt":200}]"#,
+        elements: r#"[
+            {"node_id":"row","rendered_text":"Bread","frame_pt":{"x":85,"y":739,"width":132,"height":22}},
+            {"node_id":"tab","swift_component_name":"CALayer","component_instance_id":"list","frame_pt":{"x":55,"y":752,"width":24,"height":24}},
+            {"node_id":"later","rendered_text":"Milk","scroll_step_index":1,"frame_pt":{"x":85,"y":739,"width":132,"height":22}}
+        ]"#)?
+    assert chrome.screens[0].findings.is_empty()
+    let divider = audit(tool, png, "inset-divider", exit: 0, elements: r#"[
+        {"node_id":"icon","frame_pt":{"x":36,"y":198,"width":24,"height":24}},
+        {"node_id":"label","rendered_text":"Bread","frame_pt":{"x":72,"y":200,"width":132,"height":20}},
+        {"node_id":"divider","frame_pt":{"x":36,"y":238,"width":300,"height":1}}
+    ]"#)?
+    assert divider.screens[0].findings.len() == 1 && divider.screens[0].findings[0].code == "DIVIDER_OFF_RAIL"
+
     let form = audit(tool, png, "native-chrome", exit: 0, elements: r#"[
         {"node_id":"back","frame_pt":{"x":16,"y":64,"width":24,"height":24},
          "swift_component_name":"_UINavigationBarBackIndicatorView","rendered_text":"<","is_interactive":true},

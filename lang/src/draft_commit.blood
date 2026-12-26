@@ -1,0 +1,184 @@
+namespace stebe
+
+// A store owns the failure cases. Each presentation binds a particular operation,
+// so two presentations of the same editor may e.g. create and update respectively.
+pub fn sheet_has_commit(c: ComponentDecl) -> bool {
+    for p in c.params { if p.is_commit { return true } }
+    false
+}
+
+priv fn bound_store_member(modules: Vec<StebeModule>, flow: FlowDecl, expr: str) -> Option<StoreMember> {
+    let path = split_dotted_member(expr)
+    for param in flow.params {
+        if param.name.text != path.0 { continue }
+        let .Some(store) = find_store_by_name(modules, param.ty) else { continue }
+        for mem in store.members {
+            if mem.name.text == path.1 { return .Some(mem.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn edited_fields(c: ComponentDecl, owner: str, arg: str, ty: str, fields: Vec<WiredFieldControl>) -> Vec<str> {
+    let paths = Vec.new<str>()
+    for local in c.locals {
+        if local.is_focus || local.name.text != arg || local.ty != ty { continue }
+        for field in fields {
+            if field.owner_qname != owner || is_const_false(field.guard_expr) || is_const_true(field.disabled_expr) { continue }
+            if field.binding_path == arg || field.binding_path.starts_with("$arg.") { paths.push(field.binding_path.clone()) }
+        }
+    }
+    move paths
+}
+
+priv fn has_bounds<T>(bounds: ProtoRange<T>) -> bool {
+    bounds.min.is_some() || bounds.max.is_some()
+}
+
+// A parent record is constrained whenever any nested record can reject a value.
+priv fn validated_drafts(modules: Vec<StebeModule>) -> Set<str> {
+    let checked = Set.new<str>()
+    let changed = true
+    while changed {
+        changed = false
+        for m in modules {
+            for pf in m.proto_files {
+                for msg in pf.messages {
+                    if checked.contains(msg.name) { continue }
+                    for field in msg.fields {
+                        let rules = field.rules
+                        let nested = if field.typ is .Message(name) { checked.contains(short_type_name(name)) } else { false }
+                        if nested || rules.required || !rules.excluded_cases.is_empty() || has_bounds(rules.scalars)
+                            || has_bounds(rules.items) || has_bounds(rules.bytes) || has_bounds(rules.signed) || has_bounds(rules.unsigned) {
+                            let _ = checked.insert(msg.name.clone())
+                            changed = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move checked
+}
+
+priv fn resolve_commit(modules: Vec<StebeModule>, sheet: str, mut p: ParamDecl, validated: bool) fails { Problem } {
+    for m in modules {
+        for f in m.flows {
+            for act in f.actions {
+                let .Some(sh) = act.present_sheet else { continue }
+                if sh.text != sheet { continue }
+                let binding = for a in act.present_args {
+                    if a.label == p.name.text { break a.expr.clone() }
+                } else { "" }
+                let member = bound_store_member(modules, f, binding)
+                let valid = if member is .Some(mem) {
+                    mem.kind == "command" && mem.params.len() == 1 && mem.params[0].ty == p.effect_arg_ty
+                        && mem.return_ty == "Void" && (validated || !mem.fails_cases.is_empty())
+                } else { false }
+                if !valid {
+                    fail err(sh.span, "E_COMMIT_BINDING",
+                        "'$sheet.${p.name.text}' needs a command taking one ${p.effect_arg_ty} that can fail or requires validation, got '$binding'")
+                }
+                let .Some(mem) = member else { continue }
+                let cases = Vec.new<str>()
+                if validated { cases.push("validation") }
+                for fc in mem.fails_cases { cases.push(".${fc.text}") }
+                cases.sort()
+                if !p.commit_failures.is_empty() && p.commit_failures != cases {
+                    fail err(sh.span, "E_COMMIT_BINDING", "all bindings of '$sheet.${p.name.text}' must have the same failure cases")
+                }
+                p.commit_failures = move cases
+                if !mem.fails_cases.is_empty() {
+                    let ty = req_error_enum_name(mem.name.text)
+                    if !p.commit_errors.contains(ty) { p.commit_errors.push(move ty) }
+                }
+            }
+        }
+    }
+    if p.commit_failures.is_empty() {
+        fail err(p.name.span, "E_COMMIT_BINDING", "present '$sheet' with a declared command for '${p.name.text}' to determine its failure cases")
+    }
+    p.ty = "(${p.effect_arg_ty}) -> StebeFailure_${p.name.text}?"
+}
+
+pub fn check_draft_commits(mut modules: Vec<StebeModule>, mut edges: Vec<WiredControlEdge>, fields: Vec<WiredFieldControl>, mut errors: Vec<Problem>) {
+    let copies = build_copy_text_map(modules)
+    let validated = validated_drafts(modules)
+    let commits = Set.new<str>()
+    for mi in 0..modules.len() {
+        for ci in 0..modules[mi].components.len() {
+            if !modules[mi].components[ci].is_sheet && !sheet_has_commit(modules[mi].components[ci]) { continue }
+            let c = modules[mi].components[ci].clone()
+            if !c.is_sheet {
+                errors.push(err(c.name.span, "E_COMMIT_OWNER", "only a sheet can own a draft commit"))
+                continue
+            }
+            let owner = "${modules[mi].name.text}.${c.name.text}"
+            for pi in 0..c.params.len() {
+                let p = c.params[pi].clone()
+                if !p.is_effect { continue }
+                let constrained = validated.contains(p.effect_arg_ty)
+                if p.is_commit {
+                    let _ = commits.insert("$owner.${p.name.text}")
+                    try { resolve_commit(modules, c.name.text, mut p, constrained)? }
+                    catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
+                }
+                if !p.is_commit && !constrained { continue }
+                let wired = false
+                for e in mut edges {
+                    if e.flow_qname != owner || e.action_name != p.name.text { continue }
+                    wired = true
+                    let at = span_of(modules[mi].file_path, e.line, e.col)
+                    let paths = edited_fields(c, owner, e.action_arg, p.effect_arg_ty, fields)
+                    if !p.is_commit {
+                        if !paths.is_empty() { errors.push(err(at, "E_COMMIT_BINDING", "use commit(${p.effect_arg_ty}) to validate the edited draft before submission")) }
+                        continue
+                    }
+                    if e.control_kind == "ChildCallback" || paths.is_empty() {
+                        errors.push(err(at, "E_COMMIT_DRAFT",
+                            "'${p.name.text}' must submit the sheet's edited ${p.effect_arg_ty} local directly from a Button"))
+                    }
+                    for path in paths {
+                        if !modules[mi].components[ci].commit_fields.contains(path) { modules[mi].components[ci].commit_fields.push(path.clone()) }
+                    }
+                    try { check_feedback(mut e, p.commit_failures, copies, at)? }
+                    catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
+                }
+                if p.is_commit && !wired {
+                    errors.push(err(p.name.span, "E_COMMIT_DRAFT", "bind '${p.name.text}' directly to a Button in this sheet"))
+                }
+                modules[mi].components[ci].params[pi] = move p
+            }
+        }
+    }
+    for m in modules {
+        for flow in m.flows {
+            for p in flow.params {
+                if p.is_commit { errors.push(err(p.name.span, "E_COMMIT_OWNER", "only a sheet can own a draft commit")) }
+            }
+            for act in flow.actions {
+                let .Some(sh) = act.present_sheet else { continue }
+                let .Some(sheet) = find_sheet_component(modules, sh.text) else { continue }
+                for arg in act.present_args {
+                    if for p in sheet.params { if p.is_commit && p.name.text == arg.label { break true } } else { false } { continue }
+                    if bound_store_member(modules, flow, arg.expr) is .Some(mem) && mem.kind == "command" && !mem.fails_cases.is_empty() {
+                        errors.push(err(sh.span, "E_COMMIT_BINDING", "'${arg.expr}' can fail. Bind it to a commit parameter and provide onFailure copy"))
+                    }
+                }
+            }
+        }
+    }
+    for e in edges {
+        if e.target_kind == "commit" && !commits.contains("${e.flow_qname}.${e.action_name}") {
+            errors.push(err(span_of(e.flow_qname, e.line, e.col), "E_COMMIT_OWNER",
+                "onFailure requires a sheet commit parameter, got '${e.action_name}'"))
+        }
+    }
+}
+
+pub fn check_expected_failure(st: JourneyStep, ctrl: WiredControlEdge) fails { Problem } {
+    if st.expected_failure.is_empty() { return }
+    if !feedback_copy(ctrl.feedback, st.expected_failure).is_empty() { return }
+    fail err(st.kind.span, "E_COMMIT_FAILURE", "'${st.target}' does not declare failure '${st.expected_failure}'")
+}

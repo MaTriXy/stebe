@@ -38,6 +38,7 @@ pub fn FmtWriter.flush_remaining_comments(mut w: FmtWriter, indent: u64) {
 }
 
 pub fn fmt_param(p: ParamDecl) -> str {
+    if p.is_commit { return "${p.name.text}: commit(${p.effect_arg_ty})" }
     if p.is_effect {
         return "${p.name.text}: effect(${p.effect_arg_ty})"
     }
@@ -68,6 +69,7 @@ pub fn fmt_params_block(prefix: str, params: Vec<ParamDecl>, suffix: str, indent
 pub fn fmt_view_arg(a: ViewArg) -> str {
     if a.is_action {
         let body = if a.action_dismiss { "${a.expr}, dismiss" } else { a.expr.clone() }
+        if !a.feedback.is_empty() { body.push(", onFailure: ${format_feedback(a.feedback)}") }
         return if a.label.is_empty() { move body } else { "${a.label}: $body" }
     }
     if a.is_raw {
@@ -86,14 +88,22 @@ pub fn fmt_arg_list(prefix: str, args: Vec<ViewArg>, force_parens: bool, indent:
     for a in args { items.push(fmt_view_arg(a)) }
     let joined = std.text.join(items, ", ")
     let single = "$prefix($joined)"
-    if args.len() == 1 || (args.len() <= 3 && indent * 4 + single.len() + 2 <= 120) {
+    let has_cases = for a in args { if a.feedback.len() > 1 { break true } } else { false }
+    if !has_cases && (args.len() == 1 || (args.len() <= 3 && indent * 4 + single.len() + 2 <= 120)) {
         return (move single, false)
     }
     let pad = fmt_pad(indent)
     let inner = fmt_pad(indent + 1)
     let out = "$prefix(\n"
-    for it in items {
-        out.push("$inner$it,\n")
+    for i in 0..args.len() {
+        let a = args[i]
+        if a.feedback.len() <= 1 {
+            out.push("$inner${items[i]},\n")
+        } else {
+            out.push("${inner}action: ${a.expr},\n${inner}onFailure: {\n")
+            for entry in a.feedback { out.push("$inner    ${entry.failure}: ${entry.copy},\n") }
+            out.push("$inner},\n")
+        }
     }
     out.push("$pad)")
     (move out, true)

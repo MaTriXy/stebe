@@ -11,15 +11,30 @@ priv fn is_value_flow_param(f: FlowDecl, label: str) -> bool {
     false
 }
 
+fn emit_storyboard_mount(app: AppDecl, active_tab: str, flow_expr: str, mut out: str) {
+    out.push("                        return AnyView(\n")
+    if !app.tabs.is_empty() && !active_tab.is_empty() {
+        let roots = Vec.new<str>()
+        for t in app.tabs {
+            roots.push(if t.name.text == active_tab { flow_expr.clone() } else { "Color.clear" })
+        }
+        emit_tab_view(app, roots, ".constant(StebeTab.tab_$active_tab)", "                            ", mut out)
+    } else {
+        out.push("                            $flow_expr\n")
+    }
+    emit_app_tint(app, "                            ", mut out)
+    out.push("                        )\n")
+}
+
 priv fn emit_job_view_builder(
     app: AppDecl,
-    active_tab_idx: i64,
     binding: AppFlowBinding,
     plan: StoryboardScreenPlan,
     world_expr: str,
     has_model: bool,
     mut out: str,
 ) {
+    let active_tab = binding.ir.tab_name
     out.push("                    viewBuilder: {\n")
     let path_uses_model = for pe in plan.initial_path_exprs {
         if pe.contains("model") { break true }
@@ -44,6 +59,9 @@ priv fn emit_job_view_builder(
             call_args.push("${a.label}: $ev")
         }
     }
+    if binding.ir.selects_tab() {
+        call_args.push("stebeTab: .constant(.tab_$active_tab)")
+    }
     if !plan.initial_phase_expr.is_empty() {
         call_args.push("initialPhase: ${plan.initial_phase_expr}")
     }
@@ -54,28 +72,7 @@ priv fn emit_job_view_builder(
         call_args.push("initialModal: ${plan.initial_modal_expr}")
     }
     let flow_expr = "${binding.flow.name.text}(${std.text.join(call_args, ", ")})"
-    if !app.tabs.is_empty() && active_tab_idx >= 0 && plan.presentation_kind != "modal_sheet" {
-        out.push("                        return AnyView(\n")
-        out.push("                            TabView(selection: .constant($active_tab_idx)) {\n")
-        let ti = 0i64
-        for t in app.tabs {
-            let icon_mapped = map_token_expr(t.icon_expr)
-            out.push("                                Tab(${t.title_expr}, systemImage: $icon_mapped, value: $ti) {\n")
-            if ti == active_tab_idx {
-                out.push("                                    $flow_expr\n")
-            } else {
-                out.push("                                    Color.clear\n")
-            }
-            out.push("                                }\n")
-            ti += 1
-        }
-        out.push("                            }\n")
-        out.push("                        )\n")
-    } else {
-        out.push("                        return AnyView(\n")
-        out.push("                            $flow_expr\n")
-        out.push("                        )\n")
-    }
+    emit_storyboard_mount(app, if plan.presentation_kind == "modal_sheet" { "" } else { active_tab }, flow_expr, mut out)
     out.push("                    }\n")
 }
 
@@ -101,6 +98,18 @@ pub fn emit_storyboard_host(app: AppDecl, project: CompiledProject) -> str {
 
     out.push("    @MainActor\n    private static func buildJobs() async -> [ScreenRenderJob] {\n")
     out.push("        let appearances = resolvedAppearances()\n")
+    out.push(r#"
+        let env = ProcessInfo.processInfo.environment
+        let profiles: [RenderDeviceProfile] = [.iphone17Pro, .iphone12Mini, .iphone13Mini, .iphoneSe3rdGen]
+        let requestedDevice = env["STEBE_STORYBOARD_DEVICE"] ?? RenderDeviceProfile.iphone17Pro.profileId
+        let requestedSize = env["STEBE_STORYBOARD_TEXT_SIZE"] ?? RenderDynamicTypePreset.default.rawValue
+        guard let device = profiles.first(where: { $0.profileId == requestedDevice }),
+              let textSize = RenderDynamicTypePreset(rawValue: requestedSize) else {
+            FileHandle.standardError.write(Data("Unknown storyboard device or text size.\n".utf8))
+            exit(1)
+        }
+"#)
+    out.push("\n")
     out.push("        var jobs: [ScreenRenderJob] = []\n")
 
     let worlds = storyboard_worlds(app, modules)
@@ -110,9 +119,7 @@ pub fn emit_storyboard_host(app: AppDecl, project: CompiledProject) -> str {
     for w in worlds {
         let wname = w.0
         let wexpr = w.1
-        let bind_idx = 0i64
         for binding in bindings {
-            let tab_idx = if app.tabs.is_empty() { -1i64 } else { bind_idx }
             let screens = collect_flow_storyboard_screens(binding.ir)
             for plan in screens {
                 if !plan.has_storyboard_job {
@@ -130,18 +137,17 @@ pub fn emit_storyboard_host(app: AppDecl, project: CompiledProject) -> str {
                 out.push("                    screenSiteId: \"${plan.screen_site_id}\",\n")
                 out.push("                    stateId: \"$wname\",\n")
                 out.push("                    scenarioId: \"$wname\",\n")
-                out.push("                    deviceProfile: .iphone17Pro,\n")
+                out.push("                    deviceProfile: device,\n")
                 out.push("                    appearance: appearance,\n")
-                out.push("                    dynamicTypePreset: .default,\n")
+                out.push("                    dynamicTypePreset: textSize,\n")
                 out.push("                    settleDelaySeconds: $settle,\n")
                 out.push("                    captureReferencePng: true,\n")
                 out.push("                    nativeOnly: true,\n")
-                emit_job_view_builder(app, tab_idx, binding, plan, wexpr, has_model, mut out)
+                emit_job_view_builder(app, binding, plan, wexpr, has_model, mut out)
                 out.push("                )\n")
                 out.push("            )\n")
                 out.push("        }\n")
             }
-            bind_idx += 1
         }
     }
 

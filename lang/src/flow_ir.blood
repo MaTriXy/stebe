@@ -47,6 +47,7 @@ pub struct IRModal {
     title_expr: str,
     message_expr: str,
     present_args: Vec<ViewArg>,
+    commits: Vec<WiredControlEdge> = [],
     buttons: Vec<IRModalButton>,
     from_states: Vec<str>,
     has_dismiss_control: bool,
@@ -55,6 +56,8 @@ pub struct IRModal {
 
 pub struct IRTransition {
     name: str,
+    // Selection belongs to the enclosing app. The source machine stays put.
+    select_tab: Option<Token>,
     is_event: bool,
     when_idle: bool,
     kind: str, // "become" | "push" | "pop" | "popToRoot" | "stay" | "present_sheet" | "present_alert" | "present_dialog"
@@ -72,6 +75,12 @@ pub struct IRTransition {
     set_op: str,
     set_expr: str,
     line: u64,
+}
+
+// A typed action always receives its payload. The machine needs it only
+// when constructing a destination, including a sheet's captured input.
+pub fn IRTransition.machine_uses_payload(tr: IRTransition) -> bool {
+    !tr.param_ty.is_empty() && (tr.kind == "present_sheet" || !tr.target_arg.is_empty())
 }
 
 pub struct IRRequestArm {
@@ -96,6 +105,7 @@ pub struct IRRequest {
 
 pub struct FlowIR {
     flow_qname: str,
+    tab_name: str = "",
     module_name: str,
     name: str,
     file_path: str,
@@ -159,11 +169,16 @@ pub fn lower_flow_ir(f: FlowDecl, m: StebeModule, modules: Vec<StebeModule>, all
         let froms = Vec.new<str>()
         for fs in act.from_states { froms.push(fs.text.clone()) }
         let can_dismiss = sheet_has_dismiss_control(sh.text, modules)
+        let commits = Vec.new<WiredControlEdge>()
+        for wc in all_controls {
+            if wc.target_kind != "commit" || !wc.flow_qname.ends_with(".${sh.text}") { continue }
+            if !is_const_false(wc.guard_expr) && !is_const_true(wc.disabled_expr) { commits.push(wc.clone()) }
+        }
         modals.push(IRModal {
             kind: "sheet", name: act.name.text.clone(), swift_case: modal_case_for_sheet(act.name.text),
             target_component: sh.text.clone(), param_name: act.param_name.clone(), param_ty: act.param_ty.clone(),
             sample_expr: act.sample_expr.clone(), title_expr: "", message_expr: "",
-            present_args: act.present_args.clone(), buttons: Vec.new<IRModalButton>(),
+            present_args: act.present_args.clone(), buttons: Vec.new<IRModalButton>(), commits: move commits,
             from_states: move froms, has_dismiss_control: can_dismiss, line: act.name.span.line,
         })
     }
@@ -207,6 +222,7 @@ pub fn lower_flow_ir(f: FlowDecl, m: StebeModule, modules: Vec<StebeModule>, all
         let froms = Vec.new<str>()
         for fs in act.from_states { froms.push(fs.text.clone()) }
         let kind = "become"
+        let select_tab: Option<Token> = .None
         let tstate = act.target_state.text.clone()
         let targ = act.target_arg.clone()
         let tmodal_case = ""
@@ -223,11 +239,16 @@ pub fn lower_flow_ir(f: FlowDecl, m: StebeModule, modules: Vec<StebeModule>, all
             tmodal_name = sh.text.clone()
             tstate = ""
             targ = act.param_name.clone()
+        } else if act.nav_op == "select" {
+            kind = "stay"
+            tstate = ""
+            select_tab = .Some(act.target_state.clone())
         } else if !act.nav_op.is_empty() {
             kind = act.nav_op.clone()
         }
         transitions.push(IRTransition {
             name: act.name.text.clone(), is_event: act.is_event, when_idle: act.when_idle, kind: move kind,
+            select_tab: move select_tab,
             param_name: act.param_name.clone(), param_ty: act.param_ty.clone(),
             sample_expr: act.sample_expr.clone(), from_states: move froms,
             target_state: move tstate, target_arg: move targ,

@@ -189,6 +189,7 @@ fn build_component_allowed_roots(m: StebeModule, modules: Vec<StebeModule>, para
         "NavigationLink", "NavigationStack", "LabeledContent", "ContentUnavailableView", "Form", "List", "Section", "ScrollView",
         "VStack", "HStack", "ZStack", "Spacer", "Divider", "Menu", "EmptyView",
         "Picker", "Slider", "Toggle", "TextField", "DatePicker", "ProgressView", "Text", "Label", "Image", "Button",
+        "Stepper", "Photo", "ShareLink", "ViewThatFits",
         "ButtonRole", "Visibility", "ToolbarSpacer", "DefaultToolbarItem", "ToolbarOverflowMenu", "GlassEffectContainer", "Tab",
     ]
     for b in builtins { let _ = allowed.insert(b.clone()) }
@@ -228,7 +229,6 @@ pub fn check_module_boundaries(modules: Vec<StebeModule>, idx: SymbolIndex) fail
     }
     check_import_cycles(modules, idx)?
     for m in modules {
-
         for c in m.components {
             let allowed = build_component_allowed_roots(m, modules, c.params, c.locals)
             check_component_scope(c.body, c.name.text, allowed, m, idx)?
@@ -277,6 +277,7 @@ fn check_component_scope(node: ViewNode, comp_name: str, allowed: Set<str>, m: S
     }
     for a in node.args {
         if a.is_action {
+            for msg in a.feedback { check_root_allowed(first_ident_segment(msg.copy), msg.copy, a.span, comp_name, allowed)? }
             if a.action_target != "dismiss" {
                 check_root_allowed(a.root_ident, a.action_target, a.span, comp_name, allowed)?
             }

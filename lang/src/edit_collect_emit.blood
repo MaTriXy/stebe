@@ -170,7 +170,13 @@ priv fn emit_edit_append(pad: str, ctx: SheetOpCtx, sp: EditAppendSpec, mut out:
         out.push("${pad}        if let st = stebeS, st > 0 { let base = stebeR?.lowerBound ?? 0; let steps = (stebeVal - base) / st; precondition(abs(steps - steps.rounded()) < 1e-6, \"journey ${ctx.jname}: value $val_esc for '${ctx.rs.action_name}' is not aligned to step\") }\n")
         out.push("${pad}    }\n")
     }
-    if !ctx.state_var.is_empty() { out.push("${pad}    ${ctx.state_var}.${sp.bpath} = ${ctx.rs.step_value}\n") }
+    if !ctx.state_var.is_empty() {
+        let reset = if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(sheet) { sheet.commit_fields.contains(sp.bpath) } else { false }
+        let field = "${ctx.state_var}.${sp.bpath}"
+        if reset { out.push("${pad}    let previous = $field\n") }
+        out.push("${pad}    $field = ${ctx.rs.step_value}\n")
+        if reset { out.push("${pad}    if $field != previous { ${ctx.state_var}.stebeCommitFailure = nil }\n") }
+    }
     out.push("${pad}}))\n")
 }
 

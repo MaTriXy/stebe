@@ -1,15 +1,5 @@
 namespace stebe
 
-// Only an exposed tab can be switched by the user. Modal presentations
-// block selection. An in-flight request loses its ticket on disappearance.
-priv struct ParkedTab {
-    phase: str,
-    nav: Vec<str>,
-    selected: str,
-    ints: Map<str, i64>,
-    bools: Map<str, bool>,
-}
-
 // Control-bound compile-time journey verifier and resolver shared by `check`,
 // `app_graph.pb` encoding, `StebeJourneyRunner.swift`, and `StebeStoryboardHost.swift`.
 
@@ -21,9 +11,9 @@ pub fn resolve_and_verify_journey(
     all_irs: Vec<FlowIR>,
     all_controls: Vec<WiredControlEdge>,
     modules: Vec<StebeModule>,
+    all_fields: Vec<WiredFieldControl>,
 ) -> ResolvedJourney fails { Problem } {
     let copy_map = build_copy_text_map(modules)
-    let all_fields = extract_wired_fields(modules)
     let wsample = build_world_sample(app, j.world_name.text, modules)
     let cur_ir = start_ir.clone()
     let phase = cur_ir.initial_phase.clone()
@@ -50,40 +40,17 @@ pub fn resolve_and_verify_journey(
         let cur_scr = if !nav.is_empty() { nav[nav.len() - 1].clone() } else { phase.clone() }
         let before_site = active_site_id(ActiveSiteInfo { ir_name: cur_ir.name.clone(), cur_scr: cur_scr.clone(), active_modal: active_modal.clone(), modal_kind: modal_kind.clone(), modal_name: modal_name.clone() })
 
+        if !st.expected_failure.is_empty() && modal_kind != "sheet" { fail err(st.kind.span, "E_COMMIT_FAILURE", "expected rejection requires an active editor") }
         if st.kind.text == "tab" {
-            let .Some(qflow) = tab_flows.lookup(st.target) else {
+            let title = for t in app.tabs {
+                if t.name.text == st.target { break resolve_label(t.title_expr, st.target, copy_map) }
+            } else {
                 fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' switches to unknown tab '${st.target}'")
             }
-            let .Some(nf) = find_flow_ir(all_irs, qflow) else {
-                fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' tab '${st.target}' has no FlowIR")
-            }
-            if !active_modal.is_empty() {
-                fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "cannot switch tabs through an active presentation")
-            }
-            parked.insert(active_tab.clone(), ParkedTab {
-                phase: move phase, nav: move nav, selected: move sel_id, ints: move local_ints, bools: move local_bools,
-            })
-            cur_ir = move nf
-            active_tab = st.target.clone()
-            pending_req = ""
-            if parked.remove(active_tab) is .Some(previous) {
-                phase = move previous.phase
-                nav = move previous.nav
-                sel_id = move previous.selected
-                local_ints = move previous.ints
-                local_bools = move previous.bools
-            } else {
-                phase = cur_ir.initial_phase.clone()
-                nav = []
-                sel_id = ""
-                let lp = init_flow_locals(cur_ir)
-                local_ints = move lp.0
-                local_bools = move lp.1
-            }
-            let target = if nav.is_empty() { phase.clone() } else { nav[nav.len()-1].clone() }
-            let rs = mk_step(StepBase { kind: "tab", before: before_site, after: "${cur_ir.name}.$target", world: wname.clone(), act: st.target.clone(), lbl: humanize_ident(st.target), exp_scr: target.clone(), rec_id: sel_id.clone(), summary: humanize_ident(st.target) })
-            rs.step_value = st.value.clone()
-            out_steps.push(move rs)
+            out_steps.push(mk_step(StepBase {
+                kind: "tab", before: before_site, after: "", world: wname.clone(), act: st.target.clone(),
+                lbl: move title, exp_scr: "", rec_id: "", summary: "",
+            }))
         } else if st.kind.text == "pop" {
             if !active_modal.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot 'pop' while modal '$active_modal' is active; dismiss it first") }
             if nav.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot 'pop' on empty navigation stack in state '$phase'") }
@@ -133,20 +100,19 @@ pub fn resolve_and_verify_journey(
                 fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot tap '${st.target}' inside sheet '$modal_sheet_q' (no enabled control wires it)")
             }
             let ctrl = matched[0].clone()
-            let save_eff = ""; let draft_ex = ""
-            for pa in modal_present_args {
-                if pa.label == st.target { save_eff = pa.expr.clone() }
-                if pa.label == "draft" { draft_ex = pa.expr.clone() }
-            }
+            let save_eff = for pa in modal_present_args { if pa.label == st.target { break pa.expr.clone() } } else { "" }
+            check_expected_failure(st, ctrl)?
             let lbl = resolve_label(ctrl.label_expr, st.target, copy_map)
             let saved_is_new = modal_is_new.clone()
-            if ctrl.target_kind == "dismiss" || ctrl.target_name.ends_with("+dismiss") {
+            if ctrl.target_kind == "dismiss" || ctrl.target_name.ends_with("+dismiss") || (ctrl.target_kind == "commit" && st.expected_failure.is_empty()) {
                 active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; modal_is_new = ""
             }
             let after_site = active_site_id(ActiveSiteInfo { ir_name: cur_ir.name.clone(), cur_scr: cur_scr.clone(), active_modal: active_modal.clone(), modal_kind: modal_kind.clone(), modal_name: modal_name.clone() })
             let rs = mk_step(StepBase { kind: "sheet_tap", before: before_site, after: after_site, world: wname.clone(), act: st.target.clone(), lbl: lbl.clone(), exp_scr: cur_scr, rec_id: sel_id.clone(), summary: lbl })
             rs.control_id = ctrl.control_id.clone(); rs.expected_modal_case = active_modal.clone()
-            rs.step_value = st.value.clone(); rs.sheet_save_effect = move save_eff; rs.sheet_draft_expr = move draft_ex
+            rs.step_value = st.value.clone(); rs.sheet_save_effect = move save_eff
+            rs.expected_failure = st.expected_failure.clone()
+            if !st.expected_failure.is_empty() { rs.state_summary = resolve_label(feedback_copy(ctrl.feedback, st.expected_failure), st.expected_failure, copy_map) }
             rs.control_action_arg = raw_action_arg(ctrl.action_arg)
             rs.control_guard_expr = ctrl.guard_expr.clone(); rs.control_disabled_expr = ctrl.disabled_expr.clone()
             rs.sheet_is_new = move saved_is_new; rs.candidates = candidates_from_controls(matched, copy_map)
@@ -168,8 +134,8 @@ pub fn resolve_and_verify_journey(
                                 "journey '${j.name.text}' selects unknown $entity_ty id '$explicit_rec' in world '${j.world_name.text}'$note (valid $entity_ty ids: ${std.text.join(valid_list, ", ")})")
                         }
                     }
-                } else if !wsample.all_ids.is_empty() && !wsample.all_ids.contains(explicit_rec) {
-                    fail err(st.kind.span, "E_UNKNOWN_RECORD_ID", "journey '${j.name.text}' selects unknown record id '$explicit_rec' in world '${j.world_name.text}'")
+                } else if want_event || !accepts_selection(cur_ir, st.target) {
+                    fail err(st.kind.span, "E_UNKNOWN_RECORD_ID", "record selection needs a control with a typed payload")
                 }
                 sel_id = explicit_rec.clone()
             } else if !entity_ty.is_empty() {
@@ -330,6 +296,44 @@ pub fn resolve_and_verify_journey(
             out_steps.push(move rs)
         } else {
             fail err(st.kind.span, "E_JOURNEY_STEP", "unknown journey verb '${st.kind.text}' (expected tap, emit, reply, timeout, tab, pop, dismiss, edit, assert, or capture)")
+        }
+        let last = out_steps.len() - 1
+        let tab = selected_tab(cur_ir, out_steps[last])
+        if !tab.is_empty() {
+            let .Some(qflow) = tab_flows.lookup(tab) else {
+                fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' switches to unknown tab '${tab}'")
+            }
+            let .Some(nf) = find_flow_ir(all_irs, qflow) else {
+                fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' tab '${tab}' has no FlowIR")
+            }
+            if !active_modal.is_empty() {
+                fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "cannot switch tabs through an active presentation")
+            }
+            parked.insert(active_tab.clone(), ParkedTab {
+                phase: move phase, nav: move nav, selected: move sel_id, ints: move local_ints, bools: move local_bools,
+            })
+            cur_ir = move nf
+            active_tab = tab.clone()
+            pending_req = ""
+            if parked.remove(active_tab) is .Some(previous) {
+                phase = move previous.phase
+                nav = move previous.nav
+                sel_id = move previous.selected
+                local_ints = move previous.ints
+                local_bools = move previous.bools
+            } else {
+                phase = cur_ir.initial_phase.clone()
+                nav = []
+                sel_id = ""
+                let lp = init_flow_locals(cur_ir)
+                local_ints = move lp.0
+                local_bools = move lp.1
+            }
+            let target = if nav.is_empty() { phase.clone() } else { nav[nav.len()-1].clone() }
+            out_steps[last].selected_tab = move tab
+            out_steps[last].target_screen_site_id = "${cur_ir.name}.$target"
+            out_steps[last].expected_screen_name = target.clone()
+            out_steps[last].state_summary = humanize_ident(target)
         }
     }
     ResolvedJourney {

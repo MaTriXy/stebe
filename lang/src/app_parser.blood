@@ -6,6 +6,7 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
     let model_tok = Token { kind: TokenKind.Ident, text: "", span: name.span.clone() }
     let model_needs = Vec.new<Token>()
     let appearance = ""
+    let tint: Option<Token> = .None
     let root_flow: Option<Token> = .None
     let root_flow_arg = ""
     let root_flow_args = Vec.new<ViewArg>()
@@ -32,6 +33,12 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
             p.expect_semi()?
         } else if kw.text == "provide" {
             provides.push(p.parse_provide_block()?)
+        } else if kw.text == "tint" {
+            if tint.is_some() { fail err(kw.span, "E_APP", "the app already has a tint") }
+            p.expect("color")?
+            p.expect(".")?
+            tint = .Some(p.expect_ident()?)
+            p.expect_semi()?
         } else if kw.text == "appearance" {
             let mode = p.expect_ident()?
             if mode.text != "dark" && mode.text != "light" && mode.text != "system" {
@@ -134,8 +141,13 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
                     }
                     p.expect(")")?
                 }
+                let expected_failure = ""
+                if sk.text == "tap" && val.is_empty() && p.eat("fails") {
+                    if p.eat("validation") { expected_failure = "validation" }
+                    else { p.expect(".")?; expected_failure = ".${p.expect_ident()?.text}" }
+                }
                 p.expect_semi()?
-                steps.push(JourneyStep { kind: move sk, target: move target, value: move val })
+                steps.push(JourneyStep { kind: move sk, target: move target, value: move val, expected_failure: move expected_failure })
             }
             journeys.push(JourneyDecl { name: move jname, start_tab: move start_tab, world_name: move world_name, steps: move steps })
         } else {
@@ -143,7 +155,7 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
         }
     }
     AppDecl {
-        name: move name, model_type: move model_tok, model_needs: move model_needs, appearance: move appearance,
+        name: move name, model_type: move model_tok, model_needs: move model_needs, appearance: move appearance, tint: move tint,
         root_flow: move root_flow, root_flow_arg: move root_flow_arg,
         root_flow_args: move root_flow_args,
         tabs: move tabs, sheets: move sheets, provides: move provides, journeys: move journeys,

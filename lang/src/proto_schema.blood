@@ -23,6 +23,7 @@ pub struct ProtoFieldDecl {
     number: u32,
     label: proto.gen.Label,
     typ: proto.gen.TypeRef,
+    rules: ProtoRules,
 }
 
 pub struct ProtoMessageDecl {
@@ -85,21 +86,30 @@ priv fn contract_source(root: str, path: str) -> str needs { std.sys.Fs } fails 
     move source
 }
 
-priv fn compile_schema(protoc: str, root: str, files: Vec<str>, descriptor: str) -> proto.gen.Schema
+priv fn compile_schema(protoc: str, root: str, files: Vec<str>, dir: str, mut options: Map<str, Vec<u8>>) -> proto.gen.Schema
     needs { std.sys.Fs, std.sys.Process } fails { ProblemList, std.sys.IoError } {
+    let descriptor = std.path.join(dir, "app.protoset")
+    let validation = "buf/validate/validate.proto"
+    std.sys.Fs.make_dir_all(std.path.join(dir, "buf/validate"))?
+    let dest = std.path.join(dir, validation)
+    if std.sys.Fs.exists(std.path.join(root, validation))? {
+        std.sys.Fs.write(dest, std.sys.Fs.read(contract_source(root, validation)?)?)?
+    } else {
+        std.sys.write_text(dest, validation_schema())?
+    }
     let cmd = std.sys.command(protoc)
     cmd.cwd = root.clone()
-    cmd.args = ["--proto_path=.", "--include_imports", "--descriptor_set_out=$descriptor"]
+    cmd.args = ["--proto_path=.", "--proto_path=buf/validate=$dir/buf/validate", "--include_imports", "--descriptor_set_out=$descriptor"]
     for path in files { cmd.args.push(path.clone()) }
     let result = std.sys.Process.run_status(cmd)?
     if result.status != .Code(0) {
         fail contract_error(span_of(files[0], 1, 1), "E_PROTO", result.stderr.trim())
     }
-    let decoded = proto.gen.build_schema_from_descriptor(std.sys.Fs.read(descriptor)?)
-    let .Some(schema) = decoded.schema else {
-        fail contract_error(span_of(files[0], 1, 1), "E_PROTO", proto.gen.render_diagnostics(decoded.diagnostics))
+    let data = std.sys.Fs.read(descriptor)?
+    try { application_schema(data, files, mut options)? } catch {
+        proto.Error { at, fault } => fail contract_error(span_of(files[0], 1, 1), "E_PROTO", "invalid schema descriptor at byte $at: $fault"),
+        _ => ?,
     }
-    move schema
 }
 
 // Let protoc validate the full text format against the exact descriptor we ship.
@@ -148,11 +158,14 @@ pub fn bind_contracts(mut modules: Vec<StebeModule>, project_dir: str, out_dir: 
     let dir = std.sys.Fs.resolve(std.path.join(out_dir, "proto"))?
     std.sys.Fs.make_dir_all(dir)?
     let descriptor = std.path.join(dir, "app.protoset")
-    let schema = compile_schema(protoc, root, files, descriptor)?
+    let options = Map.new<str, Vec<u8>>()
+    let schema = compile_schema(protoc, root, files, dir, mut options)?
     let swift = "// Generated from app.protoset and checked sample messages.\nimport Foundation\n\n"
-    let types = project_schema(schema, mut swift)?
+    let types = project_schema(schema, options, mut swift)?
     for file in schema.files {
         let path = file.path
+        if path == "buf/validate/validate.proto" { continue }
+        if path.starts_with("google/protobuf/") && !std.sys.Fs.exists(std.path.join(root, path))? { continue }
         let src = contract_source(root, path)?
         let dest = std.path.join(dir, path)
         if (try std.path.parent(dest)) is .Ok(parent) { std.sys.Fs.make_dir_all(parent)? }

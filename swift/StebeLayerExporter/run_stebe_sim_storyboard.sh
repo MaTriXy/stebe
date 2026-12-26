@@ -3,7 +3,7 @@
 # Renders every screen, sheet, alert, confirmationDialog, Picker, DatePicker, and TabView using
 # Apple's actual iPhone iOS UIKit & Liquid Glass engine (zero Mac Catalyst chrome discrepancies).
 #
-# Usage: run_stebe_sim_storyboard.sh <swiftDir> <storyboardHostSwift> <outDir> [simUDID]
+# Usage: run_stebe_sim_storyboard.sh <swiftDir> <storyboardHostSwift> <outDir> [simUDID] [domainDir]
 
 set -euo pipefail
 
@@ -29,7 +29,7 @@ IOS_DEPLOYMENT_TARGET="${STEBE_IOS_DEPLOYMENT_TARGET:-27.0}"
 TARGET_TRIPLE="arm64-apple-ios${IOS_DEPLOYMENT_TARGET}-simulator"
 BUNDLE_ID="local.stebe.sim-storyboard-host"
 
-eval "$(python3 - "$SWIFT_DIR" "$STORYBOARD_HOST_SWIFT" "$SCRIPT_DIR" "$IOS_SDK_VERSION:$IOS_DEPLOYMENT_TARGET" <<'PY'
+eval "$(python3 - "$SWIFT_DIR" "$STORYBOARD_HOST_SWIFT" "$SCRIPT_DIR" "$IOS_SDK_VERSION:$IOS_DEPLOYMENT_TARGET" "${5:-}" <<'PY'
 import hashlib, pathlib, shlex, sys
 
 swift_dir = pathlib.Path(sys.argv[1]).resolve()
@@ -62,7 +62,14 @@ dylib_src = str(exp_dir / "IosCoreTextDynamicTypeInterposer.c")
 dylib_hash = hash_files(f"sim-dylib-v3:{sdk_ver}:", [dylib_src])
 core_hash = hash_files(f"sim-core-v3:{sdk_ver}:", exp_files)
 app_inputs = app_swift_files + [str(storyboard_host)]
-host_hash = hash_files(f"sim-host-v3:{sdk_ver}:{dylib_hash}:{core_hash}:", app_inputs)
+host_inputs = app_inputs.copy()
+if sys.argv[5]:
+    domain = pathlib.Path(sys.argv[5])
+    archive = str(domain / "libStebeDomain.a")
+    host_inputs.append(archive)
+    host_inputs.extend(sorted(domain.glob("*.swiftmodule/*.swiftmodule")))
+    app_inputs.extend(["-I", str(domain), archive])
+host_hash = hash_files(f"sim-host-v3:{sdk_ver}:{dylib_hash}:{core_hash}:", host_inputs)
 
 print(f"DYLIB_HASH={shlex.quote(dylib_hash)}")
 print(f"CORE_HASH={shlex.quote(core_hash)}")
@@ -171,6 +178,8 @@ rm -f "$ABS_RENDERS/_stebe_export_done"
 
 xcrun simctl terminate "$SIM_UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
 xcrun simctl install "$SIM_UDID" "$APP_BUNDLE"
+SIMCTL_CHILD_STEBE_STORYBOARD_DEVICE="${STEBE_STORYBOARD_DEVICE:-iphone-17-pro}" \
+SIMCTL_CHILD_STEBE_STORYBOARD_TEXT_SIZE="${STEBE_STORYBOARD_TEXT_SIZE:-default}" \
 SIMCTL_CHILD_STEBE_EXPORT_OUTPUT_DIR="$ABS_RENDERS" \
 SIMCTL_CHILD_STEBE_STORYBOARD_APPEARANCES="${STEBE_STORYBOARD_APPEARANCES:-}" \
     xcrun simctl launch --console "$SIM_UDID" "$BUNDLE_ID"

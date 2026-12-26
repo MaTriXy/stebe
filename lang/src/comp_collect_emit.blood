@@ -60,21 +60,6 @@ priv fn node_calls_any_comp(node: ViewNode, names: Set<str>) -> bool {
     false
 }
 
-pub fn nodes_contain_foreach(nodes: Vec<ViewNode>) -> bool {
-    for n in nodes {
-        if n.kind == "foreach" { return true }
-        if nodes_contain_foreach(n.children) || nodes_contain_foreach(n.else_children) { return true }
-        for md in n.mods { if nodes_contain_foreach(md.children) { return true } }
-        for cl in n.extra_closures { if nodes_contain_foreach(cl.children) { return true } }
-    }
-    false
-}
-
-pub fn mods_contain_foreach(mods: Vec<ModifierCall>) -> bool {
-    for md in mods { if nodes_contain_foreach(md.children) { return true } }
-    false
-}
-
 pub fn count_type_args(ty: str) -> u64 {
     if ty.is_empty() { return 0 }
     let count = 1u64
@@ -179,7 +164,6 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
     } else if node.kind == "foreach" {
         let coll = map_token_expr(strip_leading_dollar(node.loop_source))
         let item = strip_leading_dollar(node.loop_item)
-        let inner_for = nodes_contain_foreach(node.children) || mods_contain_foreach(node.mods)
         if item == "_" {
             out.push("${cur_pad}if !($coll).isEmpty {\n")
             for ch in node.children { emit_comp_walk_node(ch, ctx, "$cur_pad    ", mut uid, mut out) }
@@ -188,9 +172,7 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
         } else {
             let fid = uid; uid += 1
             out.push("${cur_pad}for $item in ($coll) {\n${cur_pad}    _ = $item\n")
-            if !inner_for {
-                out.push("${cur_pad}    if !stebeExplicitRec.isEmpty && stebeRecordID($item) != stebeExplicitRec { continue }\n")
-            }
+            // Match the emitted payload, never the ID of an enclosing row.
             out.push("${cur_pad}    let stebeBeforeFor_$fid = stebeHits.count\n")
             for ch in node.children { emit_comp_walk_node(ch, ctx, "$cur_pad    ", mut uid, mut out) }
             for md in node.mods { for mc in md.children { emit_comp_walk_node(mc, ctx, "$cur_pad    ", mut uid, mut out) } }
@@ -206,6 +188,10 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
                 if a.action_target == "dismiss" {
                     out.push("${cur_pad}stebeDismiss(\"$cid_esc\", \"$lbl_esc\")\n")
                 } else if ctx.eff_params.lookup(a.action_target) is .Some(ep) {
+                    if ep.is_commit {
+                        out.push("${cur_pad}${swift_ident(ep.name.text)}(\"$cid_esc\", \"$lbl_esc\", ${swift_feedback(a.feedback)}, stebeSt.${a.action_arg})\n")
+                        continue
+                    }
                     let dis_s = if a.action_dismiss { "true" } else { "false" }
                     let arg_s = if ep.effect_arg_ty.is_empty() { "" } else { ", ${map_token_expr(a.action_arg)}" }
                     out.push("${cur_pad}${swift_ident(ep.name.text)}(\"$cid_esc\", \"$lbl_esc\", $dis_s$arg_s)\n")
@@ -287,7 +273,7 @@ pub fn emit_component_control_collectors(project: CompiledProject, mut out: str)
     out.push("    private static func stebeMatchesExplicitRec<T>(_ value: T, _ target: String) -> Bool {\n")
     out.push("        if let s = value as? String { return s == target }\n")
     out.push("        let r = stebeRecordID(value)\n")
-    out.push("        return r.isEmpty || r == target\n")
+    out.push("        return !r.isEmpty && r == target\n")
     out.push("    }\n\n")
     for m in modules {
         for c in m.components {
@@ -304,7 +290,8 @@ pub fn emit_component_control_collectors(project: CompiledProject, mut out: str)
                     eff_map.insert(p.name.text.clone(), p.clone())
                     let arg_part = if p.effect_arg_ty.is_empty() { "" } else { ", ${p.effect_arg_ty}" }
                     let n_ign = 3 + count_type_args(p.effect_arg_ty)
-                    eff_sig.push("$pn: @escaping @MainActor (String, String, Bool$arg_part) -> Void = ${default_noop_closure(n_ign)}")
+                    let disposition = if p.is_commit { "@escaping (${c.name.text}.StebeFailure_${p.name.text}) -> LocalizedStringResource" } else { "Bool" }
+                    eff_sig.push("$pn: @escaping @MainActor (String, String, $disposition$arg_part) -> Void = ${default_noop_closure(n_ign)}")
                 } else {
                     sig.push("$pn: ${p.ty}")
                     st_args.push("$pn: $pn")

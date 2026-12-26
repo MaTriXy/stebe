@@ -1,5 +1,7 @@
 # Stebe UI Language Reference
 
+<!-- Row events, display bindings, validation and native capture notes written by AI on 2026.12.26 by GPT-6.3 Astra. -->
+
 Stebe is a compiled UI language for native iOS 27 SwiftUI applications. `.stebe` modules own views, layouts, design tokens, tokenised palettes, copy decks, Apple HIG guardrails, typed `store` contracts, `FlowIR` navigation and modal state machines, async ticket fencing, and typed failure handling. Pure domain stores stay in Foundation/Observation Swift behind declared `.proto` records, `service` protocols, and `store` contracts, while live OS and persistence adapters live in `Adapters/` (`E_SWIFTUI_ESCAPE`, `E_UIKIT_ESCAPE`, `E_DISALLOWED_IMPORT`, `E_AMBIENT_SIDE_EFFECT`, `E_ADAPTER_EXTENSION`).
 
 ## 1. Syntax Discipline & Canonical Formatting
@@ -18,6 +20,10 @@ Stebe is a compiled UI language for native iOS 27 SwiftUI applications. `.stebe`
 - **Module discipline:** UI modules (`component`, `sheet`, `flow`, `variant`, `app`) max 180 lines; data modules (`tokens`, `palette`, `role`, `copy`, `service`, `store`, `sample`) max 300 lines (`E_MODULE_SIZE`). Private by default (`E_PRIVATE_SYMBOL`); exported symbols require descriptive names (`>= 4` chars, `E_TERSE_NAME`); no import cycles (`E_IMPORT_CYCLE`).
 
 ## 2. Protobuf Records, Samples & Exhaustive Palettes
+
+Import `buf/validate/validate.proto` to constrain a value once in the data schema. For example, `string title = 1 [(buf.validate.field).string = { min_len: 1, max_len: 80 }];` counts Unicode code points. Use `max_bytes` for a storage limit in UTF-8 bytes. The compiler checks sample records and emits the same checks for Swift draft submissions. This subset also supports bounded integers, item counts, item constraints, required fields and enum exclusions. Undeclared constraints are not inferred.
+
+Length and fit are separate questions. The native layout pass can catch clipping in the strings it renders. A length bound alone cannot prove that every permitted string fits a particular row.
 
 - **Protobuf schemas & samples:** Declare domain records and enums in `.proto` files and canonical fixture records in `.textproto` files (legacy `schema` and `world` declarations are rejected with `E_OLD_SYNTAX`):
   ```stebe
@@ -44,13 +50,60 @@ Stebe is a compiled UI language for native iOS 27 SwiftUI applications. `.stebe`
 
 ## 4. First-Class Controls, Shapes, Bindings & Declarative Modifiers
 
+Declare `tint color.accent;` inside `app` to share a design token across the live root and the captured states. A bordered content button defaults to the large system control size. For prominent buttons using a custom app tint, Stebe derives contrasting ink for each appearance. Explicit styling remains available. A native `.searchable` field defaults to preserving partial terms without autocorrection or capitalisation and allows interactive keyboard dismissal.
+
+`Photo(record.imageName)` displays a local file from `Assets/`. A missing image fails the capture. A fixed-height, flexible-width cover should place the filled photo in an overlay of a sized shape. This lets the row set its own width even when the photo has a very wide aspect ratio.
+
 Legacy `native view`, `native component`, and silent `raw(...)` escape hatches are removed (`E_NATIVE_VIEW_REMOVED`, `E_RAW_ESCAPE_REMOVED`). Standard iOS controls and shapes are built into Stebe:
 - **Controls:** `Button`, `NavigationLink`, `TextField`, `Toggle`, `Slider` (auto-bridged for integer bindings), `Picker` + `.tag(...)` + `.pickerStyle(...)`, `DatePicker`, `ProgressView` (clamped), `Label`, `Icon`, `ContentUnavailableView` (multi-trailing closures), `List`, `Form`, `Section`, `ScrollView`, `Menu`, `.searchable(...)`, `.swipeActions(...)`, `.contextMenu { ... }`, `.toolbar { ToolbarItem(...) { ... } }`.
 - **Shapes:** `Circle()`, `Capsule()`, `RoundedRectangle(...)`, `SegmentedRing(completed:, total:, lineWidth:, trackColor:, progressColor:)`.
 - **Bindings & local state:** Component/sheet parameters accept `binding(T)` and `effect(T)`; `local edited: SyncUp = draft;` emits safe `init`-seeded `@State`; `ForEach($syncUp.attendees) { $attendee in ... }.onDelete(perform: ...);` supports editable lists.
 - **Declarative modifier allowlist:** Only allowlisted declarative SwiftUI modifiers are permitted (`E_UNKNOWN_MODIFIER`). Imperative lifecycle and callback modifiers (`.onAppear`, `.onDisappear`, `.onChange`, `.task`, `.gesture`, `.onTapGesture`, `.onReceive`, `.onSubmit`, etc.) are rejected statically (`E_IMPERATIVE_MODIFIER`).
 
+### Row events
+
+Declare which collection an event comes from. Stebe infers the payload type from the input and supplies the row that owns the button.
+
+```stebe
+component MemberList(members: [Member]) emits {
+    pick from members;
+} {
+    List {
+        ForEach(members) { member in
+            Button(member.name, emit: pick);
+        }
+    }
+}
+
+flow TeamFlow(store: TeamStore) navigation: stack {
+    state list;
+    route detail(id: String) sample: store.sampleMemberId;
+    action showMember(person: Member) from list { push detail(person.id); }
+    view list { MemberList(members: store.members, pick: showMember); }
+    view detail { Text(id); }
+}
+```
+
+The button must be inside a `ForEach` over the declared input. A button can emit a named event without arguments. Supplying a record, calling `pick` as an effect, shadowing the row, or wiring `pick` to an action expecting a different type fails compilation. The flow can project the selected record to an ID as shown above.
+
 ## 5. Flows, `FlowIR` Model Checking, Navigation & Typed Failures
+
+Use `action viewBasket from list { select basket; }` to resume another tab. The selected tab keeps its own route stack and locals. Both tabs see the same application model. A journey can check this by returning to the first tab and continuing from its previous screen.
+
+Use `commit(TaskDraft)` as the callback type for an editor that can fail. The editor works on a local copy. Bind the callback at presentation to a declared store command such as `command saveTask(_ draft: TaskDraft) fails { invalid, unavailable };`.
+
+```stebe
+Button(
+    TaskCopy.save,
+    action: onSave(edited),
+    onFailure: {
+        .invalid: TaskCopy.rejected,
+        .unavailable: TaskCopy.offline,
+    },
+);
+```
+
+Include a `validation` arm for a schema-constrained draft. A single failure needs only a copy key. Schema rejection prevents the call. A store rejection keeps the edited fields open with feedback. Success dismisses the sheet. In a journey, `tap onSave fails .invalid;` checks the real operation's result. It cannot force that result.
 
 Every `flow` lowers into typed `FlowIR` and runs Stebe's bounded structural product-state model checker over `(phase, nav_stack, active_modal, pending_request)`:
 - **Navigation, states & annotations:** `navigation: stack` emits `NavigationStack(path:)`. Declare root `state` phases (or `terminal state <name>;` when a state is intentionally terminal) and pushed `route` destinations (or `recursive route <name>;` when unbounded drill-down is intended), with `sample: <expr>` on parameterised states, routes, alerts, and actions for deterministic storyboard rendering.
@@ -72,6 +125,8 @@ Every `flow` lowers into typed `FlowIR` and runs Stebe's bounded structural prod
 - **Model-checked flow invariants:** `E_MODAL_COLLISION` (no competing modals), `E_MODAL_TRAP` (every modal is dismissible), `E_DEADLOCK_STATE` (every non-terminal state reaches live root), `E_NAV_CYCLE` (no accidental push cycles unless `recursive route`), `E_REQUEST_REENTRANT`, and `E_STATE_SPACE_LIMIT` (4,096-state bound).
 
 ## 6. Typed `store` Contracts, Effect Services & Named Preview Worlds
+
+To use an existing local Swift package, place `SwiftPackage.json` beside the Stebe sources, for example `{"path":"../Core","products":["Accounts"]}`. Each selected library product must share its importable module name. Stebe links it into the app, contract runner and native capture host. The package checks reject UI dependencies. They cannot establish the purity of arbitrary Swift methods.
 
 - **Effect services (`export service`):** Declare external capabilities as `Sendable` Swift protocols:
   ```stebe
@@ -112,9 +167,11 @@ Every `flow` lowers into typed `FlowIR` and runs Stebe's bounded structural prod
 ## 8. CLI Commands
 
 - `stebe fmt <dir> [--check]`: format `.stebe` files canonically (or verify formatting in CI).
-- `stebe check <dir>`: run the strict fast prefix of `stebe build` (compiler-backed Swift boundary allowlist, all 117 Blood static & `FlowIR` checks, and `swiftc -typecheck` with `#sourceLocation` mapping back to `.stebe`).
+- `stebe check <dir>` runs the static checks and Swift typecheck with source locations mapped back to Stebe.
 - `stebe sig <dir>`: print the flat greppable symbol signature index (`app.sig`).
 - `stebe map <dir>` / `stebe impact <dir> <symbol>`: print the compiled screen/control map or symbol blast radius.
-- `stebe compare <baseDir> <candidateDir>`: structural regression gate (exits 3 on weakened roles or broken/removed wired controls).
+- `stebe compare <baseDir> <candidateDir>` exits 3 on structural regressions, including a display binding removed or moved behind a menu. Fields and actions are derived from the layout through nested components. A normal rebuild reports changes against the last published graph and permits intentional changes. The map includes conditional branches, so an entry does not prove that the user saw it.
 - `stebe build <dir> [--out <outDir>] [--no-render]`: compile SwiftUI modules, run compiled journeys + 500-step `FlowIR` trace check + store contract tests (`E_MISSING_VERIFICATION`), build clean `<Product>.app`, render multi-world native iOS 27 storyboard PNGs, run hard-gating optical layout audit (`E_OPTICAL_REDLINE`, `layout.txt` + `layout.png`), and emit `app_graph.pb`, `map.txt`, and `app.sig`.
-- `stebe serve <dir>`: serve the live spatial storyboard viewer from `app_graph.pb`.
+- `stebe serve <dir>` serves the live viewer from `application_screen_graph.pb` and the matching measurements and captures. The viewer groups screens by application tab and lets you switch between compiled sample worlds.
+
+To test a narrow layout, set `STEBE_STORYBOARD_DEVICE=iphone-12-mini` for a separate build. Set `STEBE_STORYBOARD_APPEARANCES=light,dark` for both appearances. A build can also select `STEBE_STORYBOARD_TEXT_SIZE` from `default`, `accessibility_large` or `accessibility_xxl`. Each build targets one device profile and text size. The headless Catalyst host emulates layout traits. It does not measure a physical phone.

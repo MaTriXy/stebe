@@ -60,7 +60,7 @@ pub fn emit_flow_export_modal_fields(ir: FlowIR, sheet_states: Vec<str>, mut out
         out.push("    @State private var stebeDidApplyInitialModal: Bool = false\n")
     }
     for sn in sheet_states {
-        out.push("    private let stebeSheetState_${swift_ident(sn)}: ${sn}.StebeState?\n")
+        out.push("    private let stebeSheetState_${swift_ident(sn)}: StebeSnapshot<${sn}.StebeState>?\n")
     }
     out.push("    #endif\n")
 }
@@ -174,6 +174,10 @@ priv fn emit_typed_throws_init_if_eligible(
         fwd.push("run_${rq.name}: { ${closure_param}do throws(${info.error_enum}) { $ok_expr } catch { switch error { ${std.text.join(cases, "; ")} } } }")
         ri += 1
     }
+    if ir.selects_tab() {
+        params.push("stebeTab: Binding<StebeTab>")
+        fwd.push("stebeTab: stebeTab")
+    }
     params.push("initialPhase: ${fname}Machine.Phase = $init_case")
     fwd.push("initialPhase: initialPhase")
     if has_routes {
@@ -215,6 +219,7 @@ priv fn emit_single_flow_init(
 ) {
     let fname = ir.name
     out.push("    public init(${std.text.join(params, ", ")}) {\n")
+    if ir.selects_tab() { out.push("        self._stebeTab = stebeTab\n") }
     for p in f.params {
         let pn = swift_ident(p.name.text)
         if p.is_binding { out.push("        self._$pn = $pn\n") } else { out.push("        self.$pn = $pn\n") }
@@ -237,7 +242,7 @@ priv fn emit_single_flow_init(
     if with_export_locals {
         for sn in sheet_states {
             let sni = swift_ident(sn)
-            out.push("        self.stebeSheetState_$sni = initialSheetState_$sni\n")
+            out.push("        self.stebeSheetState_$sni = initialSheetState_$sni.map(StebeSnapshot.init)\n")
         }
     }
     out.push("    }\n")

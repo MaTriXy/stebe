@@ -105,6 +105,12 @@ pub fn check_component_slots_and_effects(modules: Vec<StebeModule>, mut errors: 
                 let kind = if c.is_sheet { "sheet" } else { "component" }
                 for p in c.params {
                     if p.is_effect && !used.contains(p.name.text) {
+                        if !p.event_source.is_empty() {
+                            errors.push(err_fix(p.name.span, "E_UNUSED_EVENT",
+                                "no enabled Button emits '${p.name.text}'",
+                                "use 'emit: ${p.name.text}' inside ForEach(${p.event_source})"))
+                            continue
+                        }
                         errors.push(err_fix(
                             p.name.span, "E_UNUSED_EFFECT",
                             "$kind '${c.name.text}' declares effect parameter '${p.name.text}' but no interactive control wires it",

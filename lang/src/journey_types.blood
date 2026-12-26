@@ -9,11 +9,11 @@ pub struct ControlCandidate {
     action_arg: str,
     field_range_expr: str,
     field_step_expr: str,
-    dismisses_sheet: bool,
     scope_steps: Vec<str>,
 }
 
 pub struct ResolvedJourneyStep {
+    selected_tab: str = "",
     kind: str,
     screen_site_id: str,
     state_id: str,
@@ -27,7 +27,7 @@ pub struct ResolvedJourneyStep {
     record_id: str,
     step_value: str,
     sheet_save_effect: str,
-    sheet_draft_expr: str,
+    expected_failure: str = "",
     control_guard_expr: str,
     control_disabled_expr: str,
     control_record_binding: str,
@@ -101,7 +101,7 @@ pub fn mk_step(b: StepBase) -> ResolvedJourneyStep {
         action_name: b.act.clone(), human_label: b.lbl.clone(), control_id: "",
         target_screen_site_id: b.after.clone(), target_state_id: b.world.clone(),
         expected_screen_name: b.exp_scr.clone(), expected_modal_case: "", record_id: b.rec_id.clone(),
-        step_value: "", sheet_save_effect: "", sheet_draft_expr: "",
+        step_value: "", sheet_save_effect: "",
         control_guard_expr: "", control_disabled_expr: "", control_record_binding: "",
         control_action_arg: "", field_range_expr: "", field_step_expr: "", state_summary: b.summary.clone(), sheet_is_new: "",
         candidates: Vec.new<ControlCandidate>(),
@@ -117,7 +117,6 @@ pub fn candidates_from_controls(edges: Vec<WiredControlEdge>, copy_map: Map<str,
             action_arg: raw_action_arg(wc.action_arg),
             field_range_expr: "",
             field_step_expr: "",
-            dismisses_sheet: wc.target_kind == "dismiss" || wc.target_name.ends_with("+dismiss"),
             scope_steps: wc.scope_steps.clone(),
         })
     }
@@ -133,23 +132,20 @@ pub fn candidates_from_fields(fields: Vec<WiredFieldControl>) -> Vec<ControlCand
             action_arg: fc.binding_path.clone(),
             field_range_expr: fc.range_expr.clone(),
             field_step_expr: fc.step_expr.clone(),
-            dismisses_sheet: false,
             scope_steps: fc.scope_steps.clone(),
         })
     }
     move out
 }
 
-pub fn subst_scope_steps(steps: Vec<str>, amap: Map<str, str>) -> Vec<str> {
-    let out = Vec.new<str>()
-    let active = amap.clone()
+pub fn forward_scope(steps: Vec<str>, mut active: Map<str, str>, mut edge: WiredControlEdge) {
     for s in steps {
         if s.starts_with("COND:") {
             let sub = s[5..s.len()].clone()
-            out.push("COND:${subst_guard_params(sub, active)}")
+            edge.scope_steps.push("COND:${subst_guard_params(sub, active)}")
         } else if s.starts_with("DIS:") {
             let sub = s[4..s.len()].clone()
-            out.push("DIS:${subst_guard_params(sub, active)}")
+            edge.scope_steps.push("DIS:${subst_guard_params(sub, active)}")
         } else if s.starts_with("LET:") {
             let body = s[4..s.len()].clone()
             let eq = 0u64
@@ -158,19 +154,22 @@ pub fn subst_scope_steps(steps: Vec<str>, amap: Map<str, str>) -> Vec<str> {
                 let nm = body[0..eq].clone()
                 let rhs_raw = body[eq + 1..body.len()].clone()
                 let rhs = subst_guard_params(rhs_raw, active)
-                out.push("LET:$nm=$rhs")
+                edge.scope_steps.push("LET:$nm=$rhs")
+                if !edge.record_binding.is_empty() { edge.record_binding.push("; ") }
+                edge.record_binding.push("$nm = $rhs")
                 if nm != "_" { let _ = active.remove(nm) }
             }
         } else if s.starts_with("FOR:") {
             let p = split_record_binding_in(s[4..s.len()].clone())
             if !p.0.is_empty() {
                 let coll = subst_guard_params(p.1, active)
-                out.push("FOR:${p.0} in $coll")
+                edge.scope_steps.push("FOR:${p.0} in $coll")
+                if !edge.record_binding.is_empty() { edge.record_binding.push("; ") }
+                edge.record_binding.push("${p.0} in $coll")
                 if p.0 != "_" { let _ = active.remove(p.0) }
             }
         }
     }
-    move out
 }
 
 pub fn pick_sheet_controls(

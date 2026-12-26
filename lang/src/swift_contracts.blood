@@ -67,7 +67,7 @@ priv fn swift_catalyst_command(name: str, sdk: str, frontend: bool) -> std.sys.C
     cmd.args = ["--sdk", "macosx", "swiftc"]
     if frontend { cmd.args.push("-frontend") }
     cmd.args.append_move([
-        "-sdk", sdk.clone(), "-target", "arm64-apple-ios27.0-macabi",
+        "-sdk", sdk.clone(), "-target", swift_triple(.Catalyst),
         "-F", "$support/System/Library/Frameworks", "-I", "$support/usr/include",
         "-swift-version", "6", "-module-name", name.clone(),
     ])
@@ -116,10 +116,11 @@ priv fn run_swift_contract(test_case: SwiftContract, compiler: std.sys.Command, 
     }
 }
 
-priv fn verify_swift_contracts(out: str, name: str, sdk: str, files: Vec<str>, tests: Vec<SwiftContract>, env: Vec<str>)
+priv fn verify_swift_contracts(out: str, name: str, sdk: str, files: Vec<str>, tests: Vec<SwiftContract>, env: Vec<str>, domain: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { ProblemList, std.sys.IoError } {
     let compiler = swift_catalyst_command(name, sdk, false)
+    link_swift_package(mut compiler, domain, false)
     compiler.args.append_cloned(files)
 
     let workspace = std.path.join(out, ".contracts")

@@ -7,7 +7,19 @@ pub fn fmt_component(mut w: FmtWriter, c: ComponentDecl) {
     let ex = if c.exported { "export " } else { "" }
     let kw = if c.is_sheet { "sheet" } else { "component" }
     let suffix = if c.required_slots.is_empty() { " {" } else { " requires {" }
-    w.out.push(fmt_params_block("${ex}$kw ${c.name.text}", c.params, suffix, 0))
+    let inputs = Vec.new<ParamDecl>()
+    for p in c.params { if p.event_source.is_empty() { inputs.push(p.clone()) } }
+    let emits = inputs.len() != c.params.len()
+    w.out.push(fmt_params_block("${ex}$kw ${c.name.text}", inputs, if emits { " emits {" } else { suffix.clone() }, 0))
+    if emits {
+        w.out.push("\n")
+        for p in c.params {
+            if p.event_source.is_empty() { continue }
+            w.flush_comments_to(p.name.span.line, 1)
+            w.out.push("    ${p.name.text} from ${p.event_source};\n")
+        }
+        w.out.push("}$suffix")
+    }
     w.out.push("\n")
     if !c.required_slots.is_empty() {
         for sl in c.required_slots {
@@ -173,6 +185,8 @@ priv fn fmt_action(mut w: FmtWriter, act: ActionDecl, dialog_names: Set<str>) {
     } else if act.present_sheet is .Some(sh) {
         let call = fmt_arg_list("${pre}present ${sh.text}", act.present_args, false, 2).0
         "$call$mot;"
+    } else if act.nav_op == "select" {
+        "${pre}select ${act.target_state.text}$mot;"
     } else if act.nav_op == "push" {
         let ta = if act.target_arg.is_empty() { "" } else { "(${act.target_arg})" }
         "${pre}push ${act.target_state.text}$ta$mot;"
@@ -205,6 +219,7 @@ pub fn fmt_app(mut w: FmtWriter, a: AppDecl) {
         wrote = true
     }
     if !a.appearance.is_empty() { w.out.push("    appearance ${a.appearance};\n"); wrote = true }
+    if a.tint is .Some(tint) { w.out.push("    tint color.${tint.text};\n"); wrote = true }
     if a.root_flow is .Some(rf) {
         if wrote { w.out.push("\n") }
         let call = fmt_arg_list("root -> ${rf.text}", a.root_flow_args, false, 1).0
@@ -252,6 +267,7 @@ pub fn fmt_app(mut w: FmtWriter, a: AppDecl) {
             if st.kind.text == "edit" { w.out.push("        edit ${st.target} = ${st.value};\n") }
             else if st.kind.text == "assert" { w.out.push("        assert ${st.value};\n") }
             else if st.target.is_empty() { w.out.push("        ${st.kind.text};\n") }
+            else if !st.expected_failure.is_empty() { w.out.push("        tap ${st.target} fails ${st.expected_failure};\n") }
             else if st.value.is_empty() { w.out.push("        ${st.kind.text} ${st.target};\n") }
             else { w.out.push("        ${st.kind.text} ${st.target}(${st.value});\n") }
         }

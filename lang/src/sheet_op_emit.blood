@@ -1,0 +1,87 @@
+namespace stebe
+
+priv fn build_sheet_collect_prefix_args(scomp: ComponentDecl, state_var: str, init_args: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    if !state_var.is_empty() {
+        for p in scomp.params {
+            if !p.is_effect { let pn = swift_ident(p.name.text); parts.push("$pn: $state_var.$pn") }
+        }
+        parts.push("stebeState: $state_var")
+    } else if !init_args.is_empty() {
+        parts.push(init_args.clone())
+    }
+    parts.push("stebeExplicitRec: \"\"")
+    parts.push("stebeHits: stebeHits")
+    move parts
+}
+
+priv fn effect_callback(ip: str, ctx: SheetOpCtx, n_in: u64) -> str {
+    let abind = if n_in > 0 { ", stebeArg" } else { "" }
+    let has_eff = !ctx.rs.sheet_save_effect.is_empty()
+    let key_s = if has_eff && n_in > 0 { "(stebeDis ? \"d:\" : \"k:\") + String(describing: stebeArg)" } else { "(stebeDis ? \"d:\" : \"k:\")" }
+    let eff_call = if has_eff && n_in > 0 { "${ctx.rs.sheet_save_effect}(stebeArg)" } else if has_eff { "${ctx.rs.sheet_save_effect}()" } else { "" }
+    let cb = "${swift_ident(ctx.rs.action_name)}: { stebeCid, stebeLbl, stebeDis$abind in\n"
+    cb.push("${ip}    stebeHits.count += 1\n")
+    cb.push("${ip}    stebeMatched.append((stebeCid, stebeLbl, $key_s, {\n")
+    if !eff_call.is_empty() { cb.push("${ip}        $eff_call\n") }
+    cb.push("${ip}        if stebeDis { precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: sheet ${ctx.rs.action_name} dismiss failed\") }\n")
+    cb.push("${ip}    }))\n${ip}}")
+    move cb
+}
+
+priv fn commit_callback(ip: str, ctx: SheetOpCtx) -> str {
+    let name = ctx.rs.action_name
+    let expected = ctx.rs.expected_failure
+    let outcome = if expected.is_empty() { ".none" } else { ".some(.${swift_rejection(expected)})" }
+    let cb = "${swift_ident(name)}: { stebeCid, stebeLbl, message, draft in\n"
+    cb.push("${ip}    stebeHits.count += 1\n")
+    cb.push("${ip}    stebeMatched.append((stebeCid, stebeLbl, String(describing: draft), {\n")
+    cb.push("${ip}        let result = ${ctx.sheet_name}.stebeCommit_$name(draft, using: ${ctx.sheet_name}.stebeBind_$name(${ctx.rs.sheet_save_effect}), onFailure: message, feedback: &${ctx.state_var}.stebeCommitFailure) {\n")
+    cb.push("${ip}            precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: $name dismiss failed\")\n")
+    cb.push("${ip}        }\n")
+    cb.push("${ip}        guard case $outcome = result else { preconditionFailure(\"journey ${ctx.jname}: $name expected $outcome, got \\(String(describing: result))\") }\n")
+    cb.push("${ip}    }))\n${ip}}")
+    move cb
+}
+
+pub fn emit_sheet_tap_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
+    let ip = "$pad    "
+    out.push("${pad}do {\n")
+    out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
+    out.push("${ip}let stebeHits = StebeHitCounter(); _ = stebeHits\n")
+    if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
+        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args)
+        for p in scomp.params {
+            if !p.is_effect || p.name.text != ctx.rs.action_name { continue }
+            if p.is_commit { parts.push(commit_callback(ip, ctx)) }
+            else { parts.push(effect_callback(ip, ctx, count_type_args(p.effect_arg_ty))) }
+        }
+        out.push("${ip}stebeCollect_${scomp.name.text}(${std.text.join(parts, ", ")})\n")
+    }
+    emit_match_dispatch(ip, MatchDispatchInfo {
+        jname: ctx.jname.clone(), what: "'${ctx.rs.action_name}'", where_lbl: ctx.sheet_name.clone(),
+        record_controls: ctx.record_controls, resolved_step_idx: ctx.resolved_step_idx,
+    }, mut out)
+    out.push("${pad}}\n")
+}
+
+pub fn emit_sheet_dismiss_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
+    if ctx.sheet_name.is_empty() {
+        out.push("${pad}precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: dismiss failed\")\n")
+        return
+    }
+    let ip = "$pad    "
+    out.push("${pad}do {\n")
+    out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
+    out.push("${ip}let stebeHits = StebeHitCounter(); _ = stebeHits\n")
+    if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
+        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args)
+        parts.push("stebeDismiss: { stebeCid, stebeLbl in stebeHits.count += 1; stebeMatched.append((stebeCid, stebeLbl, \"dismiss\", { precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: dismiss failed\") })) }")
+        out.push("${ip}stebeCollect_${scomp.name.text}(${std.text.join(parts, ", ")})\n")
+    }
+    emit_match_dispatch(ip, MatchDispatchInfo {
+        jname: ctx.jname.clone(), what: "'dismiss'", where_lbl: ctx.sheet_name.clone(),
+        record_controls: ctx.record_controls, resolved_step_idx: ctx.resolved_step_idx,
+    }, mut out)
+    out.push("${pad}}\n")
+}

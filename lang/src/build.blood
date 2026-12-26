@@ -57,20 +57,22 @@ priv fn build_application(source: str, output: str, skip_render: bool)
     let digest = source_digest(source)?
     let id = "b-${digest[0..12]}-${std.sys.Clock.wall().ns}"
     let project = load_project(source, stage)?
+    report_presentation_changes(output, project.display)?
+    copy_assets(source, stage)?
     let product = emit_swift_sources(project, stage, false)?
     std.sys.write_text(std.path.join(stage, "map.txt"), format_text_map(project, "base"))?
     std.sys.write_text(std.path.join(stage, "app.sig"), format_app_sig(project.modules))?
     let graph = encode_graph_protobuf(project, "base")
     std.sys.Fs.write(std.path.join(stage, "app_graph.pb"), graph)?
-    build_swift_product(source, stage, product.name, false, product.journey_count)?
     let simulator = !skip_render && std.sys.Env.var("STEBE_RENDERER") == .Some("simulator")
+    let render: ViewerRender = if skip_render { .Skipped } else if simulator { .Simulator } else { .Catalyst }
+    let domain = build_swift_product(source, stage, product.name, false, product.journey_count, render)?
     std.sys.Fs.make_dir_all(std.path.join(stage, "renders"))?
     if !skip_render {
         let root = resource_root(std.sys.Process.self_path()?)?
-        let job = StoryboardBuild { stage: stage.clone(), output: output.clone(), id: id.clone(), simulator }
+        let job = StoryboardBuild { stage: stage.clone(), output: output.clone(), id: id.clone(), simulator, domain: move domain }
         capture_storyboard(root, product.appearance, job)?
     }
-    let render: ViewerRender = if skip_render { .Skipped } else if simulator { .Simulator } else { .Catalyst }
     write_viewer_bundle(project, stage, id, digest, render)?
     if source_digest(source)? != digest {
         fail ProblemList { items: [err(span_of(source, 1, 1), "E_SOURCE_CHANGED", "the project changed during the build")] }

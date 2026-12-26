@@ -1,0 +1,122 @@
+namespace stebe
+
+// The subset of buf.validate.FieldRules that Stebe can lower. Keep the
+// upstream names, wire types and numbers so a backend can use Protovalidate.
+// https://github.com/bufbuild/protovalidate/blob/main/proto/protovalidate/buf/validate/validate.proto
+priv fn validation_schema() -> str {
+    r#"syntax = "proto2";
+package buf.validate;
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.FieldOptions { optional FieldRules field = 1159; }
+message FieldRules {
+  optional bool required = 25;
+  oneof type {
+    Int32Rules int32 = 3;
+    Int64Rules int64 = 4;
+    UInt32Rules uint32 = 5;
+    UInt64Rules uint64 = 6;
+    StringRules string = 14;
+    BytesRules bytes = 15;
+    EnumRules enum = 16;
+    RepeatedRules repeated = 18;
+  }
+}
+message Int32Rules { optional int32 gte = 5; optional int32 lte = 3; }
+message Int64Rules { optional int64 gte = 5; optional int64 lte = 3; }
+message UInt32Rules { optional uint32 gte = 5; optional uint32 lte = 3; }
+message UInt64Rules { optional uint64 gte = 5; optional uint64 lte = 3; }
+message StringRules {
+  optional uint64 min_len = 2;
+  optional uint64 max_len = 3;
+  optional uint64 min_bytes = 4;
+  optional uint64 max_bytes = 5;
+}
+message BytesRules { optional uint64 min_len = 2; optional uint64 max_len = 3; }
+message EnumRules { optional bool defined_only = 2; repeated int32 not_in = 4; }
+message RepeatedRules {
+  optional uint64 min_items = 1;
+  optional uint64 max_items = 2;
+  optional FieldRules items = 4;
+}
+"#
+}
+
+priv fn descriptor_reader(data: [u8]) -> proto.Reader fails { proto.Error } {
+    proto.Reader.new(data, proto.Options { max_message_bytes: data.len() })?
+}
+
+priv fn descriptor_name(data: [u8]) -> str fails { proto.Error } {
+    let reader = descriptor_reader(data)?
+    while reader.next(data)? is .Some(field) {
+        if field.number() == 1 { return reader.string(data, field)? }
+    }
+    ""
+}
+
+priv fn validation_option(data: [u8], options_tag: u32) -> Option<Vec<u8>> fails { proto.Error } {
+    let reader = descriptor_reader(data)?
+    while reader.next(data)? is .Some(attr) {
+        if attr.number() != options_tag { continue }
+        let options = reader.child(data, attr)?
+        while options.next(data)? is .Some(opt) {
+            if opt.number() == 1159 { return .Some(options.bytes(data, opt)?) }
+        }
+    }
+    .None
+}
+
+priv fn read_message_rules(data: [u8], path: str, mut options: Map<str, Vec<u8>>) fails { proto.Error, ProblemList } {
+    let name = descriptor_name(data)?
+    if validation_option(data, 7)?.is_some() {
+        fail contract_error(span_of(path, 1, 1), "E_PROTO", "$name: message validation rules are unsupported")
+    }
+    let message = descriptor_reader(data)?
+    while message.next(data)? is .Some(member) {
+        if member.number() != 2 { continue }
+        let field = member.payload(data)
+        if validation_option(field, 8)? is .Some(rules) {
+            options.insert("$name.${descriptor_name(field)?}", move rules)
+        }
+    }
+}
+
+// Blood's proto.gen accepts proto3 and skips custom options. Read the
+// extension from protoc's descriptor, keeping only application types for
+// proto.gen. The original, self-contained descriptor is shipped unchanged.
+priv fn application_schema(data: [u8], files: Vec<str>, mut options: Map<str, Vec<u8>>)
+    -> proto.gen.Schema fails { proto.Error, ProblemList } {
+    let reader = descriptor_reader(data)?
+    let application = std.bytes.Bytes.new()
+    let descriptors = Map.new<str, proto.Field>()
+    while reader.next(data)? is .Some(file) {
+        if file.number() == 1 { descriptors.insert(descriptor_name(file.payload(data))?, file) }
+    }
+    let pending = files.clone()
+    let seen = Set.new<str>()
+    while (try pending.pop()) is .Ok(path) {
+        if !seen.insert(path.clone()) { continue }
+        if path == "buf/validate/validate.proto" {
+            // Keep the import slot for public_dependency indices.
+            let dependency = std.bytes.Bytes.new()
+            pb_string(mut dependency, 1, path)
+            pb_string(mut dependency, 12, "proto3")
+            pb_msg(mut application, 1, dependency)
+            continue
+        }
+        let .Some(file) = descriptors.lookup(path) else {
+            fail contract_error(span_of(path, 1, 1), "E_PROTO", "missing imported descriptor")
+        }
+        application.push_bytes(data[file.start()..file.end()])
+        let source = reader.child(data, file)?
+        while source.next(data)? is .Some(part) {
+            if part.number() == 3 { pending.push(source.string(data, part)?) }
+            if part.number() == 4 { read_message_rules(part.payload(data), path, mut options)? }
+        }
+    }
+    let decoded = proto.gen.build_schema_from_descriptor(application.view_of())
+    let .Some(schema) = decoded.schema else {
+        fail contract_error(span_of(files[0], 1, 1), "E_PROTO", proto.gen.render_diagnostics(decoded.diagnostics))
+    }
+    move schema
+}

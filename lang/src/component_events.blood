@@ -1,0 +1,145 @@
+namespace stebe
+
+// A component output uses the existing typed effect ABI. Its source is
+// retained so the compiler, never the caller, can supply the row argument.
+pub fn Parser.parse_component_events(mut p: Parser, mut params: Vec<ParamDecl>) fails { Problem } {
+    p.expect("{")?
+    if p.at().text == "}" { fail err(p.at().span, "E_EVENT_DECL", "expected an event such as 'pick from members;'") }
+    while !p.eat("}") {
+        let name = p.expect_ident()?
+        p.expect("from")?
+        let source = p.expect_ident()?
+        p.expect_semi()?
+        if name.text == "action" || name.text == "dismiss" || name.text == "emit" {
+            fail err(name.span, "E_EVENT_DECL", "'${name.text}' is reserved for controls")
+        }
+        let ty = ""
+        for input in params {
+            if input.name.text == name.text {
+                fail err(name.span, "E_EVENT_DECL", "duplicate component input or event '${name.text}'")
+            }
+            if input.name.text != source.text { continue }
+            if !input.is_binding && input.ty.starts_with("[") && input.ty.ends_with("]") {
+                ty = input.ty[1..input.ty.len() - 1].clone()
+            }
+        }
+        if ty.is_empty() {
+            fail err(source.span, "E_EVENT_SOURCE", "event '${name.text}' needs a collection input such as '${source.text}: [Member]'")
+        }
+        params.push(ParamDecl {
+            name: move name, ty: "($ty) -> Void", is_effect: true, effect_arg_ty: move ty,
+            event_source: move source.text, is_binding: false,
+        })
+    }
+}
+
+pub fn Parser.parse_event_emission(mut p: Parser) -> ViewArg fails { Problem } {
+    p.expect("emit")?
+    p.expect(":")?
+    let name = p.expect_ident()?
+    if p.at().text != "," && p.at().text != ")" {
+        fail err_fix(name.span, "E_EVENT_ARGUMENT", "a row event takes its argument from ForEach",
+            "write 'emit: ${name.text}' without an argument")
+    }
+    ViewArg {
+        label: "emit", expr: name.text.clone(), root_ident: name.text.clone(), span: name.span,
+        is_string_lit: false, is_hex_lit: false, is_number_lit: false, is_raw: false,
+        is_action: true, action_target: move name.text, action_arg: "", action_dismiss: false,
+    }
+}
+
+pub fn Parser.take_value_refs(mut p: Parser) -> Vec<Token> {
+    p.collect_value_refs = false
+    let refs = move p.value_refs
+    p.value_refs = Vec.new<Token>()
+    move refs
+}
+
+priv struct EventScope {
+    sources: Map<str, str>,
+    protected_names: Set<str>,
+    collection: str,
+    row: str,
+}
+
+priv fn check_event_value(scope: EventScope, root: str, span: SourceSpan) fails { Problem } {
+    if scope.sources.contains(root) {
+        fail err_fix(span, "E_EVENT_ARGUMENT", "event '$root' cannot be called or passed as a value",
+            "write 'emit: $root' on a Button inside its ForEach")
+    }
+}
+
+priv fn check_event_binding(scope: EventScope, name: str, span: SourceSpan) fails { Problem } {
+    if !name.is_empty() && (scope.protected_names.contains(name) || name == scope.row) {
+        fail err(span, "E_EVENT_SHADOW", "'$name' shadows a component event, input or displayed row")
+    }
+}
+
+// Bind before the control graph, Swift and journey collectors diverge.
+// Modifiers on ForEach itself are outside its content closure.
+priv fn bind_emissions(mut node: ViewNode, scope: EventScope) fails { Problem } {
+    check_event_value(scope, node.peer_action.text, node.peer_action.span)?
+    check_event_value(scope, node.name.text, node.name.span)?
+    for i in 0..node.args.len() {
+        let a = node.args[i]
+        if !a.is_action || a.label != "emit" { continue }
+        let .Some(source) = scope.sources.lookup(a.action_target) else { continue }
+        if source != scope.collection || scope.row == "_" || scope.row.starts_with("$") {
+            fail err_fix(a.span, "E_EVENT_ROW", "'${a.action_target}' needs a row from '$source'",
+                "place this Button inside 'ForEach($source) { item in ... }'")
+        }
+        node.args[i].action_arg = scope.row.clone()
+    }
+    let body = scope.clone()
+    if node.kind == "foreach" {
+        check_event_binding(scope, strip_leading_dollar(node.loop_item), node.name.span)?
+        body.collection = node.loop_source.clone()
+        body.row = node.loop_item.clone()
+    }
+    check_event_binding(scope, node.let_name, node.name.span)?
+    for i in 0..node.children.len() { bind_emissions(mut node.children[i], body)? }
+    for i in 0..node.else_children.len() { bind_emissions(mut node.else_children[i], scope)? }
+    for i in 0..node.mods.len() {
+        for j in 0..node.mods[i].children.len() { bind_emissions(mut node.mods[i].children[j], scope)? }
+    }
+    for i in 0..node.extra_closures.len() {
+        for j in 0..node.extra_closures[i].children.len() { bind_emissions(mut node.extra_closures[i].children[j], scope)? }
+    }
+}
+
+priv fn bind_event_body(mut node: ViewNode, params: Vec<ParamDecl>, locals: Vec<LocalVarDecl>, refs: Vec<Token>) fails { Problem } {
+    let scope = EventScope { sources: Map.new<str, str>(), protected_names: Set.new<str>(), collection: "", row: "" }
+    for p in params {
+        if p.event_source.is_empty() { continue }
+        scope.sources.insert(p.name.text.clone(), p.event_source.clone())
+        let _ = scope.protected_names.insert(p.event_source.clone())
+        let _ = scope.protected_names.insert(p.name.text.clone())
+    }
+    if scope.sources.is_empty() { return }
+    for ref in refs { check_event_value(scope, ref.text, ref.span)? }
+    for lv in locals { check_event_binding(scope, lv.name.text, lv.name.span)? }
+    bind_emissions(mut node, scope)?
+}
+
+pub fn bind_component_events(mut modules: Vec<StebeModule>, idx: SymbolIndex, mut errors: Vec<Problem>) {
+    for mi in 0..modules.len() {
+        for ci in 0..modules[mi].components.len() {
+            let params = modules[mi].components[ci].params.clone()
+            let locals = modules[mi].components[ci].locals.clone()
+            let refs = modules[mi].components[ci].value_refs.clone()
+            try { bind_event_body(mut modules[mi].components[ci].body, params, locals, refs)? }
+            catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
+        }
+        for vi in 0..modules[mi].variants.len() {
+            if modules[mi].variants[vi].is_flow_variant { continue }
+            let target = modules[mi].variants[vi].target_name.clone()
+            try {
+                if resolve_visible_symbol(idx, modules[mi], target.text, "component", target.span)? is .Some(qname) {
+                    let params = find_component_params(modules, qname)
+                    let refs = modules[mi].variants[vi].value_refs.clone()
+                    bind_event_body(mut modules[mi].variants[vi].body, params, Vec.new<LocalVarDecl>(), refs)?
+                }
+            } catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
+        }
+    }
+}

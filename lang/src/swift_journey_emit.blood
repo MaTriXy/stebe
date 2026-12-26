@@ -44,11 +44,7 @@ priv fn emit_differential_for_flow(app: AppDecl, ir: FlowIR, modules: Vec<StebeM
     let runnable_trs = Vec.new<(IRTransition, str)>()
     for tr in ir.transitions {
         let arg = sample_arg_for_transition(ir, tr)
-        let needs_param = !tr.param_ty.is_empty() && (
-            tr.kind == "present_sheet"
-            || ((tr.kind == "present_alert" || tr.kind == "present_dialog") && !tr.target_arg.is_empty())
-            || ((tr.kind == "push" || tr.kind == "become") && !tr.target_arg.is_empty())
-        )
+        let needs_param = tr.machine_uses_payload()
         if !needs_param || !arg.is_empty() {
             runnable_trs.push((tr.clone(), move arg))
         }

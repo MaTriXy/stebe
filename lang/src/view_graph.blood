@@ -21,6 +21,7 @@ pub struct WiredControlEdge {
     disabled_expr: str,
     scope_steps: Vec<str>,
     call_args: Map<str, str>,
+    feedback: Vec<FailureFeedback> = [],
 }
 
 priv struct WalkCtx {
@@ -143,6 +144,7 @@ priv fn walk_wired_node(
                 flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
                 control_kind: kind.clone(), label_expr: lbl.clone(),
                 action_name: a.action_target.clone(), action_arg: a.action_arg.clone(), present_summary: move psum,
+                feedback: a.feedback.clone(),
                 target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
                 control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
                 disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
@@ -237,6 +239,7 @@ priv fn walk_wired_node(
 }
 
 priv fn resolve_action_target(a: ViewArg, act_map: Map<str, ActionDecl>, req_map: Map<str, RequestDecl>, alert_is_dialog: Map<str, bool>) -> (str, str) {
+    if !a.feedback.is_empty() { return ("commit", "${a.action_target}(${a.action_arg}) -> dismiss, onFailure: ${format_feedback(a.feedback)}") }
     if a.action_target == "dismiss" { return ("dismiss", "dismiss") }
     if act_map.contains(a.action_target) || req_map.contains(a.action_target) {
         return resolve_target_info(a.action_target, act_map, req_map, alert_is_dialog)

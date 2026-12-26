@@ -618,6 +618,7 @@ public struct ProtoScrollRegionCapture: Codable, Sendable {
     public var content_insets_pt: ProtoEdgeInsetsPoints
     public var offset_frames: [ProtoScrollOffsetFrame]
     public var full_content_png_path: String
+    public var pinned_bottom_pt: ProtoRectPoints?
 
     public init(
         scroll_id: String,
@@ -627,7 +628,8 @@ public struct ProtoScrollRegionCapture: Codable, Sendable {
         max_offset_y_pt: Double,
         content_insets_pt: ProtoEdgeInsetsPoints,
         offset_frames: [ProtoScrollOffsetFrame],
-        full_content_png_path: String
+        full_content_png_path: String,
+        pinned_bottom_pt: ProtoRectPoints? = nil
     ) {
         self.scroll_id = scroll_id
         self.viewport_frame_pt = viewport_frame_pt
@@ -637,6 +639,7 @@ public struct ProtoScrollRegionCapture: Codable, Sendable {
         self.content_insets_pt = content_insets_pt
         self.offset_frames = offset_frames
         self.full_content_png_path = full_content_png_path
+        self.pinned_bottom_pt = pinned_bottom_pt
     }
 }
 
@@ -682,6 +685,7 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
     public var is_clipped: Bool
     public var component_instance_id: String
     public var control_id: String
+    public var scroll_step_index: UInt32
 
     public init(
         node_id: String,
@@ -702,7 +706,8 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
         source_location: ProtoSourceCodeLocation?,
         is_clipped: Bool = false,
         component_instance_id: String = "",
-        control_id: String = ""
+        control_id: String = "",
+        scroll_step_index: UInt32 = 0
     ) {
         self.node_id = node_id
         self.parent_node_id = parent_node_id
@@ -723,6 +728,7 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
         self.is_clipped = is_clipped
         self.component_instance_id = component_instance_id
         self.control_id = control_id
+        self.scroll_step_index = scroll_step_index
     }
 }
 
@@ -1076,6 +1082,7 @@ struct HarvestedViewMetadata {
     let accessibilityLabel: String
     let accessibilityValue: String
     let isInteractive: Bool
+    let isStepper: Bool
     let isImageOnly: Bool
     let isInsideTabBar: Bool
     let uiLabelText: String?
@@ -1245,9 +1252,10 @@ enum ViewAndAccessibilityMetadataHarvester {
                         layerIdentifier: ObjectIdentifier(view.layer),
                         frameInWindowPt: frameInWindow,
                         metadata: parsedMeta,
-                        accessibilityLabel: view.accessibilityLabel ?? "",
+                        accessibilityLabel: view is UIStepper ? "" : (view.accessibilityLabel ?? ""),
                         accessibilityValue: view.accessibilityValue ?? "",
                         isInteractive: interactive,
+                        isStepper: view is UIStepper,
                         isImageOnly: imageOnly,
                         isInsideTabBar: isInTabBar,
                         uiLabelText: labelText,
@@ -1258,6 +1266,10 @@ enum ViewAndAccessibilityMetadataHarvester {
                     )
                 )
             }
+
+            // A stepper exposes increment/decrement accessibility actions at the
+            // same bounds. Its visible label is separate, in SwiftUI's layout.
+            if view is UIStepper { return }
 
             // Walk UIKit / SwiftUI accessibilityElements (SwiftUI puts .accessibilityIdentifier on AccessibilityNode here!)
             harvestAccessibilityChildren(of: view, containerView: view, insideTabBar: isInTabBar)
@@ -1335,6 +1347,7 @@ enum ViewAndAccessibilityMetadataHarvester {
                             accessibilityLabel: label,
                             accessibilityValue: value,
                             isInteractive: interactive,
+                            isStepper: false,
                             isImageOnly: traits.contains(.image) && !traits.contains(.staticText),
                             isInsideTabBar: insideTabBar,
                             uiLabelText: nil,
@@ -4994,7 +5007,6 @@ public final class LiveLayerToHtmlFragmentExporter {
     private func stitchScrollContentImage(
         stepImages: [(offsetY: CGFloat, image: UIImage)],
         viewportRectPt: CGRect,
-        contentHeightPt: CGFloat,
         windowSizePt: CGSize,
         scale: CGFloat,
         topFixedChromeMaxY: CGFloat = 0,
@@ -5003,12 +5015,15 @@ public final class LiveLayerToHtmlFragmentExporter {
         guard let first = stepImages.first else { return nil }
         let baseOffsetY = first.offsetY
         let maxDeltaY = stepImages.map { max(0, $0.offsetY - baseOffsetY) }.max() ?? 0
-        let totalHeightPt = min(4096.0, max(windowSizePt.height, max(windowSizePt.height + maxDeltaY, viewportRectPt.minY + contentHeightPt)))
+        // The browser maps the captured offset back to this image 1:1.
+        // Cropping it would stretch the upper rows and lose the tail. For
+        // exceptionally tall lists retain the original tiles instead.
+        let totalHeightPt = windowSizePt.height + maxDeltaY
+        guard totalHeightPt * scale <= 16_384 else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = true
-        let effectiveTopChromeMaxY: CGFloat = topFixedChromeMaxY > 0 ? (topFixedChromeMaxY + 14.0) : 0
-        let safeTopPt = min(viewportRectPt.maxY - 1, max(viewportRectPt.minY, effectiveTopChromeMaxY))
+        let safeTopPt = min(viewportRectPt.maxY - 1, max(viewportRectPt.minY, topFixedChromeMaxY))
         let safeBottomPt = min(viewportRectPt.maxY, bottomFixedChromeMinY ?? viewportRectPt.maxY)
         let safeHeightPt = max(1, safeBottomPt - safeTopPt)
         return UIGraphicsImageRenderer(size: CGSize(width: windowSizePt.width, height: totalHeightPt), format: format).image { ctx in
@@ -5366,6 +5381,9 @@ public final class LiveLayerToHtmlFragmentExporter {
 
             for (idx, item) in harvestedMetadata.enumerated() {
                 if consumedHarvestedIndices.contains(idx) { continue }
+                // Reserve a stepper for its own layer, even when a
+                // SwiftUI wrapper directly above it has identical bounds.
+                if item.isStepper { continue }
                 let targetRect = item.frameInWindowPt
                 let inter = windowFramePt.intersection(targetRect)
                 guard !inter.isNull, inter.width > 0.5, inter.height > 0.5 else { continue }
@@ -5549,10 +5567,31 @@ public final class LiveLayerToHtmlFragmentExporter {
                     isTruncated = true
                 }
                 intrinsicWidthPt = max(intrinsicWidthPt, Double(layoutMatch.typographicRectPt.width))
-                if layoutMatch.typographicRectPt.width > reportedBoxRect.width + 2.0
-                    || layoutMatch.typographicRectPt.height > reportedBoxRect.height + 2.0
+                // A glyph layer may contain only ink. Compare the type's
+                // line bounds with the space allocated to the actual Text.
+                let allocated = matchTrackedText(for: reportedBoxRect)?.framePt ?? reportedBoxRect
+                if layoutMatch.typographicRectPt.width > allocated.width + 2.0
+                    || layoutMatch.typographicRectPt.height > allocated.height + 2.0
                 {
                     isClipped = true
+                }
+            }
+            if !resolvedText.isEmpty, layerClassName == "CGDrawingLayer" {
+                // A wide sibling (e.g. a filled photograph) can push a
+                // correctly laid-out line through its cell's clipping mask.
+                var ancestor = layer.superlayer
+                while let parent = ancestor {
+                    if let scroll = parent.delegate as? UIScrollView,
+                       scroll.contentSize.width > scroll.bounds.width + 1 { break }
+                    if parent.masksToBounds || parent.mask != nil {
+                        let bounds = convertLayerRectToPrimaryWindow(parent)
+                        if bounds.intersects(reportedBoxRect),
+                           reportedBoxRect.minX < bounds.minX - 2 || reportedBoxRect.maxX > bounds.maxX + 2 {
+                            isClipped = true
+                            break
+                        }
+                    }
+                    ancestor = parent.superlayer
                 }
             }
 
@@ -5664,6 +5703,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 }
             }
 
+            if layer.delegate is UIStepper { return }
             // Once a UILabel has emitted its own text box, skip internal _UILabelLayer / _UIMultiLayer
             // backing sublayers to prevent duplicate text entries and inflated rail counts (e.g. on alerts).
             if layer.delegate is UILabel && effectiveHasText {
@@ -6014,16 +6054,20 @@ public final class LiveLayerToHtmlFragmentExporter {
             let minY = -sv.adjustedContentInset.top
             var currentOffsetY = sv.contentOffset.y
             var dynamicMaxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-            let stepDelta = max(120.0, sv.bounds.height * 0.75)
+            // Cover the *visible* band, including lists that end above a
+            // separate action row. A viewport-sized stride leaves blind seams.
+            let visibleBand = viewportFramePt.inset(by: sv.adjustedContentInset)
+            let stepDelta = max(1.0, visibleBand.height * 0.85)
             let maxScrollSteps = 20
 
             if dynamicMaxY > minY + 4.0 {
                 var offsetFrames: [ProtoScrollOffsetFrame] = []
                 var stepImages: [(offsetY: CGFloat, image: UIImage)] = []
+                var pinnedBottom: CGRect?
+                var seenContentText = emittedElementBoxes.map { ($0.rendered_text, $0.frame_pt.y) }
 
-                let step0File = "\(job.artifactStem).scroll_step_0.png"
+                let step0File = "\(job.artifactStem).reference.png"
                 if let refImg = referenceImage {
-                    extraPngImages.append((filename: step0File, image: refImg))
                     stepImages.append((offsetY: currentOffsetY, image: refImg))
                 }
                 offsetFrames.append(
@@ -6054,7 +6098,6 @@ public final class LiveLayerToHtmlFragmentExporter {
                         ? compositeNativeWindowsImage(primaryWindow: window, scale: nativeCaptureScale)
                         : nil
                     if let stepImg {
-                        extraPngImages.append((filename: stepFile, image: stepImg))
                         stepImages.append((offsetY: actualY, image: stepImg))
                     }
                     offsetFrames.append(
@@ -6092,22 +6135,38 @@ public final class LiveLayerToHtmlFragmentExporter {
                                   shifted.minY >= viewportFramePt.minY - 2,
                                   shifted.maxY <= viewportFramePt.maxY + 2
                             else { continue }
+                            // Text fixed by safeAreaInset doesn't travel with
+                            // its list. Keep the original label and pin its
+                            // measured strip in the viewer and the stitcher.
+                            if initialTrackedTexts.contains(where: {
+                                $0.text == tt.text && abs($0.framePt.minY - shifted.minY) < 1 &&
+                                    abs($0.framePt.minX - shifted.minX) < 1
+                            }) {
+                                if shifted.minY >= visibleBand.maxY - 1, shifted.midY < viewportFramePt.maxY,
+                                   !fixedChromeRects.contains(where: { $0.minY <= visibleBand.maxY + 1 && $0.maxY >= shifted.maxY }) {
+                                    let strip = CGRect(x: viewportFramePt.minX, y: visibleBand.maxY,
+                                                       width: viewportFramePt.width, height: sv.adjustedContentInset.bottom)
+                                    pinnedBottom = strip
+                                }
+                                continue
+                            }
                             let unscrolled = CGRect(
                                 x: shifted.minX,
                                 y: shifted.minY + scrollDeltaY,
                                 width: shifted.width,
                                 height: shifted.height
                             )
-                            guard unscrolled.minY >= window.bounds.height - 8.0 else { continue }
-                            let dup = emittedElementBoxes.contains { ex in
-                                ex.rendered_text == trimmed && abs(ex.frame_pt.y - Double(unscrolled.minY)) <= 8.0
+                            guard unscrolled.maxY >= visibleBand.maxY - 1 else { continue }
+                            let dup = seenContentText.contains { ex in
+                                ex.0 == trimmed && abs(ex.1 - Double(unscrolled.minY)) <= 8.0
                             }
                             if dup { continue }
+                            seenContentText.append((trimmed, Double(unscrolled.minY)))
                             emittedElementBoxes.append(
                                 ProtoRenderedElementBox(
                                     node_id: nextNodeId(nil),
                                     parent_node_id: "",
-                                    frame_pt: ProtoRectPoints(rect: unscrolled),
+                                    frame_pt: ProtoRectPoints(rect: shifted),
                                     swift_component_name: "SwiftUI.Text",
                                     visual_origin: "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION",
                                     text_source_kind: tt.copyKey.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA" : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY",
@@ -6123,7 +6182,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                                     source_location: nil,
                                     is_clipped: false,
                                     component_instance_id: "",
-                                    control_id: ""
+                                    control_id: "",
+                                    scroll_step_index: stepIdx
                                 )
                             )
                         }
@@ -6136,7 +6196,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 }
 
                 var fullContentPngPath = ""
-                let topFixedChromeMaxY: CGFloat = fixedChromeRects
+                let topBar: CGFloat = fixedChromeRects
                     .filter { $0.midY < window.bounds.height * 0.5 }
                     .map { $0.maxY }
                     .max() ?? 0
@@ -6144,19 +6204,27 @@ public final class LiveLayerToHtmlFragmentExporter {
                     .filter { $0.midY >= window.bounds.height * 0.5 }
                     .map { $0.minY }
                     .min()
-                if !stepImages.isEmpty,
+                if stepImages.count == offsetFrames.count && currentOffsetY >= dynamicMaxY - 1,
                    let stitched = stitchScrollContentImage(
                        stepImages: stepImages,
                        viewportRectPt: viewportFramePt,
-                       contentHeightPt: sv.contentSize.height,
                        windowSizePt: window.bounds.size,
                        scale: nativeCaptureScale,
-                       topFixedChromeMaxY: topFixedChromeMaxY,
-                       bottomFixedChromeMinY: bottomFixedChromeMinY
+                       // The inset includes native search drawers. Using just
+                       // the navigation bar stamps a new drawer on every tile.
+                       topFixedChromeMaxY: max(topBar, visibleBand.minY),
+                       bottomFixedChromeMinY: pinnedBottom?.minY ?? bottomFixedChromeMinY
                    )
                 {
                     fullContentPngPath = "\(job.artifactStem).scroll_full.png"
                     extraPngImages.append((filename: fullContentPngPath, image: stitched))
+                    // The single continuous image and the recorded offsets
+                    // also supply every below-the-fold component crop.
+                    for i in offsetFrames.indices where i > 0 { offsetFrames[i].frame_png_path = "" }
+                } else {
+                    for (step, frame) in zip(stepImages.dropFirst(), offsetFrames.dropFirst().filter({ !$0.frame_png_path.isEmpty })) {
+                        extraPngImages.append((filename: frame.frame_png_path, image: step.image))
+                    }
                 }
 
                 let finalContentWidth = Double(sv.contentSize.width)
@@ -6178,7 +6246,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                         max_offset_y_pt: ProtoNumberFormatter.round2(finalMaxOffsetY),
                         content_insets_pt: ProtoEdgeInsetsPoints(insets: finalInsets),
                         offset_frames: offsetFrames,
-                        full_content_png_path: fullContentPngPath
+                        full_content_png_path: fullContentPngPath,
+                        pinned_bottom_pt: pinnedBottom.map { ProtoRectPoints(rect: $0) }
                     )
                 )
             }

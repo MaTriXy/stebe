@@ -12,7 +12,7 @@ pub fn is_preview_world_name(app: AppDecl, world_name: str) -> bool {
 }
 
 pub fn journey_needs_step_captures(app: AppDecl, rj: ResolvedJourney, all_irs: Vec<FlowIR>) -> bool {
-    for rs in rj.steps { if rs.kind == "run_session" || rs.kind == "tab" { return true } }
+    for rs in rj.steps { if rs.kind == "run_session" || !rs.selected_tab.is_empty() { return true } }
     if !is_preview_world_name(app, rj.world_name) { return true }
     for rs in rj.steps {
         if rs.kind == "edit" || rs.kind == "sheet_tap" { return true }
@@ -28,39 +28,23 @@ pub fn journey_needs_step_captures(app: AppDecl, rj: ResolvedJourney, all_irs: V
     false
 }
 
-priv fn find_binding_for_flow(bindings: Vec<AppFlowBinding>, flow_qname: str) -> Option<(i64, AppFlowBinding)> {
-    let i = 0i64
-    for b in bindings {
-        if b.flow_qname == flow_qname { return .Some((i, b.clone())) }
-        i += 1
-    }
-    .None
-}
-
-priv fn is_val_flow_param(f: FlowDecl, label: str) -> bool {
-    if label.is_empty() || label == "model" { return false }
-    for p in f.params {
-        if p.name.text == label && !p.is_effect && !p.is_binding { return true }
-    }
-    false
-}
-
 priv fn emit_replayed_mount(
     app: AppDecl,
     bindings: Vec<AppFlowBinding>,
     res: ReplayResult,
+    sheet: bool,
     mut out: str,
 ) {
-    let .Some(pair) = find_binding_for_flow(bindings, res.final_ir.flow_qname) else {
+    let binding = for b in bindings {
+        if b.flow_qname == res.final_ir.flow_qname { break b.clone() }
+    } else {
         out.push("                        return AnyView(EmptyView())\n")
         return
     }
-    let active_tab_idx = if app.tabs.is_empty() { -1i64 } else { pair.0 }
-    let binding = pair.1
     let call_args = Vec.new<str>()
     for a in binding.args {
         let ev = map_token_expr(a.expr)
-        if is_val_flow_param(binding.flow, a.label) {
+        if is_value_flow_param(binding.flow, a.label) {
             let vname = swift_ident(a.label)
             if vname != "store" {
                 out.push("                        let $vname = $ev\n")
@@ -71,6 +55,9 @@ priv fn emit_replayed_mount(
         } else {
             call_args.push("${a.label}: $ev")
         }
+    }
+    if binding.ir.selects_tab() {
+        call_args.push("stebeTab: .constant(.tab_${res.active_tab})")
     }
     call_args.push("initialPhase: ${res.machine_var}.phase")
     if res.final_ir.has_routes() {
@@ -90,25 +77,7 @@ priv fn emit_replayed_mount(
         call_args.push("initialSheetState_${swift_ident(res.sheet_override_sheet)}: ${res.sheet_override_var}")
     }
     let flow_expr = "${binding.flow.name.text}(${std.text.join(call_args, ", ")})"
-    if !app.tabs.is_empty() && active_tab_idx >= 0 {
-        out.push("                        return AnyView(\n")
-        out.push("                            TabView(selection: .constant($active_tab_idx)) {\n")
-        let ti = 0i64
-        for t in app.tabs {
-            let icon_mapped = map_token_expr(t.icon_expr)
-            out.push("                                Tab(${t.title_expr}, systemImage: $icon_mapped, value: $ti) {\n")
-            if ti == active_tab_idx { out.push("                                    $flow_expr\n") }
-            else { out.push("                                    Color.clear\n") }
-            out.push("                                }\n")
-            ti += 1
-        }
-        out.push("                            }\n")
-        out.push("                        )\n")
-    } else {
-        out.push("                        return AnyView(\n")
-        out.push("                            $flow_expr\n")
-        out.push("                        )\n")
-    }
+    emit_storyboard_mount(app, if sheet { "" } else { res.active_tab }, flow_expr, mut out)
 }
 
 pub fn emit_journey_storyboard_jobs(
@@ -137,9 +106,9 @@ pub fn emit_journey_storyboard_jobs(
             out.push("                    screenSiteId: \"journey.${rj.name}.start\",\n")
             out.push("                    stateId: \"${rj.world_name}\",\n")
             out.push("                    scenarioId: \"${rj.world_name}\",\n")
-            out.push("                    deviceProfile: .iphone17Pro,\n")
+            out.push("                    deviceProfile: device,\n")
             out.push("                    appearance: appearance,\n")
-            out.push("                    dynamicTypePreset: .default,\n")
+            out.push("                    dynamicTypePreset: textSize,\n")
             out.push("                    settleDelaySeconds: 0.04,\n")
             out.push("                    captureReferencePng: true,\n")
             out.push("                    nativeOnly: true,\n")
@@ -157,7 +126,7 @@ pub fn emit_journey_storyboard_jobs(
             for lv in start_ir.locals {
                 if !lv.is_focus { out.push("                        let ${swift_ident(lv.name.text)}: ${lv.ty} = ${lv.init_expr}\n") }
             }
-            emit_replayed_mount(app, bindings, init_res, mut out)
+            emit_replayed_mount(app, bindings, init_res, false, mut out)
             out.push("                    }\n")
             out.push("                )\n")
             out.push("            )\n")
@@ -183,14 +152,14 @@ pub fn emit_journey_storyboard_jobs(
                 out.push("                    screenSiteId: \"journey.${rj.name}.step_$step_idx\",\n")
                 out.push("                    stateId: \"${rj.world_name}\",\n")
                 out.push("                    scenarioId: \"${rj.world_name}\",\n")
-                out.push("                    deviceProfile: .iphone17Pro,\n")
+                out.push("                    deviceProfile: device,\n")
                 out.push("                    appearance: appearance,\n")
-                out.push("                    dynamicTypePreset: .default,\n")
+                out.push("                    dynamicTypePreset: textSize,\n")
                 out.push("                    settleDelaySeconds: $settle,\n")
                 out.push("                    captureReferencePng: true,\n")
                 out.push("                    nativeOnly: true,\n")
                 out.push("                    viewBuilder: {\n")
-                emit_replayed_mount(app, bindings, res, mut out)
+                emit_replayed_mount(app, bindings, res, rs.expected_modal_case.starts_with("sheet_"), mut out)
                 out.push("                    }")
             } else {
                 out.push("            jobs.append(\n")
@@ -198,9 +167,9 @@ pub fn emit_journey_storyboard_jobs(
                 out.push("                    screenSiteId: \"journey.${rj.name}.step_$step_idx\",\n")
                 out.push("                    stateId: \"${rj.world_name}\",\n")
                 out.push("                    scenarioId: \"${rj.world_name}\",\n")
-                out.push("                    deviceProfile: .iphone17Pro,\n")
+                out.push("                    deviceProfile: device,\n")
                 out.push("                    appearance: appearance,\n")
-                out.push("                    dynamicTypePreset: .default,\n")
+                out.push("                    dynamicTypePreset: textSize,\n")
                 out.push("                    settleDelaySeconds: $settle,\n")
                 out.push("                    captureReferencePng: true,\n")
                 out.push("                    nativeOnly: true,\n")
@@ -210,27 +179,12 @@ pub fn emit_journey_storyboard_jobs(
                     out.push("                        let store = model; _ = store\n")
                 }
                 let res = emit_journey_replay_steps(app, bindings, rj, start_ir, tab_flows, project, "                        ", ReplayEmitOpts { check_guards: false, record_expectations: false, stop_after_resolved_idx: step_idx }, mut out)
-                emit_replayed_mount(app, bindings, res, mut out)
+                emit_replayed_mount(app, bindings, res, rs.expected_modal_case.starts_with("sheet_"), mut out)
                 out.push("                    }")
             }
-            if is_modal {
-                out.push(",\n                    afterMountHook: { window in\n")
-                out.push("                        let deadline = Date(timeIntervalSinceNow: 0.35)\n")
-                out.push("                        while Date() < deadline {\n")
-                out.push("                            if window.rootViewController?.presentedViewController != nil { break }\n")
-                out.push("                            let hasOther = (window.windowScene?.windows ?? []).contains { w in\n")
-                out.push("                                guard w !== window, !w.isHidden, w.alpha > 0.01, w.rootViewController != nil else { return false }\n")
-                out.push("                                let cls = String(describing: type(of: w))\n")
-                out.push("                                return !cls.contains(\"RemoteKeyboard\") && !cls.contains(\"TextEffects\")\n")
-                out.push("                            }\n")
-                out.push("                            if hasOther { break }\n")
-                out.push("                            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))\n")
-                out.push("                        }\n")
-                out.push("                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))\n")
-                out.push("                    }\n")
-            } else {
-                out.push("\n")
-            }
+            // The native host owns settling for both direct and replayed
+            // sheets. Pumping a nested main loop here can re-enter layout.
+            out.push("\n")
             out.push("                )\n")
             out.push("            )\n")
             out.push("        }\n")

@@ -6,16 +6,16 @@ namespace stebe
 
 priv fn fmt_params(params: Vec<ParamDecl>) -> str {
     let parts = Vec.new<str>()
-    for p in params {
-        if p.is_binding { parts.push("${p.name.text}: binding(${p.ty})") }
-        else if p.is_effect {
-            if p.effect_arg_ty.is_empty() { parts.push("${p.name.text}: effect()") }
-            else { parts.push("${p.name.text}: effect(${p.effect_arg_ty})") }
-        } else {
-            parts.push("${p.name.text}: ${p.ty}")
-        }
-    }
+    for p in params { if p.event_source.is_empty() { parts.push(fmt_param(p)) } }
     std.text.join(parts, ", ")
+}
+
+fn describe_action_target(act: ActionDecl) -> str {
+    if act.present_sheet is .Some(sh) { return "sheet ${sh.text}" }
+    if act.present_alert is .Some(al) { return "alert ${al.text}" }
+    if act.nav_op.is_empty() { return "become ${act.target_state.text}" }
+    if act.target_state.text.is_empty() { return act.nav_op.clone() }
+    "${act.nav_op} ${act.target_state.text}"
 }
 
 pub fn format_app_sig(modules: Vec<StebeModule>) -> str {
@@ -104,7 +104,7 @@ pub fn format_app_sig(modules: Vec<StebeModule>) -> str {
 
         for st in m.stores {
             let mparts = Vec.new<str>()
-            for mem in st.members { mparts.push("${mem.kind} ${mem.name.text}") }
+            for mem in st.members { mparts.push(format_store_member(mem)) }
             lines.push("store $mn.${st.name.text} { ${std.text.join(mparts, "; ")} } @ $fp:${st.name.span.line}")
         }
 
@@ -113,7 +113,12 @@ pub fn format_app_sig(modules: Vec<StebeModule>) -> str {
             let slots = Vec.new<str>()
             for s in c.required_slots { slots.push(s.text.clone()) }
             let slot_str = if slots.is_empty() { "" } else { " slots=[${std.text.join(slots, ",")}]" }
-            lines.push("$kind $mn.${c.name.text}(${fmt_params(c.params)})$slot_str @ $fp:${c.name.span.line}")
+            let events = Vec.new<str>()
+            for p in c.params {
+                if !p.event_source.is_empty() { events.push("${p.name.text} from ${p.event_source};") }
+            }
+            let emits = if events.is_empty() { "" } else { " emits { ${std.text.join(events, " ")} }" }
+            lines.push("$kind $mn.${c.name.text}(${fmt_params(c.params)})$emits$slot_str @ $fp:${c.name.span.line}")
         }
 
         for f in m.flows {
@@ -131,11 +136,7 @@ pub fn format_app_sig(modules: Vec<StebeModule>) -> str {
                 let param = if act.param_ty.is_empty() { "" } else { "(${act.param_name}: ${act.param_ty})" }
                 let fr = Vec.new<str>()
                 for fs in act.from_states { fr.push(fs.text.clone()) }
-                let tgt = if act.present_sheet is .Some(sh) { "sheet ${sh.text}" }
-                    else if act.present_alert is .Some(al) { "alert ${al.text}" }
-                    else if !act.nav_op.is_empty() {
-                        if act.target_state.text.is_empty() { act.nav_op.clone() } else { "${act.nav_op} ${act.target_state.text}" }
-                    } else { "become ${act.target_state.text}" }
+                let tgt = describe_action_target(act)
                 lines.push("$akind $fq.${act.name.text}$param from=[${std.text.join(fr, ",")}] -> $tgt @ $fp:${act.name.span.line}")
             }
             for req in f.requests {

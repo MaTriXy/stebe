@@ -1,0 +1,69 @@
+namespace stebe
+
+priv fn reading_list(detail: str) -> CompiledProject fails { Problem } {
+    let source = "module Reading; component Row(book: Book) { VStack { Text(book.title); $detail } }\n"
+    source.push("flow Browse(store: Library) { state shelf; view shelf { List { ForEach(store.books) { entry in Row(book: entry); } } } }")
+    compile_modules([parse_module("Reading.stebe", source)?])?
+}
+
+test "presentation comes from the actual row, including when a value disappears behind a menu" {
+    let original = reading_list("Text(book.author);")?
+    let map = format_text_map(original, "base")
+    assert map.contains("store.books[].author")
+    let wire = encode_graph_protobuf(original, "base")
+    let decoded = read_display(wire.view_of())?
+    let report = ""
+    assert !compare_display(decoded, original.display, mut report)
+    let labelled = reading_list("LabeledContent(book.title, value: book.author);")?
+    assert !compare_projects(original, labelled).1
+    let repeated = reading_list("Text(book.title);")?
+    let diff = compare_projects(original, repeated)
+    assert diff.1 && diff.0.contains("store.books[].author")
+    let hidden = reading_list("Menu { Text(book.author); } label: { Text(book.title); }")?
+    let buried = compare_projects(original, hidden)
+    assert buried.1 && buried.0.contains("'store.books[].author' behind menu")
+}
+
+test "a filled cover photo must not force a row wider than its clipping mask" {
+    let src = "module Covers; component Cover(book: Book) { VStack { Photo(book.photo).scaledToFill().frame(maxWidth: .infinity).frame(height: space.gap).clipped(); Text(book.title); } }"
+    let bad = compile_error([("Covers.stebe", src)])
+    assert bad.contains("E_PHOTO_BOUNDS")
+    let inset = "module Covers; component Cover(book: Book) { VStack { Rectangle().overlay { Photo(book.photo).scaledToFill(); }.clipped(); Text(book.title); } }"
+    let project = compile_modules([parse_module("Covers.stebe", inset)?])?
+    assert format_text_map(project, "base").contains("photo book.photo")
+}
+
+test "root and storyboard inherit the same declared tint" {
+    let src = "module Reader; tokens { color accent system.orange; } flow Shelf { state home; view home { Spacer(); } } app Books { tint color.accent; root -> Shelf; provide preview {} }"
+    let wrong = compile_error([("Reader.stebe", src.replace("tint color.accent", "tint color.unbound"))])
+    assert wrong.contains("E_UNKNOWN_TOKEN")
+    let project = compile_modules([parse_module("Reader.stebe", src)?])?
+    let m = project.modules[0]
+    assert emit_module_swift(m, project, "base").contains(".tint(StebeColor.accent)")
+    assert emit_storyboard_host(m.apps[0], project).contains(".tint(StebeColor.accent)")
+}
+
+test "a custom app tint derives visible button ink for both appearances" {
+    let source = r#"module Shelf;
+tokens { color leaf #185635 #B4E5C5; }
+flow Browse(store: Library) {
+    state list;
+    action save from list { stay; }
+    view list { Button(store.label, action: save).buttonStyle(.borderedProminent); }
+}
+app Bookshop {
+    tint color.leaf;
+    root -> Browse(store: model);
+    model Library;
+    provide preview {}
+}"#
+    let project = compile_modules([parse_module("Shelf.stebe", source)?])?
+    let swift = emit_module_swift(project.modules[0], project, "base")
+    assert swift.contains("stebeProminentInk = dynamic(0xFFFFFF, 0x000000)")
+    assert swift.contains("stebeConfirmationTint = dynamic(0x185635, 0x185635)")
+    let pale = confirmation_tint("#FFFFAA", "#FFFFCC")
+    assert contrast_ratio("#${pale[2..pale.len()]}", "#FFFFFF") >= 4.5
+    assert swift.contains(".foregroundStyle(StebeColor.stebeProminentInk)")
+    assert swift.contains(".controlSize(.large)")
+    assert humanize_ident("showASavedBook") == "Show A Saved Book"
+}

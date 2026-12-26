@@ -16,15 +16,16 @@ priv fn swift_ui_error(at: SourceSpan, code: str, what: str) -> Problem {
     err_fix(at, code, what, "define the UI in .stebe and keep hand-written Swift for stores and adapters")
 }
 
-priv fn swift_check_import(at: SourceSpan, name: str, adapter: bool, mut errors: Vec<Problem>) {
+priv fn swift_check_import(at: SourceSpan, name: str, adapter: bool, products: Vec<str>, mut errors: Vec<Problem>) {
     if swift_import_allowed(name, adapter) { return }
     let message = "hand-written Swift imports $name"
     if name is "SwiftUI" | "SwiftUICore" {
         errors.push(swift_ui_error(at, "E_SWIFTUI_ESCAPE", message))
     } else if name is "UIKit" | "AppKit" | "WatchKit" {
         errors.push(swift_ui_error(at, "E_UIKIT_ESCAPE", message))
-    } else {
-        let fix = if adapter { "use a supported non-UI service framework in Adapters/" }
+    } else if !products.contains(name) {
+        let fix = if !products.is_empty() { "select a non-UI library product in SwiftPackage.json or remove the import" }
+            else if adapter { "use a supported non-UI service framework in Adapters/" }
             else { "keep stores on Foundation and Observation and put OS services in Adapters/" }
         errors.push(err_fix(at, "E_DISALLOWED_IMPORT", message, fix))
     }
@@ -137,13 +138,13 @@ priv fn swift_stub(ts: Vec<SwiftToken>, start: u64) -> bool {
 
 // Use swiftc's import set as a second check even when a spelling wasn't
 // recognised here. Source-level checks also cover #if DEBUG and inactive code.
-priv fn swift_check_boundary(file: str, ts: Vec<SwiftToken>, adapter: bool, modules: Vec<str>, mut errors: Vec<Problem>) {
+priv fn swift_check_boundary(file: str, ts: Vec<SwiftToken>, adapter: bool, modules: Vec<str>, products: Vec<str>, mut errors: Vec<Problem>) {
     let seen = Set.new<str>()
     for i in 0..ts.len() {
         let tok = ts[i]
         let word = tok.text
         if swift_import(ts, i) is .Some(name) {
-            swift_check_import(swift_location(file, tok), name, adapter, mut errors)
+            swift_check_import(swift_location(file, tok), name, adapter, products, mut errors)
             let _ = seen.insert(name.clone())
         }
         if (word is "State" | "Binding" | "Environment" | "ViewBuilder" | "StateObject"
@@ -176,7 +177,7 @@ priv fn swift_check_boundary(file: str, ts: Vec<SwiftToken>, adapter: bool, modu
     }
     for module_name in modules {
         if seen.insert(module_name.clone()) {
-            swift_check_import(span_of(file, 1, 1), module_name, adapter, mut errors)
+            swift_check_import(span_of(file, 1, 1), module_name, adapter, products, mut errors)
         }
     }
 }

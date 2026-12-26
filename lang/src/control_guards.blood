@@ -68,6 +68,20 @@ priv fn is_unresolved_child_callback(modules: Vec<StebeModule>, e: WiredControlE
     !pair.1.is_empty() && !find_comp_qname(modules, pair.0).is_empty()
 }
 
+// A forwarded control retains the row and scope of its declaring component.
+// Substitute inputs before the new row/let names come into scope.
+priv fn forward_control(outer: WiredControlEdge, inner: WiredControlEdge) -> WiredControlEdge {
+    let edge = outer.clone()
+    edge.control_id = inner.control_id.clone()
+    let inputs = outer.call_args.clone()
+    edge.guard_expr = combine_guards(outer.guard_expr, subst_guard_params(inner.guard_expr, inputs))
+    edge.disabled_expr = combine_or(outer.disabled_expr, subst_guard_params(inner.disabled_expr, inputs))
+    forward_scope(inner.scope_steps, mut inputs, mut edge)
+    if edge.action_arg.is_empty() { edge.action_arg = subst_guard_params(inner.action_arg, inputs) }
+    if !inner.label_expr.is_empty() { edge.label_expr = subst_guard_params(inner.label_expr, inputs) }
+    move edge
+}
+
 priv fn propagate_one_pass(
     modules: Vec<StebeModule>,
     mut edges: Vec<WiredControlEdge>,
@@ -96,19 +110,7 @@ priv fn propagate_one_pass(
                 if ready {
                     let amap = edges[i].call_args.clone()
                     if inner_list.len() == 1 {
-                        let inr = inner_list[0].clone()
-                        edges[i].control_id = inr.control_id.clone()
-                        let sg = subst_guard_params(inr.guard_expr, amap)
-                        let sd = subst_guard_params(inr.disabled_expr, amap)
-                        let sa = subst_guard_params(inr.action_arg, amap)
-                        let sl = subst_guard_params(inr.label_expr, amap)
-                        edges[i].guard_expr = combine_guards(edges[i].guard_expr, sg)
-                        edges[i].disabled_expr = combine_or(edges[i].disabled_expr, sd)
-                        if edges[i].action_arg.is_empty() && !sa.is_empty() { edges[i].action_arg = move sa }
-                        if !sl.is_empty() { edges[i].label_expr = move sl }
-                        for ss in subst_scope_steps(inr.scope_steps, amap) {
-                            edges[i].scope_steps.push(ss.clone())
-                        }
+                        edges[i] = forward_control(edges[i], inner_list[0])
                         changed = true
                         i += 1
                         continue
@@ -117,12 +119,14 @@ priv fn propagate_one_pass(
                     let has_open_guard = false
                     let all_disabled = true
                     let any_disabled = false
+                    let has_binding = false
                     let picked_dis = ""
                     let distinct_args = Set.new<str>()
                     let distinct_labels = Set.new<str>()
                     let first_lbl = ""
                     let first_arg = ""
                     for inr in inner_list {
+                        if !inr.record_binding.is_empty() { has_binding = true }
                         let sa = subst_guard_params(inr.action_arg, amap)
                         let sl = subst_guard_params(inr.label_expr, amap)
                         if first_lbl.is_empty() && !sl.is_empty() { first_lbl = sl.clone() }
@@ -146,21 +150,11 @@ priv fn propagate_one_pass(
                             if has_open_guard { break }
                         }
                     }
-                    if distinct_args.len() > 1 || distinct_labels.len() > 1 || !has_open_guard || any_disabled {
+                    if has_binding || distinct_args.len() > 1 || distinct_labels.len() > 1 || !has_open_guard || any_disabled {
                         let base_e = edges[i].clone()
                         let first_done = false
                         for inr in inner_list {
-                            let ne = base_e.clone()
-                            ne.control_id = inr.control_id.clone()
-                            let sg = subst_guard_params(inr.guard_expr, amap)
-                            let sd = subst_guard_params(inr.disabled_expr, amap)
-                            let sa = subst_guard_params(inr.action_arg, amap)
-                            let sl = subst_guard_params(inr.label_expr, amap)
-                            ne.guard_expr = combine_guards(base_e.guard_expr, sg)
-                            ne.disabled_expr = combine_or(base_e.disabled_expr, sd)
-                            if ne.action_arg.is_empty() && !sa.is_empty() { ne.action_arg = move sa }
-                            if !sl.is_empty() { ne.label_expr = move sl }
-                            for ss in subst_scope_steps(inr.scope_steps, amap) { ne.scope_steps.push(ss.clone()) }
+                            let ne = forward_control(base_e, inr)
                             if !first_done { edges[i] = move ne; first_done = true }
                             else { extras.push(move ne) }
                         }

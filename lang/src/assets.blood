@@ -1,0 +1,72 @@
+namespace stebe
+
+// scaledToFill can return a width larger than SwiftUI proposed. Clipping a
+// height-only frame crops the photograph but still widens every sibling.
+priv fn check_photo_layout(node: ViewNode) fails { Problem } {
+    let fill = false
+    let fixed_height = false
+    let fixed_width = false
+    for md in node.mods {
+        if md.name.text == "scaledToFill" { fill = true }
+        if !fill || md.name.text != "frame" { continue }
+        for a in md.args {
+            if a.label == "height" { fixed_height = true }
+            if a.label == "width" { fixed_width = true }
+        }
+    }
+    if fixed_height && !fixed_width {
+        fail err_fix(node.name.span, "E_PHOTO_BOUNDS",
+            "a filled photo with a fixed height can push adjacent labels outside the row",
+            "set both frame dimensions, or overlay the photo on a flexible shape with the desired height and clip that shape")
+    }
+}
+
+// Photographs are immutable inputs to a build. The app and its capture host
+// read the same files, including when a name comes from a selected record.
+priv fn copy_assets(source: str, dest: str)
+    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
+{
+    let dir = std.path.join(source, "Assets")
+    let target = std.path.join(dest, "Assets")
+    for folder in std.sys.Fs.list(source)? {
+        if folder.name != "Assets" { continue }
+        if folder.kind != .Dir {
+            fail ProblemList { items: [err(span_of(dir, 1, 1), "E_ASSET", "expected a directory of local images")] }
+        }
+        std.sys.Fs.make_dir_all(target)?
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.name.starts_with(".") { continue }
+            let file = std.path.join(dir, entry.name)
+            let name = std.text.ascii_lower_str(entry.name)
+            if entry.kind != .File || !(name.ends_with(".jpg") || name.ends_with(".jpeg") ||
+                                          name.ends_with(".png") || name.ends_with(".heic")) {
+                fail ProblemList { items: [err(span_of(file, 1, 1), "E_ASSET", "expected a local JPEG, PNG or HEIC file")] }
+            }
+            let _ = std.sys.Fs.copy_file_with(file, std.path.join(target, entry.name), overwrite: .FailIfExists)?
+        }
+    }
+}
+
+priv fn photo_helper_swift() -> str {
+    r#"
+private func Photo(_ filename: String) -> Image {
+    let validName = !filename.isEmpty && !filename.hasPrefix(".") &&
+        !filename.contains("/") && !filename.utf8.contains(0)
+    #if STEBE_EXPORT_HOST
+    if validName, let renders = ProcessInfo.processInfo.environment["STEBE_EXPORT_OUTPUT_DIR"] {
+        let url = URL(fileURLWithPath: renders).deletingLastPathComponent()
+            .appendingPathComponent("Assets").appendingPathComponent(filename)
+        if let image = UIImage(contentsOfFile: url.path) { return Image(uiImage: image).resizable() }
+    }
+    FileHandle.standardError.write(Data("E_ASSET: cannot read Photo from Assets/\(filename)\n".utf8))
+    exit(1)
+    #else
+    if validName, let image = UIImage(named: "Assets/" + filename) {
+        return Image(uiImage: image).resizable()
+    }
+    return Image(systemName: "photo").resizable()
+    #endif
+}
+
+"#
+}

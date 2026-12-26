@@ -69,6 +69,7 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
         }
     }
 
+    append_display_map(project.display, mut out)
     out.push("\nFLOWS & FINITE STATES\n")
     for m in modules {
         for f in m.flows {
@@ -82,16 +83,11 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
                 let fr = Vec.new<str>()
                 for s in act.from_states { fr.push(s.text.clone()) }
                 let ev_tag = if act.is_event { " [UNVERIFIED EXTERNAL EVENT]" } else { "" }
-                if act.present_alert is .Some(al) {
-                    let lbl = if act.is_event { "event" } else { "alert" }
-                    out.push("      $lbl ${act.name.text}$ev_tag: [${std.text.join(fr, ",")}] -> alert ${al.text}\n")
-                } else if act.present_sheet is .Some(sh) {
-                    let lbl = if act.is_event { "event" } else { "present" }
-                    out.push("      $lbl ${act.name.text}$ev_tag: [${std.text.join(fr, ",")}] -> sheet ${sh.text}\n")
-                } else {
-                    let lbl = if act.is_event { "event" } else { "action" }
-                    out.push("      $lbl ${act.name.text}$ev_tag: [${std.text.join(fr, ",")}] -> ${act.target_state.text}\n")
-                }
+                let lbl = if act.is_event { "event" }
+                    else if act.present_alert.is_some() { "alert" }
+                    else if act.present_sheet.is_some() { "present" }
+                    else { "action" }
+                out.push("      $lbl ${act.name.text}$ev_tag: [${std.text.join(fr, ",")}] -> ${describe_action_target(act)}\n")
             }
             for req in f.requests {
                 let fr = Vec.new<str>()
@@ -154,7 +150,7 @@ pub fn compare_projects(before: CompiledProject, after: CompiledProject) -> (str
     let before_design = before.design
     let after_design = after.design
     let report = ""
-    let regressed = false
+    let regressed = compare_display(before.display, after.display, mut report)
 
     let after_comp_slots = Map.new<str, Set<str>>()
     for m in after_mods {

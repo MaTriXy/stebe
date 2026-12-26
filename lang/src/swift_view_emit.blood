@@ -8,6 +8,8 @@ fn indent(level: u64) -> str {
 }
 
 pub struct ViewEmitCtx {
+    app_ink: bool = false,
+    is_confirmation: bool = false,
     in_flow: bool,
     in_toolbar: bool,
     owner_id: str,
@@ -35,6 +37,8 @@ pub fn emit_view_swift(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
 priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str) {
     let pad = indent(lvl)
     let child_ctx = ViewEmitCtx {
+        app_ink: ctx.app_ink && inherits_app_ink(node),
+        is_confirmation: ctx.is_confirmation || is_confirmation_item(node),
         in_flow: ctx.in_flow,
         in_toolbar: ctx.in_toolbar || node.name.text == "ToolbarItem" || node.name.text == "ToolbarItemGroup",
         owner_id: ctx.owner_id.clone(), loop_item: ctx.loop_item.clone(),
@@ -67,6 +71,7 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         out.push("${pad}ForEach(${node.loop_source}) { ${node.loop_item} in\n")
         let clean_item = if node.loop_item.starts_with("$") { node.loop_item[1..node.loop_item.len()].clone() } else { node.loop_item.clone() }
         let loop_ctx = ViewEmitCtx {
+            app_ink: child_ctx.app_ink, is_confirmation: child_ctx.is_confirmation,
             in_flow: child_ctx.in_flow, in_toolbar: child_ctx.in_toolbar,
             owner_id: child_ctx.owner_id.clone(), loop_item: move clean_item,
             flow_qname: child_ctx.flow_qname.clone(), state_name: child_ctx.state_name.clone(),
@@ -183,10 +188,12 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
     }
 
     let is_title_section = node.name.text == "Section" && node.args.len() == 1 && node.args[0].label.is_empty() && !node.children.is_empty() && node.extra_closures.is_empty()
+    let titled_stepper = has_visible_stepper_title(node)
     let is_icon_label = node.name.text == "Label" && node.args.len() == 2 && node.args[0].label.is_empty() && node.args[1].label == "icon" && node.children.is_empty()
     let progress_has_total = node.name.text == "ProgressView" && for a in node.args { if a.label == "total" { break true } } else { false }
     if !is_title_section && !is_icon_label {
         for a in node.args {
+            if titled_stepper && a.label.is_empty() { continue }
             if a.is_action {
                 let call_stmt = format_action_stmt(a, ctx.in_flow)
                 rendered_args.push("action: { $call_stmt }")
@@ -211,6 +218,10 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         out.push("${pad}${node.name.text}")
     } else {
         out.push("${pad}${node.name.text}(${std.text.join(rendered_args, ", ")})")
+    }
+    if titled_stepper {
+        let title = map_token_expr(node.args[0].expr)
+        out.push(" { Text($title)${format_node_text_track(node, ctx.copy_keys)} }")
     }
     if !node.children.is_empty() {
         out.push(" {\n")
@@ -239,7 +250,15 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         }
     }
     emit_mods_swift(node.mods, lvl, child_ctx, mut out)
-    if is_text_tracked_primitive(node.name.text) && !node.args.is_empty() && node.args[0].label.is_empty() {
+    if child_ctx.app_ink && ctx.is_confirmation && node.name.text == "Button" {
+        out.push("\n${pad}    .tint(StebeColor.stebeConfirmationTint)")
+    } else if child_ctx.app_ink && !ctx.in_toolbar && is_prominent_button(node) {
+        out.push("\n${pad}    .foregroundStyle(StebeColor.stebeProminentInk)")
+    }
+    if uses_default_large_button(node, ctx.in_toolbar) {
+        out.push("\n${pad}    .controlSize(.large)")
+    }
+    if is_text_tracked_primitive(node.name.text) && has_visible_label(node) && !node.args.is_empty() && node.args[0].label.is_empty() {
         let ttrack = format_node_text_track(node, ctx.copy_keys)
         out.push("\n${pad}    $ttrack")
     } else if node.name.text == "Button" && node.children.is_empty() {
@@ -270,6 +289,10 @@ priv fn resolve_nav_route_expr(expr: str, push_routes: Map<str, str>) -> str {
 }
 
 priv fn format_action_stmt(a: ViewArg, in_flow: bool) -> str {
+    if a.label == "emit" { return "${swift_ident(a.action_target)}(${a.action_arg})" }
+    if !a.feedback.is_empty() {
+        return "Self.stebeCommit_${a.action_target}(self.${a.action_arg}, using: self.${a.action_target}, onFailure: ${swift_feedback(a.feedback)}, feedback: &self.stebeCommitFailure) { dismiss() }"
+    }
     let base = if a.action_target == "dismiss" {
         "dismiss()"
     } else if in_flow {
@@ -280,66 +303,4 @@ priv fn format_action_stmt(a: ViewArg, in_flow: bool) -> str {
         else { "${a.action_target}(${a.action_arg})" }
     }
     if a.action_dismiss { "$base; dismiss()" } else { move base }
-}
-
-priv fn emit_mods_swift(mods: Vec<ModifierCall>, lvl: u64, ctx: ViewEmitCtx, mut out: str) {
-    for md in mods { emit_single_mod_swift(md, lvl, ctx, mut out) }
-}
-
-priv fn emit_single_mod_swift(md: ModifierCall, lvl: u64, ctx: ViewEmitCtx, mut out: str) {
-    let pad = indent(lvl)
-    if md.name.text == "role" && md.args.len() == 1 {
-        out.push("\n${pad}    .modifier(StebeRole_${md.args[0].expr}())")
-        return
-    }
-    if md.name.text == "concentricBorder" && md.args.len() == 3 {
-        let col = map_token_expr(md.args[0].expr)
-        let outer = map_token_expr(md.args[1].expr)
-        let inset = map_token_expr(md.args[2].expr)
-        out.push("\n${pad}    .overlay { RoundedRectangle(cornerRadius: max(0, $outer - $inset), style: .continuous).strokeBorder($col, lineWidth: 2).padding($inset) }")
-        return
-    }
-    if md.name.text == "onDelete" && md.children.is_empty() && md.args.len() == 2 && md.args[1].label == "focus" {
-        let target = map_token_expr(md.args[0].expr)
-        let fraw = md.args[1].expr
-        let fvar = if fraw.starts_with("$") { fraw[1..fraw.len()].clone() } else { fraw.clone() }
-        out.push("\n${pad}    .onDelete { $fvar = $target($$0) }")
-        return
-    }
-    if md.name.text == "onDelete" && md.children.is_empty() && md.args.len() == 1 {
-        let target = map_token_expr(md.args[0].expr)
-        out.push("\n${pad}    .onDelete { $target($$0) }")
-        return
-    }
-    if !is_allowed_declarative_modifier(md.name.text) {
-        return
-    }
-    let margs = Vec.new<str>()
-    for a in md.args {
-        let val = map_token_expr(a.expr)
-        if md.name.text == "searchable" && a.label == "prompt" && !val.starts_with("Text(") {
-            val = "Text($val)"
-        }
-        if a.label.is_empty() { margs.push(move val) }
-        else { margs.push("${a.label}: $val") }
-    }
-    let mod_ctx = ViewEmitCtx {
-        in_flow: ctx.in_flow,
-        in_toolbar: ctx.in_toolbar || md.name.text == "toolbar",
-        owner_id: ctx.owner_id.clone(), loop_item: ctx.loop_item.clone(),
-        flow_qname: ctx.flow_qname.clone(), state_name: ctx.state_name.clone(),
-        comp_names: ctx.comp_names.clone(), flow_acts: ctx.flow_acts.clone(), push_routes: ctx.push_routes.clone(),
-        control_map: ctx.control_map.clone(), copy_keys: ctx.copy_keys.clone(),
-    }
-    if md.children.is_empty() {
-        out.push("\n${pad}    .${md.name.text}(${std.text.join(margs, ", ")})")
-    } else if margs.is_empty() {
-        out.push("\n${pad}    .${md.name.text} {\n")
-        for ch in md.children { emit_view_node(ch, lvl + 2, mod_ctx, mut out) }
-        out.push("${pad}    }")
-    } else {
-        out.push("\n${pad}    .${md.name.text}(${std.text.join(margs, ", ")}) {\n")
-        for ch in md.children { emit_view_node(ch, lvl + 2, mod_ctx, mut out) }
-        out.push("${pad}    }")
-    }
 }

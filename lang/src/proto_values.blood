@@ -62,7 +62,7 @@ priv fn swift_field_type(field: ProtoFieldDecl) -> str {
     move base
 }
 
-priv fn project_message(msg: proto.gen.Message, at: SourceSpan, mut out: str) -> ProtoMessageDecl fails { ProblemList } {
+priv fn project_message(msg: proto.gen.Message, at: SourceSpan, options: Map<str, Vec<u8>>, types: AppDataTypes, mut out: str) -> ProtoMessageDecl fails { ProblemList } {
     let fields = Vec.new<ProtoFieldDecl>()
     let names = Set.new<str>()
     for member in msg.members {
@@ -73,22 +73,31 @@ priv fn project_message(msg: proto.gen.Message, at: SourceSpan, mut out: str) ->
             fail contract_error(at, "E_PROTO", "${msg.name}.${f.name}: maps are unsupported in Swift projections")
         }
         let name = app_member(f.name)
-        if name.is_empty() || is_digit(name.byte(0)) || !names.insert(name.clone()) {
+        if name.is_empty() || name == "stebeValidationError" || is_digit(name.byte(0)) || !names.insert(name.clone()) {
             fail contract_error(at, "E_PROTO", "${msg.name}.${f.name} produces an invalid or duplicate Swift member '$name'")
         }
-        fields.push(ProtoFieldDecl {
-            name: f.name.clone(), member: move name, number: f.number, label: f.label, typ: typ.clone(),
-        })
+        let field = ProtoFieldDecl {
+            name: f.name.clone(), member: move name, number: f.number, label: f.label, typ: typ.clone(), rules: ProtoRules {},
+        }
+        let key = "${msg.name}.${f.name}"
+        if options.get_view(key) is .Some(data) {
+            field.rules = try { field_rules(data.view_of(), field, types, key, at)? } catch {
+                proto.Error { at: offset, fault } => fail contract_error(at, "E_PROTO", "$key: invalid constraint at byte $offset: $fault"),
+                _ => ?,
+            }
+        }
+        fields.push(move field)
     }
     out.push("public struct ${swift_ident(msg.name)}: Sendable, Hashable, Codable")
     if names.contains("id") { out.push(", Identifiable") }
     out.push(" {\n")
     for f in fields { out.push("    public var ${swift_ident(f.member)}: ${swift_field_type(f)}\n") }
+    emit_validation(fields, mut out)
     out.push("}\n\n")
     ProtoMessageDecl { name: msg.name.clone(), full_name: msg.full_name.clone(), fields: move fields }
 }
 
-priv fn project_schema(schema: proto.gen.Schema, mut out: str) -> AppDataTypes fails { ProblemList } {
+priv fn project_schema(schema: proto.gen.Schema, options: Map<str, Vec<u8>>, mut out: str) -> AppDataTypes fails { ProblemList } {
     let types = AppDataTypes {
         files: [],
         message_indices: Map.new<str, MessageIndex>(),
@@ -121,14 +130,19 @@ priv fn project_schema(schema: proto.gen.Schema, mut out: str) -> AppDataTypes f
             types.enum_cases.insert(e.full_name.clone(), move by_number)
             decl.enums.push(ProtoEnumDecl { name: e.name.clone(), cases: move cases })
         }
+        types.files.push(move decl)
+    }
+    for i in 0..schema.files.len() {
+        let file = schema.files[i]
+        let at = span_of(file.path, 1, 1)
         for msg in file.messages {
             if msg.name != msg.blood_name || !names.insert(msg.name.clone()) {
                 fail contract_error(at, "E_PROTO", "nested or ambiguous Swift type '${msg.full_name}'")
             }
-            types.message_indices.insert(msg.name.clone(), MessageIndex { file: types.files.len(), message: decl.messages.len() })
-            decl.messages.push(project_message(msg, at, mut out)?)
+            types.message_indices.insert(msg.name.clone(), MessageIndex { file: i, message: types.files[i].messages.len() })
+            let projected = project_message(msg, at, options, types, mut out)?
+            types.files[i].messages.push(move projected)
         }
-        types.files.push(move decl)
     }
     move types
 }

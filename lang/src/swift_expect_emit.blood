@@ -92,6 +92,9 @@ priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, loop_item: 
                 if node.args.len() == 1 && !node.args[0].is_action && node.args[0].label.is_empty() {
                     out.push("${ip}acc.addText(stebeTextString(${map_token_expr(node.args[0].expr)}))\n")
                 }
+            } else if has_visible_stepper_title(node) {
+                out.push("${ip}acc.texts += 1\n")
+                out.push("${ip}acc.addText(stebeTextString(${map_token_expr(node.args[0].expr)}))\n")
             } else if nm == "TextField" || nm == "SecureField" || nm == "TextEditor" {
                 out.push("${ip}acc.texts += 1\n")
                 for a in node.args {
@@ -148,6 +151,9 @@ priv fn emit_ex_component_fn(c: ComponentDecl, comps: Map<str, ComponentDecl>, m
     out.push("    @MainActor private static func expect_comp_${swift_ident(c.name.text)}(${std.text.join(parts, ", ")}) {\n")
     if has_loc {
         out.push("        let stebeSt = stebeInitialState ?? ${c.name.text}.StebeState(${std.text.join(init_args, ", ")})\n")
+        if sheet_has_commit(c) {
+            out.push("        if let message = stebeSt.stebeCommitFailure { acc.texts += 1; acc.addText(stebeTextString(message)) }\n")
+        }
         for p in c.params { if !p.is_effect { let pn = swift_ident(p.name.text); out.push("        let $pn = stebeSt.$pn; _ = $pn\n") } }
         for lv in c.locals { if !lv.is_focus { let ln = swift_ident(lv.name.text); out.push("        let $ln = stebeSt.$ln; _ = $ln\n") } }
     } else {

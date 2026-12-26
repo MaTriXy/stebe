@@ -11,7 +11,7 @@ pub fn emit_all_flow_machines_swift(modules: Vec<StebeModule>, flow_irs: Vec<Flo
         for st in m.stores {
             let vis = if st.exported { "public " } else { "internal " }
             for mem in st.members {
-                if mem.kind != "request" || mem.fails_cases.is_empty() { continue }
+                if mem.fails_cases.is_empty() { continue }
                 let ename = req_error_enum_name(mem.name.text)
                 if !emitted_errors.insert(ename.clone()) { continue }
                 let fcs = Vec.new<str>()
@@ -70,7 +70,9 @@ pub fn emit_flow_machine_swift(ir: FlowIR, mut out: str) {
         out.push("    public enum ActiveModal: Identifiable, Sendable, Equatable {\n")
         for md in ir.modals {
             if md.param_ty.is_empty() { out.push("        case ${swift_ident(md.swift_case)}\n") }
-            else { out.push("        case ${swift_ident(md.swift_case)}(${md.param_ty})\n") }
+            // A single large editor payload must not enlarge every copy of
+            // the navigation machine captured by SwiftUI's view builders.
+            else { out.push("        indirect case ${swift_ident(md.swift_case)}(${md.param_ty})\n") }
         }
         out.push("        public var id: String {\n            switch self {\n")
         for md in ir.modals {
@@ -208,11 +210,7 @@ priv fn emit_from_guard(ir: FlowIR, from_states: Vec<str>, has_routes: bool, fai
 
 priv fn emit_machine_transitions(ir: FlowIR, has_routes: bool, has_modals: bool, mut out: str) {
     for tr in ir.transitions {
-        let needs_param = !tr.param_ty.is_empty() && (
-            tr.kind == "present_sheet"
-            || ((tr.kind == "present_alert" || tr.kind == "present_dialog") && !tr.target_arg.is_empty())
-            || ((tr.kind == "push" || tr.kind == "become") && !tr.target_arg.is_empty())
-        )
+        let needs_param = tr.machine_uses_payload()
         let pname = if tr.param_name.is_empty() { "item" } else { tr.param_name.clone() }
         let sig = if needs_param { "_ $pname: ${tr.param_ty}" } else { "" }
         out.push("    @discardableResult public mutating func ${swift_ident(tr.name)}($sig) -> Bool {\n")

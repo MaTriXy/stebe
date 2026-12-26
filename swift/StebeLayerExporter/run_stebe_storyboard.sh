@@ -5,7 +5,7 @@
 # retags Mach-O platform 2 -> 6 (Mac Catalyst), caches by content hash, and emits `<outDir>/renders/*.reference.png`,
 # `*.element_boxes.json`, and `render_manifest.json` with zero HTML and zero Chrome.
 #
-# Usage: run_stebe_storyboard.sh <swiftDir> <storyboardHostSwift> <outDir>
+# Usage: run_stebe_storyboard.sh <swiftDir> <storyboardHostSwift> <outDir> [domainDir]
 
 set -euo pipefail
 
@@ -45,7 +45,7 @@ if [[ -z "${SDK_PATH:-}" || ! -d "${SDK_PATH:-}" ]]; then
 fi
 TARGET_TRIPLE="arm64-apple-ios${IOS_SDK_VERSION}"
 
-eval "$(python3 - "$SWIFT_DIR" "$STORYBOARD_HOST_SWIFT" "$SCRIPT_DIR" "$IOS_SDK_VERSION" <<'PY'
+eval "$(python3 - "$SWIFT_DIR" "$STORYBOARD_HOST_SWIFT" "$SCRIPT_DIR" "$IOS_SDK_VERSION" "${4:-}" <<'PY'
 import hashlib, pathlib, shlex, sys
 
 swift_dir = pathlib.Path(sys.argv[1]).resolve()
@@ -79,9 +79,16 @@ dylib_hash = hash_files(f"storyboard-dylib-v3:{sdk_ver}:", [dylib_src])
 core_hash = hash_files(f"storyboard-core-v3:{sdk_ver}:", exp_files)
 
 app_inputs = app_swift_files + [str(storyboard_host)]
+host_inputs = app_inputs + [str(exp_dir / "Info.plist")]
+if sys.argv[5]:
+    domain = pathlib.Path(sys.argv[5])
+    archive = str(domain / "libStebeDomain.a")
+    host_inputs.append(archive)
+    host_inputs.extend(sorted(domain.glob("*.swiftmodule/*.swiftmodule")))
+    app_inputs.extend(["-I", str(domain), archive])
 host_hash = hash_files(
     f"storyboard-host-v3:{sdk_ver}:{dylib_hash}:{core_hash}:",
-    app_inputs + [str(exp_dir / "Info.plist")],
+    host_inputs,
 )
 
 print(f"DYLIB_HASH={shlex.quote(dylib_hash)}")

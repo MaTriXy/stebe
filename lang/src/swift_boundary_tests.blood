@@ -2,8 +2,34 @@ namespace stebe
 
 priv fn swift_violations(source: str, adapter: bool) -> Vec<Problem> {
     let errors = Vec.new<Problem>()
-    swift_check_boundary("Store.swift", swift_tokens(source), adapter, [], mut errors)
+    swift_check_boundary("Store.swift", swift_tokens(source), adapter, [], [], mut errors)
     move errors
+}
+
+test "a store can import selected products but not their private dependencies" {
+    let errors = Vec.new<Problem>()
+    let tokens = swift_tokens("import Orders\nimport OrderDatabase\n")
+    swift_check_boundary("Store.swift", tokens, false, ["Orders", "OrderDatabase"], ["Orders"], mut errors)
+    assert errors.len() == 1
+    assert errors[0].code == "E_DISALLOWED_IMPORT" && errors[0].at.line == 2
+}
+
+test "editing a sibling package invalidates the app preview" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("local-package")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let app = "$root/Shop"
+        let model = "$root/Business/Sources/Orders"
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.Fs.make_dir_all(model)?
+        std.sys.write_text("$root/Business/Package.swift", "// swift-tools-version: 6.2")?
+        std.sys.write_text("$app/SwiftPackage.json", r#"{"path":"../Business","products":["Orders"]}"#)?
+        std.sys.write_text("$model/Order.swift", "public enum Order { case ready }")?
+        let previous = source_digest(app)?
+        std.sys.write_text("$model/Order.swift", "public enum Order { case ready, collected }")?
+        assert source_digest(app)? != previous
+    }
 }
 
 test "Swift stores are checked inside interpolations but not literal text or comments" {

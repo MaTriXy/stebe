@@ -73,12 +73,16 @@ pub fn Parser.parse_store(mut p: Parser, exported: bool) -> StoreDecl fails { Pr
             if p.eat("->") {
                 return_ty = p.parse_type_name()?
             }
-            if kw.text == "request" && p.eat("fails") {
+            if (kw.text == "request" || kw.text == "command") && p.eat("fails") {
                 p.expect("{")?
+                let seen = Set.new<str>()
                 while !p.eat("}") {
-                    fails_cases.push(p.expect_ident()?)
+                    let fc = p.expect_ident()?
+                    if !seen.insert(fc.text.clone()) { fail err(fc.span, "E_DUP_FAILURE", "duplicate failure '${fc.text}'") }
+                    fails_cases.push(move fc)
                     let _ = p.eat(",")
                 }
+                if fails_cases.is_empty() { fail err(mname.span, "E_FAILURES", "declare at least one failure in fails { ... }") }
             }
         }
         p.expect_semi()?
@@ -107,28 +111,26 @@ pub fn fmt_store(mut w: FmtWriter, st: StoreDecl) {
     w.out.push("${ex}store ${st.name.text}$needs_part {\n")
     for m in st.members {
         w.flush_comments_to(m.name.span.line, 1)
-        if m.is_property {
-            w.out.push("    ${m.kind} ${m.name.text}: ${m.return_ty};\n")
-        } else {
-            let ps = Vec.new<str>()
-            for p in m.params {
-                if p.label == "_" { ps.push("_ ${p.name.text}: ${p.ty}") }
-                else { ps.push("${p.name.text}: ${p.ty}") }
-            }
-            let line = "    ${m.kind} ${m.name.text}(${std.text.join(ps, ", ")})"
-            if m.return_ty != "Void" && !m.return_ty.is_empty() {
-                line.push(" -> ${m.return_ty}")
-            }
-            if !m.fails_cases.is_empty() {
-                let fcs = Vec.new<str>()
-                for fc in m.fails_cases { fcs.push(fc.text.clone()) }
-                line.push(" fails { ${std.text.join(fcs, ", ")} }")
-            }
-            line.push(";\n")
-            w.out.push(line)
-        }
+        w.out.push("    ${format_store_member(m)};\n")
     }
     w.out.push("}\n")
+}
+
+pub fn format_store_member(m: StoreMember) -> str {
+    if m.is_property { return "${m.kind} ${m.name.text}: ${m.return_ty}" }
+    let ps = Vec.new<str>()
+    for p in m.params {
+        let prefix = if p.label == "_" { "_ " } else { "" }
+        ps.push("$prefix${p.name.text}: ${p.ty}")
+    }
+    let line = "${m.kind} ${m.name.text}(${std.text.join(ps, ", ")})"
+    if m.return_ty != "Void" && !m.return_ty.is_empty() { line.push(" -> ${m.return_ty}") }
+    if !m.fails_cases.is_empty() {
+        let fcs = Vec.new<str>()
+        for fc in m.fails_cases { fcs.push(fc.text.clone()) }
+        line.push(" fails { ${std.text.join(fcs, ", ")} }")
+    }
+    move line
 }
 
 pub fn req_error_enum_name(req_name: str) -> str {
@@ -155,7 +157,7 @@ pub fn emit_request_error_enum_swift(req_name: str, fails_cases: Vec<str>, vis: 
     out.push("}\n\n")
 }
 
-priv fn find_store_by_name(modules: Vec<StebeModule>, name: str) -> Option<StoreDecl> {
+pub fn find_store_by_name(modules: Vec<StebeModule>, name: str) -> Option<StoreDecl> {
     for m in modules {
         for st in m.stores {
             if st.name.text == name { return .Some(st.clone()) }
@@ -164,7 +166,7 @@ priv fn find_store_by_name(modules: Vec<StebeModule>, name: str) -> Option<Store
     .None
 }
 
-priv fn split_dotted_member(expr: str) -> (str, str) {
+pub fn split_dotted_member(expr: str) -> (str, str) {
     let i = 0u64
     while i < expr.len() {
         if expr.byte(i) == 46 {
@@ -173,6 +175,24 @@ priv fn split_dotted_member(expr: str) -> (str, str) {
         i += 1
     }
     (expr.clone(), "")
+}
+
+priv fn check_emitted_command(stores: Map<str, StoreDecl>, at: SourceSpan, owner: str, expr: str, mut errors: Vec<Problem>) {
+    if expr.is_empty() { return }
+    let pair = split_dotted_member(expr)
+    if pair.1.is_empty() { return }
+    let .Some(st) = stores.lookup(pair.0) else { return }
+    for mem in st.members {
+        if mem.name.text != pair.1 || mem.kind != "command" { continue }
+        if !mem.fails_cases.is_empty() {
+            errors.push(err_fix(at, "E_COMMIT_BINDING", "$owner cannot discard failures from '$expr'",
+                "bind '$expr' to a sheet commit parameter with onFailure feedback"))
+        }
+        return
+    }
+    errors.push(err_fix(at, "E_UNKNOWN_STORE_MEMBER",
+        "$owner emits '$expr' which is not a declared command on store '${st.name.text}'",
+        "declare `command ${pair.1}(...);` inside `store ${st.name.text}`"))
 }
 
 pub fn check_stores(modules: Vec<StebeModule>, idx: SymbolIndex, mut errors: Vec<Problem>) {
@@ -209,35 +229,11 @@ pub fn check_stores(modules: Vec<StebeModule>, idx: SymbolIndex, mut errors: Vec
                 }
             }
             for act in f.actions {
-                if act.emit_effect.is_empty() { continue }
-                let pair = split_dotted_member(act.emit_effect)
-                if pair.1.is_empty() { continue }
-                if param_stores.lookup(pair.0) is .Some(st) {
-                    let ok = for mem in st.members {
-                        if mem.name.text == pair.1 && mem.kind == "command" { break true }
-                    } else { false }
-                    if !ok {
-                        errors.push(err_fix(act.name.span, "E_UNKNOWN_STORE_MEMBER",
-                            "action '${act.name.text}' emits '${act.emit_effect}' which is not a declared command on store '${st.name.text}'",
-                            "declare `command ${pair.1}(...);` inside `store ${st.name.text}`"))
-                    }
-                }
+                check_emitted_command(param_stores, act.name.span, "action '${act.name.text}'", act.emit_effect, mut errors)
             }
             for al in f.alerts {
                 for btn in al.buttons {
-                    if btn.emit_effect.is_empty() { continue }
-                    let pair = split_dotted_member(btn.emit_effect)
-                    if pair.1.is_empty() { continue }
-                    if param_stores.lookup(pair.0) is .Some(st) {
-                        let ok = for mem in st.members {
-                            if mem.name.text == pair.1 && mem.kind == "command" { break true }
-                        } else { false }
-                        if !ok {
-                            errors.push(err_fix(btn.span, "E_UNKNOWN_STORE_MEMBER",
-                                "alert '${al.name.text}' emits '${btn.emit_effect}' which is not a declared command on store '${st.name.text}'",
-                                "declare `command ${pair.1}(...);` inside `store ${st.name.text}`"))
-                        }
-                    }
+                    check_emitted_command(param_stores, btn.span, "alert '${al.name.text}'", btn.emit_effect, mut errors)
                 }
             }
             // Check request fails alignment if the flow uses a store declaring that request.
@@ -287,9 +283,10 @@ pub fn emit_store_contract_protocol_swift(file_path: str, st: StoreDecl, mut out
                 pi += 1
             }
             let ret = if mem.return_ty == "Void" || mem.return_ty.is_empty() { "" } else { " -> ${mem.return_ty}" }
-            if mem.kind == "request" {
+            if mem.kind == "request" || !mem.fails_cases.is_empty() {
+                let suspension = if mem.kind == "request" { " async" } else { "" }
                 let thr = if mem.fails_cases.is_empty() { "throws" } else { "throws(${req_error_enum_name(mem.name.text)})" }
-                out.push("    func ${swift_ident(mem.name.text)}(${std.text.join(ps, ", ")}) async $thr$ret\n")
+                out.push("    func ${swift_ident(mem.name.text)}(${std.text.join(ps, ", ")})$suspension $thr$ret\n")
             } else {
                 out.push("    func ${swift_ident(mem.name.text)}(${std.text.join(ps, ", ")})$ret\n")
             }

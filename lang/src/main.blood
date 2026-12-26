@@ -7,6 +7,7 @@ pub struct CompiledProject {
     flow_irs: Vec<FlowIR>,
     controls: Vec<WiredControlEdge>,
     app: CheckedApp,
+    display: Vec<DisplayBinding>,
 }
 
 fn parse_project(dir: str) -> Vec<StebeModule> needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed } {
@@ -60,6 +61,7 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
             fail ProblemList { items: move errors }
         }
     }
+    bind_component_events(mut modules, idx, mut errors)
     try { check_module_boundaries(modules, idx)? } catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
     let design_opt: Option<DesignTable> = try {
         .Some(check_design_system(modules, idx)?)
@@ -71,15 +73,17 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
     }
     check_sample_relational_integrity(modules, mut errors)
     check_stores(modules, idx, mut errors)
+    check_call_signatures(modules, idx, mut errors)
     check_component_slots_and_effects(modules, mut errors)
     check_dead_guards_and_disabled(modules, mut errors)
     let wired_edges = extract_wired_controls(modules)
+    let bindings = view_bindings(modules)
+    check_draft_commits(mut modules, mut wired_edges, bindings.fields, mut errors)
     let flow_irs = lower_project_flow_irs(modules, wired_edges)
-    let app = check_flows_and_apps(modules, idx, wired_edges, mut flow_irs, mut errors)
+    let app = check_flows_and_apps(modules, idx, wired_edges, bindings.fields, mut flow_irs, mut errors)
     for ir in flow_irs {
         check_wired_actions_for_flow(ir, mut errors)
     }
-    check_call_signatures(modules, idx, mut errors)
     if design_opt is .Some(dref) {
         check_apple_hig(modules, dref, mut errors)
     }
@@ -94,7 +98,7 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
     }
     CompiledProject {
         modules: move modules, index: move idx, design: move design, flow_irs: move flow_irs,
-        controls: move wired_edges, app: move app,
+        controls: move wired_edges, app: move app, display: move bindings.display,
     }
 }
 
