@@ -137,22 +137,30 @@ pub fn journey_has_edit(rj: ResolvedJourney) -> bool {
     false
 }
 
+pub struct SheetScopeVars {
+    param_var: str,
+    draft_var: str,
+    draft_local_name: str,
+    is_new: str,
+}
+
 pub fn emit_sheet_guard_check(
     pad: str,
     jname: str,
     rs: ResolvedJourneyStep,
-    cur_draft_var: str,
-    cur_draft_local_name: str,
-    cur_sheet_is_new: str,
+    sc: SheetScopeVars,
     mut out: str,
 ) {
     if rs.control_guard_expr.is_empty() && rs.control_disabled_expr.is_empty() { return }
     out.push("${pad}do {\n")
-    if !cur_draft_var.is_empty() {
-        out.push("${pad}    let $cur_draft_local_name = $cur_draft_var; _ = $cur_draft_local_name\n")
+    if !sc.param_var.is_empty() {
+        out.push("${pad}    let draft = ${sc.param_var}; _ = draft\n")
     }
-    if !cur_sheet_is_new.is_empty() {
-        out.push("${pad}    let isNew = $cur_sheet_is_new; _ = isNew\n")
+    if !sc.draft_var.is_empty() {
+        out.push("${pad}    let ${sc.draft_local_name} = ${sc.draft_var}; _ = ${sc.draft_local_name}\n")
+    }
+    if !sc.is_new.is_empty() {
+        out.push("${pad}    let isNew = ${sc.is_new}; _ = isNew\n")
     }
     if !rs.control_guard_expr.is_empty() {
         let eg = escape_swift_str(rs.control_guard_expr)
@@ -162,6 +170,50 @@ pub fn emit_sheet_guard_check(
         let ed = escape_swift_str(rs.control_disabled_expr)
         out.push("${pad}    precondition(!(${rs.control_disabled_expr}), \"Control '${escape_swift_str(rs.human_label)}' is disabled in state '${rs.screen_site_id}' ($ed)\")\n")
     }
+    out.push("${pad}}\n")
+}
+
+pub fn emit_sheet_tap_effect(
+    pad: str,
+    rs: ResolvedJourneyStep,
+    sc: SheetScopeVars,
+    mut out: str,
+) {
+    if rs.sheet_save_effect.is_empty() { return }
+    let call_arg = if !rs.control_action_arg.is_empty() { rs.control_action_arg.clone() } else { sc.draft_local_name.clone() }
+    if !sc.draft_var.is_empty() {
+        out.push("${pad}do {\n")
+        if !sc.param_var.is_empty() {
+            out.push("${pad}    let draft = ${sc.param_var}; _ = draft\n")
+        }
+        out.push("${pad}    let ${sc.draft_local_name} = ${sc.draft_var}; _ = ${sc.draft_local_name}\n")
+        if !sc.is_new.is_empty() {
+            out.push("${pad}    let isNew = ${sc.is_new}; _ = isNew\n")
+        }
+        out.push("${pad}    ${rs.sheet_save_effect}($call_arg)\n")
+        out.push("${pad}}\n")
+    } else if !rs.sheet_draft_expr.is_empty() {
+        out.push("${pad}do { let draft = ${rs.sheet_draft_expr}; let ${sc.draft_local_name} = draft; _ = draft; _ = ${sc.draft_local_name}; ${rs.sheet_save_effect}($call_arg) }\n")
+    }
+}
+
+pub fn emit_post_push_binding_check(
+    pad: str,
+    jname: str,
+    mvar: str,
+    tr: IRTransition,
+    cur_ir: FlowIR,
+    modules: Vec<StebeModule>,
+    mut out: str,
+) {
+    if tr.kind != "push" { return }
+    let wl = find_route_root_when_let(modules, cur_ir.flow_qname, tr.target_state)
+    if wl.0.is_empty() || wl.1.is_empty() { return }
+    let .Some(rt) = find_route_by_name(cur_ir, tr.target_state) else { return }
+    if rt.param_ty.is_empty() || rt.param_name.is_empty() { return }
+    let esc_expr = escape_swift_str(wl.1)
+    out.push("${pad}if case .${swift_ident(tr.target_state)}(let ${rt.param_name}) = $mvar.path.last {\n")
+    out.push("${pad}    precondition(${wl.1} != nil, \"journey $jname: pushed route '${tr.target_state}' binding '$esc_expr' resolved nil for '\\(${rt.param_name})'\")\n")
     out.push("${pad}}\n")
 }
 

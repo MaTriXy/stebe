@@ -2629,24 +2629,77 @@ func (x *SampleDataScenarioManifest) GetScenarios() []*SampleDataScenarioSummary
 	return nil
 }
 
+type JourneyStepCaptureRef struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Appearance      string                 `protobuf:"bytes,1,opt,name=appearance,proto3" json:"appearance,omitempty"`
+	RenderedPngPath string                 `protobuf:"bytes,2,opt,name=rendered_png_path,json=renderedPngPath,proto3" json:"rendered_png_path,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *JourneyStepCaptureRef) Reset() {
+	*x = JourneyStepCaptureRef{}
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *JourneyStepCaptureRef) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*JourneyStepCaptureRef) ProtoMessage() {}
+
+func (x *JourneyStepCaptureRef) ProtoReflect() protoreflect.Message {
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use JourneyStepCaptureRef.ProtoReflect.Descriptor instead.
+func (*JourneyStepCaptureRef) Descriptor() ([]byte, []int) {
+	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *JourneyStepCaptureRef) GetAppearance() string {
+	if x != nil {
+		return x.Appearance
+	}
+	return ""
+}
+
+func (x *JourneyStepCaptureRef) GetRenderedPngPath() string {
+	if x != nil {
+		return x.RenderedPngPath
+	}
+	return ""
+}
+
 type CompiledJourneyStepRecord struct {
-	state              protoimpl.MessageState `protogen:"open.v1"`
-	ScreenSiteId       string                 `protobuf:"bytes,1,opt,name=screen_site_id,json=screenSiteId,proto3" json:"screen_site_id,omitempty"`
-	StateId            string                 `protobuf:"bytes,2,opt,name=state_id,json=stateId,proto3" json:"state_id,omitempty"`
-	ActionName         string                 `protobuf:"bytes,3,opt,name=action_name,json=actionName,proto3" json:"action_name,omitempty"`
-	HumanLabel         string                 `protobuf:"bytes,4,opt,name=human_label,json=humanLabel,proto3" json:"human_label,omitempty"`
-	ControlId          string                 `protobuf:"bytes,5,opt,name=control_id,json=controlId,proto3" json:"control_id,omitempty"`
-	TargetScreenSiteId string                 `protobuf:"bytes,6,opt,name=target_screen_site_id,json=targetScreenSiteId,proto3" json:"target_screen_site_id,omitempty"`
-	TargetStateId      string                 `protobuf:"bytes,7,opt,name=target_state_id,json=targetStateId,proto3" json:"target_state_id,omitempty"`
-	RenderedPngPath    string                 `protobuf:"bytes,8,opt,name=rendered_png_path,json=renderedPngPath,proto3" json:"rendered_png_path,omitempty"`
-	StateSummary       string                 `protobuf:"bytes,9,opt,name=state_summary,json=stateSummary,proto3" json:"state_summary,omitempty"`
+	state              protoimpl.MessageState   `protogen:"open.v1"`
+	ScreenSiteId       string                   `protobuf:"bytes,1,opt,name=screen_site_id,json=screenSiteId,proto3" json:"screen_site_id,omitempty"`
+	StateId            string                   `protobuf:"bytes,2,opt,name=state_id,json=stateId,proto3" json:"state_id,omitempty"`
+	ActionName         string                   `protobuf:"bytes,3,opt,name=action_name,json=actionName,proto3" json:"action_name,omitempty"`
+	HumanLabel         string                   `protobuf:"bytes,4,opt,name=human_label,json=humanLabel,proto3" json:"human_label,omitempty"`
+	ControlId          string                   `protobuf:"bytes,5,opt,name=control_id,json=controlId,proto3" json:"control_id,omitempty"`
+	TargetScreenSiteId string                   `protobuf:"bytes,6,opt,name=target_screen_site_id,json=targetScreenSiteId,proto3" json:"target_screen_site_id,omitempty"`
+	TargetStateId      string                   `protobuf:"bytes,7,opt,name=target_state_id,json=targetStateId,proto3" json:"target_state_id,omitempty"`
+	RenderedPngPath    string                   `protobuf:"bytes,8,opt,name=rendered_png_path,json=renderedPngPath,proto3" json:"rendered_png_path,omitempty"`
+	StateSummary       string                   `protobuf:"bytes,9,opt,name=state_summary,json=stateSummary,proto3" json:"state_summary,omitempty"`
+	Captures           []*JourneyStepCaptureRef `protobuf:"bytes,10,rep,name=captures,proto3" json:"captures,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
 
 func (x *CompiledJourneyStepRecord) Reset() {
 	*x = CompiledJourneyStepRecord{}
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[23]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2658,7 +2711,7 @@ func (x *CompiledJourneyStepRecord) String() string {
 func (*CompiledJourneyStepRecord) ProtoMessage() {}
 
 func (x *CompiledJourneyStepRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[23]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2671,7 +2724,7 @@ func (x *CompiledJourneyStepRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompiledJourneyStepRecord.ProtoReflect.Descriptor instead.
 func (*CompiledJourneyStepRecord) Descriptor() ([]byte, []int) {
-	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{23}
+	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *CompiledJourneyStepRecord) GetScreenSiteId() string {
@@ -2737,6 +2790,13 @@ func (x *CompiledJourneyStepRecord) GetStateSummary() string {
 	return ""
 }
 
+func (x *CompiledJourneyStepRecord) GetCaptures() []*JourneyStepCaptureRef {
+	if x != nil {
+		return x.Captures
+	}
+	return nil
+}
+
 type CompiledJourneyRecord struct {
 	state                protoimpl.MessageState       `protogen:"open.v1"`
 	JourneyId            string                       `protobuf:"bytes,1,opt,name=journey_id,json=journeyId,proto3" json:"journey_id,omitempty"`
@@ -2745,13 +2805,14 @@ type CompiledJourneyRecord struct {
 	StartScreenSiteId    string                       `protobuf:"bytes,4,opt,name=start_screen_site_id,json=startScreenSiteId,proto3" json:"start_screen_site_id,omitempty"`
 	Steps                []*CompiledJourneyStepRecord `protobuf:"bytes,5,rep,name=steps,proto3" json:"steps,omitempty"`
 	StartRenderedPngPath string                       `protobuf:"bytes,6,opt,name=start_rendered_png_path,json=startRenderedPngPath,proto3" json:"start_rendered_png_path,omitempty"`
+	StartCaptures        []*JourneyStepCaptureRef     `protobuf:"bytes,7,rep,name=start_captures,json=startCaptures,proto3" json:"start_captures,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
 
 func (x *CompiledJourneyRecord) Reset() {
 	*x = CompiledJourneyRecord{}
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[24]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2763,7 +2824,7 @@ func (x *CompiledJourneyRecord) String() string {
 func (*CompiledJourneyRecord) ProtoMessage() {}
 
 func (x *CompiledJourneyRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[24]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2776,7 +2837,7 @@ func (x *CompiledJourneyRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompiledJourneyRecord.ProtoReflect.Descriptor instead.
 func (*CompiledJourneyRecord) Descriptor() ([]byte, []int) {
-	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{24}
+	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *CompiledJourneyRecord) GetJourneyId() string {
@@ -2821,6 +2882,13 @@ func (x *CompiledJourneyRecord) GetStartRenderedPngPath() string {
 	return ""
 }
 
+func (x *CompiledJourneyRecord) GetStartCaptures() []*JourneyStepCaptureRef {
+	if x != nil {
+		return x.StartCaptures
+	}
+	return nil
+}
+
 type AlignmentRail struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	XPt           float64                `protobuf:"fixed64,1,opt,name=x_pt,json=xPt,proto3" json:"x_pt,omitempty"`
@@ -2834,7 +2902,7 @@ type AlignmentRail struct {
 
 func (x *AlignmentRail) Reset() {
 	*x = AlignmentRail{}
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[25]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2846,7 +2914,7 @@ func (x *AlignmentRail) String() string {
 func (*AlignmentRail) ProtoMessage() {}
 
 func (x *AlignmentRail) ProtoReflect() protoreflect.Message {
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[25]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2859,7 +2927,7 @@ func (x *AlignmentRail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AlignmentRail.ProtoReflect.Descriptor instead.
 func (*AlignmentRail) Descriptor() ([]byte, []int) {
-	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{25}
+	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *AlignmentRail) GetXPt() float64 {
@@ -2916,7 +2984,7 @@ type OpticalAuditFinding struct {
 
 func (x *OpticalAuditFinding) Reset() {
 	*x = OpticalAuditFinding{}
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[26]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2928,7 +2996,7 @@ func (x *OpticalAuditFinding) String() string {
 func (*OpticalAuditFinding) ProtoMessage() {}
 
 func (x *OpticalAuditFinding) ProtoReflect() protoreflect.Message {
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[26]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2941,7 +3009,7 @@ func (x *OpticalAuditFinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpticalAuditFinding.ProtoReflect.Descriptor instead.
 func (*OpticalAuditFinding) Descriptor() ([]byte, []int) {
-	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{26}
+	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *OpticalAuditFinding) GetFindingId() string {
@@ -3039,7 +3107,7 @@ type ScreenLayoutAudit struct {
 
 func (x *ScreenLayoutAudit) Reset() {
 	*x = ScreenLayoutAudit{}
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[27]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3051,7 +3119,7 @@ func (x *ScreenLayoutAudit) String() string {
 func (*ScreenLayoutAudit) ProtoMessage() {}
 
 func (x *ScreenLayoutAudit) ProtoReflect() protoreflect.Message {
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[27]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3064,7 +3132,7 @@ func (x *ScreenLayoutAudit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScreenLayoutAudit.ProtoReflect.Descriptor instead.
 func (*ScreenLayoutAudit) Descriptor() ([]byte, []int) {
-	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{27}
+	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ScreenLayoutAudit) GetScreenSiteId() string {
@@ -3152,7 +3220,7 @@ type LayoutAuditReport struct {
 
 func (x *LayoutAuditReport) Reset() {
 	*x = LayoutAuditReport{}
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[28]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3164,7 +3232,7 @@ func (x *LayoutAuditReport) String() string {
 func (*LayoutAuditReport) ProtoMessage() {}
 
 func (x *LayoutAuditReport) ProtoReflect() protoreflect.Message {
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[28]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3177,7 +3245,7 @@ func (x *LayoutAuditReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LayoutAuditReport.ProtoReflect.Descriptor instead.
 func (*LayoutAuditReport) Descriptor() ([]byte, []int) {
-	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{28}
+	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *LayoutAuditReport) GetSchemaVersion() uint32 {
@@ -3265,7 +3333,7 @@ type ApplicationScreenGraph struct {
 
 func (x *ApplicationScreenGraph) Reset() {
 	*x = ApplicationScreenGraph{}
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[29]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3277,7 +3345,7 @@ func (x *ApplicationScreenGraph) String() string {
 func (*ApplicationScreenGraph) ProtoMessage() {}
 
 func (x *ApplicationScreenGraph) ProtoReflect() protoreflect.Message {
-	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[29]
+	mi := &file_stebe_v1_stebe_build_artifacts_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3290,7 +3358,7 @@ func (x *ApplicationScreenGraph) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplicationScreenGraph.ProtoReflect.Descriptor instead.
 func (*ApplicationScreenGraph) Descriptor() ([]byte, []int) {
-	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{29}
+	return file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ApplicationScreenGraph) GetSchemaVersion() uint32 {
@@ -3730,7 +3798,12 @@ const file_stebe_v1_stebe_build_artifacts_proto_rawDesc = "" +
 	"\x1aSampleDataScenarioManifest\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12.\n" +
 	"\x13default_scenario_id\x18\x02 \x01(\tR\x11defaultScenarioId\x12A\n" +
-	"\tscenarios\x18\x03 \x03(\v2#.stebe.v1.SampleDataScenarioSummaryR\tscenarios\"\xe9\x02\n" +
+	"\tscenarios\x18\x03 \x03(\v2#.stebe.v1.SampleDataScenarioSummaryR\tscenarios\"c\n" +
+	"\x15JourneyStepCaptureRef\x12\x1e\n" +
+	"\n" +
+	"appearance\x18\x01 \x01(\tR\n" +
+	"appearance\x12*\n" +
+	"\x11rendered_png_path\x18\x02 \x01(\tR\x0frenderedPngPath\"\xa6\x03\n" +
 	"\x19CompiledJourneyStepRecord\x12$\n" +
 	"\x0escreen_site_id\x18\x01 \x01(\tR\fscreenSiteId\x12\x19\n" +
 	"\bstate_id\x18\x02 \x01(\tR\astateId\x12\x1f\n" +
@@ -3743,7 +3816,9 @@ const file_stebe_v1_stebe_build_artifacts_proto_rawDesc = "" +
 	"\x15target_screen_site_id\x18\x06 \x01(\tR\x12targetScreenSiteId\x12&\n" +
 	"\x0ftarget_state_id\x18\a \x01(\tR\rtargetStateId\x12*\n" +
 	"\x11rendered_png_path\x18\b \x01(\tR\x0frenderedPngPath\x12#\n" +
-	"\rstate_summary\x18\t \x01(\tR\fstateSummary\"\x9d\x02\n" +
+	"\rstate_summary\x18\t \x01(\tR\fstateSummary\x12;\n" +
+	"\bcaptures\x18\n" +
+	" \x03(\v2\x1f.stebe.v1.JourneyStepCaptureRefR\bcaptures\"\xe5\x02\n" +
 	"\x15CompiledJourneyRecord\x12\x1d\n" +
 	"\n" +
 	"journey_id\x18\x01 \x01(\tR\tjourneyId\x12#\n" +
@@ -3752,7 +3827,8 @@ const file_stebe_v1_stebe_build_artifacts_proto_rawDesc = "" +
 	"world_name\x18\x03 \x01(\tR\tworldName\x12/\n" +
 	"\x14start_screen_site_id\x18\x04 \x01(\tR\x11startScreenSiteId\x129\n" +
 	"\x05steps\x18\x05 \x03(\v2#.stebe.v1.CompiledJourneyStepRecordR\x05steps\x125\n" +
-	"\x17start_rendered_png_path\x18\x06 \x01(\tR\x14startRenderedPngPath\"\xa1\x01\n" +
+	"\x17start_rendered_png_path\x18\x06 \x01(\tR\x14startRenderedPngPath\x12F\n" +
+	"\x0estart_captures\x18\a \x03(\v2\x1f.stebe.v1.JourneyStepCaptureRefR\rstartCaptures\"\xa1\x01\n" +
 	"\rAlignmentRail\x12\x11\n" +
 	"\x04x_pt\x18\x01 \x01(\x01R\x03xPt\x12!\n" +
 	"\fmember_count\x18\x02 \x01(\rR\vmemberCount\x12\x18\n" +
@@ -3878,7 +3954,7 @@ func file_stebe_v1_stebe_build_artifacts_proto_rawDescGZIP() []byte {
 }
 
 var file_stebe_v1_stebe_build_artifacts_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_stebe_v1_stebe_build_artifacts_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_stebe_v1_stebe_build_artifacts_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
 var file_stebe_v1_stebe_build_artifacts_proto_goTypes = []any{
 	(NavigationTransitionKind)(0),        // 0: stebe.v1.NavigationTransitionKind
 	(GraphCoverageStatus)(0),             // 1: stebe.v1.GraphCoverageStatus
@@ -3909,13 +3985,14 @@ var file_stebe_v1_stebe_build_artifacts_proto_goTypes = []any{
 	(*RenderedScreenFragmentRef)(nil),    // 26: stebe.v1.RenderedScreenFragmentRef
 	(*SampleDataScenarioSummary)(nil),    // 27: stebe.v1.SampleDataScenarioSummary
 	(*SampleDataScenarioManifest)(nil),   // 28: stebe.v1.SampleDataScenarioManifest
-	(*CompiledJourneyStepRecord)(nil),    // 29: stebe.v1.CompiledJourneyStepRecord
-	(*CompiledJourneyRecord)(nil),        // 30: stebe.v1.CompiledJourneyRecord
-	(*AlignmentRail)(nil),                // 31: stebe.v1.AlignmentRail
-	(*OpticalAuditFinding)(nil),          // 32: stebe.v1.OpticalAuditFinding
-	(*ScreenLayoutAudit)(nil),            // 33: stebe.v1.ScreenLayoutAudit
-	(*LayoutAuditReport)(nil),            // 34: stebe.v1.LayoutAuditReport
-	(*ApplicationScreenGraph)(nil),       // 35: stebe.v1.ApplicationScreenGraph
+	(*JourneyStepCaptureRef)(nil),        // 29: stebe.v1.JourneyStepCaptureRef
+	(*CompiledJourneyStepRecord)(nil),    // 30: stebe.v1.CompiledJourneyStepRecord
+	(*CompiledJourneyRecord)(nil),        // 31: stebe.v1.CompiledJourneyRecord
+	(*AlignmentRail)(nil),                // 32: stebe.v1.AlignmentRail
+	(*OpticalAuditFinding)(nil),          // 33: stebe.v1.OpticalAuditFinding
+	(*ScreenLayoutAudit)(nil),            // 34: stebe.v1.ScreenLayoutAudit
+	(*LayoutAuditReport)(nil),            // 35: stebe.v1.LayoutAuditReport
+	(*ApplicationScreenGraph)(nil),       // 36: stebe.v1.ApplicationScreenGraph
 }
 var file_stebe_v1_stebe_build_artifacts_proto_depIdxs = []int32{
 	8,  // 0: stebe.v1.DeviceHardwareProfile.safe_area_insets_pt:type_name -> stebe.v1.EdgeInsetsPoints
@@ -3946,32 +4023,34 @@ var file_stebe_v1_stebe_build_artifacts_proto_depIdxs = []int32{
 	24, // 25: stebe.v1.RenderedScreenElementBoxes.scroll_regions:type_name -> stebe.v1.ScrollRegionCapture
 	7,  // 26: stebe.v1.RenderedScreenElementBoxes.fixed_chrome_rects_pt:type_name -> stebe.v1.RectPoints
 	27, // 27: stebe.v1.SampleDataScenarioManifest.scenarios:type_name -> stebe.v1.SampleDataScenarioSummary
-	29, // 28: stebe.v1.CompiledJourneyRecord.steps:type_name -> stebe.v1.CompiledJourneyStepRecord
-	4,  // 29: stebe.v1.OpticalAuditFinding.severity:type_name -> stebe.v1.AuditSeverity
-	7,  // 30: stebe.v1.OpticalAuditFinding.frame_pt:type_name -> stebe.v1.RectPoints
-	5,  // 31: stebe.v1.ScreenLayoutAudit.coverage_status:type_name -> stebe.v1.MeasurementCoverageStatus
-	31, // 32: stebe.v1.ScreenLayoutAudit.rails:type_name -> stebe.v1.AlignmentRail
-	32, // 33: stebe.v1.ScreenLayoutAudit.findings:type_name -> stebe.v1.OpticalAuditFinding
-	33, // 34: stebe.v1.LayoutAuditReport.screens:type_name -> stebe.v1.ScreenLayoutAudit
-	1,  // 35: stebe.v1.ApplicationScreenGraph.overall_coverage_status:type_name -> stebe.v1.GraphCoverageStatus
-	9,  // 36: stebe.v1.ApplicationScreenGraph.device_profiles:type_name -> stebe.v1.DeviceHardwareProfile
-	10, // 37: stebe.v1.ApplicationScreenGraph.dynamic_type_presets:type_name -> stebe.v1.DynamicTypePreset
-	11, // 38: stebe.v1.ApplicationScreenGraph.regions:type_name -> stebe.v1.ApplicationRegion
-	14, // 39: stebe.v1.ApplicationScreenGraph.screen_sites:type_name -> stebe.v1.ScreenSiteDefinition
-	15, // 40: stebe.v1.ApplicationScreenGraph.transition_edges:type_name -> stebe.v1.NavigationTransitionEdge
-	17, // 41: stebe.v1.ApplicationScreenGraph.named_flows:type_name -> stebe.v1.NamedUserFlow
-	18, // 42: stebe.v1.ApplicationScreenGraph.reusable_components:type_name -> stebe.v1.ReusableComponentUsageRecord
-	19, // 43: stebe.v1.ApplicationScreenGraph.copy_symbols:type_name -> stebe.v1.CopySymbolUsageRecord
-	20, // 44: stebe.v1.ApplicationScreenGraph.design_tokens:type_name -> stebe.v1.DesignTokenDeclaration
-	26, // 45: stebe.v1.ApplicationScreenGraph.rendered_fragments:type_name -> stebe.v1.RenderedScreenFragmentRef
-	12, // 46: stebe.v1.ApplicationScreenGraph.unverified_sites:type_name -> stebe.v1.UnverifiedInteractionSite
-	16, // 47: stebe.v1.ApplicationScreenGraph.view_branches:type_name -> stebe.v1.ViewBranchCoverageRecord
-	30, // 48: stebe.v1.ApplicationScreenGraph.journeys:type_name -> stebe.v1.CompiledJourneyRecord
-	49, // [49:49] is the sub-list for method output_type
-	49, // [49:49] is the sub-list for method input_type
-	49, // [49:49] is the sub-list for extension type_name
-	49, // [49:49] is the sub-list for extension extendee
-	0,  // [0:49] is the sub-list for field type_name
+	29, // 28: stebe.v1.CompiledJourneyStepRecord.captures:type_name -> stebe.v1.JourneyStepCaptureRef
+	30, // 29: stebe.v1.CompiledJourneyRecord.steps:type_name -> stebe.v1.CompiledJourneyStepRecord
+	29, // 30: stebe.v1.CompiledJourneyRecord.start_captures:type_name -> stebe.v1.JourneyStepCaptureRef
+	4,  // 31: stebe.v1.OpticalAuditFinding.severity:type_name -> stebe.v1.AuditSeverity
+	7,  // 32: stebe.v1.OpticalAuditFinding.frame_pt:type_name -> stebe.v1.RectPoints
+	5,  // 33: stebe.v1.ScreenLayoutAudit.coverage_status:type_name -> stebe.v1.MeasurementCoverageStatus
+	32, // 34: stebe.v1.ScreenLayoutAudit.rails:type_name -> stebe.v1.AlignmentRail
+	33, // 35: stebe.v1.ScreenLayoutAudit.findings:type_name -> stebe.v1.OpticalAuditFinding
+	34, // 36: stebe.v1.LayoutAuditReport.screens:type_name -> stebe.v1.ScreenLayoutAudit
+	1,  // 37: stebe.v1.ApplicationScreenGraph.overall_coverage_status:type_name -> stebe.v1.GraphCoverageStatus
+	9,  // 38: stebe.v1.ApplicationScreenGraph.device_profiles:type_name -> stebe.v1.DeviceHardwareProfile
+	10, // 39: stebe.v1.ApplicationScreenGraph.dynamic_type_presets:type_name -> stebe.v1.DynamicTypePreset
+	11, // 40: stebe.v1.ApplicationScreenGraph.regions:type_name -> stebe.v1.ApplicationRegion
+	14, // 41: stebe.v1.ApplicationScreenGraph.screen_sites:type_name -> stebe.v1.ScreenSiteDefinition
+	15, // 42: stebe.v1.ApplicationScreenGraph.transition_edges:type_name -> stebe.v1.NavigationTransitionEdge
+	17, // 43: stebe.v1.ApplicationScreenGraph.named_flows:type_name -> stebe.v1.NamedUserFlow
+	18, // 44: stebe.v1.ApplicationScreenGraph.reusable_components:type_name -> stebe.v1.ReusableComponentUsageRecord
+	19, // 45: stebe.v1.ApplicationScreenGraph.copy_symbols:type_name -> stebe.v1.CopySymbolUsageRecord
+	20, // 46: stebe.v1.ApplicationScreenGraph.design_tokens:type_name -> stebe.v1.DesignTokenDeclaration
+	26, // 47: stebe.v1.ApplicationScreenGraph.rendered_fragments:type_name -> stebe.v1.RenderedScreenFragmentRef
+	12, // 48: stebe.v1.ApplicationScreenGraph.unverified_sites:type_name -> stebe.v1.UnverifiedInteractionSite
+	16, // 49: stebe.v1.ApplicationScreenGraph.view_branches:type_name -> stebe.v1.ViewBranchCoverageRecord
+	31, // 50: stebe.v1.ApplicationScreenGraph.journeys:type_name -> stebe.v1.CompiledJourneyRecord
+	51, // [51:51] is the sub-list for method output_type
+	51, // [51:51] is the sub-list for method input_type
+	51, // [51:51] is the sub-list for extension type_name
+	51, // [51:51] is the sub-list for extension extendee
+	0,  // [0:51] is the sub-list for field type_name
 }
 
 func init() { file_stebe_v1_stebe_build_artifacts_proto_init() }
@@ -3985,7 +4064,7 @@ func file_stebe_v1_stebe_build_artifacts_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_stebe_v1_stebe_build_artifacts_proto_rawDesc), len(file_stebe_v1_stebe_build_artifacts_proto_rawDesc)),
 			NumEnums:      6,
-			NumMessages:   30,
+			NumMessages:   31,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

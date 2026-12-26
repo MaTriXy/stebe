@@ -293,7 +293,8 @@ pub fn encode_app_storyboard_pb(modules: Vec<StebeModule>, mut root: std.bytes.B
                 }
                 pb_msg(mut root, 13, tb)
             }
-            for sp in collect_app_storyboard_screens(a, m, modules) {
+            let plans = collect_app_storyboard_screens(a, m, modules)
+            for sp in plans {
                 let sb = std.bytes.Bytes.new()
                 pb_string(mut sb, 1, sp.screen_site_id)
                 pb_string(mut sb, 2, sp.flow_qname)
@@ -310,6 +311,7 @@ pub fn encode_app_storyboard_pb(modules: Vec<StebeModule>, mut root: std.bytes.B
                 for ec in exp.1 { pb_string(mut sb, 12, ec) }
                 pb_msg(mut root, 14, sb)
             }
+            encode_journey_capture_expectations_pb(a, m, modules, plans, mut root)
         }
     }
 }

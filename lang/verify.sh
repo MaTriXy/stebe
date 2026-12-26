@@ -306,6 +306,58 @@ if grep -q "PreviewSystemSettings" "$WORK/gen_syncups/Application.swift"; then
 fi
 echo "PASS: single store.needs enforced (E_STORE_NEEDS_MISMATCH + live Application.swift injects LiveSystemSettings)"
 
+# Astra executable-binding mutation checks (must fail without special cases!)
+mkdir -p "$WORK/mut_orig_draft"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_orig_draft/"
+sed -i '' 's/onSave(edited)/onSave(draft)/g' "$WORK/mut_orig_draft/SyncUpFormSheet.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_orig_draft" --out "$WORK/mut_orig_draft_out" --no-render > "$WORK/mut_orig_draft.txt" 2>&1
+MUT1_RC=$?
+set -e
+if [ "$MUT1_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject Done saving original draft instead of edited" >&2
+    exit 1
+fi
+
+mkdir -p "$WORK/mut_del_textfield"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_del_textfield/"
+sed -i '' '/TextField(SyncCopy.titlePlaceholder/d' "$WORK/mut_del_textfield/SyncUpFormSheet.stebe"
+set +e
+"$WORK/stebe" check "$WORK/mut_del_textfield" > "$WORK/mut_del_textfield.txt" 2>&1
+MUT2_RC=$?
+set -e
+if [ "$MUT2_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject deleted title TextField (E_UNWIRED_EDIT)" >&2
+    exit 1
+fi
+grep -q "E_UNWIRED_EDIT" "$WORK/mut_del_textfield.txt"
+
+mkdir -p "$WORK/mut_nav_title"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_nav_title/"
+sed -i '' 's/openDetail(item.id)/openDetail(item.title)/g' "$WORK/mut_nav_title/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_nav_title" --out "$WORK/mut_nav_title_out" --no-render > "$WORK/mut_nav_title.txt" 2>&1
+MUT3_RC=$?
+set -e
+if [ "$MUT3_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject NavigationLink passing item.title instead of item.id" >&2
+    exit 1
+fi
+
+mkdir -p "$WORK/mut_preview_live"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_preview_live/"
+sed -i '' 's/SystemSettings.Live;/SystemSettings.Preview;/' "$WORK/mut_preview_live/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" check "$WORK/mut_preview_live" > "$WORK/mut_preview_live.txt" 2>&1
+MUT4_RC=$?
+set -e
+if [ "$MUT4_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject SystemSettings.Preview in provide live" >&2
+    exit 1
+fi
+grep -q "E_PREVIEW_ADAPTER_IN_LIVE" "$WORK/mut_preview_live.txt"
+echo "PASS: Astra executable-binding mutations rejected (onSave(draft), deleted TextField, openDetail(item.title), Preview in live)"
+
 echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"
 "${PROTOC:-protoc}" -I "$ROOT/proto" --decode=stebe.lang.v1.CompiledApplicationGraph \

@@ -1,0 +1,261 @@
+namespace stebe
+
+// Extracts live editable input field bindings (`TextField`, `SecureField`, `TextEditor`,
+// `Slider`, `Toggle`, `Picker`, `DatePicker`, `Stepper`) directly from Stebe view ASTs,
+// propagating `@Binding` parameter substitutions through child components along with
+// enclosing `when`/`unless` guards and `.disabled(...)` expressions.
+
+pub struct WiredFieldControl {
+    owner_qname: str,
+    binding_path: str,
+    field_name: str,
+    control_kind: str,
+    guard_expr: str,
+    disabled_expr: str,
+    line: u64,
+}
+
+priv struct FieldWalkCtx {
+    owner_qname: str,
+    guard_expr: str,
+    disabled_expr: str,
+    subst: Map<str, str>,
+}
+
+priv fn is_input_control(name: str) -> bool {
+    name == "TextField" || name == "SecureField" || name == "TextEditor"
+        || name == "Slider" || name == "Toggle" || name == "Picker"
+        || name == "DatePicker" || name == "Stepper"
+}
+
+priv fn is_binding_arg_label(name: str, label: str) -> bool {
+    if name == "TextField" || name == "SecureField" || name == "TextEditor" { return label == "text" }
+    if name == "Slider" || name == "Stepper" { return label == "value" }
+    if name == "Toggle" { return label == "isOn" }
+    if name == "Picker" || name == "DatePicker" { return label == "selection" }
+    false
+}
+
+priv fn strip_dollar(expr: str) -> str {
+    if expr.starts_with("$") { return expr[1..expr.len()].clone() }
+    expr.clone()
+}
+
+priv fn apply_binding_subst(raw_path: str, subst: Map<str, str>) -> str {
+    let dot = 0u64
+    let has_dot = false
+    let i = 0u64
+    while i < raw_path.len() {
+        if raw_path.byte(i) == 46 { dot = i; has_dot = true; break }
+        i += 1
+    }
+    let root = if has_dot { raw_path[0..dot].clone() } else { raw_path.clone() }
+    let tail = if has_dot { raw_path[dot..raw_path.len()].clone() } else { "" }
+    if subst.lookup(root) is .Some(mapped) {
+        return "$mapped$tail"
+    }
+    raw_path.clone()
+}
+
+priv fn leaf_field_name(path: str) -> str {
+    let last_dot = 0u64
+    let found = false
+    let i = 0u64
+    while i < path.len() {
+        if path.byte(i) == 46 { last_dot = i; found = true }
+        i += 1
+    }
+    if found { path[last_dot + 1..path.len()].clone() } else { path.clone() }
+}
+
+pub fn extract_wired_fields(modules: Vec<StebeModule>) -> Vec<WiredFieldControl> {
+    let comps = Map.new<str, ComponentDecl>()
+    for m in modules {
+        for c in m.components { comps.insert(c.name.text.clone(), c.clone()) }
+    }
+    let out = Vec.new<WiredFieldControl>()
+    for m in modules {
+        for c in m.components {
+            let ctx = FieldWalkCtx {
+                owner_qname: "${m.name.text}.${c.name.text}",
+                guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(),
+            }
+            let vis = Set.new<str>()
+            let _ = vis.insert(c.name.text.clone())
+            walk_field_node(c.body, ctx, comps, vis, mut out)
+        }
+        for f in m.flows {
+            for vw in f.views {
+                let ctx = FieldWalkCtx {
+                    owner_qname: "${m.name.text}.${f.name.text}.${vw.state_name.text}",
+                    guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(),
+                }
+                walk_field_node(vw.body, ctx, comps, Set.new<str>(), mut out)
+            }
+        }
+    }
+    move out
+}
+
+priv fn walk_field_node(
+    node: ViewNode,
+    ctx: FieldWalkCtx,
+    comps: Map<str, ComponentDecl>,
+    visited: Set<str>,
+    mut out: Vec<WiredFieldControl>,
+) {
+    let my_dis = combine_or(ctx.disabled_expr, node_disabled_expr(node))
+    let cur_ctx = FieldWalkCtx {
+        owner_qname: ctx.owner_qname.clone(),
+        guard_expr: ctx.guard_expr.clone(),
+        disabled_expr: move my_dis,
+        subst: ctx.subst.clone(),
+    }
+
+    if node.kind == "view" && is_input_control(node.name.text) {
+        for a in node.args {
+            if is_binding_arg_label(node.name.text, a.label) && a.expr.starts_with("$") {
+                let path = apply_binding_subst(strip_dollar(a.expr), cur_ctx.subst)
+                out.push(WiredFieldControl {
+                    owner_qname: cur_ctx.owner_qname.clone(),
+                    binding_path: path.clone(),
+                    field_name: leaf_field_name(path),
+                    control_kind: node.name.text.clone(),
+                    guard_expr: cur_ctx.guard_expr.clone(),
+                    disabled_expr: cur_ctx.disabled_expr.clone(),
+                    line: a.span.line,
+                })
+            }
+        }
+    } else if node.kind == "view" && comps.lookup(node.name.text) is .Some(comp) {
+        if !visited.contains(node.name.text) {
+            let child_subst = Map.new<str, str>()
+            for a in node.args {
+                if !a.label.is_empty() && a.expr.starts_with("$") {
+                    let mapped = apply_binding_subst(strip_dollar(a.expr), cur_ctx.subst)
+                    child_subst.insert(a.label.clone(), move mapped)
+                }
+            }
+            let next_vis = visited.clone()
+            let _ = next_vis.insert(node.name.text.clone())
+            let child_ctx = FieldWalkCtx {
+                owner_qname: cur_ctx.owner_qname.clone(),
+                guard_expr: cur_ctx.guard_expr.clone(),
+                disabled_expr: cur_ctx.disabled_expr.clone(),
+                subst: move child_subst,
+            }
+            walk_field_node(comp.body, child_ctx, comps, next_vis, mut out)
+        }
+    }
+
+    let then_ctx = cur_ctx.clone()
+    let else_ctx = cur_ctx.clone()
+    if node.kind == "when" && node.let_name.is_empty() && !node.args.is_empty() {
+        let cond = node.args[0].expr.clone()
+        then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
+        else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
+    } else if node.kind == "unless" && !node.args.is_empty() {
+        let cond = node.args[0].expr.clone()
+        then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
+        else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
+    }
+    for ch in node.children { walk_field_node(ch, then_ctx, comps, visited, mut out) }
+    for ec in node.else_children { walk_field_node(ec, else_ctx, comps, visited, mut out) }
+    for cl in node.extra_closures {
+        for ch in cl.children { walk_field_node(ch, cur_ctx, comps, visited, mut out) }
+    }
+    for md in node.mods {
+        for mc in md.children { walk_field_node(mc, cur_ctx, comps, visited, mut out) }
+    }
+}
+
+pub fn pick_wired_field(
+    fields: Vec<WiredFieldControl>,
+    owner_q: str,
+    target: str,
+    local_ints: Map<str, i64>,
+    modal_bools: Map<str, bool>,
+    sel_id: str,
+    wsample: WorldSampleData,
+    span: SourceSpan,
+    jname: str,
+) -> WiredFieldControl fails { Problem } {
+    let saw_any = false
+    let disabled_hit = ""
+    let failed_guard = ""
+    for fc in fields {
+        if fc.owner_qname != owner_q { continue }
+        if fc.field_name != target && fc.binding_path != target { continue }
+        saw_any = true
+        if !fc.guard_expr.is_empty() {
+            if is_const_false(fc.guard_expr) || eval_guard(fc.guard_expr, local_ints, modal_bools, sel_id, wsample.child_counts) == .Some(false) {
+                failed_guard = fc.guard_expr.clone()
+                continue
+            }
+        }
+        if !fc.disabled_expr.is_empty() {
+            if is_const_true(fc.disabled_expr) || eval_guard(fc.disabled_expr, local_ints, modal_bools, sel_id, wsample.child_counts) == .Some(true) {
+                disabled_hit = fc.disabled_expr.clone()
+                continue
+            }
+        }
+        return fc.clone()
+    }
+    if !disabled_hit.is_empty() {
+        fail err(span, "E_CONTROL_DISABLED",
+            "journey '$jname' cannot edit '$target' in '$owner_q': input control is disabled by '.disabled($disabled_hit)'")
+    }
+    if !failed_guard.is_empty() {
+        fail err(span, "E_JOURNEY_GUARD_FALSE",
+            "journey '$jname' cannot edit '$target' in '$owner_q': guard '$failed_guard' is false")
+    }
+    if !saw_any {
+        fail err_fix(span, "E_UNWIRED_EDIT",
+            "journey '$jname' cannot edit '$target' in '$owner_q': no live input control binds '$target'",
+            "add a TextField, Slider, Toggle, Picker, DatePicker, or Stepper bound to '$target' in '$owner_q', or remove the edit step")
+    }
+    fail err(span, "E_UNWIRED_EDIT", "journey '$jname' cannot edit '$target' in '$owner_q'")
+}
+
+priv fn is_field_ident_byte(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+pub fn expr_references_ident(expr: str, ident: str) -> bool {
+    if ident.is_empty() || expr.len() < ident.len() { return false }
+    let i = 0u64
+    let ilen = ident.len()
+    while i + ilen <= expr.len() {
+        if expr[i..i + ilen] == ident {
+            let left_ok = i == 0 || (!is_field_ident_byte(expr.byte(i - 1)) && expr.byte(i - 1) != 46)
+            let right_ok = i + ilen == expr.len() || !is_field_ident_byte(expr.byte(i + ilen))
+            if left_ok && right_ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn rewrite_binding_root(binding_path: str, local_name: str, replacement: str) -> str {
+    if binding_path == local_name { return replacement.clone() }
+    let prefix = "$local_name."
+    if binding_path.starts_with(prefix) {
+        return "$replacement.${binding_path[prefix.len()..binding_path.len()]}"
+    }
+    "$replacement.$binding_path"
+}
+
+pub fn find_route_root_when_let(modules: Vec<StebeModule>, flow_qname: str, state_name: str) -> (str, str) {
+    for m in modules {
+        for f in m.flows {
+            if "${m.name.text}.${f.name.text}" != flow_qname { continue }
+            for vw in f.views {
+                if vw.state_name.text != state_name { continue }
+                if vw.body.kind == "when" && !vw.body.let_name.is_empty() && vw.body.else_children.is_empty() {
+                    return (vw.body.let_name.clone(), vw.body.let_expr.clone())
+                }
+            }
+        }
+    }
+    ("", "")
+}

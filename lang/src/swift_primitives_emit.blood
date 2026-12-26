@@ -176,7 +176,8 @@ pub fn emit_view_support_swift() -> str {
     out.push("}\n\n")
     out.push("public func stebeTextString(_ value: String) -> String { value }\n")
     out.push("public func stebeTextString(_ value: LocalizedStringResource) -> String { String(localized: value) }\n")
-    out.push("public func stebeTextString<T>(_ value: T) -> String { String(describing: value) }\n\n")
+    out.push("public func stebeTextString<T>(_ value: T) -> String { String(describing: value) }\n")
+    out.push("public func stebeFormattedText<F: FormatStyle>(_ value: F.FormatInput, format: F) -> String where F.FormatOutput == String { format.format(value) }\n\n")
     out.push("public extension View {\n")
     out.push("    @ViewBuilder\n")
     out.push("    func stebeTrackComponent(_ componentName: String, instanceID: String, recordID: String = \"\") -> some View {\n")
@@ -291,6 +292,25 @@ pub fn is_text_tracked_primitive(name: str) -> bool {
 pub fn format_stebe_text_track(raw_expr: str, mapped_expr: str, copy_keys: Set<str>) -> str {
     let ck = if copy_keys.contains(raw_expr) { ", copyKey: \"${escape_swift_lit(raw_expr)}\"" } else { "" }
     ".stebeTrackText(stebeTextString($mapped_expr)$ck)"
+}
+
+pub fn format_node_text_track(node: ViewNode, copy_keys: Set<str>) -> str {
+    if node.name.text == "Text" && node.args.len() >= 2 && node.args[1].label == "format" {
+        let v = map_token_expr(node.args[0].expr)
+        let f = map_token_expr(node.args[1].expr)
+        return ".stebeTrackText(stebeFormattedText($v, format: $f))"
+    }
+    if node.name.text == "TextField" || node.name.text == "SecureField" {
+        for a in node.args {
+            if a.label == "text" && a.expr.starts_with("$") {
+                let raw_val = a.expr[1..a.expr.len()].clone()
+                let ph = map_token_expr(node.args[0].expr)
+                let ck = if copy_keys.contains(node.args[0].expr) { ", copyKey: \"${escape_swift_lit(node.args[0].expr)}\"" } else { "" }
+                return ".stebeTrackText(($raw_val).isEmpty ? stebeTextString($ph) : ($raw_val)$ck)"
+            }
+        }
+    }
+    format_stebe_text_track(node.args[0].expr, map_token_expr(node.args[0].expr), copy_keys)
 }
 
 pub fn format_label_with_icon_swift(node: ViewNode, pad: str, copy_keys: Set<str>) -> str {

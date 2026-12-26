@@ -292,6 +292,11 @@ const SampleDataScenarioManifest = {
   3: ['scenarios', SampleDataScenarioSummary, true],
 }
 
+const JourneyStepCaptureRef = {
+  1: ['appearance', 'string'],
+  2: ['renderedPngPath', 'string'],
+}
+
 const CompiledJourneyStepRecord = {
   1: ['screenSiteId', 'string'],
   2: ['stateId', 'string'],
@@ -302,6 +307,7 @@ const CompiledJourneyStepRecord = {
   7: ['targetStateId', 'string'],
   8: ['renderedPngPath', 'string'],
   9: ['stateSummary', 'string'],
+  10: ['captures', JourneyStepCaptureRef, true],
 }
 
 const CompiledJourneyRecord = {
@@ -311,6 +317,7 @@ const CompiledJourneyRecord = {
   4: ['startScreenSiteId', 'string'],
   5: ['steps', CompiledJourneyStepRecord, true],
   6: ['startRenderedPngPath', 'string'],
+  7: ['startCaptures', JourneyStepCaptureRef, true],
 }
 
 const AlignmentRail = {

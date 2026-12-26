@@ -599,7 +599,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
             let compNote = "missing expected component(s): \(missingComps.joined(separator: ", "))"
             coverageNote = coverageNote.isEmpty ? compNote : "\(coverageNote); \(compNote)"
             findings.append(OpticalFinding(
-                severity: .warn,
+                severity: .error,
                 code: "MISSING_COMPONENT_ATTRIBUTION",
                 rect: RectPt(x: 0, y: 0, width: W, height: H),
                 affectedNodeId: "",

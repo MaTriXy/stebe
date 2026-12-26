@@ -219,3 +219,45 @@ pub fn emit_journey_storyboard_jobs(
         }
     }
 }
+
+pub fn encode_journey_capture_expectations_pb(
+    app: AppDecl,
+    app_mod: StebeModule,
+    modules: Vec<StebeModule>,
+    screen_plans: Vec<StoryboardScreenPlan>,
+    mut root: std.bytes.Bytes,
+) {
+    let all_wired = extract_wired_controls(modules)
+    let all_irs = lower_project_flow_irs(modules, all_wired)
+    let resolved_js = resolve_app_journeys(app, app_mod, modules, all_irs, all_wired)
+    let exp_by_site = Map.new<str, (u64, Vec<str>)>()
+    for sp in screen_plans {
+        exp_by_site.insert(sp.screen_site_id.clone(), compute_screen_expectations(sp, modules))
+    }
+    for rj in resolved_js {
+        if !journey_needs_step_captures(app, rj, all_irs) { continue }
+        if !is_preview_world(app, rj.world_name) {
+            let exp = exp_by_site.lookup(rj.start_screen_site_id) ?? (0u64, Vec.new<str>())
+            let sb = std.bytes.Bytes.new()
+            pb_string(mut sb, 1, "journey.${rj.name}.start")
+            pb_string(mut sb, 5, "journey_capture")
+            pb_bool(mut sb, 10, true)
+            pb_uint64(mut sb, 11, exp.0)
+            for ec in exp.1 { pb_string(mut sb, 12, ec) }
+            pb_msg(mut root, 17, sb)
+        }
+        let step_idx = 0i64
+        for rs in rj.steps {
+            if rs.kind == "capture" || rs.kind == "assert" { continue }
+            let exp = exp_by_site.lookup(rs.target_screen_site_id) ?? (0u64, Vec.new<str>())
+            let sb = std.bytes.Bytes.new()
+            pb_string(mut sb, 1, "journey.${rj.name}.step_$step_idx")
+            pb_string(mut sb, 5, "journey_capture")
+            pb_bool(mut sb, 10, true)
+            pb_uint64(mut sb, 11, exp.0)
+            for ec in exp.1 { pb_string(mut sb, 12, ec) }
+            pb_msg(mut root, 17, sb)
+            step_idx += 1
+        }
+    }
+}

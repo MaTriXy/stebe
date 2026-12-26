@@ -13,6 +13,7 @@ pub fn resolve_and_verify_journey(
     modules: Vec<StebeModule>,
 ) -> ResolvedJourney fails { Problem } {
     let copy_map = build_copy_text_map(modules)
+    let all_fields = extract_wired_fields(modules)
     let wsample = build_world_sample(app, j.world_name.text, modules)
     let cur_ir = start_ir.clone()
     let phase = cur_ir.initial_phase.clone()
@@ -64,12 +65,16 @@ pub fn resolve_and_verify_journey(
             if active_modal.is_empty() || modal_kind != "sheet" {
                 fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' uses 'edit ${st.target}' when no sheet is active")
             }
+            let fc = pick_wired_field(all_fields, modal_sheet_q, st.target, local_ints, modal_bools, sel_id, wsample, st.kind.span, j.name.text)?
             let clean_val = strip_quotes(st.value)
             let disp_val = if clean_val.is_empty() { st.value.clone() } else { clean_val.clone() }
             if st.target == "title" && !clean_val.is_empty() { pending_edit_title = clean_val.clone() }
             let rs = mk_step(StepBase { kind: "edit", before: before_site.clone(), after: before_site, world: wname.clone(), act: st.target.clone(), lbl: "Edit ${st.target}", exp_scr: cur_scr, rec_id: sel_id.clone(), summary: "Edit ${st.target} = $disp_val" })
             rs.expected_modal_case = active_modal.clone()
             rs.step_value = st.value.clone()
+            rs.control_action_arg = fc.binding_path.clone()
+            rs.control_guard_expr = fc.guard_expr.clone()
+            rs.control_disabled_expr = fc.disabled_expr.clone()
             rs.sheet_is_new = modal_is_new.clone()
             out_steps.push(move rs)
         } else if st.kind.text == "assert" {
@@ -119,6 +124,7 @@ pub fn resolve_and_verify_journey(
             let rs = mk_step(StepBase { kind: "sheet_tap", before: before_site, after: after_site, world: wname.clone(), act: st.target.clone(), lbl: resolve_label(ctrl.label_expr, st.target, copy_map), exp_scr: cur_scr, rec_id: sel_id.clone(), summary: sum })
             rs.control_id = ctrl.control_id.clone(); rs.expected_modal_case = active_modal.clone()
             rs.step_value = st.value.clone(); rs.sheet_save_effect = move save_eff; rs.sheet_draft_expr = move draft_ex
+            rs.control_action_arg = raw_action_arg(ctrl.action_arg)
             rs.control_guard_expr = ctrl.guard_expr.clone(); rs.control_disabled_expr = ctrl.disabled_expr.clone()
             rs.sheet_is_new = move saved_is_new
             out_steps.push(move rs)

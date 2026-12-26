@@ -571,15 +571,15 @@ func TestLayoutAuditIndependentExpectationsAndAntiSpoofing(t *testing.T) {
 				},
 			},
 		}, expected)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		if err == nil {
+			t.Fatalf("expected error when compiler-expected component is missing, got nil")
 		}
 		sc := report.Screens[0]
 		if sc.CoverageStatus != stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_INCOMPLETE {
 			t.Fatalf("CoverageStatus = %v, want INCOMPLETE when expected component is missing", sc.CoverageStatus)
 		}
-		if !hasFindingCode(sc, "MISSING_COMPONENT_ATTRIBUTION", stebev1.AuditSeverity_AUDIT_SEVERITY_WARNING) {
-			t.Fatalf("expected MISSING_COMPONENT_ATTRIBUTION warning, got %+v", sc.Findings)
+		if !hasFindingCode(sc, "MISSING_COMPONENT_ATTRIBUTION", stebev1.AuditSeverity_AUDIT_SEVERITY_ERROR) {
+			t.Fatalf("expected MISSING_COMPONENT_ATTRIBUTION error, got %+v", sc.Findings)
 		}
 	})
 }

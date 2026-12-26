@@ -359,9 +359,9 @@ type ExpectedScreenAudit struct {
 }
 
 // ExpectedScreensFromCompiledGraph derives the independent audit expectations list directly from
-// the compiler's `CompiledApplicationGraph.storyboard_screens`.
+// the compiler's `CompiledApplicationGraph.storyboard_screens` and `journey_capture_expectations`.
 func ExpectedScreensFromCompiledGraph(cg *CompiledApplicationGraph) []ExpectedScreenAudit {
-	if cg == nil || len(cg.StoryboardScreens) == 0 {
+	if cg == nil || (len(cg.StoryboardScreens) == 0 && len(cg.JourneyCaptureExpectations) == 0) {
 		return nil
 	}
 	declaredCompShorts := make(map[string]bool, len(cg.Components))
@@ -369,9 +369,13 @@ func ExpectedScreensFromCompiledGraph(cg *CompiledApplicationGraph) []ExpectedSc
 		declaredCompShorts[shortGraphSymbol(c.QualifiedName)] = true
 	}
 
-	out := make([]ExpectedScreenAudit, 0, len(cg.StoryboardScreens))
-	seen := make(map[string]bool, len(cg.StoryboardScreens))
-	for _, sc := range cg.StoryboardScreens {
+	allSpecs := make([]CompiledStoryboardScreen, 0, len(cg.StoryboardScreens)+len(cg.JourneyCaptureExpectations))
+	allSpecs = append(allSpecs, cg.StoryboardScreens...)
+	allSpecs = append(allSpecs, cg.JourneyCaptureExpectations...)
+
+	out := make([]ExpectedScreenAudit, 0, len(allSpecs))
+	seen := make(map[string]bool, len(allSpecs))
+	for _, sc := range allSpecs {
 		if !sc.HasStoryboardJob || sc.ScreenSiteID == "" || seen[sc.ScreenSiteID] {
 			continue
 		}

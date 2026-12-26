@@ -22,9 +22,10 @@ type CompiledApplicationGraph struct {
 	Appearance        string
 	RootFlow          string
 	Tabs              []CompiledTab
-	StoryboardScreens []CompiledStoryboardScreen
-	Palettes          []CompiledPalette
-	Services          []CompiledService
+	StoryboardScreens          []CompiledStoryboardScreen
+	Palettes                   []CompiledPalette
+	Services                   []CompiledService
+	JourneyCaptureExpectations []CompiledStoryboardScreen
 }
 
 type CompiledPalette struct {
@@ -432,6 +433,17 @@ func DecodeCompiledGraph(raw []byte) (*CompiledApplicationGraph, error) {
 				return 0, err
 			}
 			out.Services = append(out.Services, svc)
+			return n, nil
+		case num == 17 && typ == protowire.BytesType:
+			sub, n, err := takeBytes(b)
+			if err != nil {
+				return 0, err
+			}
+			jc, err := decodeCompiledStoryboardScreen(sub)
+			if err != nil {
+				return 0, err
+			}
+			out.JourneyCaptureExpectations = append(out.JourneyCaptureExpectations, jc)
 			return n, nil
 		}
 		return 0, nil

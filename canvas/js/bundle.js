@@ -127,7 +127,16 @@ export function resolveScreen(screens, siteId, stateId, world) {
   return options.find(s => s.state?.isDefaultState) || options[0]
 }
 
-export function journeys({graph, screens, asset}) {
+function pickJourneyCapture(captures, fallbackPath, appearance) {
+  if (captures?.length) {
+    const exact = captures.find(c => (c.appearance || 'light').toLowerCase() === appearance && c.renderedPngPath)
+    if (exact) return exact.renderedPngPath
+  }
+  return fallbackPath || ''
+}
+
+export function journeys({graph, screens, asset, appearance}) {
+  const mode = (appearance || 'light').toLowerCase()
   return graph.journeys.map(j => {
     const stops = []
     function add(site, state, label, path, summary = '') {
@@ -140,10 +149,12 @@ export function journeys({graph, screens, asset}) {
       } : screen
       stops.push({screen, frame, title, label, summary})
     }
-    add(j.startScreenSiteId || j.steps[0]?.screenSiteId, j.steps[0]?.stateId, 'Start', j.startRenderedPngPath)
+    const startPath = pickJourneyCapture(j.startCaptures, j.startRenderedPngPath, mode)
+    add(j.startScreenSiteId || j.steps[0]?.screenSiteId, j.steps[0]?.stateId, 'Start', startPath)
     for (const [i, step] of j.steps.entries()) {
+      const stepPath = pickJourneyCapture(step.captures, step.renderedPngPath, mode)
       add(step.targetScreenSiteId, step.targetStateId || j.steps[i + 1]?.stateId,
-        step.humanLabel || step.actionName, step.renderedPngPath, step.stateSummary)
+        step.humanLabel || step.actionName, stepPath, step.stateSummary)
     }
     return { id: j.journeyId, title: j.displayTitle || j.journeyId, stops }
   })

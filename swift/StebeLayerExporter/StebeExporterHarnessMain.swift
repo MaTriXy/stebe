@@ -354,7 +354,10 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
         for (jobIndex, job) in pendingJobs.enumerated() {
             autoreleasepool {
-                let expectsModal = job.screenSiteId.contains(".sheet.") || job.screenSiteId.contains(".alert.")
+                let expectsModal = job.screenSiteId.contains(".sheet.")
+                    || job.screenSiteId.contains(".alert.")
+                    || job.afterMountHook != nil
+                    || job.settleDelaySeconds >= 0.15
                 let stateGroupKey = job.nativeOnly
                     ? "\(job.scenarioId)|\(job.screenSiteId)|\(job.stateId)|\(job.appearance.rawValue)"
                     : "\(job.scenarioId)|\(job.screenSiteId)|\(job.stateId)"

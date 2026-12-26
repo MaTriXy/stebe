@@ -108,4 +108,53 @@ priv fn check_app_store_needs_sync(app: AppDecl, modules: Vec<StebeModule>) fail
             }
         }
     }
+    check_live_provides_no_preview(app)?
+}
+
+priv fn provide_variant_head(impl_expr: str) -> str {
+    let end = 0u64
+    while end < impl_expr.len() && impl_expr.byte(end) != 40 { end += 1 }
+    let head = impl_expr[0..end].clone()
+    let last_dot = 0u64
+    let found = false
+    let i = 0u64
+    while i < head.len() {
+        if head.byte(i) == 46 { last_dot = i; found = true }
+        i += 1
+    }
+    if found { head[last_dot + 1..head.len()].clone() } else { move head }
+}
+
+priv fn is_non_live_variant_name(variant: str) -> bool {
+    variant == "Preview" || variant.starts_with("Preview")
+        || variant == "Mock" || variant.starts_with("Mock")
+        || variant == "Fake" || variant.starts_with("Fake")
+        || variant == "Stub" || variant.starts_with("Stub")
+        || variant == "InMemory" || variant.starts_with("InMemory")
+        || variant == "Fixed" || variant.starts_with("Fixed")
+        || variant == "Failing" || variant.starts_with("Failing")
+        || variant == "Test" || variant.starts_with("Test")
+}
+
+priv fn check_live_provides_no_preview(app: AppDecl) fails { Problem } {
+    let preview_variants = Set.new<str>()
+    for pb in app.provides {
+        if pb.env_name.text == "live" { continue }
+        for b in pb.bindings {
+            let v = provide_variant_head(b.impl_expr)
+            let _ = preview_variants.insert("${b.service_name.text}.$v")
+        }
+    }
+    for pb in app.provides {
+        if pb.env_name.text != "live" { continue }
+        for b in pb.bindings {
+            let v = provide_variant_head(b.impl_expr)
+            let key = "${b.service_name.text}.$v"
+            if is_non_live_variant_name(v) || preview_variants.contains(key) {
+                fail err_fix(b.span, "E_PREVIEW_ADAPTER_IN_LIVE",
+                    "app '${app.name.text}' binds preview/test implementation '${b.impl_expr}' in `provide live`",
+                    "bind a live production adapter (such as `${b.service_name.text}.Live`) in `provide live`")
+            }
+        }
+    }
 }

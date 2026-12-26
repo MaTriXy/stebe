@@ -107,11 +107,13 @@ export store DemoStore {
 export sheet EditSyncSheet(draft: SyncUp, isNew: Bool, onSave: effect(SyncUp)) {
     local edited: SyncUp = draft;
     NavigationStack {
-        Text(edited.title).role(pageTitle)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(TsCopy.cancel, action: dismiss); }
-                ToolbarItem(placement: .confirmationAction) { Button(TsCopy.done, action: onSave(edited), dismiss)__EXTRA__; }
-            }
+        Form {
+            TextField(TsCopy.done, text: $edited.title);
+        }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button(TsCopy.cancel, action: dismiss); }
+            ToolbarItem(placement: .confirmationAction) { Button(TsCopy.done, action: onSave(edited), dismiss)__EXTRA__; }
+        }
     }
 }
 export component RecView(
@@ -219,10 +221,33 @@ test "remediation: Attendee ID rejected for SyncUp route and unparameterized fin
     assert jrun.contains("precondition(store.syncUp(id: \"eng\")?.title == \"Engineering\"")
     assert jrun.contains("precondition(store.syncUp(id: \"eng\")?.title == \"Platform\"")
     assert jrun.contains("m_0.openEdit(syncUp)")
+    assert jrun.contains("m_0.openDetail(item.id)")
+    assert jrun.contains("store.updateSyncUp(edited)")
     let host = emit_storyboard_host(proj.modules[2].apps[0], proj.modules[2], proj.modules)
     assert host.contains("screenSiteId: \"journey.j1.step_0\"")
     assert host.contains("screenSiteId: \"journey.j1.step_2\"")
     assert host.contains("stebeDraft_1.title = \"Platform\"")
+}
+
+test "remediation: live provide rejects Preview adapters and unwired edit fails E_UNWIRED_EDIT" {
+    let store_mod = r#"module PrevLiveStore;
+export service SystemSettings { open() -> Void; }
+export store PrevStore needs { SystemSettings } { query label: String; }
+"#
+    let app_mod = r#"module PrevLiveApp;
+import DesignSystem;
+import PrevLiveStore;
+export copy PlCopy { hi = "Hi"; }
+export flow PlFlow(store: PrevStore) { state home; view home { Text(PlCopy.hi).role(pageTitle); } }
+export app PlApp {
+    model PrevStore;
+    root -> PlFlow(store: model);
+    provide live { SystemSettings.Preview; }
+    provide preview { SystemSettings.Preview; }
+}
+"#
+    let prev_err = compile_error([("DesignSystem.stebe", base_design_module()), ("PrevLiveStore.stebe", store_mod), ("PrevLiveApp.stebe", app_mod)])
+    assert prev_err.contains("E_PREVIEW_ADAPTER_IN_LIVE")
 }
 
 test "remediation: single store.needs source of truth and export text/control/sheet hooks" {

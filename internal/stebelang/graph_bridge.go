@@ -938,6 +938,7 @@ func ReconcileGraphWithRenderedArtifacts(
 				(r.DynamicTypeSize == "" || r.DynamicTypeSize == "default")
 		}
 		assignedBaseline := map[string]bool{}
+		seenAppearance := map[string]bool{}
 		for _, r := range journeyStepRefs {
 			if r.ReferencePngPath == "" {
 				continue
@@ -949,6 +950,23 @@ func ReconcileGraphWithRenderedArtifacts(
 			jr := journeyByID[jName]
 			if jr == nil {
 				continue
+			}
+			appName := strings.ToLower(strings.TrimSpace(r.Appearance))
+			if appName == "" {
+				appName = "light"
+			}
+			appKey := fmt.Sprintf("%s|%v|%d|%s", jName, isStart, stepIdx, appName)
+			if !seenAppearance[appKey] {
+				seenAppearance[appKey] = true
+				capRef := &stebev1.JourneyStepCaptureRef{
+					Appearance:      appName,
+					RenderedPngPath: r.ReferencePngPath,
+				}
+				if isStart {
+					jr.StartCaptures = append(jr.StartCaptures, capRef)
+				} else if stepIdx >= 0 && stepIdx < len(jr.Steps) {
+					jr.Steps[stepIdx].Captures = append(jr.Steps[stepIdx].Captures, capRef)
+				}
 			}
 			slotKey := fmt.Sprintf("%s|%v|%d", jName, isStart, stepIdx)
 			baseline := isBaselineRef(r)
