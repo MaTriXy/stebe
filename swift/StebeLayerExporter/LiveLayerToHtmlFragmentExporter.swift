@@ -4866,13 +4866,19 @@ public final class LiveLayerToHtmlFragmentExporter {
                 return
             }
             let cls = String(describing: type(of: view))
-            let isFixedBar = (view is UITabBar)
+            let isFixedBottomBar = (view is UITabBar)
                 || (view is UIToolbar)
                 || cls.contains("UITabBar")
                 || cls.contains("_UIToolbar")
                 || cls.contains("TabBarPlatter")
-            if isFixedBar {
-                let r = rectInPrimary(view, from: sourceWindow)
+            let isFixedTopNavBar = (view is UINavigationBar) || cls == "UINavigationBar"
+            if isFixedBottomBar || isFixedTopNavBar {
+                var r = rectInPrimary(view, from: sourceWindow)
+                if isFixedTopNavBar {
+                    // Pin only the status-bar + compact navigation bar chrome (not the scrolling large title).
+                    let topPinnedBottom = min(r.maxY, max(r.minY + 44.0, primaryWindow.safeAreaInsets.top + 46.0))
+                    r = CGRect(x: 0, y: 0, width: primaryWindow.bounds.width, height: topPinnedBottom)
+                }
                 if r.width >= 40 && r.height >= 20 && r.maxY > 0 && r.minY < primaryWindow.bounds.height + 4 {
                     let isDup = rects.contains { existing in
                         abs(existing.minX - r.minX) <= 2 &&
@@ -4925,7 +4931,9 @@ public final class LiveLayerToHtmlFragmentExporter {
         viewportRectPt: CGRect,
         contentHeightPt: CGFloat,
         windowSizePt: CGSize,
-        scale: CGFloat
+        scale: CGFloat,
+        topFixedChromeMaxY: CGFloat = 0,
+        bottomFixedChromeMinY: CGFloat? = nil
     ) -> UIImage? {
         guard let first = stepImages.first else { return nil }
         let baseOffsetY = first.offsetY
@@ -4934,6 +4942,9 @@ public final class LiveLayerToHtmlFragmentExporter {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = true
+        let safeTopPt = min(viewportRectPt.maxY - 1, max(viewportRectPt.minY, topFixedChromeMaxY))
+        let safeBottomPt = min(viewportRectPt.maxY, bottomFixedChromeMinY ?? viewportRectPt.maxY)
+        let safeHeightPt = max(1, safeBottomPt - safeTopPt)
         return UIGraphicsImageRenderer(size: CGSize(width: windowSizePt.width, height: totalHeightPt), format: format).image { ctx in
             first.image.draw(in: CGRect(origin: .zero, size: windowSizePt))
             guard stepImages.count > 1 else { return }
@@ -4941,9 +4952,9 @@ public final class LiveLayerToHtmlFragmentExporter {
                 let deltaY = max(0, step.offsetY - baseOffsetY)
                 let srcCropPx = CGRect(
                     x: max(0, floor(viewportRectPt.minX * scale)),
-                    y: max(0, floor(viewportRectPt.minY * scale)),
+                    y: max(0, floor(safeTopPt * scale)),
                     width: min(CGFloat(step.image.cgImage?.width ?? 0), ceil(viewportRectPt.width * scale)),
-                    height: min(CGFloat(step.image.cgImage?.height ?? 0), ceil(viewportRectPt.height * scale))
+                    height: min(CGFloat(step.image.cgImage?.height ?? 0) - floor(safeTopPt * scale), ceil(safeHeightPt * scale))
                 )
                 if let cg = step.image.cgImage,
                    srcCropPx.width > 1,
@@ -4952,9 +4963,9 @@ public final class LiveLayerToHtmlFragmentExporter {
                 {
                     let dstRect = CGRect(
                         x: viewportRectPt.minX,
-                        y: viewportRectPt.minY + deltaY,
+                        y: safeTopPt + deltaY,
                         width: viewportRectPt.width,
-                        height: viewportRectPt.height
+                        height: safeHeightPt
                     )
                     UIImage(cgImage: cropped, scale: scale, orientation: .up).draw(in: dstRect)
                 }
@@ -5394,6 +5405,12 @@ public final class LiveLayerToHtmlFragmentExporter {
                 }
             }
 
+            // Once a UILabel has emitted its own text box, skip internal _UILabelLayer / _UIMultiLayer
+            // backing sublayers to prevent duplicate text entries and inflated rail counts (e.g. on alerts).
+            if layer.delegate is UILabel && effectiveHasText {
+                return
+            }
+
             let visibleSublayers = (layer.sublayers ?? [])
                 .filter { !$0.isHidden && $0.opacity > 0.001 && $0.bounds.width > 0.5 && $0.bounds.height > 0.5 }
                 .sorted { $0.zPosition < $1.zPosition }
@@ -5462,6 +5479,11 @@ public final class LiveLayerToHtmlFragmentExporter {
             return false
         }
         let isPushedNavScreen = hasPushedNavigationStack(in: foregroundRootView)
+        // On Mac Catalyst, SwiftUI populates foreground AccessibilityNodes; on iOS Simulator without VoiceOver,
+        // SwiftUI accessibilityElements are empty so we must never discard Text.LayoutKey entries for lack of AX text.
+        let hasForegroundSwiftUIAccessibility = harvestedMetadata.contains {
+            !$0.isInsideTabBar && $0.uiLabelText == nil && !$0.accessibilityLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
 
         // Surface unmatched foreground Text.LayoutKey entries (e.g. Metal-rendered RBLayer SwiftUI Text
         // whose text lives in harvested accessibility metadata, or any truncated/clipped SwiftUI Text)
@@ -5525,10 +5547,10 @@ public final class LiveLayerToHtmlFragmentExporter {
                 matchedText = fallbackContainingText
             }
 
-            // On a pushed NavigationStack screen, occluded previous view controllers still bubble
-            // Text.LayoutKey preferences up to the root host; skip entries that have no foreground
-            // accessibility/layer match on the active topViewController.
-            if isPushedNavScreen && matchedText.isEmpty {
+            // On a pushed NavigationStack screen when SwiftUI accessibility nodes are populated (Mac Catalyst),
+            // occluded previous view controllers still bubble Text.LayoutKey preferences up to the root host;
+            // skip entries that have no foreground accessibility/layer match on the active topViewController.
+            if isPushedNavScreen && hasForegroundSwiftUIAccessibility && matchedText.isEmpty {
                 continue
             }
 
@@ -5564,16 +5586,41 @@ public final class LiveLayerToHtmlFragmentExporter {
             emittedTextRects.append(r)
         }
 
-        // Record step 0 component instance bounds and run dynamic multi-offset ScrollGeometry capture when scrollable.
-        var allComponentInstances: [ProtoComponentInstanceBounds] = initialComponentBounds.map { cb in
-            ProtoComponentInstanceBounds(
-                instance_id: cb.instanceId,
-                component_name: cb.componentName,
-                record_id: cb.recordId,
-                frame_pt: ProtoRectPoints(rect: cb.framePt),
-                scroll_step_index: 0
-            )
+        func coalesceComponentInstances(
+            _ bounds: [ResolvedComponentInstanceBounds],
+            scrollStepIndex: UInt32
+        ) -> [ProtoComponentInstanceBounds] {
+            var order: [String] = []
+            var grouped: [String: (name: String, recordId: String, rect: CGRect)] = [:]
+            for cb in bounds {
+                if let existing = grouped[cb.instanceId] {
+                    grouped[cb.instanceId] = (
+                        name: existing.name,
+                        recordId: existing.recordId.isEmpty ? cb.recordId : existing.recordId,
+                        rect: existing.rect.union(cb.framePt)
+                    )
+                } else {
+                    order.append(cb.instanceId)
+                    grouped[cb.instanceId] = (name: cb.componentName, recordId: cb.recordId, rect: cb.framePt)
+                }
+            }
+            return order.compactMap { id in
+                guard let g = grouped[id] else { return nil }
+                return ProtoComponentInstanceBounds(
+                    instance_id: id,
+                    component_name: g.name,
+                    record_id: g.recordId,
+                    frame_pt: ProtoRectPoints(rect: g.rect),
+                    scroll_step_index: scrollStepIndex
+                )
+            }
         }
+
+        // Record step 0 component instance bounds and run dynamic multi-offset ScrollGeometry capture when scrollable.
+        var allComponentInstances: [ProtoComponentInstanceBounds] = coalesceComponentInstances(
+            initialComponentBounds,
+            scrollStepIndex: 0
+        )
         var scrollRegions: [ProtoScrollRegionCapture] = []
         var extraPngImages: [(filename: String, image: UIImage)] = []
 
@@ -5637,17 +5684,9 @@ public final class LiveLayerToHtmlFragmentExporter {
                     )
 
                     if let stepComponents = collector?.componentBounds {
-                        for cb in stepComponents {
-                            allComponentInstances.append(
-                                ProtoComponentInstanceBounds(
-                                    instance_id: cb.instanceId,
-                                    component_name: cb.componentName,
-                                    record_id: cb.recordId,
-                                    frame_pt: ProtoRectPoints(rect: cb.framePt),
-                                    scroll_step_index: stepIdx
-                                )
-                            )
-                        }
+                        allComponentInstances.append(
+                            contentsOf: coalesceComponentInstances(stepComponents, scrollStepIndex: stepIdx)
+                        )
                     }
 
                     if abs(actualY - currentOffsetY) < 1.0 {
@@ -5657,13 +5696,23 @@ public final class LiveLayerToHtmlFragmentExporter {
                 }
 
                 var fullContentPngPath = ""
+                let topFixedChromeMaxY: CGFloat = fixedChromeRects
+                    .filter { $0.midY < window.bounds.height * 0.5 }
+                    .map { $0.maxY }
+                    .max() ?? 0
+                let bottomFixedChromeMinY: CGFloat? = fixedChromeRects
+                    .filter { $0.midY >= window.bounds.height * 0.5 }
+                    .map { $0.minY }
+                    .min()
                 if !stepImages.isEmpty,
                    let stitched = stitchScrollContentImage(
                        stepImages: stepImages,
                        viewportRectPt: viewportFramePt,
                        contentHeightPt: sv.contentSize.height,
                        windowSizePt: window.bounds.size,
-                       scale: nativeCaptureScale
+                       scale: nativeCaptureScale,
+                       topFixedChromeMaxY: topFixedChromeMaxY,
+                       bottomFixedChromeMinY: bottomFixedChromeMinY
                    )
                 {
                     fullContentPngPath = "\(job.artifactStem).scroll_full.png"

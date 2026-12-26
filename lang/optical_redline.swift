@@ -812,9 +812,10 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
         }
     }
 
-    // 4b. Scroll-aware fixed-chrome bar clearance (OK_SCROLLABLE_CLEARED vs BAR_OVERLAP)
+    // 4b. Scroll-aware bottom fixed-chrome bar clearance (OK_SCROLLABLE_CLEARED vs BAR_OVERLAP)
+    let bottomFixedBars = fixedChromeRects.filter { $0.y > H * 0.5 }
     var evaluatedComponentIds = Set<String>()
-    if !fixedChromeRects.isEmpty && !componentInstances.isEmpty {
+    if !bottomFixedBars.isEmpty && !componentInstances.isEmpty {
         var grouped: [String: [ComponentInstanceBox]] = [:]
         var groupOrder: [String] = []
         for inst in componentInstances {
@@ -831,7 +832,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
             var clearedAtAnyStep = false
             for inst in obs {
                 var hitsBar: RectPt? = nil
-                for bar in fixedChromeRects {
+                for bar in bottomFixedBars {
                     if let ov = overlapRect(inst.frame_pt, bar), ov.width > 4 && ov.height > 4 {
                         hitsBar = bar
                         break
@@ -869,7 +870,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
         }
     }
 
-    if !fixedChromeRects.isEmpty {
+    if !bottomFixedBars.isEmpty {
         var reportedBarOverlapNodes = Set<String>()
         for el in screen.elements {
             if isElementPartOfFixedChrome(el) {
@@ -880,7 +881,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
             }
             let hasVisibleText = !(el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             guard hasVisibleText || el.is_interactive == true else { continue }
-            for bar in fixedChromeRects {
+            for bar in bottomFixedBars {
                 if let ov = overlapRect(el.frame_pt, bar), ov.width > 4 && ov.height > 4 {
                     if canScrollClearAboveBar(el.frame_pt, bar: bar, scrollRegions: scrollRegions) {
                         scrollableClearedCount += 1
