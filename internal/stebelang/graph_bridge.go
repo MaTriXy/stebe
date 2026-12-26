@@ -764,23 +764,31 @@ func BuildScreenGraphFromCompiled(
 }
 
 // parseJourneyStepSiteID recognizes per-step journey capture screen_site_ids emitted by
-// `StebeStoryboardHost.swift` in the form `journey.<journeyName>.step_<idx>`.
-func parseJourneyStepSiteID(siteID string) (journeyName string, stepIdx int, ok bool) {
+// `StebeStoryboardHost.swift` in the form `journey.<journeyName>.start` (before step 0) or
+// `journey.<journeyName>.step_<idx>` (after step `idx`, 0-based).
+func parseJourneyStepSiteID(siteID string) (journeyName string, stepIdx int, isStart bool, ok bool) {
 	if !strings.HasPrefix(siteID, "journey.") {
-		return "", 0, false
+		return "", 0, false, false
 	}
 	rest := strings.TrimPrefix(siteID, "journey.")
+	if strings.HasSuffix(rest, ".start") {
+		name := strings.TrimSuffix(rest, ".start")
+		if name == "" {
+			return "", 0, false, false
+		}
+		return name, -1, true, true
+	}
 	marker := strings.LastIndex(rest, ".step_")
 	if marker <= 0 {
-		return "", 0, false
+		return "", 0, false, false
 	}
 	name := rest[:marker]
 	idxStr := rest[marker+len(".step_"):]
 	idx, err := strconv.Atoi(idxStr)
 	if err != nil || idx < 0 {
-		return "", 0, false
+		return "", 0, false, false
 	}
-	return name, idx, true
+	return name, idx, false, true
 }
 
 // ApplyLayoutAuditCoverage propagates honest measurement coverage from `LayoutAuditReport`
@@ -911,7 +919,7 @@ func ReconcileGraphWithRenderedArtifacts(
 	screenRefs := make([]*stebev1.RenderedScreenFragmentRef, 0, len(refs))
 	var journeyStepRefs []*stebev1.RenderedScreenFragmentRef
 	for _, r := range refs {
-		if _, _, isJourneyStep := parseJourneyStepSiteID(r.ScreenSiteId); isJourneyStep {
+		if _, _, _, isJourneyStep := parseJourneyStepSiteID(r.ScreenSiteId); isJourneyStep {
 			journeyStepRefs = append(journeyStepRefs, r)
 		} else {
 			screenRefs = append(screenRefs, r)
@@ -934,7 +942,7 @@ func ReconcileGraphWithRenderedArtifacts(
 			if r.ReferencePngPath == "" {
 				continue
 			}
-			jName, stepIdx, ok := parseJourneyStepSiteID(r.ScreenSiteId)
+			jName, stepIdx, isStart, ok := parseJourneyStepSiteID(r.ScreenSiteId)
 			if !ok {
 				continue
 			}
@@ -942,18 +950,18 @@ func ReconcileGraphWithRenderedArtifacts(
 			if jr == nil {
 				continue
 			}
-			slotKey := fmt.Sprintf("%s|%d", jName, stepIdx)
+			slotKey := fmt.Sprintf("%s|%v|%d", jName, isStart, stepIdx)
 			baseline := isBaselineRef(r)
 			if assignedBaseline[slotKey] && !baseline {
 				continue
 			}
-			if stepIdx == 0 {
+			if isStart {
 				jr.StartRenderedPngPath = r.ReferencePngPath
 				if baseline {
 					assignedBaseline[slotKey] = true
 				}
-			} else if stepIdx-1 < len(jr.Steps) {
-				jr.Steps[stepIdx-1].RenderedPngPath = r.ReferencePngPath
+			} else if stepIdx >= 0 && stepIdx < len(jr.Steps) {
+				jr.Steps[stepIdx].RenderedPngPath = r.ReferencePngPath
 				if baseline {
 					assignedBaseline[slotKey] = true
 				}

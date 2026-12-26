@@ -368,6 +368,15 @@ func TestJourneyStepPNGWiringAndHonestOverallCoverageStatus(t *testing.T) {
 			ReferencePngPath: "renders/SyncUpsMainFlow.list.reference.png",
 		},
 		{
+			ScreenSiteId:     "journey.editSyncUpJourney.start",
+			StateId:          "defaultWorld",
+			DeviceProfileId:  "iphone-17-pro",
+			Appearance:       "light",
+			DynamicTypeSize:  "default",
+			ScenarioId:       "defaultWorld",
+			ReferencePngPath: "renders/journey.editSyncUpJourney.start.reference.png",
+		},
+		{
 			ScreenSiteId:     "journey.editSyncUpJourney.step_0",
 			StateId:          "defaultWorld",
 			DeviceProfileId:  "iphone-17-pro",
@@ -385,15 +394,6 @@ func TestJourneyStepPNGWiringAndHonestOverallCoverageStatus(t *testing.T) {
 			ScenarioId:       "defaultWorld",
 			ReferencePngPath: "renders/journey.editSyncUpJourney.step_1.reference.png",
 		},
-		{
-			ScreenSiteId:     "journey.editSyncUpJourney.step_2",
-			StateId:          "defaultWorld",
-			DeviceProfileId:  "iphone-17-pro",
-			Appearance:       "light",
-			DynamicTypeSize:  "default",
-			ScenarioId:       "defaultWorld",
-			ReferencePngPath: "renders/journey.editSyncUpJourney.step_2.reference.png",
-		},
 	}
 	ReconcileGraphWithRenderedArtifacts(graph, scenarios, refs, nil)
 
@@ -401,7 +401,7 @@ func TestJourneyStepPNGWiringAndHonestOverallCoverageStatus(t *testing.T) {
 		t.Fatalf("journey step renders polluted ScreenSites: got %d, want %d", len(graph.ScreenSites), origSiteCount)
 	}
 	for _, s := range graph.ScreenSites {
-		if s.ScreenSiteId == "journey.editSyncUpJourney.step_0" {
+		if s.ScreenSiteId == "journey.editSyncUpJourney.start" || s.ScreenSiteId == "journey.editSyncUpJourney.step_0" {
 			t.Fatalf("journey step leaked into ScreenSites: %+v", s)
 		}
 	}
@@ -410,17 +410,17 @@ func TestJourneyStepPNGWiringAndHonestOverallCoverageStatus(t *testing.T) {
 	}
 
 	jr := graph.Journeys[0]
-	if jr.StartRenderedPngPath != "renders/journey.editSyncUpJourney.step_0.reference.png" {
-		t.Fatalf("StartRenderedPngPath = %q, want step_0 PNG", jr.StartRenderedPngPath)
+	if jr.StartRenderedPngPath != "renders/journey.editSyncUpJourney.start.reference.png" {
+		t.Fatalf("StartRenderedPngPath = %q, want start PNG", jr.StartRenderedPngPath)
 	}
-	if jr.Steps[0].RenderedPngPath != "renders/journey.editSyncUpJourney.step_1.reference.png" {
-		t.Fatalf("Steps[0].RenderedPngPath = %q, want step_1 PNG", jr.Steps[0].RenderedPngPath)
+	if jr.Steps[0].RenderedPngPath != "renders/journey.editSyncUpJourney.step_0.reference.png" {
+		t.Fatalf("Steps[0].RenderedPngPath = %q, want step_0 PNG", jr.Steps[0].RenderedPngPath)
 	}
 	if jr.Steps[0].StateSummary != "Opened Engineering detail" {
 		t.Fatalf("Steps[0].StateSummary = %q, want Opened Engineering detail", jr.Steps[0].StateSummary)
 	}
-	if jr.Steps[1].RenderedPngPath != "renders/journey.editSyncUpJourney.step_2.reference.png" {
-		t.Fatalf("Steps[1].RenderedPngPath = %q, want step_2 PNG", jr.Steps[1].RenderedPngPath)
+	if jr.Steps[1].RenderedPngPath != "renders/journey.editSyncUpJourney.step_1.reference.png" {
+		t.Fatalf("Steps[1].RenderedPngPath = %q, want step_1 PNG", jr.Steps[1].RenderedPngPath)
 	}
 
 	// 4. ApplyLayoutAuditCoverage refuses EXHAUSTIVELY_CHECKED when any screen is INCOMPLETE/BLIND,
