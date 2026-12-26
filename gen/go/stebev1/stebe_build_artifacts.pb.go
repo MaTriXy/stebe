@@ -2638,6 +2638,8 @@ type CompiledJourneyStepRecord struct {
 	ControlId          string                 `protobuf:"bytes,5,opt,name=control_id,json=controlId,proto3" json:"control_id,omitempty"`
 	TargetScreenSiteId string                 `protobuf:"bytes,6,opt,name=target_screen_site_id,json=targetScreenSiteId,proto3" json:"target_screen_site_id,omitempty"`
 	TargetStateId      string                 `protobuf:"bytes,7,opt,name=target_state_id,json=targetStateId,proto3" json:"target_state_id,omitempty"`
+	RenderedPngPath    string                 `protobuf:"bytes,8,opt,name=rendered_png_path,json=renderedPngPath,proto3" json:"rendered_png_path,omitempty"`
+	StateSummary       string                 `protobuf:"bytes,9,opt,name=state_summary,json=stateSummary,proto3" json:"state_summary,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -2721,15 +2723,30 @@ func (x *CompiledJourneyStepRecord) GetTargetStateId() string {
 	return ""
 }
 
+func (x *CompiledJourneyStepRecord) GetRenderedPngPath() string {
+	if x != nil {
+		return x.RenderedPngPath
+	}
+	return ""
+}
+
+func (x *CompiledJourneyStepRecord) GetStateSummary() string {
+	if x != nil {
+		return x.StateSummary
+	}
+	return ""
+}
+
 type CompiledJourneyRecord struct {
-	state             protoimpl.MessageState       `protogen:"open.v1"`
-	JourneyId         string                       `protobuf:"bytes,1,opt,name=journey_id,json=journeyId,proto3" json:"journey_id,omitempty"`
-	DisplayTitle      string                       `protobuf:"bytes,2,opt,name=display_title,json=displayTitle,proto3" json:"display_title,omitempty"`
-	WorldName         string                       `protobuf:"bytes,3,opt,name=world_name,json=worldName,proto3" json:"world_name,omitempty"`
-	StartScreenSiteId string                       `protobuf:"bytes,4,opt,name=start_screen_site_id,json=startScreenSiteId,proto3" json:"start_screen_site_id,omitempty"`
-	Steps             []*CompiledJourneyStepRecord `protobuf:"bytes,5,rep,name=steps,proto3" json:"steps,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	state                protoimpl.MessageState       `protogen:"open.v1"`
+	JourneyId            string                       `protobuf:"bytes,1,opt,name=journey_id,json=journeyId,proto3" json:"journey_id,omitempty"`
+	DisplayTitle         string                       `protobuf:"bytes,2,opt,name=display_title,json=displayTitle,proto3" json:"display_title,omitempty"`
+	WorldName            string                       `protobuf:"bytes,3,opt,name=world_name,json=worldName,proto3" json:"world_name,omitempty"`
+	StartScreenSiteId    string                       `protobuf:"bytes,4,opt,name=start_screen_site_id,json=startScreenSiteId,proto3" json:"start_screen_site_id,omitempty"`
+	Steps                []*CompiledJourneyStepRecord `protobuf:"bytes,5,rep,name=steps,proto3" json:"steps,omitempty"`
+	StartRenderedPngPath string                       `protobuf:"bytes,6,opt,name=start_rendered_png_path,json=startRenderedPngPath,proto3" json:"start_rendered_png_path,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *CompiledJourneyRecord) Reset() {
@@ -2795,6 +2812,13 @@ func (x *CompiledJourneyRecord) GetSteps() []*CompiledJourneyStepRecord {
 		return x.Steps
 	}
 	return nil
+}
+
+func (x *CompiledJourneyRecord) GetStartRenderedPngPath() string {
+	if x != nil {
+		return x.StartRenderedPngPath
+	}
+	return ""
 }
 
 type AlignmentRail struct {
@@ -3706,7 +3730,7 @@ const file_stebe_v1_stebe_build_artifacts_proto_rawDesc = "" +
 	"\x1aSampleDataScenarioManifest\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12.\n" +
 	"\x13default_scenario_id\x18\x02 \x01(\tR\x11defaultScenarioId\x12A\n" +
-	"\tscenarios\x18\x03 \x03(\v2#.stebe.v1.SampleDataScenarioSummaryR\tscenarios\"\x98\x02\n" +
+	"\tscenarios\x18\x03 \x03(\v2#.stebe.v1.SampleDataScenarioSummaryR\tscenarios\"\xe9\x02\n" +
 	"\x19CompiledJourneyStepRecord\x12$\n" +
 	"\x0escreen_site_id\x18\x01 \x01(\tR\fscreenSiteId\x12\x19\n" +
 	"\bstate_id\x18\x02 \x01(\tR\astateId\x12\x1f\n" +
@@ -3717,7 +3741,9 @@ const file_stebe_v1_stebe_build_artifacts_proto_rawDesc = "" +
 	"\n" +
 	"control_id\x18\x05 \x01(\tR\tcontrolId\x121\n" +
 	"\x15target_screen_site_id\x18\x06 \x01(\tR\x12targetScreenSiteId\x12&\n" +
-	"\x0ftarget_state_id\x18\a \x01(\tR\rtargetStateId\"\xe6\x01\n" +
+	"\x0ftarget_state_id\x18\a \x01(\tR\rtargetStateId\x12*\n" +
+	"\x11rendered_png_path\x18\b \x01(\tR\x0frenderedPngPath\x12#\n" +
+	"\rstate_summary\x18\t \x01(\tR\fstateSummary\"\x9d\x02\n" +
 	"\x15CompiledJourneyRecord\x12\x1d\n" +
 	"\n" +
 	"journey_id\x18\x01 \x01(\tR\tjourneyId\x12#\n" +
@@ -3725,7 +3751,8 @@ const file_stebe_v1_stebe_build_artifacts_proto_rawDesc = "" +
 	"\n" +
 	"world_name\x18\x03 \x01(\tR\tworldName\x12/\n" +
 	"\x14start_screen_site_id\x18\x04 \x01(\tR\x11startScreenSiteId\x129\n" +
-	"\x05steps\x18\x05 \x03(\v2#.stebe.v1.CompiledJourneyStepRecordR\x05steps\"\xa1\x01\n" +
+	"\x05steps\x18\x05 \x03(\v2#.stebe.v1.CompiledJourneyStepRecordR\x05steps\x125\n" +
+	"\x17start_rendered_png_path\x18\x06 \x01(\tR\x14startRenderedPngPath\"\xa1\x01\n" +
 	"\rAlignmentRail\x12\x11\n" +
 	"\x04x_pt\x18\x01 \x01(\x01R\x03xPt\x12!\n" +
 	"\fmember_count\x18\x02 \x01(\rR\vmemberCount\x12\x18\n" +
