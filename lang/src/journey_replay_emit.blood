@@ -27,12 +27,10 @@ pub fn emit_journey_replay_steps(
     let cur_param_var = ""
     let cur_draft_var = ""
     let cur_draft_local_name = "edited"
+    let cur_sheet_name = ""
     let cur_sheet_is_new = ""
     let cur_modal_case = ""
-    let cur_modal_has_payload = false
-    let cur_modal_payload_ty = ""
     let cur_draft_ty = ""
-    let modal_override_expr = ""
     let last_ticket = ""
     let mvar = "m_0"
     let inner_pad = "$pad    "
@@ -47,7 +45,7 @@ pub fn emit_journey_replay_steps(
         }
     }
     if record_expectations && journey_needs_step_captures(app, rj, all_irs) && !is_preview_world_name(app, rj.world_name) {
-        let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, "")
+        let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, SheetLocalOverride { sheet_name: "", local_name: "", swift_var: "" })
         out.push("${pad}recordExpectation(\"journey.${rj.name}.start\", \"${rj.world_name}\", $ecall)\n")
     }
 
@@ -75,24 +73,15 @@ pub fn emit_journey_replay_steps(
                     out.push("${pad}_ = ${swift_ident(lv.name.text)}_$m_idx\n")
                 }
             }
-            last_ticket = ""; cur_param_var = ""; cur_draft_var = ""; cur_modal_case = ""; cur_modal_has_payload = false; modal_override_expr = ""
+            last_ticket = ""; cur_param_var = ""; cur_draft_var = ""; cur_sheet_name = ""; cur_modal_case = ""
         } else if rs.kind == "pop" {
             out.push("${pad}precondition($mvar.popRoute(), \"journey ${rj.name}: pop failed\")\n")
-            modal_override_expr = ""
         } else if rs.kind == "edit" {
             let sc = SheetScopeVars { param_var: cur_param_var.clone(), draft_var: cur_draft_var.clone(), draft_local_name: cur_draft_local_name.clone(), is_new: cur_sheet_is_new.clone() }
-            if check_guards { emit_sheet_guard_check(pad, rj.name, rs, sc, mut out) }
-            if check_guards { emit_edit_bounds_check(pad, rj.name, rs, mut out) }
+            if check_guards { emit_sheet_guard_check(pad, rj.name, rs, sc, mut out); emit_edit_bounds_check(pad, rj.name, rs, mut out) }
             if !cur_draft_var.is_empty() {
-                let lhs = if !rs.control_action_arg.is_empty() {
-                    rewrite_binding_root(rs.control_action_arg, cur_draft_local_name, cur_draft_var)
-                } else {
-                    "$cur_draft_var.${rs.action_name}"
-                }
+                let lhs = if !rs.control_action_arg.is_empty() { rewrite_binding_root(rs.control_action_arg, cur_draft_local_name, cur_draft_var) } else { "$cur_draft_var.${rs.action_name}" }
                 out.push("${pad}$lhs = ${rs.step_value}\n")
-                if cur_modal_has_payload && !cur_modal_case.is_empty() && cur_modal_payload_ty == cur_draft_ty {
-                    modal_override_expr = ".${swift_ident(cur_modal_case)}($cur_draft_var)"
-                }
             }
         } else if rs.kind == "assert" {
             if check_guards {
@@ -103,14 +92,14 @@ pub fn emit_journey_replay_steps(
             let sc = SheetScopeVars { param_var: cur_param_var.clone(), draft_var: cur_draft_var.clone(), draft_local_name: cur_draft_local_name.clone(), is_new: cur_sheet_is_new.clone() }
             if check_guards { emit_sheet_guard_check(pad, rj.name, rs, sc, mut out) }
             out.push("${pad}precondition($mvar.dismissModal(), \"journey ${rj.name}: dismiss failed\")\n")
-            cur_param_var = ""; cur_draft_var = ""; cur_modal_case = ""; cur_modal_has_payload = false; cur_sheet_is_new = ""; modal_override_expr = ""
+            cur_param_var = ""; cur_draft_var = ""; cur_sheet_name = ""; cur_modal_case = ""; cur_sheet_is_new = ""
         } else if rs.kind == "sheet_tap" {
             let sc = SheetScopeVars { param_var: cur_param_var.clone(), draft_var: cur_draft_var.clone(), draft_local_name: cur_draft_local_name.clone(), is_new: cur_sheet_is_new.clone() }
             if check_guards { emit_sheet_guard_check(pad, rj.name, rs, sc, mut out) }
             emit_sheet_tap_effect(pad, rs, sc, mut out)
             if rs.expected_modal_case.is_empty() {
                 out.push("${pad}precondition($mvar.dismissModal(), \"journey ${rj.name}: sheet ${rs.action_name} dismiss failed\")\n")
-                cur_param_var = ""; cur_draft_var = ""; cur_modal_case = ""; cur_modal_has_payload = false; cur_sheet_is_new = ""; modal_override_expr = ""
+                cur_param_var = ""; cur_draft_var = ""; cur_sheet_name = ""; cur_modal_case = ""; cur_sheet_is_new = ""
             }
         } else if rs.kind == "tap" || rs.kind == "emit" {
             let cur_scr = extract_screen_from_site(rs.screen_site_id)
@@ -141,32 +130,34 @@ pub fn emit_journey_replay_steps(
             let is_sheet_open = if tr_opt is .Some(t0) { t0.kind == "present_sheet" } else { false }
 
             // Hoist request ticket outside `do { ... }` if needed!
-            // Draft state is extracted strictly from `$mvar.activeModal` AFTER `do { ... }` closes
-            // so the enclosing screen's `when(let ...)` variables can never shadow the real modal payload.
+            // Sheet-local state is initialized strictly via `${sheet}.stebeInit_${local}(...)` using the
+            // actual modal payload extracted from `$mvar.activeModal` AFTER `do { ... }` closes.
             let next_draft_var = ""
             let next_draft_expr = ""
+            let next_sheet_name = ""
             let next_sheet_local = "edited"
             let next_sheet_is_new = ""
             let next_modal_case = ""
             let next_modal_param_name = ""
             let next_modal_has_payload = false
-            let next_modal_payload_ty = ""
             let next_draft_ty = ""
+            let next_modal_opt: Option<IRModal> = .None
             if tr_opt is .Some(t1) {
                 if t1.kind == "present_sheet" {
                     next_modal_case = t1.target_modal_case.clone()
+                    next_sheet_name = t1.target_modal_name.clone()
                     next_modal_has_payload = !t1.param_ty.is_empty()
-                    next_modal_payload_ty = t1.param_ty.clone()
                     next_draft_ty = find_sheet_draft_type(modules, t1.target_modal_name)
                     next_sheet_local = find_sheet_local_draft_var(modules, t1.target_modal_name)
                     if cur_ir.find_modal_by_case(t1.target_modal_case) is .Some(md) {
                         next_modal_param_name = md.param_name.clone()
+                        next_modal_opt = .Some(md.clone())
                         for pa in md.present_args {
                             if pa.label == "draft" { next_draft_expr = pa.expr.clone() }
                             if pa.label == "isNew" { next_sheet_is_new = pa.expr.clone() }
                         }
                     }
-                    if !next_draft_expr.is_empty() && !next_draft_ty.is_empty() {
+                    if !next_draft_ty.is_empty() {
                         draft_idx += 1
                         next_draft_var = "stebeDraft_$draft_idx"
                     }
@@ -254,33 +245,52 @@ pub fn emit_journey_replay_steps(
 
             if is_sheet_open {
                 cur_modal_case = move next_modal_case
-                cur_modal_has_payload = next_modal_has_payload
-                cur_modal_payload_ty = move next_modal_payload_ty
+                cur_sheet_name = move next_sheet_name
                 cur_draft_ty = move next_draft_ty
                 cur_draft_local_name = move next_sheet_local
                 cur_sheet_is_new = move next_sheet_is_new
-                modal_override_expr = ""
                 if !next_draft_var.is_empty() {
                     let pvar = "stebeParam_$draft_idx"
                     let dkw = if has_any_edit { "var" } else { "let" }
-                    if cur_modal_has_payload && !next_modal_param_name.is_empty() {
-                        let mpay = "stebeModalPayload_$draft_idx"
+                    let mpay = if next_modal_has_payload && !next_modal_param_name.is_empty() { "stebeModalPayload_$draft_idx" } else { "" }
+                    if !mpay.is_empty() {
                         out.push("${pad}guard case .${swift_ident(cur_modal_case)}(let $mpay) = $mvar.activeModal else { preconditionFailure(\"journey ${rj.name}: expected active modal $cur_modal_case\") }\n")
-                        out.push("${pad}let $pvar: $cur_draft_ty = { let $next_modal_param_name = $mpay; return $next_draft_expr }()\n")
                     } else {
                         out.push("${pad}guard case .${swift_ident(cur_modal_case)} = $mvar.activeModal else { preconditionFailure(\"journey ${rj.name}: expected active modal $cur_modal_case\") }\n")
-                        out.push("${pad}let $pvar: $cur_draft_ty = $next_draft_expr\n")
                     }
-                    out.push("${pad}$dkw $next_draft_var = $pvar\n")
-                    out.push("${pad}_ = $pvar; _ = $next_draft_var\n")
-                    cur_param_var = move pvar
+                    if !next_draft_expr.is_empty() {
+                        if !mpay.is_empty() {
+                            out.push("${pad}let $pvar: $cur_draft_ty = { let $next_modal_param_name = $mpay; return $next_draft_expr }()\n")
+                        } else {
+                            out.push("${pad}let $pvar: $cur_draft_ty = $next_draft_expr\n")
+                        }
+                        out.push("${pad}_ = $pvar\n")
+                        cur_param_var = move pvar
+                    } else {
+                        cur_param_var = ""
+                    }
+                    let init_call = ""
+                    if find_sheet_component(modules, cur_sheet_name) is .Some(scomp) {
+                        if next_modal_opt is .Some(nmd) {
+                            let iargs = build_sheet_init_call_args(scomp, nmd, mpay)
+                            init_call = "${cur_sheet_name}.stebeInit_${swift_ident(cur_draft_local_name)}($iargs)"
+                        }
+                    }
+                    if !init_call.is_empty() {
+                        if !mpay.is_empty() {
+                            out.push("${pad}$dkw $next_draft_var: $cur_draft_ty = { let $next_modal_param_name = $mpay; _ = $next_modal_param_name; return $init_call }()\n")
+                        } else {
+                            out.push("${pad}$dkw $next_draft_var: $cur_draft_ty = $init_call\n")
+                        }
+                    } else if !cur_param_var.is_empty() {
+                        out.push("${pad}$dkw $next_draft_var: $cur_draft_ty = $cur_param_var\n")
+                    }
+                    out.push("${pad}_ = $next_draft_var\n")
                     cur_draft_var = move next_draft_var
                 } else {
                     cur_param_var = ""
                     cur_draft_var = ""
                 }
-            } else if tr_opt is .Some(t2) {
-                if t2.kind == "present_alert" || t2.kind == "present_dialog" { modal_override_expr = "" }
             }
         } else if rs.kind == "reply" {
             let req_name = rs.action_name
@@ -322,7 +332,7 @@ pub fn emit_journey_replay_steps(
 
         if is_resolved_step {
             if record_expectations && journey_needs_step_captures(app, rj, all_irs) {
-                let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, modal_override_expr)
+                let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, SheetLocalOverride { sheet_name: cur_sheet_name.clone(), local_name: cur_draft_local_name.clone(), swift_var: cur_draft_var.clone() })
                 out.push("${pad}recordExpectation(\"journey.${rj.name}.step_$resolved_seen\", \"${rj.world_name}\", $ecall)\n")
             }
             if stop_after_resolved_idx >= 0 && resolved_seen == stop_after_resolved_idx { break }
@@ -331,7 +341,7 @@ pub fn emit_journey_replay_steps(
     }
 
     ReplayResult {
-        final_ir: move cur_ir, machine_var: move mvar,
-        modal_override_expr: move modal_override_expr, active_tab: move active_tab,
+        final_ir: move cur_ir, machine_var: move mvar, sheet_override_sheet: move cur_sheet_name,
+        sheet_override_local: move cur_draft_local_name, sheet_override_var: move cur_draft_var, active_tab: move active_tab,
     }
 }

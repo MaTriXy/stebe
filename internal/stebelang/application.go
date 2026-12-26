@@ -355,10 +355,12 @@ func resolveCompiledRedlinerBinary(scriptPath string) (string, error) {
 // ExpectedScreenAudit carries independent compiler-supplied audit expectations for a single
 // storyboard screen so `optical_redline.swift` never relies on exporter self-reporting.
 type ExpectedScreenAudit struct {
-	ScreenSiteID       string   `json:"screen_site_id"`
-	StateID            string   `json:"state_id,omitempty"`
-	ExpectedTextCount  uint32   `json:"expected_text_count"`
-	ExpectedComponents []string `json:"expected_components,omitempty"`
+	ScreenSiteID             string   `json:"screen_site_id"`
+	StateID                  string   `json:"state_id,omitempty"`
+	ExpectedTextCount        uint32   `json:"expected_text_count"`
+	ExpectedComponents       []string `json:"expected_components,omitempty"`
+	ExpectedComponentRecords []string `json:"expected_component_records,omitempty"`
+	ExpectedTexts            []string `json:"expected_texts,omitempty"`
 }
 
 // ExpectedScreensManifest wraps compiler/runner-resolved screen expectations alongside the exact

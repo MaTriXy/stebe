@@ -23,6 +23,26 @@ priv fn emit_component_swift(
         else { out.push("    @State private var ${swift_ident(lv.name.text)}: ${lv.ty}\n") }
     }
     if uses_dismiss { out.push("    @Environment(\\.dismiss) private var dismiss\n") }
+    let val_params = Vec.new<str>()
+    let val_call_args = Vec.new<str>()
+    for p in c.params {
+        if p.is_effect { continue }
+        let pn = swift_ident(p.name.text)
+        val_params.push("$pn: ${p.ty}")
+        if p.is_binding { val_call_args.push("$pn: $pn.wrappedValue") }
+        else { val_call_args.push("$pn: $pn") }
+    }
+    let has_non_focus_locals = false
+    for lv in c.locals {
+        if !lv.is_focus {
+            has_non_focus_locals = true
+            let ln = swift_ident(lv.name.text)
+            out.push("    @MainActor public static func stebeInit_$ln(${std.text.join(val_params, ", ")}) -> ${lv.ty} {\n")
+            for p in c.params { if !p.is_effect { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
+            out.push("        return ${lv.init_expr}\n")
+            out.push("    }\n")
+        }
+    }
     let init_params = Vec.new<str>()
     for p in c.params {
         let pn = swift_ident(p.name.text)
@@ -32,17 +52,44 @@ priv fn emit_component_swift(
             init_params.push("$pn: ${esc}${p.ty}")
         }
     }
-    out.push("    public init(${std.text.join(init_params, ", ")}) {\n")
-    for p in c.params {
-        let pn = swift_ident(p.name.text)
-        if p.is_binding { out.push("        self._$pn = $pn\n") } else { out.push("        self.$pn = $pn\n") }
-    }
-    for lv in c.locals {
-        if !lv.is_focus {
-            out.push("        self._${swift_ident(lv.name.text)} = State(initialValue: ${lv.init_expr})\n")
+    if has_non_focus_locals {
+        let export_init_params = init_params.clone()
+        for lv in c.locals {
+            if !lv.is_focus { export_init_params.push("stebeInitial_${swift_ident(lv.name.text)}: ${lv.ty}? = nil") }
         }
+        out.push("    #if STEBE_EXPORT_HOST\n")
+        out.push("    public init(${std.text.join(export_init_params, ", ")}) {\n")
+        for p in c.params {
+            let pn = swift_ident(p.name.text)
+            if p.is_binding { out.push("        self._$pn = $pn\n") } else { out.push("        self.$pn = $pn\n") }
+        }
+        for lv in c.locals {
+            if !lv.is_focus {
+                let ln = swift_ident(lv.name.text)
+                out.push("        self._$ln = State(initialValue: stebeInitial_$ln ?? Self.stebeInit_$ln(${std.text.join(val_call_args, ", ")}))\n")
+            }
+        }
+        out.push("    }\n    #else\n")
+        out.push("    public init(${std.text.join(init_params, ", ")}) {\n")
+        for p in c.params {
+            let pn = swift_ident(p.name.text)
+            if p.is_binding { out.push("        self._$pn = $pn\n") } else { out.push("        self.$pn = $pn\n") }
+        }
+        for lv in c.locals {
+            if !lv.is_focus {
+                let ln = swift_ident(lv.name.text)
+                out.push("        self._$ln = State(initialValue: Self.stebeInit_$ln(${std.text.join(val_call_args, ", ")}))\n")
+            }
+        }
+        out.push("    }\n    #endif\n")
+    } else {
+        out.push("    public init(${std.text.join(init_params, ", ")}) {\n")
+        for p in c.params {
+            let pn = swift_ident(p.name.text)
+            if p.is_binding { out.push("        self._$pn = $pn\n") } else { out.push("        self.$pn = $pn\n") }
+        }
+        out.push("    }\n")
     }
-    out.push("    }\n")
     out.push("    public var body: some View {\n")
     let state_lbl = if c.is_sheet { "sheet" } else { "component" }
     let vctx = ViewEmitCtx {
@@ -100,7 +147,7 @@ pub fn emit_module_swift(m: StebeModule, all_modules: Vec<StebeModule>, active_v
             }
         }
         let ir = lower_flow_ir(f, m, all_modules, all_wired)
-        emit_flow_swift(f, ir, chosen_views, comp_names, control_map, copy_keys, mut out)
+        emit_flow_swift(f, ir, chosen_views, all_modules, comp_names, control_map, copy_keys, mut out)
     }
     for a in m.apps {
         out.push("public struct ${a.name.text}RootView: View {\n")

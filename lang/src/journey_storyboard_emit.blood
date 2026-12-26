@@ -76,11 +76,7 @@ priv fn emit_replayed_mount(
         call_args.push("initialPath: ${res.machine_var}.path")
     }
     if res.final_ir.has_modals() {
-        if !res.modal_override_expr.is_empty() {
-            call_args.push("initialModal: ${res.modal_override_expr}")
-        } else {
-            call_args.push("initialModal: ${res.machine_var}.activeModal")
-        }
+        call_args.push("initialModal: ${res.machine_var}.activeModal")
     }
     let m_suffix = if res.machine_var == "m_0" { "" } else { "_${res.machine_var[2..res.machine_var.len()]}" }
     for lv in res.final_ir.locals {
@@ -88,6 +84,9 @@ priv fn emit_replayed_mount(
             let ln = swift_ident(lv.name.text)
             call_args.push("initial_$ln: $ln$m_suffix")
         }
+    }
+    if !res.sheet_override_sheet.is_empty() && !res.sheet_override_var.is_empty() {
+        call_args.push("initialSheet_${swift_ident(res.sheet_override_sheet)}_${swift_ident(res.sheet_override_local)}: ${res.sheet_override_var}")
     }
     let flow_expr = "${binding.flow.name.text}(${std.text.join(call_args, ", ")})"
     if !app.tabs.is_empty() && active_tab_idx >= 0 {
@@ -157,7 +156,9 @@ pub fn emit_journey_storyboard_jobs(
             }
             out.push("                        let m_0 = ${start_ir.name}Machine()\n")
             let init_res = ReplayResult {
-                final_ir: start_ir.clone(), machine_var: "m_0", modal_override_expr: "", active_tab: rj.start_tab.clone(),
+                final_ir: start_ir.clone(), machine_var: "m_0",
+                sheet_override_sheet: "", sheet_override_local: "", sheet_override_var: "",
+                active_tab: rj.start_tab.clone(),
             }
             for lv in start_ir.locals {
                 if !lv.is_focus { out.push("                        let ${swift_ident(lv.name.text)}: ${lv.ty} = ${lv.init_expr}\n") }

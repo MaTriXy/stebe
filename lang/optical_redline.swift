@@ -110,6 +110,8 @@ struct ExpectedScreenSpec: Decodable {
     let state_id: String?
     let expected_text_count: UInt32?
     let expected_components: [String]?
+    let expected_component_records: [String]?
+    let expected_texts: [String]?
 }
 
 struct ExpectedScreensEnvelope: Decodable {
@@ -625,6 +627,83 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
                 measuredValue: "observed=[\(observedCompCounts.keys.sorted().map { "\($0):\(observedCompCounts[$0] ?? 0)" }.joined(separator: ", "))]",
                 expectedValue: "expected=[\(orderedRequired.map { "\($0):\(requiredCounts[$0] ?? 1)" }.joined(separator: ", "))]",
                 fix: "ensure StebeComponentBoundsKey and StebeExportModalHook.wrapSheet capture component bounds on primary screens and sheets",
+                scrollStepIndex: 0
+            ))
+        }
+    }
+
+    let expectedCompRecords = (expectedSpec?.expected_component_records ?? [])
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    if !expectedCompRecords.isEmpty {
+        var reqRecCounts: [String: Int] = [:]
+        var orderedRecs: [String] = []
+        for rec in expectedCompRecords {
+            if reqRecCounts[rec] == nil { orderedRecs.append(rec) }
+            reqRecCounts[rec, default: 0] += 1
+        }
+        var obsRecCounts: [String: Int] = [:]
+        var seenInstIds = Set<String>()
+        for inst in componentInstances {
+            let iid = (inst.instance_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !iid.isEmpty && !seenInstIds.insert(iid).inserted { continue }
+            guard let cname = inst.component_name?.trimmingCharacters(in: .whitespacesAndNewlines), !cname.isEmpty,
+                  let rid = inst.record_id?.trimmingCharacters(in: .whitespacesAndNewlines), !rid.isEmpty
+            else { continue }
+            let shortObs = cname.split(separator: ".").last.map(String.init) ?? cname
+            obsRecCounts["\(shortObs)#\(rid)", default: 0] += 1
+        }
+        var missingRecs: [String] = []
+        for rec in orderedRecs {
+            let need = reqRecCounts[rec] ?? 1
+            let got = obsRecCounts[rec] ?? 0
+            if got < need { missingRecs.append(need > 1 ? "\(rec) (got \(got)/\(need))" : rec) }
+        }
+        if !missingRecs.isEmpty {
+            if coverageStatus == .complete { coverageStatus = .incomplete }
+            let recNote = "missing expected record-bound component(s): \(missingRecs.joined(separator: ", "))"
+            coverageNote = coverageNote.isEmpty ? recNote : "\(coverageNote); \(recNote)"
+            findings.append(OpticalFinding(
+                severity: .error,
+                code: "MISSING_COMPONENT_ATTRIBUTION",
+                rect: RectPt(x: 0, y: 0, width: W, height: H),
+                affectedNodeId: "",
+                affectedComponentName: orderedRecs.first ?? "",
+                detail: "compiler expected record-bound component(s) [\(missingRecs.joined(separator: ", "))] missing from component_instances",
+                measuredValue: "observed_records=[\(obsRecCounts.keys.sorted().joined(separator: ", "))]",
+                expectedValue: "expected_records=[\(orderedRecs.joined(separator: ", "))]",
+                fix: "ensure rendered component instances match the exact record identities resolved for this screen",
+                scrollStepIndex: 0
+            ))
+        }
+    }
+
+    let expectedTexts = (expectedSpec?.expected_texts ?? [])
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    if !expectedTexts.isEmpty {
+        let obsLower = Set(trimmedElementTexts.map { $0.lowercased() })
+        var missingTexts: [String] = []
+        for expT in expectedTexts {
+            let low = expT.lowercased()
+            if !obsLower.contains(low) && !obsLower.contains(where: { $0.contains(low) }) {
+                missingTexts.append(expT)
+            }
+        }
+        if !missingTexts.isEmpty {
+            if coverageStatus == .complete { coverageStatus = .incomplete }
+            let txtNote = "missing expected text(s): \(missingTexts.joined(separator: ", "))"
+            coverageNote = coverageNote.isEmpty ? txtNote : "\(coverageNote); \(txtNote)"
+            findings.append(OpticalFinding(
+                severity: .error,
+                code: "E_MISSING_EXPECTED_TEXT",
+                rect: RectPt(x: 0, y: 0, width: W, height: H),
+                affectedNodeId: "",
+                affectedComponentName: "",
+                detail: "rendered screen is missing compiler-expected text(s): [\(missingTexts.joined(separator: ", "))]",
+                measuredValue: "observed_count=\(actualRealTextCount)",
+                expectedValue: "missing=[\(missingTexts.joined(separator: ", "))]",
+                fix: "verify the rendered capture matches the resolved state for this screen or journey step",
                 scrollStepIndex: 0
             ))
         }
