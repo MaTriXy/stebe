@@ -139,7 +139,7 @@ Stebe owes major language-design debt to **Anomaly / Kit Langton's Blood** (`htt
 
 ### Why Stebe's Compiler Is Written in Blood
 
-Stebe's compiler spans **71** Blood modules and **19,070** lines (maximum 350 lines per module, every module capped at 350 lines):
+Stebe's compiler spans **71** Blood modules and **19,131** lines (maximum 350 lines per module, every module capped at 350 lines):
 
 - **Sub-second incremental compiler checks:** Blood's content-addressed query engine checks edits in roughly 0.2 seconds, keeping compiler iteration fast for both humans and coding agents.
 - **Compile-time ownership without lifetime churn or GC:** Compilers manipulate ASTs, graphs, and symbol tables heavily. Blood checks ownership at compile time without requiring manual lifetime annotations or pausing for garbage collection.
@@ -207,9 +207,9 @@ Planned capabilities that build on top of this verified core are tracked in [doc
 
 All metrics below are verified directly against HEAD via [lang/verify.sh](../lang/verify.sh):
 
-- **Compiler:** **71** Blood modules in `lang/src/`, **19,070** lines total (max 350 lines, every module `<= 350`).
+- **Compiler:** **71** Blood modules in `lang/src/`, **19,131** lines total (max 350 lines, every module `<= 350`).
 - **Diagnostics:** **143** distinct `E_*` codes (**132** Blood compiler + **9** Go boundary/verification guards + **2** optical audit codes, backed by **10** layout checks plus compiler-expected text and component attribution checks).
 - **Automated tests:** **44** Blood compiler tests + **28** Go integration, guard, and CLI tests + per-app compiled `.stebe` journeys, 500-step `FlowIR` differential bisimulation suites, and pure-Swift store/adapter tests.
-- **Point-Free SyncUps (`lang/examples/syncups`, flagship complete unstubbed port):** 13 `.stebe` modules (1,073 lines), 60-line `.proto`, 619-line pure-Foundation store + 238-line `Adapters/LiveAdapters.swift` (`ContinuousClock`, `FilePersistence`, `SFSpeechRecognizer` + `AVAudioEngine` + `AVAudioSession`, `AVFAudio` chime, `LiveSystemSettings`, capability-derived `Info.plist`, `@FocusState`), **0** `import SwiftUI` lines, 10 compiled `.stebe` journeys (including live async `session` execution & consecutive speech-denied meetings) + 500-step bisimulation, **62** Light frames (**124** Light & Dark frames on iOS 27 Simulator), **`0 errors, 0 warnings`** optical audit ([docs/SYNCUPS_PARITY.md](SYNCUPS_PARITY.md)).
+- **Point-Free SyncUps (`lang/examples/syncups`, flagship complete unstubbed port):** 13 `.stebe` modules (1,073 lines), 60-line `.proto`, 623-line pure-Foundation store + 241-line `Adapters/LiveAdapters.swift` (`ContinuousClock`, `FilePersistence`, `SFSpeechRecognizer` + `AVAudioEngine` + `AVAudioSession`, `AVFAudio` chime, `LiveSystemSettings`, capability-derived `Info.plist`, `@FocusState`), **0** `import SwiftUI` lines, 10 compiled `.stebe` journeys (including live async `session` execution & consecutive speech-denied meetings) + 500-step bisimulation, **66** Light frames (**132** Light & Dark frames on iOS 27 Simulator), **`0 errors, 0 warnings`** optical audit ([docs/SYNCUPS_PARITY.md](SYNCUPS_PARITY.md)).
 - **Apple Reminders (`lang/examples/apple_reminders`):** 15 `.stebe` modules (1,570 lines), 72-line `.proto`, 605-line pure-Foundation store + 45-line `Adapters/LiveAdapters.swift`, **0** `import SwiftUI` lines, **32** multi-world & journey frames (`preview` + `empty`), 6 compiled `.stebe` journeys + 500-step bisimulation, **`0 errors, 0 warnings`** optical audit.
 - **Flighty-inspired demo (`lang/examples/flighty`):** 15 `.stebe` modules (1,986 lines), 85-line `.proto`, 939-line pure-Foundation store + 45-line `Adapters/LiveAdapters.swift`, **0** `import SwiftUI` lines, 3 tabs + 3 flows + 16 screens, 5 compiled `.stebe` journeys + 3 x 500-step bisimulation suites, **22** native OLED Dark & journey frames, **`0 errors, 0 warnings`** optical audit.

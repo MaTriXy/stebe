@@ -726,6 +726,20 @@ if [ "$MUT_CYC_RC" -eq 0 ] || ! grep -q "E_NAV_CYCLE" "$WORK/mut_alert_cycle.txt
     exit 1
 fi
 
+mkdir -p "$WORK/mut_session_outcome"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_session_outcome/"
+sed -i '' 's/run recordingSession(completeRecording);/run recordingSession(reportSpeechFailure);/' "$WORK/mut_session_outcome/SyncUpsApp.stebe"
+sed -i '' '/meetings.count == 2/d' "$WORK/mut_session_outcome/SyncUpsApp.stebe"
+sed -i '' '/meetings.first?.transcript/d' "$WORK/mut_session_outcome/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_session_outcome" --out "$WORK/mut_session_outcome_out" --no-render > "$WORK/mut_session_outcome.txt" 2>&1
+MUT_SES_OUT_RC=$?
+set -e
+if [ "$MUT_SES_OUT_RC" -eq 0 ] || ! grep -q "expected outcome 'reportSpeechFailure'" "$WORK/mut_session_outcome.txt"; then
+    echo "FAIL: expected build to reject session journey expecting reportSpeechFailure when stream succeeds (got $MUT_SES_OUT_RC)" >&2
+    exit 1
+fi
+
 python3 - "$WORK/gen_syncups/application_screen_graph.json" <<'PY'
 import json, sys
 g = json.load(open(sys.argv[1]))
@@ -736,6 +750,10 @@ alert_push = [e for e in edges if e.get("sourceScreenSiteId") == "SyncUpsMainFlo
 assert alert_push, "missing alert speechDenied -> recording edge"
 alert_pop = [e for e in edges if e.get("sourceScreenSiteId") == "SyncUpsMainFlow.alert.endMeeting" and e.get("targetScreenSiteId") == "SyncUpsMainFlow.detail"]
 assert alert_pop, "missing alert endMeeting -> detail pop edge"
+by_id = {j["journeyId"]: j for j in g.get("journeys", [])}
+af = by_id["autoFinishRecording"]
+assert af.get("startRenderedPngPath"), f"autoFinishRecording missing startRenderedPngPath: {af}"
+assert all(s.get("renderedPngPath") for s in af.get("steps", [])), f"autoFinishRecording missing step PNGs: {af}"
 PY
 echo "PASS: Astra executable-binding, reusable-component, honest-caption, local-bound-field & Gate 2 checks verified"
 

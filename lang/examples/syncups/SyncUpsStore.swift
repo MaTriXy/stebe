@@ -477,16 +477,19 @@ public final class SyncUpsStore {
         onAutoFinish: @escaping @MainActor () -> Void,
         onSpeechFailure: @escaping @MainActor () -> Void
     ) async {
+        guard !Task.isCancelled else { return }
         beginRecording(syncUpId)
         soundPlayer.load(fileName: "ding.wav")
         let initialStatus = speechRecognizer.authorizationStatus()
         let authorization = initialStatus == .notDetermined
             ? await speechRecognizer.requestAuthorization()
             : initialStatus
+        guard !Task.isCancelled else { return }
 
         let speechStream = authorization == .authorized
             ? await speechRecognizer.startTranscription()
             : nil
+        guard !Task.isCancelled else { return }
 
         await withTaskGroup(of: Void.self) { group in
             if let speechStream {
@@ -549,6 +552,7 @@ public final class SyncUpsStore {
                 let totalSpeakers = max(target.attendees.count, 1)
                 if completedCount >= totalSpeakers {
                     await Task.yield()
+                    guard !Task.isCancelled else { break }
                     saveMeeting(for: syncUpId)
                     onAutoFinish()
                     break

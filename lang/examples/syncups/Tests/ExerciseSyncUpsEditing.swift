@@ -230,6 +230,82 @@ struct ExerciseSyncUpsEditing {
         sessionStore.deleteMeetings(for: "design", offsets: IndexSet(integer: 0))
         precondition(sessionStore.syncUp(id: "design")!.meetings.count == meetingsBefore - 1)
 
-        print("PASS: SyncUpsStore model checks passed (injected Clock/Persistence/Speech/Sound, recording session, timer auto-advance, chime, live transcript, failure recovery, relaunch persistence).")
+        // 16. Cancelling a recording session while awaiting speech permission must never start transcription.
+        final class DelayedAuthSpeechRecognizer: SpeechRecognizer, @unchecked Sendable {
+            private let lock = NSLock()
+            private var authContinuation: CheckedContinuation<SpeechAuthStatus, Never>?
+            private var requestedWaiter: CheckedContinuation<Void, Never>?
+            private var authRequested: Bool = false
+            private var pendingStatus: SpeechAuthStatus?
+            private var _startCount: Int = 0
+            var startCount: Int { lock.withLock { _startCount } }
+            func authorizationStatus() -> SpeechAuthStatus { .notDetermined }
+            func waitUntilAuthRequested() async {
+                await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+                    let already = lock.withLock { () -> Bool in
+                        if authRequested { return true }
+                        requestedWaiter = waiter
+                        return false
+                    }
+                    if already { waiter.resume() }
+                }
+            }
+            func requestAuthorization() async -> SpeechAuthStatus {
+                await withCheckedContinuation { cont in
+                    let (waiter, immediate) = lock.withLock { () -> (CheckedContinuation<Void, Never>?, SpeechAuthStatus?) in
+                        authRequested = true
+                        let w = requestedWaiter
+                        requestedWaiter = nil
+                        if let status = pendingStatus {
+                            pendingStatus = nil
+                            return (w, status)
+                        }
+                        authContinuation = cont
+                        return (w, nil)
+                    }
+                    waiter?.resume()
+                    if let immediate { cont.resume(returning: immediate) }
+                }
+            }
+            func resolveAuth(_ status: SpeechAuthStatus) {
+                let cont = lock.withLock { () -> CheckedContinuation<SpeechAuthStatus, Never>? in
+                    if let c = authContinuation {
+                        authContinuation = nil
+                        return c
+                    }
+                    pendingStatus = status
+                    return nil
+                }
+                cont?.resume(returning: status)
+            }
+            func startTranscription() async -> AsyncThrowingStream<String, Error> {
+                lock.withLock { _startCount += 1 }
+                return AsyncThrowingStream { $0.finish() }
+            }
+        }
+        let delayedSpeech = DelayedAuthSpeechRecognizer()
+        let cancelStore = SyncUpsStore(
+            catalog: StebeSample_defaultSyncUps.value,
+            clock: FixedClock(fixedIso),
+            persistence: InMemoryPersistence(),
+            speechRecognizer: delayedSpeech,
+            soundPlayer: PreviewSoundPlayer()
+        )
+        let sessionTask = Task { @MainActor in
+            await cancelStore.runRecordingSession(
+                syncUpId: "design",
+                isModalPresented: { false },
+                onAdvanceSpeaker: { _ in },
+                onAutoFinish: {},
+                onSpeechFailure: {}
+            )
+        }
+        await delayedSpeech.waitUntilAuthRequested()
+        sessionTask.cancel()
+        delayedSpeech.resolveAuth(.authorized)
+        await sessionTask.value
+        precondition(delayedSpeech.startCount == 0, "cancelled session must not call startTranscription after delayed authorization")
+
+        print("PASS: SyncUpsStore model checks passed (injected Clock/Persistence/Speech/Sound, recording session, timer auto-advance, chime, live transcript, failure recovery, cancellation, relaunch persistence).")
     }
 }

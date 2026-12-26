@@ -25,6 +25,7 @@ public struct ExporterSessionPlan {
 public enum StebeExporterJobRegistry {
     public nonisolated(unsafe) static var sessionPlanner: (@MainActor (UIWindow) -> ExporterSessionPlan)?
     public nonisolated(unsafe) static var renderJobsProvider: (@MainActor () -> [ScreenRenderJob])?
+    public nonisolated(unsafe) static var asyncRenderJobsProvider: (@MainActor () async -> [ScreenRenderJob])?
     public nonisolated(unsafe) static var compiledManifestProvider: (@MainActor () -> Data?)?
     public nonisolated(unsafe) static var defaultOutputDirectoryPath: String = "/tmp/stebe-layer-export"
     public nonisolated(unsafe) static var componentBoundsRootWrapper: (@MainActor (AnyView, @escaping @MainActor ([ResolvedComponentInstanceBounds]) -> Void) -> AnyView)?
@@ -198,7 +199,17 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         self.phoneWindow = window
         self.runStartTime = Date()
 
-        if let planner = StebeExporterJobRegistry.sessionPlanner {
+        if let asyncProvider = StebeExporterJobRegistry.asyncRenderJobsProvider {
+            self.compiledManifestData = StebeExporterJobRegistry.compiledManifestProvider?()
+            var loadedJobs: [ScreenRenderJob]? = nil
+            Task { @MainActor in
+                loadedJobs = await asyncProvider()
+            }
+            while loadedJobs == nil {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+            }
+            self.pendingJobs = loadedJobs ?? []
+        } else if let planner = StebeExporterJobRegistry.sessionPlanner {
             let plan = planner(window)
             self.compiledManifestData = plan.compiledManifestData
             self.pendingJobs = plan.renderJobs
@@ -207,6 +218,10 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
             self.pendingJobs = StebeExporterJobRegistry.renderJobsProvider?() ?? []
         }
 
+        executeLoadedJobsAndExit()
+    }
+
+    private func executeLoadedJobsAndExit() {
         if pendingJobs.isEmpty {
             fputs("stebe-layer-exporter: no render jobs produced\n", stderr)
             exit(1)
@@ -627,6 +642,33 @@ public enum StebeExporterLauncher {
         }
         StebeExporterJobRegistry.compiledManifestProvider = compiledManifestProvider
         StebeExporterJobRegistry.renderJobsProvider = jobsProvider
+        StebeExporterJobRegistry.asyncRenderJobsProvider = nil
+
+        #if !targetEnvironment(simulator)
+        InvisibleCatalystHost.configureHeadlessRuntime()
+        IphoneSystemColourPalette.install(displayScale: 3.0)
+        #endif
+
+        UIApplicationMain(
+            CommandLine.argc,
+            CommandLine.unsafeArgv,
+            nil,
+            NSStringFromClass(StebeExporterApplicationDelegate.self)
+        )
+        exit(0)
+    }
+
+    public static func runHeadlessExportAsync(
+        defaultOutputDirectoryPath: String? = nil,
+        compiledManifestProvider: (@MainActor () -> Data?)? = nil,
+        jobsProvider: @escaping @MainActor () async -> [ScreenRenderJob]
+    ) -> Never {
+        if let defaultOutputDirectoryPath {
+            StebeExporterJobRegistry.defaultOutputDirectoryPath = defaultOutputDirectoryPath
+        }
+        StebeExporterJobRegistry.compiledManifestProvider = compiledManifestProvider
+        StebeExporterJobRegistry.renderJobsProvider = nil
+        StebeExporterJobRegistry.asyncRenderJobsProvider = jobsProvider
 
         #if !targetEnvironment(simulator)
         InvisibleCatalystHost.configureHeadlessRuntime()

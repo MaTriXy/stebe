@@ -118,7 +118,10 @@ public struct LiveSpeechRecognizer: SpeechRecognizer {
     }
 
     public func startTranscription() async -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
+        guard !Task.isCancelled else {
+            return AsyncThrowingStream { $0.finish() }
+        }
+        return AsyncThrowingStream { continuation in
             let audioEngine = AVAudioEngine()
             guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else {
                 continuation.finish(throwing: CocoaError(.featureUnsupported))

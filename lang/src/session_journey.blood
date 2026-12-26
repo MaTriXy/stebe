@@ -84,6 +84,8 @@ pub fn verify_run_session_step(
     if ses.state_name.text != ctx.cur_scr {
         fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${ctx.jname}' runs session '${st.target}' in state '${ctx.cur_scr}', but it is bound to '${ses.state_name.text}'")
     }
+    let after_site = ""
+    let summary_lbl = ""
     if !st.value.is_empty() {
         let .Some(tr) = cur_ir.find_transition(st.value) else {
             fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${ctx.jname}' session '${st.target}' expects unknown outcome '${st.value}'")
@@ -93,14 +95,40 @@ pub fn verify_run_session_step(
         else if tr.kind == "popToRoot" { sim.nav = Vec.new<str>() }
         else if tr.kind == "push" { sim.nav.push(tr.target_state.clone()) }
         else if tr.kind == "become" { sim.phase = tr.target_state.clone(); sim.nav = Vec.new<str>() }
+        else if tr.kind == "present_alert" {
+            for md in cur_ir.modals {
+                if md.kind != "sheet" && md.name == tr.target_state {
+                    sim.active_modal = md.swift_case.clone()
+                    sim.modal_kind = "alert"
+                    sim.modal_name = md.name.clone()
+                    after_site = "${cur_ir.name}.alert.${md.name}"
+                    summary_lbl = humanize_ident(md.name)
+                    break
+                }
+            }
+        } else if tr.kind == "present_sheet" {
+            for md in cur_ir.modals {
+                if md.kind == "sheet" && md.name == tr.name {
+                    sim.active_modal = md.swift_case.clone()
+                    sim.modal_kind = "sheet"
+                    sim.modal_name = md.name.clone()
+                    after_site = "${cur_ir.name}.sheet.${md.name}"
+                    summary_lbl = humanize_ident(md.name)
+                    break
+                }
+            }
+        }
     }
     let nxt_scr = if !sim.nav.is_empty() { sim.nav[sim.nav.len() - 1].clone() } else { sim.phase.clone() }
+    if after_site.is_empty() { after_site = "${cur_ir.name}.$nxt_scr" }
+    if summary_lbl.is_empty() { summary_lbl = humanize_ident(nxt_scr) }
     let rs = mk_step(StepBase {
-        kind: "run_session", before: ctx.before_site.clone(), after: "${cur_ir.name}.$nxt_scr",
+        kind: "run_session", before: ctx.before_site.clone(), after: after_site,
         world: ctx.wname.clone(), act: st.target.clone(), lbl: humanize_ident(st.target),
-        exp_scr: nxt_scr.clone(), rec_id: ctx.sel_id.clone(), summary: humanize_ident(nxt_scr),
+        exp_scr: nxt_scr.clone(), rec_id: ctx.sel_id.clone(), summary: summary_lbl,
     })
     rs.step_value = st.value.clone()
+    rs.expected_modal_case = sim.active_modal.clone()
     move rs
 }
 
@@ -148,6 +176,7 @@ pub fn emit_journey_run_session(pad: str, jname: str, mvar: str, m_idx: u64, cur
     } else if !is_rt && !pname.is_empty() {
         out.push("${pad}    guard case .${swift_ident(st)}(let $pname) = $mvar.phase else { preconditionFailure(\"journey $jname: expected phase $st for session ${ses.name.text}\") }\n")
     }
+    out.push("${pad}    var stebeObservedSessionOutcomes: [String] = []\n")
     let parts = Vec.new<str>()
     for a in ses.args {
         let ev = if a.expr == "isModalPresented" {
@@ -163,7 +192,7 @@ pub fn emit_journey_run_session(pad: str, jname: str, mvar: str, m_idx: u64, cur
                 " $lv ${tr.set_op} ${tr.set_expr};"
             }
             let e_st = if tr.emit_effect.is_empty() { "" } else { " ${tr.emit_effect}(${tr.emit_arg});" }
-            "${hdr}guard $mvar.${swift_ident(tr.name)}($carg) else { return };$s_st$e_st }"
+            "${hdr}guard $mvar.${swift_ident(tr.name)}($carg) else { return }; stebeObservedSessionOutcomes.append(\"${tr.name}\");$s_st$e_st }"
         } else {
             map_token_expr(a.expr)
         }
@@ -171,6 +200,16 @@ pub fn emit_journey_run_session(pad: str, jname: str, mvar: str, m_idx: u64, cur
         else { parts.push("${a.label}: $ev") }
     }
     out.push("${pad}    await ${ses.callee}(${std.text.join(parts, ", ")})\n")
+    if !rs.step_value.is_empty() {
+        out.push("${pad}    precondition(stebeObservedSessionOutcomes.last == \"${rs.step_value}\", \"journey $jname: session ${ses.name.text} expected outcome '${rs.step_value}', observed \\(stebeObservedSessionOutcomes)\")\n")
+    }
     out.push("${pad}    precondition($mvar.currentScreenName == \"${rs.expected_screen_name}\", \"journey $jname: after session ${ses.name.text}, expected screen ${rs.expected_screen_name}, got \\($mvar.currentScreenName)\")\n")
+    if !rs.expected_modal_case.is_empty() {
+        let has_pay = if cur_ir.find_modal_by_case(rs.expected_modal_case) is .Some(md) { !md.param_ty.is_empty() } else { false }
+        let pat = if has_pay { ".${swift_ident(rs.expected_modal_case)}(_)" } else { ".${swift_ident(rs.expected_modal_case)}" }
+        out.push("${pad}    if case $pat = $mvar.activeModal {} else { preconditionFailure(\"journey $jname: after session ${ses.name.text}, expected modal ${rs.expected_modal_case}, got \\(String(describing: $mvar.activeModal))\") }\n")
+    } else if cur_ir.has_modals() {
+        out.push("${pad}    precondition($mvar.activeModal == nil, \"journey $jname: after session ${ses.name.text}, expected no active modal, got \\(String(describing: $mvar.activeModal))\")\n")
+    }
     out.push("${pad}}\n")
 }
