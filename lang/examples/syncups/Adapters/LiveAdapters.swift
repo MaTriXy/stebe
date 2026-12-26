@@ -47,5 +47,7 @@ public struct FilePersistence: Persistence {
 public struct LiveSystemSettings: SystemSettings {
     public init() {}
 
-    public func openAppSettings() {}
+    public func openAppSettings() {
+        StebeSystemCapabilities.openAppSettings()
+    }
 }

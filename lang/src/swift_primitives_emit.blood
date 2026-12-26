@@ -208,6 +208,18 @@ pub fn emit_view_support_swift() -> str {
     out.push("        self\n")
     out.push("        #endif\n")
     out.push("    }\n")
+    out.push("    @ViewBuilder\n")
+    out.push("    func stebeSuppressTracking(_ suppressed: Bool) -> some View {\n")
+    out.push("        #if STEBE_EXPORT_HOST\n")
+    out.push("        self\n")
+    out.push("            .transformPreference(StebeTextBoundsKey.self) { entries in if suppressed { entries = [] } }\n")
+    out.push("            .transformPreference(StebeControlBoundsKey.self) { entries in if suppressed { entries = [] } }\n")
+    out.push("            .transformPreference(StebeComponentBoundsKey.self) { entries in if suppressed { entries = [] } }\n")
+    out.push("            .transformPreference(Text.LayoutKey.self) { entries in if suppressed { entries = [] } }\n")
+    out.push("        #else\n")
+    out.push("        self\n")
+    out.push("        #endif\n")
+    out.push("    }\n")
     out.push("    #if STEBE_EXPORT_HOST\n")
     out.push("    @MainActor\n")
     out.push("    func stebeWrapExportSheet() -> AnyView {\n")
@@ -216,6 +228,17 @@ pub fn emit_view_support_swift() -> str {
     out.push("        return base\n")
     out.push("    }\n")
     out.push("    #endif\n")
+    out.push("}\n")
+    out.push("\npublic enum StebeSystemCapabilities {\n")
+    out.push("    public static func openAppSettings() {\n")
+    out.push("        #if canImport(UIKit) && !STEBE_EXPORT_HOST\n")
+    out.push("        Task { @MainActor in\n")
+    out.push("            if let url = URL(string: UIApplication.openSettingsURLString) {\n")
+    out.push("                await UIApplication.shared.open(url)\n")
+    out.push("            }\n")
+    out.push("        }\n")
+    out.push("        #endif\n")
+    out.push("    }\n")
     out.push("}\n")
     move out
 }
@@ -241,6 +264,10 @@ pub fn escape_swift_lit(s: str) -> str {
         i += 1
     }
     move out
+}
+
+pub fn is_text_tracked_primitive(name: str) -> bool {
+    name == "Text" || name == "Label" || name == "Picker" || name == "TextField" || name == "Toggle" || name == "DatePicker"
 }
 
 pub fn format_stebe_text_track(raw_expr: str, mapped_expr: str, copy_keys: Set<str>) -> str {

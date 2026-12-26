@@ -143,26 +143,30 @@ pub fn emit_flow_swift(
     }
     out.push("        }\n    }\n")
 
-    emit_flow_state_reporter(ir, mut out)
-
-    out.push("    public var body: some View {\n")
-    out.push("        #if STEBE_EXPORT_HOST\n        let _ = stebePublishCompiledState()\n        #endif\n")
     if has_routes {
-        out.push("        NavigationStack(path: Binding(get: { machine.path }, set: { machine.syncPath($$0) })) {\n            rootPhaseView\n                .navigationDestination(for: Route.self) { route in\n                    switch route {\n")
+        out.push("    @ViewBuilder private func destinationView(for route: Route) -> some View {\n        switch route {\n")
         for vw in views {
             if !ir.is_route_name(vw.state_name.text) { continue }
             let pname = state_payload_map.lookup(vw.state_name.text) ?? ""
-            if pname.is_empty() { out.push("                    case .${swift_ident(vw.state_name.text)}:\n") }
-            else { out.push("                    case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
+            if pname.is_empty() { out.push("        case .${swift_ident(vw.state_name.text)}:\n") }
+            else { out.push("        case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
             let vctx = ViewEmitCtx {
                 in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
                 flow_qname: ir.flow_qname.clone(), state_name: vw.state_name.text.clone(),
                 comp_names: comp_names.clone(), flow_acts: flow_acts.clone(), push_routes: push_routes.clone(),
                 control_map: control_map.clone(), copy_keys: copy_keys.clone(),
             }
-            emit_view_swift(vw.body, 6, vctx, mut out)
+            emit_view_swift(vw.body, 3, vctx, mut out)
         }
-        out.push("                    }\n                }\n        }")
+        out.push("        }\n    }\n")
+    }
+
+    emit_flow_state_reporter(ir, mut out)
+
+    out.push("    public var body: some View {\n")
+    out.push("        #if STEBE_EXPORT_HOST\n        let _ = stebePublishCompiledState()\n        #endif\n")
+    if has_routes {
+        out.push("        NavigationStack(path: Binding(get: { machine.path }, set: { machine.syncPath($$0) })) {\n            rootPhaseView\n                .stebeSuppressTracking(!machine.path.isEmpty)\n                .navigationDestination(for: Route.self) { route in\n                    destinationView(for: route)\n                        .stebeSuppressTracking(route != machine.path.last)\n                }\n        }")
     } else if ir.use_nav_stack {
         out.push("        NavigationStack {\n            rootPhaseView\n        }")
     } else {

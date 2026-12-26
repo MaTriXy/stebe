@@ -5063,10 +5063,34 @@ public final class LiveLayerToHtmlFragmentExporter {
         // primaryWindow's root preference collector holds the dimmed background screen beneath it —
         // never mix background entries into foreground modal audits. Instead, SwiftUI `.sheet(...)`
         // modals populate `collector.modalCollector` via `StebeExportModalHook.wrapSheet`.
+        func isAlertPresentationView(_ view: UIView, activeWindow: UIWindow, primaryWindow: UIWindow) -> Bool {
+            if activeWindow !== primaryWindow { return true }
+            var cur: UIResponder? = view
+            var hops = 0
+            while let r = cur, hops < 8 {
+                if r is UIAlertController { return true }
+                let cls = String(describing: type(of: r))
+                if cls.contains("UIAlertController") { return true }
+                cur = r.next
+                hops += 1
+            }
+            var stack: [UIView] = [view]
+            var visited = 0
+            while let v = stack.popLast(), visited < 40 {
+                visited += 1
+                let cls = String(describing: type(of: v))
+                if cls.contains("_UIAlertController") { return true }
+                stack.append(contentsOf: v.subviews)
+            }
+            return false
+        }
+        let isAlertOverlay = activeTarget.isModalPresentation
+            && isAlertPresentationView(foregroundRootView, activeWindow: activeWindow, primaryWindow: window)
+
         let activeCollector: LiveCaptureCollectorBox?
         let collectorOffset: CGPoint
         if activeTarget.isModalPresentation {
-            if let modal = collector?.modalCollector, modal.hasReceivedAnyCallback {
+            if !isAlertOverlay, let modal = collector?.modalCollector, modal.hasReceivedAnyCallback {
                 activeCollector = modal
                 let sheetOrigin = ViewAndAccessibilityMetadataHarvester.convertRectToPrimaryWindow(
                     foregroundRootView.bounds,

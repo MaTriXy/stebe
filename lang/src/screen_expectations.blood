@@ -59,14 +59,14 @@ priv fn eval_node_exp(
     }
     if node.kind == "when" {
         if !node.let_name.is_empty() {
-            if is_root {
-                return eval_children_exp(node.children, true, comps, visited)
-            }
             if !node.else_children.is_empty() {
                 let a = eval_children_exp(node.children, false, comps, visited)
                 let b = eval_children_exp(node.else_children, false, comps, visited)
                 let lo = if a.0 < b.0 { a.0 } else { b.0 }
                 return (lo, intersect_vecs(a.1, b.1))
+            }
+            if is_root {
+                return eval_children_exp(node.children, true, comps, visited)
             }
             return (0u64, Vec.new<str>())
         }
