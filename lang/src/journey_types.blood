@@ -3,6 +3,16 @@ namespace stebe
 // Resolved journey IR types and helper functions shared by `journey_verify.blood`,
 // `swift_journey_emit.blood`, `journey_storyboard_emit.blood`, and `swift_storyboard_emit.blood`.
 
+pub struct ControlCandidate {
+    control_id: str,
+    human_label: str,
+    action_arg: str,
+    field_range_expr: str,
+    field_step_expr: str,
+    dismisses_sheet: bool,
+    scope_steps: Vec<str>,
+}
+
 pub struct ResolvedJourneyStep {
     kind: str,
     screen_site_id: str,
@@ -26,6 +36,7 @@ pub struct ResolvedJourneyStep {
     field_step_expr: str,
     state_summary: str,
     sheet_is_new: str,
+    candidates: Vec<ControlCandidate>,
 }
 
 pub struct ResolvedJourney {
@@ -93,7 +104,40 @@ pub fn mk_step(b: StepBase) -> ResolvedJourneyStep {
         step_value: "", sheet_save_effect: "", sheet_draft_expr: "",
         control_guard_expr: "", control_disabled_expr: "", control_record_binding: "",
         control_action_arg: "", field_range_expr: "", field_step_expr: "", state_summary: b.summary.clone(), sheet_is_new: "",
+        candidates: Vec.new<ControlCandidate>(),
     }
+}
+
+pub fn candidates_from_controls(edges: Vec<WiredControlEdge>, copy_map: Map<str, str>) -> Vec<ControlCandidate> {
+    let out = Vec.new<ControlCandidate>()
+    for wc in edges {
+        out.push(ControlCandidate {
+            control_id: wc.control_id.clone(),
+            human_label: resolve_label(wc.label_expr, wc.action_name, copy_map),
+            action_arg: raw_action_arg(wc.action_arg),
+            field_range_expr: "",
+            field_step_expr: "",
+            dismisses_sheet: wc.target_kind == "dismiss" || wc.target_name.ends_with("+dismiss"),
+            scope_steps: wc.scope_steps.clone(),
+        })
+    }
+    move out
+}
+
+pub fn candidates_from_fields(fields: Vec<WiredFieldControl>) -> Vec<ControlCandidate> {
+    let out = Vec.new<ControlCandidate>()
+    for fc in fields {
+        out.push(ControlCandidate {
+            control_id: "${fc.owner_qname}.${fc.control_kind}.${fc.field_name}@L${fc.line}",
+            human_label: fc.field_name.clone(),
+            action_arg: fc.binding_path.clone(),
+            field_range_expr: fc.range_expr.clone(),
+            field_step_expr: fc.step_expr.clone(),
+            dismisses_sheet: false,
+            scope_steps: fc.scope_steps.clone(),
+        })
+    }
+    move out
 }
 
 pub fn rec_title_for(rec_id: str, live_titles: Map<str, str>, wsample: WorldSampleData) -> str {
@@ -103,7 +147,40 @@ pub fn rec_title_for(rec_id: str, live_titles: Map<str, str>, wsample: WorldSamp
     rec_id.clone()
 }
 
-pub fn pick_sheet_control(
+pub fn subst_scope_steps(steps: Vec<str>, amap: Map<str, str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let active = amap.clone()
+    for s in steps {
+        if s.starts_with("COND:") {
+            let sub = s[5..s.len()].clone()
+            out.push("COND:${subst_guard_params(sub, active)}")
+        } else if s.starts_with("DIS:") {
+            let sub = s[4..s.len()].clone()
+            out.push("DIS:${subst_guard_params(sub, active)}")
+        } else if s.starts_with("LET:") {
+            let body = s[4..s.len()].clone()
+            let eq = 0u64
+            while eq < body.len() && body.byte(eq) != 61 { eq += 1 }
+            if eq < body.len() {
+                let nm = body[0..eq].clone()
+                let rhs_raw = body[eq + 1..body.len()].clone()
+                let rhs = subst_guard_params(rhs_raw, active)
+                out.push("LET:$nm=$rhs")
+                if nm != "_" { let _ = active.remove(nm) }
+            }
+        } else if s.starts_with("FOR:") {
+            let p = split_record_binding_in(s[4..s.len()].clone())
+            if !p.0.is_empty() {
+                let coll = subst_guard_params(p.1, active)
+                out.push("FOR:${p.0} in $coll")
+                if p.0 != "_" { let _ = active.remove(p.0) }
+            }
+        }
+    }
+    move out
+}
+
+pub fn pick_sheet_controls(
     all_controls: Vec<WiredControlEdge>,
     modal_sheet_q: str,
     action_name: str,
@@ -113,9 +190,9 @@ pub fn pick_sheet_control(
     wsample: WorldSampleData,
     span: SourceSpan,
     jname: str,
-) -> Option<WiredControlEdge> fails { Problem } {
+) -> Vec<WiredControlEdge> fails { Problem } {
     let disabled_hit = ""
-    let matched: Option<WiredControlEdge> = .None
+    let matched = Vec.new<WiredControlEdge>()
     for wc in all_controls {
         if wc.flow_qname != modal_sheet_q || wc.action_name != action_name { continue }
         let gev = eval_guard(wc.guard_expr, local_ints, modal_bools, sel_id, wsample.child_counts)
@@ -124,10 +201,9 @@ pub fn pick_sheet_control(
             let dev = eval_guard(wc.disabled_expr, local_ints, modal_bools, sel_id, wsample.child_counts)
             if dev == .Some(true) { disabled_hit = wc.disabled_expr.clone(); continue }
         }
-        matched = .Some(wc.clone())
-        break
+        matched.push(wc.clone())
     }
-    if matched.is_none() && !disabled_hit.is_empty() {
+    if matched.is_empty() && !disabled_hit.is_empty() {
         fail err(span, "E_CONTROL_DISABLED",
             "journey '$jname' cannot tap '$action_name' in sheet '$modal_sheet_q': control is disabled by '.disabled($disabled_hit)'")
     }

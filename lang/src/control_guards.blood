@@ -106,6 +106,7 @@ priv fn propagate_one_pass(
     }
 
     let i = 0u64
+    let extras = Vec.new<WiredControlEdge>()
     while i < edges.len() {
         if edges[i].control_kind == "ChildCallback" {
             let pair = split_dot_pair(edges[i].label_expr)
@@ -122,11 +123,36 @@ priv fn propagate_one_pass(
                                 if cs.callee_name == callee { amap = cs.arg_map.clone(); break }
                             }
                         }
+                        if inner_list.len() == 1 {
+                            let inr = inner_list[0].clone()
+                            let sg = subst_guard_params(inr.guard_expr, amap)
+                            let sd = subst_guard_params(inr.disabled_expr, amap)
+                            let sa = subst_guard_params(raw_action_arg(inr.action_arg), amap)
+                            let merged_g = combine_guards(edges[i].guard_expr, sg)
+                            let merged_d = combine_or(edges[i].disabled_expr, sd)
+                            let ssteps = subst_scope_steps(inr.scope_steps, amap)
+                            let did_step = false
+                            for ss in ssteps {
+                                if !vec_contains_str(edges[i].scope_steps, ss) {
+                                    edges[i].scope_steps.push(ss.clone())
+                                    did_step = true
+                                }
+                            }
+                            if merged_g != edges[i].guard_expr { edges[i].guard_expr = move merged_g; changed = true }
+                            if merged_d != edges[i].disabled_expr { edges[i].disabled_expr = move merged_d; changed = true }
+                            if edges[i].action_arg.is_empty() && !sa.is_empty() { edges[i].action_arg = move sa; changed = true }
+                            if did_step { changed = true }
+                            i += 1
+                            continue
+                        }
                         let sub_guards = Vec.new<str>()
                         let has_open_guard = false
                         let all_disabled = true
                         let picked_dis = ""
+                        let distinct_args = Set.new<str>()
                         for inr in inner_list {
+                            let sa = subst_guard_params(raw_action_arg(inr.action_arg), amap)
+                            let _ = distinct_args.insert(move sa)
                             let sg = subst_guard_params(inr.guard_expr, amap)
                             let sd = subst_guard_params(inr.disabled_expr, amap)
                             if sd.is_empty() || is_const_false(sd) { all_disabled = false }
@@ -135,6 +161,25 @@ priv fn propagate_one_pass(
                                 if sg.is_empty() || is_const_true(sg) { has_open_guard = true }
                                 else { sub_guards.push(move sg) }
                             }
+                        }
+                        if distinct_args.len() > 1 {
+                            let base_e = edges[i].clone()
+                            let first_done = false
+                            for inr in inner_list {
+                                let ne = base_e.clone()
+                                let sg = subst_guard_params(inr.guard_expr, amap)
+                                let sd = subst_guard_params(inr.disabled_expr, amap)
+                                let sa = subst_guard_params(raw_action_arg(inr.action_arg), amap)
+                                ne.guard_expr = combine_guards(base_e.guard_expr, sg)
+                                ne.disabled_expr = combine_or(base_e.disabled_expr, sd)
+                                if ne.action_arg.is_empty() && !sa.is_empty() { ne.action_arg = move sa }
+                                for ss in subst_scope_steps(inr.scope_steps, amap) { ne.scope_steps.push(ss.clone()) }
+                                if !first_done { edges[i] = move ne; first_done = true }
+                                else { extras.push(move ne) }
+                            }
+                            changed = true
+                            i += 1
+                            continue
                         }
                         if !has_open_guard && sub_guards.len() >= 2 {
                             for ga in sub_guards {
@@ -145,9 +190,11 @@ priv fn propagate_one_pass(
                             }
                         }
                         if !has_open_guard && !sub_guards.is_empty() {
-                            let merged = combine_guards(edges[i].guard_expr, sub_guards[0])
+                            let disj = if sub_guards.len() == 1 { sub_guards[0].clone() } else { "(${std.text.join(sub_guards, ") || (")})" }
+                            let merged = combine_guards(edges[i].guard_expr, disj)
                             if merged != edges[i].guard_expr {
                                 edges[i].guard_expr = move merged
+                                edges[i].scope_steps.push("COND:$disj")
                                 changed = true
                             }
                         }
@@ -155,6 +202,7 @@ priv fn propagate_one_pass(
                             let merged_d = combine_or(edges[i].disabled_expr, picked_dis)
                             if merged_d != edges[i].disabled_expr {
                                 edges[i].disabled_expr = move merged_d
+                                edges[i].scope_steps.push("DIS:$picked_dis")
                                 changed = true
                             }
                         }
@@ -164,6 +212,7 @@ priv fn propagate_one_pass(
         }
         i += 1
     }
+    for ex in extras { edges.push(ex.clone()) }
     changed
 }
 

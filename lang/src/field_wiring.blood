@@ -14,6 +14,7 @@ pub struct WiredFieldControl {
     disabled_expr: str,
     range_expr: str,
     step_expr: str,
+    scope_steps: Vec<str>,
     line: u64,
 }
 
@@ -22,6 +23,7 @@ priv struct FieldWalkCtx {
     guard_expr: str,
     disabled_expr: str,
     subst: Map<str, str>,
+    scope_steps: Vec<str>,
 }
 
 priv fn is_input_control(name: str) -> bool {
@@ -80,7 +82,7 @@ pub fn extract_wired_fields(modules: Vec<StebeModule>) -> Vec<WiredFieldControl>
         for c in m.components {
             let ctx = FieldWalkCtx {
                 owner_qname: "${m.name.text}.${c.name.text}",
-                guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(),
+                guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(), scope_steps: Vec.new<str>(),
             }
             let vis = Set.new<str>()
             let _ = vis.insert(c.name.text.clone())
@@ -90,7 +92,7 @@ pub fn extract_wired_fields(modules: Vec<StebeModule>) -> Vec<WiredFieldControl>
             for vw in f.views {
                 let ctx = FieldWalkCtx {
                     owner_qname: "${m.name.text}.${f.name.text}.${vw.state_name.text}",
-                    guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(),
+                    guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(), scope_steps: Vec.new<str>(),
                 }
                 walk_field_node(vw.body, ctx, comps, Set.new<str>(), mut out)
             }
@@ -110,11 +112,15 @@ priv fn walk_field_node(
     let raw_vis = subst_guard_params(node_visibility_guard(node), ctx.subst)
     let my_dis = combine_or(ctx.disabled_expr, raw_dis)
     let my_guard = combine_guards(ctx.guard_expr, raw_vis)
+    let my_steps = ctx.scope_steps.clone()
+    if !raw_vis.is_empty() { my_steps.push("COND:$raw_vis") }
+    if !raw_dis.is_empty() { my_steps.push("DIS:$raw_dis") }
     let cur_ctx = FieldWalkCtx {
         owner_qname: ctx.owner_qname.clone(),
         guard_expr: move my_guard,
         disabled_expr: move my_dis,
         subst: ctx.subst.clone(),
+        scope_steps: move my_steps,
     }
 
     if node.kind == "view" && is_input_control(node.name.text) {
@@ -136,6 +142,7 @@ priv fn walk_field_node(
                     disabled_expr: cur_ctx.disabled_expr.clone(),
                     range_expr: range_ex.clone(),
                     step_expr: step_ex.clone(),
+                    scope_steps: cur_ctx.scope_steps.clone(),
                     line: a.span.line,
                 })
             }
@@ -160,6 +167,7 @@ priv fn walk_field_node(
                 guard_expr: cur_ctx.guard_expr.clone(),
                 disabled_expr: cur_ctx.disabled_expr.clone(),
                 subst: move child_subst,
+                scope_steps: cur_ctx.scope_steps.clone(),
             }
             walk_field_node(comp.body, child_ctx, comps, next_vis, mut out)
         }
@@ -171,17 +179,25 @@ priv fn walk_field_node(
         let lex = subst_guard_params(node.let_expr, cur_ctx.subst)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) != nil")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) == nil")
+        then_ctx.scope_steps.push("LET:${node.let_name}=$lex")
+        else_ctx.scope_steps.push("COND:($lex) == nil")
     } else if node.kind == "when" && !node.args.is_empty() {
         let cond = subst_guard_params(node.args[0].expr, cur_ctx.subst)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
+        then_ctx.scope_steps.push("COND:$cond")
+        else_ctx.scope_steps.push("COND:!($cond)")
     } else if node.kind == "unless" && !node.args.is_empty() {
         let cond = subst_guard_params(node.args[0].expr, cur_ctx.subst)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
+        then_ctx.scope_steps.push("COND:!($cond)")
+        else_ctx.scope_steps.push("COND:$cond")
     } else if node.kind == "foreach" && !node.loop_source.is_empty() {
         let coll = apply_binding_subst(strip_dollar(node.loop_source), cur_ctx.subst)
+        let item = strip_dollar(node.loop_item)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($coll).isEmpty")
+        then_ctx.scope_steps.push("FOR:$item in $coll")
     }
     for ch in node.children { walk_field_node(ch, then_ctx, comps, visited, mut out) }
     for ec in node.else_children { walk_field_node(ec, else_ctx, comps, visited, mut out) }
@@ -193,7 +209,7 @@ priv fn walk_field_node(
     }
 }
 
-pub fn pick_wired_field(
+pub fn pick_wired_fields(
     fields: Vec<WiredFieldControl>,
     owner_q: str,
     target: str,
@@ -203,10 +219,11 @@ pub fn pick_wired_field(
     wsample: WorldSampleData,
     span: SourceSpan,
     jname: str,
-) -> WiredFieldControl fails { Problem } {
+) -> Vec<WiredFieldControl> fails { Problem } {
     let saw_any = false
     let disabled_hit = ""
     let failed_guard = ""
+    let live = Vec.new<WiredFieldControl>()
     for fc in fields {
         if fc.owner_qname != owner_q { continue }
         if fc.field_name != target && fc.binding_path != target { continue }
@@ -223,8 +240,9 @@ pub fn pick_wired_field(
                 continue
             }
         }
-        return fc.clone()
+        live.push(fc.clone())
     }
+    if !live.is_empty() { return move live }
     if !disabled_hit.is_empty() {
         fail err(span, "E_CONTROL_DISABLED",
             "journey '$jname' cannot edit '$target' in '$owner_q': input control is disabled by '.disabled($disabled_hit)'")

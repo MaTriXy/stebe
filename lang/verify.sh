@@ -467,7 +467,66 @@ for f in "$WORK/mut_corrupt_persist"/*.stebe "$WORK/mut_corrupt_persist"/*.swift
 done
 "$WORK/stebe" build "$WORK/mut_corrupt_persist" --out "$WORK/mut_corrupt_persist_out" --no-render > "$WORK/mut_corrupt_persist.txt" 2>&1
 grep -q '"SyncUpsLoadErrorView"' "$WORK/mut_corrupt_persist_out/resolved_expected_screens.json"
-echo "PASS: Astra executable-binding mutations verified (wrong-record Edit, hidden TextField, Slider step 5/12, CorruptPersistence, onSave(draft), deleted/conditional TextField, openDetail wrong arg, Cancel saves, Preview/alias in live, Slider 999)"
+
+mkdir -p "$WORK/mut_mutex_edit"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_mutex_edit/"
+sed -i '' 's/public func syncUp(id:/public var firstSyncUp: SyncUp { syncUps[0] }\n    public func syncUp(id:/' "$WORK/mut_mutex_edit/SyncUpsStore.swift"
+sed -i '' 's/query syncUps: \[SyncUp\];/query syncUps: [SyncUp];\n    query firstSyncUp: SyncUp;/' "$WORK/mut_mutex_edit/SchemaAndWorld.stebe"
+sed -i '' 's/Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp));/when(syncUp.meetings.count > 0) { Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp)); } else { Button(SyncCopy.editLabel, action: openEditSyncUp(store.firstSyncUp)); }/' "$WORK/mut_mutex_edit/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_mutex_edit" --out "$WORK/mut_mutex_edit_out" --no-render > "$WORK/mut_mutex_edit.txt" 2>&1
+MUT13_RC=$?
+set -e
+if [ "$MUT13_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject mutually exclusive Edit buttons where rendered branch edits Design instead of Engineering" >&2
+    exit 1
+fi
+grep -q "Precondition failed" "$WORK/mut_mutex_edit.txt"
+
+mkdir -p "$WORK/mut_ambig_edit"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_ambig_edit/"
+sed -i '' 's/public func syncUp(id:/public var firstSyncUp: SyncUp { syncUps[0] }\n    public func syncUp(id:/' "$WORK/mut_ambig_edit/SyncUpsStore.swift"
+sed -i '' 's/query syncUps: \[SyncUp\];/query syncUps: [SyncUp];\n    query firstSyncUp: SyncUp;/' "$WORK/mut_ambig_edit/SchemaAndWorld.stebe"
+sed -i '' 's/Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp));/Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp)); Button(SyncCopy.editLabel, action: openEditSyncUp(store.firstSyncUp));/' "$WORK/mut_ambig_edit/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_ambig_edit" --out "$WORK/mut_ambig_edit_out" --no-render > "$WORK/mut_ambig_edit.txt" 2>&1
+MUT14_RC=$?
+set -e
+if [ "$MUT14_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject two simultaneously live Edit buttons passing different records" >&2
+    exit 1
+fi
+grep -q "ambiguous live controls" "$WORK/mut_ambig_edit.txt"
+
+mkdir -p "$WORK/mut_shadow_done"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_shadow_done/"
+sed -i '' 's/Button(SyncCopy.doneLabel, action: onSave(edited), dismiss);/when(let edited = Optional(draft)) { Button(SyncCopy.doneLabel, action: onSave(edited), dismiss); }/' "$WORK/mut_shadow_done/SyncUpFormSheet.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_shadow_done" --out "$WORK/mut_shadow_done_out" --no-render > "$WORK/mut_shadow_done.txt" 2>&1
+MUT15_RC=$?
+set -e
+if [ "$MUT15_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject Done saving shadowed let edited = Optional(draft)" >&2
+    exit 1
+fi
+grep -q "Precondition failed" "$WORK/mut_shadow_done.txt"
+
+mkdir -p "$WORK/mut_filter_prod"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_filter_prod/"
+sed -i '' 's/public func syncUp(id:/public var nonProdSyncUps: [SyncUp] { syncUps.filter { $0.id != "prod" } }\n    public func syncUp(id:/' "$WORK/mut_filter_prod/SyncUpsStore.swift"
+sed -i '' 's/query syncUps: \[SyncUp\];/query syncUps: [SyncUp];\n    query nonProdSyncUps: [SyncUp];/' "$WORK/mut_filter_prod/SchemaAndWorld.stebe"
+sed -i '' 's/ForEach(store.syncUps)/ForEach(store.nonProdSyncUps)/' "$WORK/mut_filter_prod/SyncUpsFlow.stebe"
+sed -i '' 's/tap openDetail("eng");/tap openDetail("prod");/' "$WORK/mut_filter_prod/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_filter_prod" --out "$WORK/mut_filter_prod_out" --no-render > "$WORK/mut_filter_prod.txt" 2>&1
+MUT16_RC=$?
+set -e
+if [ "$MUT16_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject selecting filtered-out record 'prod' instead of silently falling back to Design" >&2
+    exit 1
+fi
+grep -q "no enabled control matched 'openDetail' (record 'prod')" "$WORK/mut_filter_prod.txt"
+echo "PASS: Astra executable-binding & lexical control-op mutations verified (16/16 caught)"
 
 echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"
