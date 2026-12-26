@@ -1,762 +1,454 @@
-// Zero-dependency binary Protobuf wire decoder for `stebe.v1.ApplicationScreenGraph`,
-// `stebe.v1.SampleDataScenarioManifest`, and `stebe.v1.RenderedScreenElementBoxes`.
-// The spatial web viewer consumes ONLY the compiled `.pb` + `.fragment.html` bundle
-// served under `/artifacts/`, knowing zero Swift and zero Go.
+// Wire fields from stebe_build_artifacts.proto. Keys are field numbers, lists are repeated.
+const NavigationTransitionKind = [
+  "NAVIGATION_TRANSITION_KIND_UNSPECIFIED",
+  "NAVIGATION_TRANSITION_KIND_PUSH",
+  "NAVIGATION_TRANSITION_KIND_REPLACE",
+  "NAVIGATION_TRANSITION_KIND_SHEET",
+  "NAVIGATION_TRANSITION_KIND_POPOVER",
+  "NAVIGATION_TRANSITION_KIND_DISMISS",
+  "NAVIGATION_TRANSITION_KIND_TAB_SWITCH",
+  "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE",
+]
+const GraphCoverageStatus = [
+  "GRAPH_COVERAGE_STATUS_UNSPECIFIED",
+  "GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE",
+  "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED",
+  "GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT",
+  "GRAPH_COVERAGE_STATUS_UNVERIFIED",
+]
+const ElementVisualOrigin = [
+  "ELEMENT_VISUAL_ORIGIN_UNSPECIFIED",
+  "ELEMENT_VISUAL_ORIGIN_NATIVE_APPLE_CONTROL",
+  "ELEMENT_VISUAL_ORIGIN_DESIGN_SYSTEM_LAYOUT",
+  "ELEMENT_VISUAL_ORIGIN_REUSABLE_PRODUCT_COMPONENT",
+  "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION",
+  "ELEMENT_VISUAL_ORIGIN_UNAPPROVED_CUSTOM_CHROME",
+]
+const ElementTextSourceKind = [
+  "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED",
+  "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY",
+  "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA",
+  "ELEMENT_TEXT_SOURCE_KIND_SYSTEM_LABEL",
+]
+const AuditSeverity = [
+  "AUDIT_SEVERITY_UNSPECIFIED",
+  "AUDIT_SEVERITY_WARNING",
+  "AUDIT_SEVERITY_ERROR",
+]
+const MeasurementCoverageStatus = [
+  "MEASUREMENT_COVERAGE_STATUS_UNSPECIFIED",
+  "MEASUREMENT_COVERAGE_STATUS_COMPLETE",
+  "MEASUREMENT_COVERAGE_STATUS_INCOMPLETE",
+  "MEASUREMENT_COVERAGE_STATUS_BLIND",
+]
 
-const textDecoder = new TextDecoder("utf-8");
+const SourceCodeLocation = {
+  1: ['relativeFilePath', 'string'],
+  2: ['startLine', 'uint32'],
+  3: ['startColumn', 'uint32'],
+  4: ['endLine', 'uint32'],
+  5: ['endColumn', 'uint32'],
+}
 
-const TRANSITION_KIND_NAMES = {
-  0: "NAVIGATION_TRANSITION_KIND_UNSPECIFIED",
-  1: "NAVIGATION_TRANSITION_KIND_PUSH",
-  2: "NAVIGATION_TRANSITION_KIND_REPLACE",
-  3: "NAVIGATION_TRANSITION_KIND_SHEET",
-  4: "NAVIGATION_TRANSITION_KIND_POPOVER",
-  5: "NAVIGATION_TRANSITION_KIND_DISMISS",
-  6: "NAVIGATION_TRANSITION_KIND_TAB_SWITCH",
-  7: "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE",
-};
+const RectPoints = {
+  1: ['x', 'double'],
+  2: ['y', 'double'],
+  3: ['width', 'double'],
+  4: ['height', 'double'],
+}
 
-const COVERAGE_STATUS_NAMES = {
-  0: "GRAPH_COVERAGE_STATUS_UNSPECIFIED",
-  1: "GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE",
-  2: "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED",
-  3: "GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT",
-  4: "GRAPH_COVERAGE_STATUS_UNVERIFIED",
-};
+const EdgeInsetsPoints = {
+  1: ['top', 'double'],
+  2: ['leading', 'double'],
+  3: ['bottom', 'double'],
+  4: ['trailing', 'double'],
+}
 
-class ProtoWireReader {
-  constructor(bytes, start = 0, end = bytes.length) {
-    this.bytes = bytes;
-    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    this.pos = start;
-    this.end = end;
+const DeviceHardwareProfile = {
+  1: ['profileId', 'string'],
+  2: ['displayName', 'string'],
+  3: ['logicalWidthPt', 'double'],
+  4: ['logicalHeightPt', 'double'],
+  5: ['pixelScale', 'double'],
+  6: ['cornerRadiusPt', 'double'],
+  7: ['safeAreaInsetsPt', EdgeInsetsPoints],
+  8: ['topCutoutKind', 'string'],
+}
+
+const DynamicTypePreset = {
+  1: ['presetId', 'string'],
+  2: ['displayName', 'string'],
+}
+
+const ApplicationRegion = {
+  1: ['regionId', 'string'],
+  2: ['displayTitle', 'string'],
+  3: ['regionKind', 'string'],
+  4: ['rootScreenSiteIds', 'string', true],
+}
+
+const UnverifiedInteractionSite = {
+  1: ['unverifiedId', 'string'],
+  2: ['screenSiteId', 'string'],
+  3: ['stateId', 'string'],
+  4: ['unverifiedKind', 'string'],
+  5: ['controlLabel', 'string'],
+  6: ['reason', 'string'],
+  7: ['sourceLocation', SourceCodeLocation],
+  8: ['framePt', RectPoints],
+}
+
+const StackedScreenState = {
+  1: ['stateId', 'string'],
+  2: ['displayTitle', 'string'],
+  3: ['stateGroup', 'string'],
+  4: ['isDefaultState', 'bool'],
+  5: ['callerScreenSiteId', 'string'],
+  6: ['scenarioId', 'string'],
+  7: ['modelStateSummary', 'string'],
+  8: ['behaviouralHash', 'string'],
+  9: ['visualGroupKey', 'string'],
+  10: ['hasSameVisualDifferentNextAction', 'bool'],
+  11: ['distinctNextActionDescriptions', 'string', true],
+}
+
+const ScreenSiteDefinition = {
+  1: ['screenSiteId', 'string'],
+  2: ['displayTitle', 'string'],
+  3: ['regionId', 'string'],
+  4: ['swiftTypeName', 'string'],
+  5: ['presentationKind', 'string'],
+  6: ['sourceLocation', SourceCodeLocation],
+  7: ['callerScreenSiteIds', 'string', true],
+  8: ['participatingFlowIds', 'string', true],
+  9: ['stackedStates', StackedScreenState, true],
+  10: ['usedComponentNames', 'string', true],
+  11: ['usedCopySymbols', 'string', true],
+  12: ['usedDesignTokenNames', 'string', true],
+  13: ['coverageStatus', GraphCoverageStatus],
+  14: ['unverifiedSites', UnverifiedInteractionSite, true],
+  15: ['unresolvedSymbolReferences', 'string', true],
+}
+
+const NavigationTransitionEdge = {
+  1: ['edgeId', 'string'],
+  2: ['sourceScreenSiteId', 'string'],
+  3: ['sourceStateId', 'string'],
+  4: ['triggerNodeId', 'string'],
+  5: ['triggerFramePt', RectPoints],
+  6: ['targetScreenSiteId', 'string'],
+  7: ['targetStateId', 'string'],
+  8: ['actionName', 'string'],
+  9: ['humanLabel', 'string'],
+  10: ['transitionKind', NavigationTransitionKind],
+  11: ['modelDeltaSummary', 'string'],
+  12: ['requiresScroll', 'bool'],
+  13: ['isCycleBackEdge', 'bool'],
+  14: ['flowIds', 'string', true],
+  15: ['coverageStatus', GraphCoverageStatus],
+  16: ['verificationSource', 'string'],
+  17: ['foldedHomogeneousItemCount', 'uint32'],
+  18: ['scenarioId', 'string'],
+}
+
+const ViewBranchCoverageRecord = {
+  1: ['branchId', 'string'],
+  2: ['enclosingViewType', 'string'],
+  3: ['branchKind', 'string'],
+  4: ['conditionSummary', 'string'],
+  5: ['executedAtRuntime', 'bool'],
+  6: ['sourceLocation', SourceCodeLocation],
+}
+
+const NamedUserFlow = {
+  1: ['flowId', 'string'],
+  2: ['displayTitle', 'string'],
+  3: ['entryScreenSiteId', 'string'],
+  4: ['orderedScreenSiteIds', 'string', true],
+  5: ['edgeIds', 'string', true],
+  6: ['coverageStatus', GraphCoverageStatus],
+}
+
+const ReusableComponentUsageRecord = {
+  1: ['componentName', 'string'],
+  2: ['definitionLocation', SourceCodeLocation],
+  3: ['isSharedAcrossScreens', 'bool'],
+  4: ['usedInScreenSiteIds', 'string', true],
+  5: ['usedInFlowIds', 'string', true],
+  6: ['childComponentNames', 'string', true],
+  7: ['usedCopySymbols', 'string', true],
+  8: ['usedDesignTokenNames', 'string', true],
+  9: ['unresolvedSymbolReferences', 'string', true],
+}
+
+const CopySymbolUsageRecord = {
+  1: ['copySymbol', 'string'],
+  2: ['previewText', 'string'],
+  3: ['definitionLocation', SourceCodeLocation],
+  4: ['usedInComponentNames', 'string', true],
+  5: ['usedInScreenSiteIds', 'string', true],
+  6: ['usedInFlowIds', 'string', true],
+}
+
+const DesignTokenDeclaration = {
+  1: ['tokenAxis', 'string'],
+  2: ['tokenName', 'string'],
+  3: ['sourceLocation', SourceCodeLocation],
+  4: ['usedInComponentNames', 'string', true],
+  5: ['usedInScreenSiteIds', 'string', true],
+  6: ['usedInFlowIds', 'string', true],
+}
+
+const RenderedElementBox = {
+  1: ['nodeId', 'string'],
+  2: ['parentNodeId', 'string'],
+  3: ['framePt', RectPoints],
+  4: ['swiftComponentName', 'string'],
+  5: ['visualOrigin', ElementVisualOrigin],
+  6: ['textSourceKind', ElementTextSourceKind],
+  7: ['copyKey', 'string'],
+  8: ['renderedText', 'string'],
+  9: ['intrinsicTextWidthPt', 'double'],
+  10: ['isTextTruncated', 'bool'],
+  11: ['cornerRadiusPt', 'double'],
+  12: ['fontSizePt', 'double'],
+  13: ['isInteractive', 'bool'],
+  14: ['horizontalAlignmentMode', 'string'],
+  15: ['designTokenNames', 'string', true],
+  16: ['sourceLocation', SourceCodeLocation],
+  17: ['isClipped', 'bool'],
+  18: ['componentInstanceId', 'string'],
+  19: ['controlId', 'string'],
+}
+
+const ComponentInstanceBounds = {
+  1: ['instanceId', 'string'],
+  2: ['componentName', 'string'],
+  3: ['recordId', 'string'],
+  4: ['framePt', RectPoints],
+  5: ['scrollStepIndex', 'uint32'],
+}
+
+const ScrollOffsetFrame = {
+  1: ['stepIndex', 'uint32'],
+  2: ['offsetYPt', 'double'],
+  3: ['framePngPath', 'string'],
+}
+
+const ScrollRegionCapture = {
+  1: ['scrollId', 'string'],
+  2: ['viewportFramePt', RectPoints],
+  3: ['contentWidthPt', 'double'],
+  4: ['contentHeightPt', 'double'],
+  5: ['maxOffsetYPt', 'double'],
+  6: ['contentInsetsPt', EdgeInsetsPoints],
+  7: ['offsetFrames', ScrollOffsetFrame, true],
+  8: ['fullContentPngPath', 'string'],
+}
+
+const RenderedScreenElementBoxes = {
+  1: ['screenSiteId', 'string'],
+  2: ['stateId', 'string'],
+  3: ['deviceProfileId', 'string'],
+  4: ['appearance', 'string'],
+  5: ['dynamicTypeSize', 'string'],
+  6: ['scenarioId', 'string'],
+  7: ['logicalWidthPt', 'double'],
+  8: ['logicalHeightPt', 'double'],
+  9: ['elements', RenderedElementBox, true],
+  10: ['componentInstances', ComponentInstanceBounds, true],
+  11: ['scrollRegions', ScrollRegionCapture, true],
+  12: ['fixedChromeRectsPt', RectPoints, true],
+  13: ['textLayoutCaptured', 'bool'],
+  14: ['expectedTextCount', 'uint32'],
+  15: ['observedTextCount', 'uint32'],
+}
+
+const RenderedScreenFragmentRef = {
+  1: ['screenSiteId', 'string'],
+  2: ['stateId', 'string'],
+  3: ['deviceProfileId', 'string'],
+  4: ['appearance', 'string'],
+  5: ['dynamicTypeSize', 'string'],
+  6: ['scenarioId', 'string'],
+  7: ['fragmentHtmlPath', 'string'],
+  8: ['elementBoxesPbPath', 'string'],
+  9: ['browserPngPath', 'string'],
+  10: ['referencePngPath', 'string'],
+  11: ['contentHash', 'string'],
+  12: ['contentDiffPct', 'double'],
+}
+
+const SampleDataScenarioSummary = {
+  1: ['scenarioId', 'string'],
+  2: ['displayTitle', 'string'],
+  3: ['description', 'string'],
+  4: ['pinnedClockIso8601', 'string'],
+}
+
+const SampleDataScenarioManifest = {
+  1: ['schemaVersion', 'uint32'],
+  2: ['defaultScenarioId', 'string'],
+  3: ['scenarios', SampleDataScenarioSummary, true],
+}
+
+const CompiledJourneyStepRecord = {
+  1: ['screenSiteId', 'string'],
+  2: ['stateId', 'string'],
+  3: ['actionName', 'string'],
+  4: ['humanLabel', 'string'],
+  5: ['controlId', 'string'],
+  6: ['targetScreenSiteId', 'string'],
+  7: ['targetStateId', 'string'],
+}
+
+const CompiledJourneyRecord = {
+  1: ['journeyId', 'string'],
+  2: ['displayTitle', 'string'],
+  3: ['worldName', 'string'],
+  4: ['startScreenSiteId', 'string'],
+  5: ['steps', CompiledJourneyStepRecord, true],
+}
+
+const AlignmentRail = {
+  1: ['xPt', 'double'],
+  2: ['memberCount', 'uint32'],
+  3: ['minYPt', 'double'],
+  4: ['maxYPt', 'double'],
+  5: ['memberNodeIds', 'string', true],
+}
+
+const OpticalAuditFinding = {
+  1: ['findingId', 'string'],
+  2: ['severity', AuditSeverity],
+  3: ['code', 'string'],
+  4: ['framePt', RectPoints],
+  5: ['affectedNodeId', 'string'],
+  6: ['affectedComponentName', 'string'],
+  7: ['summary', 'string'],
+  8: ['measuredValue', 'string'],
+  9: ['expectedValue', 'string'],
+  10: ['suggestedFix', 'string'],
+  11: ['scrollStepIndex', 'uint32'],
+}
+
+const ScreenLayoutAudit = {
+  1: ['screenSiteId', 'string'],
+  2: ['stateId', 'string'],
+  3: ['deviceProfileId', 'string'],
+  4: ['appearance', 'string'],
+  5: ['dynamicTypeSize', 'string'],
+  6: ['scenarioId', 'string'],
+  7: ['coverageStatus', MeasurementCoverageStatus],
+  8: ['coverageNote', 'string'],
+  9: ['rails', AlignmentRail, true],
+  10: ['findings', OpticalAuditFinding, true],
+}
+
+const LayoutAuditReport = {
+  1: ['schemaVersion', 'uint32'],
+  2: ['buildId', 'string'],
+  3: ['totalScreens', 'uint32'],
+  4: ['errorCount', 'uint32'],
+  5: ['warningCount', 'uint32'],
+  6: ['incompleteCount', 'uint32'],
+  7: ['screens', ScreenLayoutAudit, true],
+}
+
+const ApplicationScreenGraph = {
+  1: ['schemaVersion', 'uint32'],
+  2: ['appIdentifier', 'string'],
+  3: ['appDisplayName', 'string'],
+  4: ['buildId', 'string'],
+  5: ['sourceTreeHash', 'string'],
+  6: ['builtAtUnixMs', 'int64'],
+  7: ['renderBackend', 'string'],
+  8: ['overallCoverageStatus', GraphCoverageStatus],
+  9: ['allScreensContactSheetPath', 'string'],
+  10: ['deviceProfiles', DeviceHardwareProfile, true],
+  11: ['dynamicTypePresets', DynamicTypePreset, true],
+  12: ['regions', ApplicationRegion, true],
+  13: ['screenSites', ScreenSiteDefinition, true],
+  14: ['transitionEdges', NavigationTransitionEdge, true],
+  15: ['namedFlows', NamedUserFlow, true],
+  16: ['reusableComponents', ReusableComponentUsageRecord, true],
+  17: ['copySymbols', CopySymbolUsageRecord, true],
+  18: ['designTokens', DesignTokenDeclaration, true],
+  19: ['availableScenarioIds', 'string', true],
+  20: ['renderedFragments', RenderedScreenFragmentRef, true],
+  21: ['unverifiedSites', UnverifiedInteractionSite, true],
+  22: ['lockedAppearance', 'string'],
+  23: ['totalViewBranchCount', 'uint32'],
+  24: ['executedViewBranchCount', 'uint32'],
+  25: ['viewBranches', ViewBranchCoverageRecord, true],
+  26: ['journeys', CompiledJourneyRecord, true],
+  27: ['layoutAuditPbPath', 'string'],
+  28: ['entryScreenSiteId', 'string'],
+}
+
+const utf8 = new TextDecoder('utf-8', { fatal: true })
+
+// Length-delimited messages have their own bounded view. Truncated geometry
+// must never silently become a valid audit containing zero findings.
+function decode(schema, bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+  let pos = 0
+  function take(n) {
+    const start = pos
+    pos += n
+    if (pos > bytes.length) throw Error('Truncated Protobuf field')
+    return start
   }
-
-  hasMore() {
-    return this.pos < this.end;
-  }
-
-  readVarint() {
-    let result = 0;
-    let shift = 0;
-    while (this.pos < this.end) {
-      const b = this.bytes[this.pos++];
-      result += (b & 0x7f) * Math.pow(2, shift);
-      if ((b & 0x80) === 0) {
-        return result;
-      }
-      shift += 7;
+  function varint() {
+    let n = 0
+    for (let shift = 0; shift < 70; shift += 7) {
+      const b = view.getUint8(take(1))
+      n += (b & 127) * 2 ** shift
+      if (b < 128) return n
     }
-    return result;
+    throw Error('Invalid Protobuf varint')
   }
-
-  readTag() {
-    const tag = this.readVarint();
-    return { fieldNumber: tag >>> 3, wireType: tag & 0x07 };
+  const result = {}
+  for (const [key, type, repeated] of Object.values(schema)) {
+    if (repeated) result[key] = []
+    else if (Array.isArray(type)) result[key] = type[0]
+    else if (typeof type === 'object') result[key] = null
+    else result[key] = type === 'string' ? '' : type === 'bool' ? false : 0
   }
-
-  readBool() {
-    return this.readVarint() !== 0;
-  }
-
-  readDouble() {
-    const val = this.view.getFloat64(this.pos, true);
-    this.pos += 8;
-    return val;
-  }
-
-  readBytesRange() {
-    const len = this.readVarint();
-    const start = this.pos;
-    const end = Math.min(this.end, start + len);
-    this.pos = end;
-    return { start, end };
-  }
-
-  readString() {
-    const { start, end } = this.readBytesRange();
-    return textDecoder.decode(this.bytes.subarray(start, end));
-  }
-
-  readSubReader() {
-    const { start, end } = this.readBytesRange();
-    return new ProtoWireReader(this.bytes, start, end);
-  }
-
-  skipField(wireType) {
-    switch (wireType) {
-      case 0:
-        this.readVarint();
-        break;
-      case 1:
-        this.pos += 8;
-        break;
-      case 2: {
-        const len = this.readVarint();
-        this.pos += len;
-        break;
-      }
-      case 5:
-        this.pos += 4;
-        break;
-      default:
-        throw new Error(`Unsupported Protobuf wireType ${wireType}`);
+  while (pos < bytes.length) {
+    const tag = varint(), wire = tag & 7
+    const field = schema[tag >>> 3]
+    if (!field) {
+      if (wire === 0) varint()
+      else if (wire === 1) take(8)
+      else if (wire === 2) take(varint())
+      else if (wire === 5) take(4)
+      else throw Error('Unsupported Protobuf wire type')
+      continue
     }
-  }
-}
-
-function decodeSourceCodeLocation(r) {
-  const out = { relativeFilePath: "", startLine: 0, startColumn: 0, endLine: 0, endColumn: 0 };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.relativeFilePath = r.readString(); break;
-      case 2: out.startLine = r.readVarint(); break;
-      case 3: out.startColumn = r.readVarint(); break;
-      case 4: out.endLine = r.readVarint(); break;
-      case 5: out.endColumn = r.readVarint(); break;
-      default: r.skipField(wireType);
+    const [key, type, repeated] = field
+    const nested = typeof type === 'object' && !Array.isArray(type)
+    const expected = nested || type === 'string' ? 2 : type === 'double' ? 1 : 0
+    if (wire !== expected) throw Error('Invalid Protobuf field ' + key)
+    let value
+    if (wire === 2) {
+      const start = take(varint())
+      const data = bytes.subarray(start, pos)
+      value = nested ? decode(type, data) : utf8.decode(data)
+    } else if (wire === 1) {
+      value = view.getFloat64(take(8), true)
+    } else {
+      value = varint()
+      if (type === 'bool') value = value !== 0
+      if (Array.isArray(type)) value = type[value] ?? value
     }
+    if (repeated) result[key].push(value)
+    else result[key] = value
   }
-  return out;
+  return result
 }
 
-function decodeRectPoints(r) {
-  const out = { x: 0, y: 0, width: 0, height: 0 };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.x = r.readDouble(); break;
-      case 2: out.y = r.readDouble(); break;
-      case 3: out.width = r.readDouble(); break;
-      case 4: out.height = r.readDouble(); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeEdgeInsetsPoints(r) {
-  const out = { top: 0, leading: 0, bottom: 0, trailing: 0 };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.top = r.readDouble(); break;
-      case 2: out.leading = r.readDouble(); break;
-      case 3: out.bottom = r.readDouble(); break;
-      case 4: out.trailing = r.readDouble(); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeDeviceHardwareProfile(r) {
-  const out = {
-    profileId: "",
-    displayName: "",
-    logicalWidthPt: 402,
-    logicalHeightPt: 874,
-    pixelScale: 3,
-    cornerRadiusPt: 55,
-    safeAreaInsetsPt: { top: 62, leading: 0, bottom: 34, trailing: 0 },
-    topCutoutKind: "dynamic_island",
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.profileId = r.readString(); break;
-      case 2: out.displayName = r.readString(); break;
-      case 3: out.logicalWidthPt = r.readDouble(); break;
-      case 4: out.logicalHeightPt = r.readDouble(); break;
-      case 5: out.pixelScale = r.readDouble(); break;
-      case 6: out.cornerRadiusPt = r.readDouble(); break;
-      case 7: out.safeAreaInsetsPt = decodeEdgeInsetsPoints(r.readSubReader()); break;
-      case 8: out.topCutoutKind = r.readString(); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeDynamicTypePreset(r) {
-  const out = { presetId: "", displayName: "" };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.presetId = r.readString(); break;
-      case 2: out.displayName = r.readString(); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeApplicationRegion(r) {
-  const out = { regionId: "", displayTitle: "", regionKind: "", rootScreenSiteIds: [] };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.regionId = r.readString(); break;
-      case 2: out.displayTitle = r.readString(); break;
-      case 3: out.regionKind = r.readString(); break;
-      case 4: out.rootScreenSiteIds.push(r.readString()); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeUnverifiedSite(r) {
-  const out = {
-    unverifiedId: "",
-    screenSiteId: "",
-    stateId: "",
-    unverifiedKind: "",
-    controlLabel: "",
-    reason: "",
-    sourceLocation: null,
-    framePt: null,
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.unverifiedId = r.readString(); break;
-      case 2: out.screenSiteId = r.readString(); break;
-      case 3: out.stateId = r.readString(); break;
-      case 4: out.unverifiedKind = r.readString(); break;
-      case 5: out.controlLabel = r.readString(); break;
-      case 6: out.reason = r.readString(); break;
-      case 7: out.sourceLocation = decodeSourceCodeLocation(r.readSubReader()); break;
-      case 8: out.framePt = decodeRectPoints(r.readSubReader()); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeStackedScreenState(r) {
-  const out = {
-    stateId: "",
-    displayTitle: "",
-    stateGroup: "",
-    isDefaultState: false,
-    callerScreenSiteId: "",
-    scenarioId: "",
-    modelStateSummary: "",
-    behaviouralHash: "",
-    visualGroupKey: "",
-    hasSameVisualDifferentNextAction: false,
-    distinctNextActionDescriptions: [],
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.stateId = r.readString(); break;
-      case 2: out.displayTitle = r.readString(); break;
-      case 3: out.stateGroup = r.readString(); break;
-      case 4: out.isDefaultState = r.readBool(); break;
-      case 5: out.callerScreenSiteId = r.readString(); break;
-      case 6: out.scenarioId = r.readString(); break;
-      case 7: out.modelStateSummary = r.readString(); break;
-      case 8: out.behaviouralHash = r.readString(); break;
-      case 9: out.visualGroupKey = r.readString(); break;
-      case 10: out.hasSameVisualDifferentNextAction = r.readBool(); break;
-      case 11: out.distinctNextActionDescriptions.push(r.readString()); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeScreenSiteDefinition(r) {
-  const out = {
-    screenSiteId: "",
-    displayTitle: "",
-    regionId: "",
-    swiftTypeName: "",
-    presentationKind: "",
-    sourceLocation: null,
-    callerScreenSiteIds: [],
-    participatingFlowIds: [],
-    stackedStates: [],
-    usedComponentNames: [],
-    usedCopySymbols: [],
-    usedDesignTokenNames: [],
-    coverageStatus: COVERAGE_STATUS_NAMES[0],
-    unverifiedSites: [],
-    unresolvedSymbolReferences: [],
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.screenSiteId = r.readString(); break;
-      case 2: out.displayTitle = r.readString(); break;
-      case 3: out.regionId = r.readString(); break;
-      case 4: out.swiftTypeName = r.readString(); break;
-      case 5: out.presentationKind = r.readString(); break;
-      case 6: out.sourceLocation = decodeSourceCodeLocation(r.readSubReader()); break;
-      case 7: out.callerScreenSiteIds.push(r.readString()); break;
-      case 8: out.participatingFlowIds.push(r.readString()); break;
-      case 9: out.stackedStates.push(decodeStackedScreenState(r.readSubReader())); break;
-      case 10: out.usedComponentNames.push(r.readString()); break;
-      case 11: out.usedCopySymbols.push(r.readString()); break;
-      case 12: out.usedDesignTokenNames.push(r.readString()); break;
-      case 13: out.coverageStatus = COVERAGE_STATUS_NAMES[r.readVarint()] || COVERAGE_STATUS_NAMES[0]; break;
-      case 14: out.unverifiedSites.push(decodeUnverifiedSite(r.readSubReader())); break;
-      case 15: out.unresolvedSymbolReferences.push(r.readString()); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeNavigationTransitionEdge(r) {
-  const out = {
-    edgeId: "",
-    sourceScreenSiteId: "",
-    sourceStateId: "",
-    triggerNodeId: "",
-    triggerFramePt: null,
-    targetScreenSiteId: "",
-    targetStateId: "",
-    actionName: "",
-    humanLabel: "",
-    transitionKind: TRANSITION_KIND_NAMES[0],
-    modelDeltaSummary: "",
-    requiresScroll: false,
-    isCycleBackEdge: false,
-    flowIds: [],
-    coverageStatus: COVERAGE_STATUS_NAMES[0],
-    verificationSource: "",
-    foldedHomogeneousItemCount: 0,
-    scenarioId: "",
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.edgeId = r.readString(); break;
-      case 2: out.sourceScreenSiteId = r.readString(); break;
-      case 3: out.sourceStateId = r.readString(); break;
-      case 4: out.triggerNodeId = r.readString(); break;
-      case 5: out.triggerFramePt = decodeRectPoints(r.readSubReader()); break;
-      case 6: out.targetScreenSiteId = r.readString(); break;
-      case 7: out.targetStateId = r.readString(); break;
-      case 8: out.actionName = r.readString(); break;
-      case 9: out.humanLabel = r.readString(); break;
-      case 10: out.transitionKind = TRANSITION_KIND_NAMES[r.readVarint()] || TRANSITION_KIND_NAMES[0]; break;
-      case 11: out.modelDeltaSummary = r.readString(); break;
-      case 12: out.requiresScroll = r.readBool(); break;
-      case 13: out.isCycleBackEdge = r.readBool(); break;
-      case 14: out.flowIds.push(r.readString()); break;
-      case 15: out.coverageStatus = COVERAGE_STATUS_NAMES[r.readVarint()] || COVERAGE_STATUS_NAMES[0]; break;
-      case 16: out.verificationSource = r.readString(); break;
-      case 17: out.foldedHomogeneousItemCount = r.readVarint(); break;
-      case 18: out.scenarioId = r.readString(); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeViewBranchCoverageRecord(r) {
-  const out = {
-    branchId: "",
-    enclosingViewType: "",
-    branchKind: "",
-    conditionSummary: "",
-    executedAtRuntime: false,
-    sourceLocation: null,
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.branchId = r.readString(); break;
-      case 2: out.enclosingViewType = r.readString(); break;
-      case 3: out.branchKind = r.readString(); break;
-      case 4: out.conditionSummary = r.readString(); break;
-      case 5: out.executedAtRuntime = r.readBool(); break;
-      case 6: out.sourceLocation = decodeSourceCodeLocation(r.readSubReader()); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeRenderedElementBox(r) {
-  const out = {
-    nodeId: "",
-    parentNodeId: "",
-    framePt: null,
-    swiftComponentName: "",
-    renderedText: "",
-    fontSizePt: 0,
-    isInteractive: false,
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.nodeId = r.readString(); break;
-      case 2: out.parentNodeId = r.readString(); break;
-      case 3: out.framePt = decodeRectPoints(r.readSubReader()); break;
-      case 4: out.swiftComponentName = r.readString(); break;
-      case 8: out.renderedText = r.readString(); break;
-      case 12: out.fontSizePt = r.readDouble(); break;
-      case 13: out.isInteractive = r.readBool(); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-export function decodeRenderedScreenElementBoxes(arrayBuffer) {
-  const r = new ProtoWireReader(new Uint8Array(arrayBuffer));
-  const out = {
-    screenSiteId: "",
-    stateId: "",
-    deviceProfileId: "",
-    appearance: "",
-    dynamicTypeSize: "",
-    scenarioId: "",
-    logicalWidthPt: 402,
-    logicalHeightPt: 874,
-    elements: [],
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.screenSiteId = r.readString(); break;
-      case 2: out.stateId = r.readString(); break;
-      case 3: out.deviceProfileId = r.readString(); break;
-      case 4: out.appearance = r.readString(); break;
-      case 5: out.dynamicTypeSize = r.readString(); break;
-      case 6: out.scenarioId = r.readString(); break;
-      case 7: out.logicalWidthPt = r.readDouble(); break;
-      case 8: out.logicalHeightPt = r.readDouble(); break;
-      case 9: out.elements.push(decodeRenderedElementBox(r.readSubReader())); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeNamedUserFlow(r) {
-  const out = {
-    flowId: "",
-    displayTitle: "",
-    entryScreenSiteId: "",
-    orderedScreenSiteIds: [],
-    edgeIds: [],
-    coverageStatus: COVERAGE_STATUS_NAMES[0],
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.flowId = r.readString(); break;
-      case 2: out.displayTitle = r.readString(); break;
-      case 3: out.entryScreenSiteId = r.readString(); break;
-      case 4: out.orderedScreenSiteIds.push(r.readString()); break;
-      case 5: out.edgeIds.push(r.readString()); break;
-      case 6: out.coverageStatus = COVERAGE_STATUS_NAMES[r.readVarint()] || COVERAGE_STATUS_NAMES[0]; break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeReusableComponentUsage(r) {
-  const out = {
-    componentName: "",
-    definitionLocation: null,
-    isSharedAcrossScreens: false,
-    usedInScreenSiteIds: [],
-    usedInFlowIds: [],
-    childComponentNames: [],
-    usedCopySymbols: [],
-    usedDesignTokenNames: [],
-    unresolvedSymbolReferences: [],
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.componentName = r.readString(); break;
-      case 2: out.definitionLocation = decodeSourceCodeLocation(r.readSubReader()); break;
-      case 3: out.isSharedAcrossScreens = r.readBool(); break;
-      case 4: out.usedInScreenSiteIds.push(r.readString()); break;
-      case 5: out.usedInFlowIds.push(r.readString()); break;
-      case 6: out.childComponentNames.push(r.readString()); break;
-      case 7: out.usedCopySymbols.push(r.readString()); break;
-      case 8: out.usedDesignTokenNames.push(r.readString()); break;
-      case 9: out.unresolvedSymbolReferences.push(r.readString()); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeCopySymbolUsage(r) {
-  const out = {
-    copySymbol: "",
-    previewText: "",
-    definitionLocation: null,
-    usedInComponentNames: [],
-    usedInScreenSiteIds: [],
-    usedInFlowIds: [],
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.copySymbol = r.readString(); break;
-      case 2: out.previewText = r.readString(); break;
-      case 3: out.definitionLocation = decodeSourceCodeLocation(r.readSubReader()); break;
-      case 4: out.usedInComponentNames.push(r.readString()); break;
-      case 5: out.usedInScreenSiteIds.push(r.readString()); break;
-      case 6: out.usedInFlowIds.push(r.readString()); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeDesignTokenDeclaration(r) {
-  const out = {
-    tokenAxis: "",
-    tokenName: "",
-    sourceLocation: null,
-    usedInComponentNames: [],
-    usedInScreenSiteIds: [],
-    usedInFlowIds: [],
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.tokenAxis = r.readString(); break;
-      case 2: out.tokenName = r.readString(); break;
-      case 3: out.sourceLocation = decodeSourceCodeLocation(r.readSubReader()); break;
-      case 4: out.usedInComponentNames.push(r.readString()); break;
-      case 5: out.usedInScreenSiteIds.push(r.readString()); break;
-      case 6: out.usedInFlowIds.push(r.readString()); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeRenderedFragmentRef(r) {
-  const out = {
-    screenSiteId: "",
-    stateId: "",
-    deviceProfileId: "",
-    appearance: "",
-    dynamicTypeSize: "",
-    scenarioId: "",
-    fragmentHtmlPath: "",
-    elementBoxesPbPath: "",
-    browserPngPath: "",
-    referencePngPath: "",
-    contentHash: "",
-    contentDiffPct: 0,
-  };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.screenSiteId = r.readString(); break;
-      case 2: out.stateId = r.readString(); break;
-      case 3: out.deviceProfileId = r.readString(); break;
-      case 4: out.appearance = r.readString(); break;
-      case 5: out.dynamicTypeSize = r.readString(); break;
-      case 6: out.scenarioId = r.readString(); break;
-      case 7: out.fragmentHtmlPath = r.readString(); break;
-      case 8: out.elementBoxesPbPath = r.readString(); break;
-      case 9: out.browserPngPath = r.readString(); break;
-      case 10: out.referencePngPath = r.readString(); break;
-      case 11: out.contentHash = r.readString(); break;
-      case 12: out.contentDiffPct = r.readDouble(); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-export function decodeApplicationScreenGraph(arrayBuffer) {
-  const r = new ProtoWireReader(new Uint8Array(arrayBuffer));
-  const out = {
-    schemaVersion: 0,
-    appIdentifier: "",
-    appDisplayName: "",
-    buildId: "",
-    sourceTreeHash: "",
-    builtAtUnixMs: 0,
-    renderBackend: "",
-    overallCoverageStatus: COVERAGE_STATUS_NAMES[0],
-    allScreensContactSheetPath: "",
-    deviceProfiles: [],
-    dynamicTypePresets: [],
-    regions: [],
-    screenSites: [],
-    transitionEdges: [],
-    namedFlows: [],
-    reusableComponents: [],
-    copySymbols: [],
-    designTokens: [],
-    availableScenarioIds: [],
-    renderedFragments: [],
-    unverifiedSites: [],
-    lockedAppearance: "",
-    totalViewBranchCount: 0,
-    executedViewBranchCount: 0,
-    viewBranches: [],
-  };
-
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.schemaVersion = r.readVarint(); break;
-      case 2: out.appIdentifier = r.readString(); break;
-      case 3: out.appDisplayName = r.readString(); break;
-      case 4: out.buildId = r.readString(); break;
-      case 5: out.sourceTreeHash = r.readString(); break;
-      case 6: out.builtAtUnixMs = r.readVarint(); break;
-      case 7: out.renderBackend = r.readString(); break;
-      case 8: out.overallCoverageStatus = COVERAGE_STATUS_NAMES[r.readVarint()] || COVERAGE_STATUS_NAMES[0]; break;
-      case 9: out.allScreensContactSheetPath = r.readString(); break;
-      case 10: out.deviceProfiles.push(decodeDeviceHardwareProfile(r.readSubReader())); break;
-      case 11: out.dynamicTypePresets.push(decodeDynamicTypePreset(r.readSubReader())); break;
-      case 12: out.regions.push(decodeApplicationRegion(r.readSubReader())); break;
-      case 13: out.screenSites.push(decodeScreenSiteDefinition(r.readSubReader())); break;
-      case 14: out.transitionEdges.push(decodeNavigationTransitionEdge(r.readSubReader())); break;
-      case 15: out.namedFlows.push(decodeNamedUserFlow(r.readSubReader())); break;
-      case 16: out.reusableComponents.push(decodeReusableComponentUsage(r.readSubReader())); break;
-      case 17: out.copySymbols.push(decodeCopySymbolUsage(r.readSubReader())); break;
-      case 18: out.designTokens.push(decodeDesignTokenDeclaration(r.readSubReader())); break;
-      case 19: out.availableScenarioIds.push(r.readString()); break;
-      case 20: out.renderedFragments.push(decodeRenderedFragmentRef(r.readSubReader())); break;
-      case 21: out.unverifiedSites.push(decodeUnverifiedSite(r.readSubReader())); break;
-      case 22: out.lockedAppearance = r.readString(); break;
-      case 23: out.totalViewBranchCount = r.readVarint(); break;
-      case 24: out.executedViewBranchCount = r.readVarint(); break;
-      case 25: out.viewBranches.push(decodeViewBranchCoverageRecord(r.readSubReader())); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function decodeScenarioSummary(r) {
-  const out = { scenarioId: "", displayTitle: "", description: "", pinnedClockIso8601: "" };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.scenarioId = r.readString(); break;
-      case 2: out.displayTitle = r.readString(); break;
-      case 3: out.description = r.readString(); break;
-      case 4: out.pinnedClockIso8601 = r.readString(); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-export function decodeSampleDataScenarioManifest(arrayBuffer) {
-  const r = new ProtoWireReader(new Uint8Array(arrayBuffer));
-  const out = { schemaVersion: 0, defaultScenarioId: "", scenarios: [] };
-  while (r.hasMore()) {
-    const { fieldNumber, wireType } = r.readTag();
-    switch (fieldNumber) {
-      case 1: out.schemaVersion = r.readVarint(); break;
-      case 2: out.defaultScenarioId = r.readString(); break;
-      case 3: out.scenarios.push(decodeScenarioSummary(r.readSubReader())); break;
-      default: r.skipField(wireType);
-    }
-  }
-  return out;
-}
-
-function isHtmlFallbackResponse(res) {
-  const ct = (res.headers.get("content-type") || "").toLowerCase();
-  return ct.includes("text/html");
-}
-
-export async function discoverDemoAppsManifest() {
-  try {
-    const res = await fetch("./apps.json", { cache: "no-cache" });
-    if (!res.ok || isHtmlFallbackResponse(res)) return null;
-    const data = await res.json();
-    if (!data || !Array.isArray(data.apps) || data.apps.length === 0) return null;
-    return data;
-  } catch {
-    return null;
-  }
-}
-
-export function normalizeBasePath(basePath) {
-  if (!basePath) return "./artifacts";
-  return String(basePath).replace(/\/+$/, "");
-}
-
-function normalizeJsonGraph(raw) {
-  return {
-    schemaVersion: raw.schemaVersion || 0,
-    appIdentifier: raw.appIdentifier || "",
-    appDisplayName: raw.appDisplayName || "",
-    buildId: raw.buildId || "static",
-    sourceTreeHash: raw.sourceTreeHash || "",
-    builtAtUnixMs: raw.builtAtUnixMs || 0,
-    renderBackend: raw.renderBackend || "",
-    overallCoverageStatus: raw.overallCoverageStatus || COVERAGE_STATUS_NAMES[0],
-    allScreensContactSheetPath: raw.allScreensContactSheetPath || "",
-    deviceProfiles: raw.deviceProfiles || [],
-    dynamicTypePresets: raw.dynamicTypePresets || [],
-    regions: raw.regions || [],
-    screenSites: raw.screenSites || [],
-    transitionEdges: raw.transitionEdges || [],
-    namedFlows: raw.namedFlows || [],
-    reusableComponents: raw.reusableComponents || [],
-    copySymbols: raw.copySymbols || [],
-    designTokens: raw.designTokens || [],
-    availableScenarioIds: raw.availableScenarioIds || [],
-    renderedFragments: raw.renderedFragments || [],
-    unverifiedSites: raw.unverifiedSites || [],
-    lockedAppearance: raw.lockedAppearance || "",
-    totalViewBranchCount: raw.totalViewBranchCount || 0,
-    executedViewBranchCount: raw.executedViewBranchCount || 0,
-    viewBranches: raw.viewBranches || [],
-  };
-}
-
-export async function fetchCompiledProtobufBundle(basePath = "/artifacts", isStaticMode = false) {
-  const root = normalizeBasePath(basePath);
-  const query = isStaticMode ? "" : `?t=${Date.now()}`;
-  const fetchOpts = isStaticMode ? { cache: "default" } : { cache: "no-store" };
-
-  let graph = null;
-  const pbRes = await fetch(`${root}/application_screen_graph.pb${query}`, fetchOpts).catch(() => null);
-  if (pbRes && pbRes.ok && !isHtmlFallbackResponse(pbRes)) {
-    const graphBuf = await pbRes.arrayBuffer();
-    graph = decodeApplicationScreenGraph(graphBuf);
-  } else {
-    const jsonRes = await fetch(`${root}/application_screen_graph.json${query}`, fetchOpts);
-    if (!jsonRes.ok || isHtmlFallbackResponse(jsonRes)) {
-      throw new Error(`Failed to fetch application screen graph from ${root} (${jsonRes.status})`);
-    }
-    graph = normalizeJsonGraph(await jsonRes.json());
-  }
-
-  let scenarios = { schemaVersion: 2, defaultScenarioId: "default", scenarios: [] };
-  const scenPbRes = await fetch(`${root}/sample_data_scenarios.pb${query}`, fetchOpts).catch(() => null);
-  if (scenPbRes && scenPbRes.ok && !isHtmlFallbackResponse(scenPbRes)) {
-    const scenBuf = await scenPbRes.arrayBuffer();
-    scenarios = decodeSampleDataScenarioManifest(scenBuf);
-  } else {
-    const scenJsonRes = await fetch(`${root}/sample_data_scenarios.json${query}`, fetchOpts).catch(() => null);
-    if (scenJsonRes && scenJsonRes.ok && !isHtmlFallbackResponse(scenJsonRes)) {
-      const parsed = await scenJsonRes.json();
-      scenarios = {
-        schemaVersion: parsed.schemaVersion || 2,
-        defaultScenarioId: parsed.defaultScenarioId || parsed.scenarios?.[0]?.scenarioId || "default",
-        scenarios: parsed.scenarios || [],
-      };
-    }
-  }
-  return { graph, scenarios };
-}
+export const decodeApplicationScreenGraph = data => decode(ApplicationScreenGraph, new Uint8Array(data))
+export const decodeLayoutAuditReport = data => decode(LayoutAuditReport, new Uint8Array(data))
+export const decodeSampleDataScenarioManifest = data => decode(SampleDataScenarioManifest, new Uint8Array(data))
+export const decodeRenderedScreenElementBoxes = data => decode(RenderedScreenElementBoxes, new Uint8Array(data))
