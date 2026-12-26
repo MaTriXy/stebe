@@ -72,9 +72,8 @@ pub fn resolve_and_verify_journey(
             let rs = mk_step(StepBase { kind: "edit", before: before_site.clone(), after: before_site, world: wname.clone(), act: st.target.clone(), lbl: "Edit ${st.target}", exp_scr: cur_scr, rec_id: sel_id.clone(), summary: "Edit ${st.target} = $disp_val" })
             rs.expected_modal_case = active_modal.clone()
             rs.step_value = st.value.clone()
-            rs.control_action_arg = fc.binding_path.clone()
-            rs.control_guard_expr = fc.guard_expr.clone()
-            rs.control_disabled_expr = fc.disabled_expr.clone()
+            rs.control_action_arg = fc.binding_path.clone(); rs.field_range_expr = fc.range_expr.clone()
+            rs.control_guard_expr = fc.guard_expr.clone(); rs.control_disabled_expr = fc.disabled_expr.clone()
             rs.sheet_is_new = modal_is_new.clone()
             out_steps.push(move rs)
         } else if st.kind.text == "assert" {
@@ -88,10 +87,10 @@ pub fn resolve_and_verify_journey(
             }
             let cid = ""; let hlbl = "Dismiss"; let cg = ""; let cd = ""
             if modal_kind == "sheet" && !modal_sheet_q.is_empty() {
-                if pick_sheet_control(all_controls, modal_sheet_q, "dismiss", local_ints, modal_bools, sel_id, wsample, st.kind.span, j.name.text)? is .Some(wc) {
-                    cid = wc.control_id.clone(); hlbl = resolve_label(wc.label_expr, "dismiss", copy_map)
-                    cg = wc.guard_expr.clone(); cd = wc.disabled_expr.clone()
+                let .Some(wc) = pick_sheet_control(all_controls, modal_sheet_q, "dismiss", local_ints, modal_bools, sel_id, wsample, st.kind.span, j.name.text)? else {
+                    fail err(st.kind.span, "E_JOURNEY_NO_CONTROL", "journey '${j.name.text}' cannot dismiss sheet '$modal_sheet_q': no enabled dismiss control exists")
                 }
+                cid = wc.control_id.clone(); hlbl = resolve_label(wc.label_expr, "dismiss", copy_map); cg = wc.guard_expr.clone(); cd = wc.disabled_expr.clone()
             }
             let was_edit = !pending_edit_title.is_empty()
             let rtitle = rec_title_for(sel_id, live_titles, wsample)

@@ -25,18 +25,57 @@ priv fn has_unlabeled_value_arg(node: ViewNode) -> bool {
     false
 }
 
+priv fn build_populated_collection_counts(modules: Vec<StebeModule>) -> Map<str, u64> {
+    let counts = Map.new<str, u64>()
+    let seed_name = ""
+    let has_empty_world = false
+    for m in modules {
+        for a in m.apps {
+            for pb in a.provides {
+                if pb.env_name.text == "live" || pb.env_name.text == "test" { continue }
+                if pb.seed_sample.is_empty() { has_empty_world = true }
+                else if seed_name.is_empty() { seed_name = pb.seed_sample.clone() }
+            }
+        }
+    }
+    if has_empty_world || seed_name.is_empty() { return move counts }
+    let by_type = Map.new<str, u64>()
+    for m in modules {
+        for sf in m.sample_files {
+            if sf.name != seed_name { continue }
+            for sm in sf.summaries {
+                by_type.insert(sm.entity_type.clone(), sm.entity_ids.len())
+            }
+        }
+    }
+    for m in modules {
+        for st in m.stores {
+            for q in st.members {
+                if q.kind == "query" && q.return_ty.starts_with("[") && q.return_ty.ends_with("]") && q.params.is_empty() {
+                    let elem = q.return_ty[1..q.return_ty.len() - 1].clone()
+                    if by_type.lookup(elem) is .Some(cnt) {
+                        if cnt > 0 { counts.insert("store.${q.name.text}", cnt) }
+                    }
+                }
+            }
+        }
+    }
+    move counts
+}
+
 priv fn eval_children_exp(
     children: Vec<ViewNode>,
     is_root: bool,
     comps: Map<str, ComponentDecl>,
     visited: Set<str>,
+    colls: Map<str, u64>,
 ) -> (u64, Vec<str>) {
     let texts = 0u64
     let found = Vec.new<str>()
     for ch in children {
-        let r = eval_node_exp(ch, is_root, comps, visited)
+        let r = eval_node_exp(ch, is_root, comps, visited, colls)
         texts += r.0
-        for c in r.1 { add_unique_str(mut found, c) }
+        for c in r.1 { found.push(c.clone()) }
     }
     (texts, move found)
 }
@@ -46,12 +85,24 @@ priv fn eval_node_exp(
     is_root: bool,
     comps: Map<str, ComponentDecl>,
     visited: Set<str>,
+    colls: Map<str, u64>,
 ) -> (u64, Vec<str>) {
     if node.kind == "slot" {
-        return eval_children_exp(node.children, is_root, comps, visited)
+        return eval_children_exp(node.children, is_root, comps, visited, colls)
     }
     if node.kind == "foreach" {
-        // Conservative lower bound: lists may be empty in an empty world.
+        if colls.lookup(node.loop_source) is .Some(cnt) {
+            if cnt > 0 {
+                let inner = eval_children_exp(node.children, false, comps, visited, colls)
+                let rep = Vec.new<str>()
+                let i = 0u64
+                while i < cnt {
+                    for c in inner.1 { rep.push(c.clone()) }
+                    i += 1
+                }
+                return (inner.0 * cnt, move rep)
+            }
+        }
         return (0u64, Vec.new<str>())
     }
     if node.kind == "peerChoices" {
@@ -60,22 +111,28 @@ priv fn eval_node_exp(
     if node.kind == "when" {
         if !node.let_name.is_empty() {
             if !node.else_children.is_empty() {
-                let a = eval_children_exp(node.children, false, comps, visited)
-                let b = eval_children_exp(node.else_children, false, comps, visited)
+                let a = eval_children_exp(node.children, false, comps, visited, colls)
+                let b = eval_children_exp(node.else_children, false, comps, visited, colls)
                 let lo = if a.0 < b.0 { a.0 } else { b.0 }
                 return (lo, intersect_vecs(a.1, b.1))
             }
             if is_root {
-                return eval_children_exp(node.children, true, comps, visited)
+                return eval_children_exp(node.children, true, comps, visited, colls)
             }
             return (0u64, Vec.new<str>())
         }
         let cond = if !node.args.is_empty() { node.args[0].expr } else { "" }
-        if is_const_true(cond) { return eval_children_exp(node.children, is_root, comps, visited) }
-        if is_const_false(cond) { return eval_children_exp(node.else_children, is_root, comps, visited) }
+        if is_const_true(cond) { return eval_children_exp(node.children, is_root, comps, visited, colls) }
+        if is_const_false(cond) { return eval_children_exp(node.else_children, is_root, comps, visited, colls) }
+        if cond.ends_with(".isEmpty") {
+            let base = cond[0..cond.len() - 8].clone()
+            if colls.lookup(base) is .Some(cnt) {
+                if cnt > 0 { return eval_children_exp(node.else_children, is_root, comps, visited, colls) }
+            }
+        }
         if !node.else_children.is_empty() {
-            let a = eval_children_exp(node.children, is_root, comps, visited)
-            let b = eval_children_exp(node.else_children, is_root, comps, visited)
+            let a = eval_children_exp(node.children, is_root, comps, visited, colls)
+            let b = eval_children_exp(node.else_children, is_root, comps, visited, colls)
             let lo = if a.0 < b.0 { a.0 } else { b.0 }
             return (lo, intersect_vecs(a.1, b.1))
         }
@@ -83,11 +140,11 @@ priv fn eval_node_exp(
     }
     if node.kind == "unless" {
         let cond = if !node.args.is_empty() { node.args[0].expr } else { "" }
-        if is_const_false(cond) { return eval_children_exp(node.children, is_root, comps, visited) }
-        if is_const_true(cond) { return eval_children_exp(node.else_children, is_root, comps, visited) }
+        if is_const_false(cond) { return eval_children_exp(node.children, is_root, comps, visited, colls) }
+        if is_const_true(cond) { return eval_children_exp(node.else_children, is_root, comps, visited, colls) }
         if !node.else_children.is_empty() {
-            let a = eval_children_exp(node.children, is_root, comps, visited)
-            let b = eval_children_exp(node.else_children, is_root, comps, visited)
+            let a = eval_children_exp(node.children, is_root, comps, visited, colls)
+            let b = eval_children_exp(node.else_children, is_root, comps, visited, colls)
             let lo = if a.0 < b.0 { a.0 } else { b.0 }
             return (lo, intersect_vecs(a.1, b.1))
         }
@@ -105,29 +162,29 @@ priv fn eval_node_exp(
             texts += 1
         }
         if comps.lookup(nm) is .Some(comp) {
-            add_unique_str(mut found, nm)
+            found.push(nm.clone())
             if !visited.contains(nm) {
                 let next_vis = visited.clone()
                 let _ = next_vis.insert(nm.clone())
-                let cr = eval_node_exp(comp.body, false, comps, next_vis)
+                let cr = eval_node_exp(comp.body, false, comps, next_vis, colls)
                 texts += cr.0
-                for c in cr.1 { add_unique_str(mut found, c) }
+                for c in cr.1 { found.push(c.clone()) }
             }
         }
-        let ch_r = eval_children_exp(node.children, false, comps, visited)
+        let ch_r = eval_children_exp(node.children, false, comps, visited, colls)
         texts += ch_r.0
-        for c in ch_r.1 { add_unique_str(mut found, c) }
+        for c in ch_r.1 { found.push(c.clone()) }
         for cl in node.extra_closures {
-            let er = eval_children_exp(cl.children, false, comps, visited)
+            let er = eval_children_exp(cl.children, false, comps, visited, colls)
             texts += er.0
-            for c in er.1 { add_unique_str(mut found, c) }
+            for c in er.1 { found.push(c.clone()) }
         }
         for md in node.mods {
             if md.name.text == "navigationTitle" { texts += 1 }
             if md.name.text == "toolbar" || md.name.text == "safeAreaInset" || md.name.text == "overlay" || md.name.text == "background" {
-                let mr = eval_children_exp(md.children, false, comps, visited)
+                let mr = eval_children_exp(md.children, false, comps, visited, colls)
                 texts += mr.0
-                for c in mr.1 { add_unique_str(mut found, c) }
+                for c in mr.1 { found.push(c.clone()) }
             }
         }
         return (texts, move found)
@@ -140,6 +197,7 @@ pub fn compute_screen_expectations(plan: StoryboardScreenPlan, modules: Vec<Steb
     for m in modules {
         for c in m.components { comps.insert(c.name.text.clone(), c.clone()) }
     }
+    let colls = build_populated_collection_counts(modules)
     if plan.presentation_kind == "alert" || plan.presentation_kind == "dialog" {
         for m in modules {
             for f in m.flows {
@@ -155,12 +213,12 @@ pub fn compute_screen_expectations(plan: StoryboardScreenPlan, modules: Vec<Steb
     }
     if plan.presentation_kind == "modal_sheet" {
         let found = Vec.new<str>()
-        if !plan.target_component.is_empty() { add_unique_str(mut found, plan.target_component) }
+        if !plan.target_component.is_empty() { found.push(plan.target_component.clone()) }
         if comps.lookup(plan.target_component) is .Some(comp) {
             let vis = Set.new<str>()
             let _ = vis.insert(plan.target_component.clone())
-            let r = eval_node_exp(comp.body, true, comps, vis)
-            for c in r.1 { add_unique_str(mut found, c) }
+            let r = eval_node_exp(comp.body, true, comps, vis, colls)
+            for c in r.1 { found.push(c.clone()) }
             return (r.0, move found)
         }
         return (0u64, move found)
@@ -170,7 +228,7 @@ pub fn compute_screen_expectations(plan: StoryboardScreenPlan, modules: Vec<Steb
             if "${m.name.text}.${f.name.text}" != plan.flow_qname { continue }
             for vw in f.views {
                 if vw.state_name.text != plan.name { continue }
-                return eval_node_exp(vw.body, true, comps, Set.new<str>())
+                return eval_node_exp(vw.body, true, comps, Set.new<str>(), colls)
             }
         }
     }

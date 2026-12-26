@@ -584,16 +584,59 @@ func scanEmptyLiveAdapterBodies(fileName string, tokens []swiftToken) []swiftBou
 			pos++
 		}
 
-		if bodyBraceIdx >= 0 && bodyBraceIdx+1 < n && tokens[bodyBraceIdx+1].kind == tokRBrace {
-			violations = append(violations, swiftBoundaryViolation{
-				file:    fileName,
-				line:    tok.line,
-				code:    "E_EMPTY_ADAPTER_BODY",
-				message: fmt.Sprintf("live adapter method '%s' has an empty '{}' body; implement real OS/service behavior in Adapters/ instead of a no-op stub", funcName),
-			})
+		if bodyBraceIdx >= 0 {
+			endIdx := skipBalancedTokens(tokens, bodyBraceIdx, tokLBrace, tokRBrace)
+			if endIdx > bodyBraceIdx {
+				inner := tokens[bodyBraceIdx+1 : endIdx-1]
+				if isNoOpSwiftBody(inner) {
+					violations = append(violations, swiftBoundaryViolation{
+						file:    fileName,
+						line:    tok.line,
+						code:    "E_EMPTY_ADAPTER_BODY",
+						message: fmt.Sprintf("live adapter method '%s' has an empty or no-op body; implement real OS/service behavior in Adapters/ instead of a stub", funcName),
+					})
+				}
+			}
 		}
 	}
 	return violations
+}
+
+func isNoOpSwiftBody(inner []swiftToken) bool {
+	if len(inner) == 0 {
+		return true
+	}
+	// Strip standalone semicolons.
+	var toks []swiftToken
+	for _, t := range inner {
+		if t.kind != tokSemi {
+			toks = append(toks, t)
+		}
+	}
+	if len(toks) == 0 {
+		return true
+	}
+	// `{ return }`, `{ () }`, `{ return () }`
+	if len(toks) == 1 && toks[0].kind == tokIdent && !toks[0].quoted && toks[0].text == "return" {
+		return true
+	}
+	if len(toks) == 2 && toks[0].kind == tokLParen && toks[1].kind == tokRParen {
+		return true
+	}
+	if len(toks) == 3 && toks[0].kind == tokIdent && toks[0].text == "return" && toks[1].kind == tokLParen && toks[2].kind == tokRParen {
+		return true
+	}
+	// `{ _ = () }` or `{ _ = <ident> }`
+	if len(toks) >= 3 && toks[0].kind == tokIdent && toks[0].text == "_" && toks[1].kind == tokOther && toks[1].text == "=" {
+		rest := toks[2:]
+		if len(rest) == 1 && rest[0].kind == tokIdent {
+			return true
+		}
+		if len(rest) == 2 && rest[0].kind == tokLParen && rest[1].kind == tokRParen {
+			return true
+		}
+	}
+	return false
 }
 
 func checkImportedModules(fileName string, compilerModules []string, tokenImports []swiftImportSite, isAdapter bool) []swiftBoundaryViolation {

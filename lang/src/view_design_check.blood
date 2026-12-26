@@ -90,11 +90,35 @@ priv fn extract_button_role_case(expr: str) -> str {
 }
 
 pub fn check_view_design(node: ViewNode, m: StebeModule, idx: SymbolIndex, env: TokenCheckEnv) fails { Problem } {
-    check_view_design_ctx(node, m, idx, env, false)?
+    check_view_design_ctx(node, m, idx, env, false, false, false)?
 }
 
-priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, env: TokenCheckEnv, in_toolbar: bool) fails { Problem } {
+pub fn check_sheet_view_design(node: ViewNode, m: StebeModule, idx: SymbolIndex, env: TokenCheckEnv) fails { Problem } {
+    check_view_design_ctx(node, m, idx, env, false, false, true)?
+}
+
+priv fn is_cancel_toolbar_item(node: ViewNode) -> bool {
+    if node.name.text != "ToolbarItem" { return false }
+    for a in node.args {
+        if a.label == "placement" && (a.expr == ".cancellationAction" || a.expr == "ToolbarItemPlacement.cancellationAction") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, env: TokenCheckEnv, in_toolbar: bool, in_cancel_tb: bool, in_sheet: bool) fails { Problem } {
     let child_tb = in_toolbar || node.name.text == "ToolbarItem" || node.name.text == "ToolbarItemGroup"
+    let child_cancel = in_cancel_tb || is_cancel_toolbar_item(node)
+    if child_cancel && node.kind == "view" && node.name.text == "Button" {
+        for a in node.args {
+            if a.is_action && a.action_target != "dismiss" && (in_sheet || a.action_dismiss) {
+                fail err_fix(a.span, "E_CANCEL_MUTATES",
+                    "cancellationAction button invokes '${a.action_target}'; cancel controls must only dismiss without mutating state",
+                    "use `action: dismiss` for cancellationAction buttons")
+            }
+        }
+    }
     if node.kind == "peerChoices" {
         let resolved = resolve_visible_symbol(idx, m, node.peer_role.text, "role", node.peer_role.span)?
         if resolved.is_none() {
@@ -246,17 +270,17 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
         }
         let mod_tb = child_tb || md.name.text == "toolbar"
         for mc in md.children {
-            check_view_design_ctx(mc, m, idx, env, mod_tb)?
+            check_view_design_ctx(mc, m, idx, env, mod_tb, child_cancel, in_sheet)?
         }
     }
 
     for ch in node.children {
-        check_view_design_ctx(ch, m, idx, env, child_tb)?
+        check_view_design_ctx(ch, m, idx, env, child_tb, child_cancel, in_sheet)?
     }
     for ec in node.else_children {
-        check_view_design_ctx(ec, m, idx, env, child_tb)?
+        check_view_design_ctx(ec, m, idx, env, child_tb, child_cancel, in_sheet)?
     }
     for cl in node.extra_closures {
-        for ch in cl.children { check_view_design_ctx(ch, m, idx, env, child_tb)? }
+        for ch in cl.children { check_view_design_ctx(ch, m, idx, env, child_tb, child_cancel, in_sheet)? }
     }
 }

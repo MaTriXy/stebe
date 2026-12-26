@@ -579,18 +579,29 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
     if !expectedComponents.isEmpty {
-        var observedCompNames = Set<String>()
+        var requiredCounts: [String: Int] = [:]
+        var orderedRequired: [String] = []
+        for exp in expectedComponents {
+            let shortExp = exp.split(separator: ".").last.map(String.init) ?? exp
+            if requiredCounts[shortExp] == nil {
+                orderedRequired.append(shortExp)
+            }
+            requiredCounts[shortExp, default: 0] += 1
+        }
+        var observedCompCounts: [String: Int] = [:]
         for inst in componentInstances {
             if let cname = inst.component_name?.trimmingCharacters(in: .whitespacesAndNewlines), !cname.isEmpty {
-                observedCompNames.insert(cname)
-                if let last = cname.split(separator: ".").last {
-                    observedCompNames.insert(String(last))
-                }
+                let shortObs = cname.split(separator: ".").last.map(String.init) ?? cname
+                observedCompCounts[shortObs, default: 0] += 1
             }
         }
-        let missingComps = expectedComponents.filter { exp in
-            let shortExp = exp.split(separator: ".").last.map(String.init) ?? exp
-            return !observedCompNames.contains(exp) && !observedCompNames.contains(shortExp)
+        var missingComps: [String] = []
+        for shortExp in orderedRequired {
+            let need = requiredCounts[shortExp] ?? 1
+            let got = observedCompCounts[shortExp] ?? 0
+            if got < need {
+                missingComps.append(need > 1 ? "\(shortExp) (got \(got)/\(need))" : shortExp)
+            }
         }
         if !missingComps.isEmpty {
             if coverageStatus == .complete {
@@ -603,10 +614,10 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
                 code: "MISSING_COMPONENT_ATTRIBUTION",
                 rect: RectPt(x: 0, y: 0, width: W, height: H),
                 affectedNodeId: "",
-                affectedComponentName: missingComps.first ?? "",
+                affectedComponentName: orderedRequired.first ?? "",
                 detail: "compiler expected component(s) [\(missingComps.joined(separator: ", "))] missing from component_instances",
-                measuredValue: "observed=[\(observedCompNames.sorted().joined(separator: ", "))]",
-                expectedValue: "expected=[\(expectedComponents.joined(separator: ", "))]",
+                measuredValue: "observed=[\(observedCompCounts.keys.sorted().map { "\($0):\(observedCompCounts[$0] ?? 0)" }.joined(separator: ", "))]",
+                expectedValue: "expected=[\(orderedRequired.map { "\($0):\(requiredCounts[$0] ?? 1)" }.joined(separator: ", "))]",
                 fix: "ensure StebeComponentBoundsKey and StebeExportModalHook.wrapSheet capture component bounds on primary screens and sheets",
                 scrollStepIndex: 0
             ))
@@ -1391,8 +1402,19 @@ var audits: [ScreenAudit] = []
 var totalErrors = 0
 var totalWarns = 0
 var skippedNoPng = 0
-var validCapturedSites = Set<String>()
-var reportedMissingSites = Set<String>()
+var validCapturedKeys = Set<String>()
+var reportedMissingKeys = Set<String>()
+var observedAppearances: [String] = []
+for entry in manifest {
+    let app = (entry.appearance ?? "light").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let norm = app.isEmpty ? "light" : app
+    if !observedAppearances.contains(norm) {
+        observedAppearances.append(norm)
+    }
+}
+if observedAppearances.isEmpty {
+    observedAppearances = ["light"]
+}
 let fm = FileManager.default
 
 func emitScreenAudit(_ a: ScreenAudit) {
@@ -1414,22 +1436,26 @@ for entry in manifest {
     let boxesUrl = exportDir.appendingPathComponent(entry.element_boxes_json_path)
     let boxesValid = isNonEmptyFile(boxesUrl, fm: fm)
 
+    let entryApp = (entry.appearance ?? "light").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normApp = entryApp.isEmpty ? "light" : entryApp
+    let captureKey = "\(entry.screen_site_id)|\(normApp)"
+
     if !pngValid || !boxesValid {
         if isExpected || !refPng.isEmpty {
             let reason: String
             if refPng.isEmpty {
-                reason = "expected screen \"\(entry.screen_site_id)\" has empty reference_png_path in render_manifest.json"
+                reason = "expected screen \"\(entry.screen_site_id)\" (\(normApp)) has empty reference_png_path in render_manifest.json"
             } else if !pngValid {
-                reason = "screen \"\(entry.screen_site_id)\" reference PNG \"\(refPng)\" is missing or 0 bytes"
+                reason = "screen \"\(entry.screen_site_id)\" (\(normApp)) reference PNG \"\(refPng)\" is missing or 0 bytes"
             } else {
-                reason = "screen \"\(entry.screen_site_id)\" element_boxes file \"\(entry.element_boxes_json_path)\" is missing or 0 bytes"
+                reason = "screen \"\(entry.screen_site_id)\" (\(normApp)) element_boxes file \"\(entry.element_boxes_json_path)\" is missing or 0 bytes"
             }
-            reportedMissingSites.insert(entry.screen_site_id)
+            reportedMissingKeys.insert(captureKey)
             emitScreenAudit(makeMissingCaptureAudit(
                 screenSiteId: entry.screen_site_id,
                 stateId: entry.state_id ?? "",
                 deviceProfileId: entry.device_profile_id ?? "iphone-17-pro",
-                appearance: entry.appearance ?? "light",
+                appearance: normApp,
                 dynamicTypeSize: entry.dynamic_type_size ?? "default",
                 scenarioId: entry.scenario_id ?? "",
                 reason: reason
@@ -1441,19 +1467,23 @@ for entry in manifest {
     }
 
     let a = try auditScreen(entry, baseDir: exportDir, expectedSpec: expectedBySite[entry.screen_site_id])
-    validCapturedSites.insert(entry.screen_site_id)
+    validCapturedKeys.insert(captureKey)
     emitScreenAudit(a)
 }
 
 for spec in expectedScreens {
-    if validCapturedSites.contains(spec.screen_site_id) || reportedMissingSites.contains(spec.screen_site_id) {
-        continue
+    for app in observedAppearances {
+        let key = "\(spec.screen_site_id)|\(app)"
+        if validCapturedKeys.contains(key) || reportedMissingKeys.contains(key) {
+            continue
+        }
+        reportedMissingKeys.insert(key)
+        emitScreenAudit(makeMissingCaptureAudit(
+            screenSiteId: spec.screen_site_id,
+            appearance: app,
+            reason: "compiler-expected screen \"\(spec.screen_site_id)\" (\(app)) is missing from render_manifest.json"
+        ))
     }
-    reportedMissingSites.insert(spec.screen_site_id)
-    emitScreenAudit(makeMissingCaptureAudit(
-        screenSiteId: spec.screen_site_id,
-        reason: "compiler-expected screen \"\(spec.screen_site_id)\" is missing from render_manifest.json"
-    ))
 }
 
 if let reportJsonPath {

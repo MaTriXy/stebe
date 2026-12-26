@@ -74,6 +74,9 @@ pub fn emit_journey_replay_steps(
         } else if rs.kind == "edit" {
             let sc = SheetScopeVars { param_var: cur_param_var.clone(), draft_var: cur_draft_var.clone(), draft_local_name: cur_draft_local_name.clone(), is_new: cur_sheet_is_new.clone() }
             if check_guards { emit_sheet_guard_check(pad, rj.name, rs, sc, mut out) }
+            if check_guards && !rs.field_range_expr.is_empty() {
+                out.push("${pad}precondition((${rs.field_range_expr}).contains(${rs.step_value}), \"journey ${rj.name}: value ${rs.step_value} for '${rs.action_name}' is outside allowed range ${rs.field_range_expr}\")\n")
+            }
             if !cur_draft_var.is_empty() {
                 let lhs = if !rs.control_action_arg.is_empty() {
                     rewrite_binding_root(rs.control_action_arg, cur_draft_local_name, cur_draft_var)
@@ -208,10 +211,7 @@ pub fn emit_journey_replay_steps(
                 let bound_var = if need_scope && !matched_in_var.is_empty() { matched_in_var.clone() }
                     else if need_scope && !last_eq_var.is_empty() { last_eq_var.clone() }
                     else { "" }
-                let arg = if need_scope && !rs.control_action_arg.is_empty() && (
-                    (!matched_in_var.is_empty() && expr_references_ident(rs.control_action_arg, matched_in_var))
-                    || (!last_eq_var.is_empty() && expr_references_ident(rs.control_action_arg, last_eq_var))
-                ) {
+                let arg = if rs.kind == "tap" && !rs.control_action_arg.is_empty() {
                     rs.control_action_arg.clone()
                 } else if tr.param_ty == "String" && !rs.record_id.is_empty() {
                     "\"${rs.record_id}\""

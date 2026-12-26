@@ -187,16 +187,9 @@ export flow MeetingsMainFlow(items: [MeetingItem], onSave: effect(MeetingItem), 
     }
 }
 "#
-    let rmods = Vec.new<StebeModule>()
-    rmods.push(parse_module("DesignSystem.stebe", base_design_module())?)
-    rmods.push(parse_module("EditFlow.stebe", reversed_sheet)?)
-    let rproj = compile_modules(move rmods)?
-    let rcmp = compare_projects(bproj.modules, bproj.design, rproj.modules, rproj.design)
-    assert rcmp.1
-    assert rcmp.0.contains("EditFlow.MeetingEditorSheet.sheet")
+    let rev_err = compile_error([("DesignSystem.stebe", base_design_module()), ("EditFlow.stebe", reversed_sheet)])
+    assert rev_err.contains("E_CANCEL_MUTATES")
     let pb_before = encode_graph_protobuf(bproj.modules, bproj.index, bproj.design, "base")
-    let pb_rev = encode_graph_protobuf(rproj.modules, rproj.index, rproj.design, "base")
-    assert pb_before != pb_rev
 
     // 5. Redirecting the onSave binding on `present MeetingEditorSheet(...)` is caught by compare & app_graph.pb!
     let redirected_save = r#"

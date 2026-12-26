@@ -177,7 +177,8 @@ pub fn emit_view_support_swift() -> str {
     out.push("public func stebeTextString(_ value: String) -> String { value }\n")
     out.push("public func stebeTextString(_ value: LocalizedStringResource) -> String { String(localized: value) }\n")
     out.push("public func stebeTextString<T>(_ value: T) -> String { String(describing: value) }\n")
-    out.push("public func stebeFormattedText<F: FormatStyle>(_ value: F.FormatInput, format: F) -> String where F.FormatOutput == String { format.format(value) }\n\n")
+    out.push("public func stebeFormattedText<F: FormatStyle>(_ value: F.FormatInput, format: F) -> String where F.FormatOutput == String { format.format(value) }\n")
+    out.push("public func stebeStyledDateText(_ value: Date, isTime: Bool) -> String { isTime ? value.formatted(date: .omitted, time: .shortened) : value.formatted(date: .abbreviated, time: .omitted) }\n\n")
     out.push("public extension View {\n")
     out.push("    @ViewBuilder\n")
     out.push("    func stebeTrackComponent(_ componentName: String, instanceID: String, recordID: String = \"\") -> some View {\n")
@@ -299,6 +300,11 @@ pub fn format_node_text_track(node: ViewNode, copy_keys: Set<str>) -> str {
         let v = map_token_expr(node.args[0].expr)
         let f = map_token_expr(node.args[1].expr)
         return ".stebeTrackText(stebeFormattedText($v, format: $f))"
+    }
+    if node.name.text == "Text" && node.args.len() >= 2 && node.args[1].label == "style" {
+        let v = map_token_expr(node.args[0].expr)
+        let is_time = if node.args[1].expr == ".time" || node.args[1].expr == "Text.DateStyle.time" { "true" } else { "false" }
+        return ".stebeTrackText(stebeStyledDateText($v, isTime: $is_time))"
     }
     if node.name.text == "TextField" || node.name.text == "SecureField" {
         for a in node.args {

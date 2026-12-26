@@ -130,9 +130,9 @@ export function resolveScreen(screens, siteId, stateId, world) {
 function pickJourneyCapture(captures, fallbackPath, appearance) {
   if (captures?.length) {
     const exact = captures.find(c => (c.appearance || 'light').toLowerCase() === appearance && c.renderedPngPath)
-    if (exact) return exact.renderedPngPath
+    return exact ? exact.renderedPngPath : ''
   }
-  return fallbackPath || ''
+  return appearance === 'light' ? (fallbackPath || '') : ''
 }
 
 export function journeys({graph, screens, asset, appearance}) {

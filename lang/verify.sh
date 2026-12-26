@@ -356,7 +356,69 @@ if [ "$MUT4_RC" -eq 0 ]; then
     exit 1
 fi
 grep -q "E_PREVIEW_ADAPTER_IN_LIVE" "$WORK/mut_preview_live.txt"
-echo "PASS: Astra executable-binding mutations rejected (onSave(draft), deleted TextField, openDetail(item.title), Preview in live)"
+
+mkdir -p "$WORK/mut_nav_err"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_nav_err/"
+sed -i '' 's/openDetail(item.id)/openDetail(store.loadErrorMessage)/g' "$WORK/mut_nav_err/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_nav_err" --out "$WORK/mut_nav_err_out" --no-render > "$WORK/mut_nav_err.txt" 2>&1
+MUT5_RC=$?
+set -e
+if [ "$MUT5_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject openDetail(store.loadErrorMessage)" >&2
+    exit 1
+fi
+
+mkdir -p "$WORK/mut_cond_title"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_cond_title/"
+sed -i '' 's/TextField(SyncCopy.titlePlaceholder, text: \$edited.title);/when(let _ = edited.meetings.first) { TextField(SyncCopy.titlePlaceholder, text: \$edited.title); }/' "$WORK/mut_cond_title/SyncUpFormSheet.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_cond_title" --out "$WORK/mut_cond_title_out" --no-render > "$WORK/mut_cond_title.txt" 2>&1
+MUT6_RC=$?
+set -e
+if [ "$MUT6_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject conditional TextField missing on Engineering" >&2
+    exit 1
+fi
+
+mkdir -p "$WORK/mut_cancel_saves"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_cancel_saves/"
+sed -i '' 's/Button(SyncCopy.cancelLabel, action: dismiss);/Button(SyncCopy.cancelLabel, action: onSave(edited), dismiss);/' "$WORK/mut_cancel_saves/SyncUpFormSheet.stebe"
+set +e
+"$WORK/stebe" check "$WORK/mut_cancel_saves" > "$WORK/mut_cancel_saves.txt" 2>&1
+MUT7_RC=$?
+set -e
+if [ "$MUT7_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject Cancel button calling onSave(edited), dismiss" >&2
+    exit 1
+fi
+grep -q "E_CANCEL_MUTATES" "$WORK/mut_cancel_saves.txt"
+
+mkdir -p "$WORK/mut_ctor_alias"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_ctor_alias/"
+sed -i '' 's/SystemSettings.Live;/SystemSettings = PreviewSystemSettings.init();/' "$WORK/mut_ctor_alias/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" check "$WORK/mut_ctor_alias" > "$WORK/mut_ctor_alias.txt" 2>&1
+MUT8_RC=$?
+set -e
+if [ "$MUT8_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject aliased constructor PreviewSystemSettings.init() in provide live" >&2
+    exit 1
+fi
+grep -q "E_PREVIEW_ADAPTER_IN_LIVE" "$WORK/mut_ctor_alias.txt"
+
+mkdir -p "$WORK/mut_slider_999"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_slider_999/"
+sed -i '' 's/edit title = "Platform";/edit durationMinutes = 999; edit title = "Platform";/' "$WORK/mut_slider_999/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_slider_999" --out "$WORK/mut_slider_999_out" --no-render > "$WORK/mut_slider_999.txt" 2>&1
+MUT9_RC=$?
+set -e
+if [ "$MUT9_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject out-of-range Slider value 999 (range 5...30)" >&2
+    exit 1
+fi
+echo "PASS: Astra executable-binding mutations rejected (onSave(draft), deleted TextField, openDetail(item.title/store.loadErrorMessage), conditional TextField, Cancel saves, Preview/alias in live, Slider 999)"
 
 echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"

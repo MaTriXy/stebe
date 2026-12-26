@@ -184,7 +184,11 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
 
     for m in modules {
         for c in m.components {
-            check_view_design(c.body, m, idx, env)?
+            if c.is_sheet {
+                check_sheet_view_design(c.body, m, idx, env)?
+            } else {
+                check_view_design(c.body, m, idx, env)?
+            }
             let qname = "${m.name.text}.${c.name.text}"
             let allowed_slots = Set.new<str>()
             for req in c.required_slots { let _ = allowed_slots.insert(req.text.clone()) }
