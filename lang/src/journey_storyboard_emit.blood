@@ -220,6 +220,16 @@ pub fn emit_journey_storyboard_jobs(
     }
 }
 
+priv fn world_uses_failing_provider(app: AppDecl, world_name: str) -> bool {
+    for pb in app.provides {
+        if pb.world_name() != world_name { continue }
+        for b in pb.bindings {
+            if b.impl_expr.contains("Failing") { return true }
+        }
+    }
+    false
+}
+
 pub fn encode_journey_capture_expectations_pb(
     app: AppDecl,
     app_mod: StebeModule,
@@ -231,13 +241,20 @@ pub fn encode_journey_capture_expectations_pb(
     let all_irs = lower_project_flow_irs(modules, all_wired)
     let resolved_js = resolve_app_journeys(app, app_mod, modules, all_irs, all_wired)
     let exp_by_site = Map.new<str, (u64, Vec<str>)>()
+    let fail_exp_by_site = Map.new<str, (u64, Vec<str>)>()
     for sp in screen_plans {
-        exp_by_site.insert(sp.screen_site_id.clone(), compute_screen_expectations(sp, modules))
+        exp_by_site.insert(sp.screen_site_id.clone(), compute_screen_expectations_for_world(sp, modules, false))
+        fail_exp_by_site.insert(sp.screen_site_id.clone(), compute_screen_expectations_for_world(sp, modules, true))
     }
     for rj in resolved_js {
         if !journey_needs_step_captures(app, rj, all_irs) { continue }
+        let is_fail_world = world_uses_failing_provider(app, rj.world_name)
         if !is_preview_world(app, rj.world_name) {
-            let exp = exp_by_site.lookup(rj.start_screen_site_id) ?? (0u64, Vec.new<str>())
+            let exp = if is_fail_world {
+                fail_exp_by_site.lookup(rj.start_screen_site_id) ?? (0u64, Vec.new<str>())
+            } else {
+                exp_by_site.lookup(rj.start_screen_site_id) ?? (0u64, Vec.new<str>())
+            }
             let sb = std.bytes.Bytes.new()
             pb_string(mut sb, 1, "journey.${rj.name}.start")
             pb_string(mut sb, 5, "journey_capture")
