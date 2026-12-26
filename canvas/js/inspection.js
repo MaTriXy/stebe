@@ -55,11 +55,13 @@ export function gallery(model, selected) {
   if (!model.components.length) return html + '<p>No rendered component bounds in this appearance.</p>'
   for (const [i,c] of model.components.entries()) {
     let thumbnail = ''
-    for (const [screen,instances] of c.instances) {
-      for (const instance of instances.toSorted((a,b) => Number(unobscured(screen,b))-Number(unobscured(screen,a)))) {
-        thumbnail = crop(screen,instance)
-        if (thumbnail) break
-      }
+    // Prefer a complete instance in a native preview, even if the first
+    // use of the component was halfway down a long scrolling screen.
+    const candidates = [...c.instances].flatMap(([screen,items]) => items.map(item => ({
+      screen, item, rank: unobscured(screen,item) ? (item.scrollStepIndex ? 1 : 0) : 2,
+    })))
+    for (const {screen,item} of candidates.sort((a,b) => a.rank-b.rank)) {
+      thumbnail = crop(screen,item)
       if (thumbnail) break
     }
     const uses = c.sites.size ? `<small>Declared on ${count(c.sites.size,'screen')}</small>` : ''

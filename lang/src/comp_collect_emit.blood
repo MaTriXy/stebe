@@ -108,6 +108,7 @@ pub fn lookup_ctrl_identity(
 }
 
 priv struct CompWalkCtx {
+    sample: bool = false,
     owner_qname: str,
     state_name: str,
     eff_params: Map<str, ParamDecl>,
@@ -185,7 +186,9 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
                 let idp = lookup_ctrl_identity(ctx.control_map, ctx.owner_qname, ctx.state_name, a.span, a.action_target)
                 let cid_esc = escape_swift_str(idp.0)
                 let lbl_esc = escape_swift_str(idp.1)
-                if a.action_target == "dismiss" {
+                if ctx.sample {
+                    out.push("${cur_pad}stebeMissing.remove(\"${a.action_target}|$cid_esc\")\n")
+                } else if a.action_target == "dismiss" {
                     out.push("${cur_pad}stebeDismiss(\"$cid_esc\", \"$lbl_esc\")\n")
                 } else if ctx.eff_params.lookup(a.action_target) is .Some(ep) {
                     if ep.is_commit {
@@ -200,7 +203,10 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
         } else if node.name.text == "NavigationLink" {
             for a in node.args {
                 if a.label != "to" { continue }
-                if ctx.eff_params.lookup(a.root_ident) is .Some(ep) {
+                if ctx.sample {
+                    let idp = lookup_ctrl_identity(ctx.control_map, ctx.owner_qname, ctx.state_name, a.span, a.root_ident)
+                    out.push("${cur_pad}stebeMissing.remove(\"${a.root_ident}|${escape_swift_str(idp.0)}\")\n")
+                } else if ctx.eff_params.lookup(a.root_ident) is .Some(ep) {
                     let idp = lookup_ctrl_identity(ctx.control_map, ctx.owner_qname, ctx.state_name, a.span, a.root_ident)
                     let cid_esc = escape_swift_str(idp.0)
                     let lbl_esc = escape_swift_str(idp.1)
@@ -211,7 +217,7 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
             }
         } else if ctx.active_collectors.contains(node.name.text) {
             if ctx.comps.lookup(node.name.text) is .Some(child_comp) {
-                emit_comp_child_call(node, child_comp, ctx.eff_params, cur_pad, mut out)
+                emit_comp_child_call(node, child_comp, ctx, cur_pad, mut out)
             }
         }
         for md in node.mods { for mc in md.children { emit_comp_walk_node(mc, ctx, cur_pad, mut uid, mut out) } }
@@ -228,7 +234,7 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
     }
 }
 
-priv fn emit_comp_child_call(node: ViewNode, child: ComponentDecl, outer_effs: Map<str, ParamDecl>, pad: str, mut out: str) {
+priv fn emit_comp_child_call(node: ViewNode, child: ComponentDecl, ctx: CompWalkCtx, pad: str, mut out: str) {
     let by_lbl = Map.new<str, ViewArg>()
     for a in node.args { if !a.label.is_empty() { by_lbl.insert(a.label.clone(), a.clone()) } }
     let parts = Vec.new<str>()
@@ -240,14 +246,19 @@ priv fn emit_comp_child_call(node: ViewNode, child: ComponentDecl, outer_effs: M
     }
     parts.push("stebeExplicitRec: stebeExplicitRec")
     parts.push("stebeHits: stebeHits")
-    parts.push("stebeDismiss: stebeDismiss")
+    if !ctx.sample { parts.push("stebeDismiss: stebeDismiss") }
     for p in child.params {
         if !p.is_effect { continue }
         let .Some(a) = by_lbl.lookup(p.name.text) else { continue }
         let pn = swift_ident(p.name.text)
-        if !a.is_action && outer_effs.contains(a.expr) {
+        if ctx.sample {
+            let action = if a.is_action { a.action_target.clone() } else { a.expr.clone() }
+            let args = "id, _, _"
+            for _i in 0..count_type_args(p.effect_arg_ty) { args.push(", _") }
+            parts.push("$pn: { $args in stebeMissing.remove(\"${escape_swift_str(action)}|\" + id) }")
+        } else if !a.is_action && ctx.eff_params.contains(a.expr) {
             parts.push("$pn: ${swift_ident(a.expr)}")
-        } else if a.is_action && outer_effs.lookup(a.action_target) is .Some(oep) {
+        } else if a.is_action && ctx.eff_params.lookup(a.action_target) is .Some(oep) {
             let dis_expr = if a.action_dismiss { "true" } else { "stebeDis" }
             let oarg = if oep.effect_arg_ty.is_empty() { "" } else { ", ${map_token_expr(a.action_arg)}" }
             let extra_ign = ""

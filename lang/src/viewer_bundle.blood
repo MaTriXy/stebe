@@ -26,6 +26,7 @@ priv struct RunnerScreen {
     screen_site_id: str,
     state_id: str,
     nav_title: str,
+    unavailable: Vec<str>,
 }
 
 @derive(Copy)
@@ -70,10 +71,17 @@ priv fn bind_journeys(
     }
     let screen_file = "$out/resolved_expected_screens.json"
     let titles = Map.new<str, str>()
+    let unavailable = Set.new<str>()
     for s in viewer_input<Vec<RunnerScreen>>(screen_file)? {
         let key = capture_key(s.screen_site_id, s.state_id)
         if titles.contains(key) { fail bundle_error(screen_file, "duplicate expectation for $key") }
         titles.insert(move key, s.nav_title.clone())
+        for id in s.unavailable { let _ = unavailable.insert("${s.screen_site_id}|${s.state_id}|$id") }
+    }
+    for edge in mut graph.transition_edges {
+        let site = capture_key(edge.source_screen_site_id, edge.source_state_id)
+        let control = sample_control_key(edge.action_name, edge.trigger_node_id)
+        edge.unavailable_in_sample = unavailable.contains("$site|$control")
     }
     for j in journeys {
         let record = CompiledJourneyRecord {

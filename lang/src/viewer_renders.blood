@@ -13,6 +13,7 @@ priv struct RenderArtifact {
     dynamic_type_size: str,
     element_boxes_json_path: str,
     reference_png_path: str,
+    thumbnail_png_path: str,
     content_hash: str,
 }
 
@@ -25,6 +26,7 @@ priv fn render_file(file: str, suffix: str) -> str fails { ProblemList } {
 
 priv fn attach_frames(boxes: RenderedScreenElementBoxes, mut edges: Vec<NavigationTransitionEdge>) {
     for i in 0..edges.len() {
+        if edges[i].unavailable_in_sample { continue }
         if edges[i].source_screen_site_id != boxes.screen_site_id || edges[i].source_state_id != boxes.state_id { continue }
         let id = edges[i].trigger_node_id.clone()
         if id.is_empty() { continue }
@@ -46,12 +48,35 @@ priv fn attach_frames(boxes: RenderedScreenElementBoxes, mut edges: Vec<Navigati
     }
 }
 
-priv fn convert_artifact(out: str, a: RenderArtifact, baseline: bool, mut graph: ApplicationScreenGraph)
+priv struct GeometryIndexes {
+    variants: Map<str, u64> = Map.new<str, u64>(),
+    files: Vec<ScreenGeometryIndex> = [],
+}
+
+priv fn geometry_path(index: u64) -> str { "renders/$index.geometry.pb" }
+
+// Keep the interactive tree cheap to open even on a high-latency connection.
+// Journey steps are inspected individually, never part of the initial tree.
+priv fn add_geometry(mut indexes: GeometryIndexes, move boxes: RenderedScreenElementBoxes) -> str {
+    let variant = "${boxes.scenario_id}|${boxes.appearance}|${boxes.device_profile_id}|${boxes.dynamic_type_size}"
+    let index = indexes.variants.lookup(variant) ?? indexes.files.len()
+    if index == indexes.files.len() {
+        indexes.variants.insert(move variant, index)
+        indexes.files.push(ScreenGeometryIndex {})
+    }
+    boxes.elements = []
+    indexes.files[index].screens.push(move boxes)
+    geometry_path(index)
+}
+
+priv fn convert_artifact(out: str, a: RenderArtifact, baseline: bool, target: CaptureTarget,
+                         mut indexes: GeometryIndexes, mut graph: ApplicationScreenGraph)
     -> RenderedScreenFragmentRef needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
 {
     let json = render_file(a.element_boxes_json_path, ".element_boxes.json")?
     let pb = "${json[0..json.len() - 5]}.pb"
     let png = render_file(a.reference_png_path, ".png")?
+    let thumbnail = render_file(a.thumbnail_png_path, ".thumbnail.png")?
     let boxes = viewer_input<RenderedScreenElementBoxes>("$out/$json")?
     if a.screen_site_id != boxes.screen_site_id || a.state_id != boxes.state_id ||
        a.appearance != boxes.appearance || a.dynamic_type_size != boxes.dynamic_type_size ||
@@ -60,13 +85,16 @@ priv fn convert_artifact(out: str, a: RenderArtifact, baseline: bool, mut graph:
         fail bundle_error(json, "capture identity differs from the native render manifest")
     }
     if std.sys.Fs.stat("$out/$png")?.len == 0 { fail bundle_error(png, "empty reference image") }
+    if std.sys.Fs.stat("$out/$thumbnail")?.len == 0 { fail bundle_error(thumbnail, "empty thumbnail") }
     std.sys.Fs.write("$out/$pb", boxes.encode())?
     if baseline { attach_frames(boxes, mut graph.transition_edges) }
+    let geometry = if target is .Screen { add_geometry(mut indexes, move boxes) } else { "" }
     RenderedScreenFragmentRef {
         screen_site_id: a.screen_site_id.clone(), state_id: a.state_id.clone(),
         device_profile_id: a.device_profile_id.clone(), appearance: a.appearance.clone(),
         dynamic_type_size: a.dynamic_type_size.clone(), scenario_id: a.scenario_id.clone(),
-        element_boxes_pb_path: move pb, reference_png_path: move png, content_hash: a.content_hash.clone(),
+        element_boxes_pb_path: move pb, reference_png_path: move png, thumbnail_png_path: move thumbnail,
+        geometry_index_pb_path: move geometry, content_hash: a.content_hash.clone(),
     }
 }
 
@@ -74,6 +102,7 @@ priv fn attach_capture(target: CaptureTarget, move fragment: RenderedScreenFragm
     let path = fragment.reference_png_path
     let capture = JourneyStepCaptureRef {
         appearance: fragment.appearance.clone(), rendered_png_path: path.clone(),
+        thumbnail_png_path: fragment.thumbnail_png_path.clone(),
         element_boxes_pb_path: fragment.element_boxes_pb_path.clone(),
     }
     match target {
@@ -139,6 +168,7 @@ fn attach_renders(out: str, targets: Map<str, CaptureTarget>, appearances: Vec<s
     let seen = Set.new<str>()
     let profiles = Set.new<str>()
     let presets = Set.new<str>()
+    let indexes = GeometryIndexes {}
     let baseline = if appearances.contains("light") { "light" } else { appearances[0].clone() }
     for a in entries {
         let key = capture_key(a.screen_site_id, a.state_id)
@@ -156,7 +186,7 @@ fn attach_renders(out: str, targets: Map<str, CaptureTarget>, appearances: Vec<s
                 preset_id: a.dynamic_type_size.clone(), display_name: humanize_ident(a.dynamic_type_size),
             })
         }
-        let fragment = convert_artifact(out, a, a.appearance == baseline, mut graph)?
+        let fragment = convert_artifact(out, a, a.appearance == baseline, target, mut indexes, mut graph)?
         attach_capture(target, move fragment, mut graph)
     }
     for key in targets.keys_view() {
@@ -165,6 +195,9 @@ fn attach_renders(out: str, targets: Map<str, CaptureTarget>, appearances: Vec<s
         }
     }
     if !measured.is_empty() { fail bundle_error(manifest, "audit contains measurements for unknown captures") }
+    for i in 0..indexes.files.len() {
+        std.sys.Fs.write("$out/${geometry_path(i)}", indexes.files[i].encode())?
+    }
     graph.layout_audit_pb_path = "layout_audit.pb"
     graph.all_screens_contact_sheet_path = "layout.png"
     apply_coverage(audit, mut graph)

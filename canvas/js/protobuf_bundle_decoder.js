@@ -149,6 +149,7 @@ const NavigationTransitionEdge = {
   16: ['verificationSource', 'string'],
   17: ['foldedHomogeneousItemCount', 'uint32'],
   18: ['scenarioId', 'string'],
+  19: ['unavailableInSample', 'bool'],
 }
 
 const ViewBranchCoverageRecord = {
@@ -279,6 +280,8 @@ const RenderedScreenFragmentRef = {
   10: ['referencePngPath', 'string'],
   11: ['contentHash', 'string'],
   12: ['contentDiffPct', 'double'],
+  13: ['thumbnailPngPath', 'string'],
+  14: ['geometryIndexPbPath', 'string'],
 }
 
 const SampleDataScenarioSummary = {
@@ -298,6 +301,7 @@ const JourneyStepCaptureRef = {
   1: ['appearance', 'string'],
   2: ['renderedPngPath', 'string'],
   3: ['elementBoxesPbPath', 'string'],
+  4: ['thumbnailPngPath', 'string'],
 }
 
 const CompiledJourneyStepRecord = {
@@ -465,3 +469,4 @@ export const decodeApplicationScreenGraph = data => decode(ApplicationScreenGrap
 export const decodeLayoutAuditReport = data => decode(LayoutAuditReport, new Uint8Array(data))
 export const decodeSampleDataScenarioManifest = data => decode(SampleDataScenarioManifest, new Uint8Array(data))
 export const decodeRenderedScreenElementBoxes = data => decode(RenderedScreenElementBoxes, new Uint8Array(data))
+export const decodeScreenGeometryIndex = data => decode({1:['screens', RenderedScreenElementBoxes, true]}, new Uint8Array(data))

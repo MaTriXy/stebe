@@ -1,0 +1,40 @@
+namespace stebe
+
+// Use the journey collectors in the sample's actual Swift scope. A control
+// outside the viewport is still offered, a control in an untaken branch is
+// not. One enabled instance suffices, even if it is the last row in a list.
+fn emit_sample_controls(
+    view: StateViewDecl, ir: FlowIR, project: CompiledProject, comps: Map<str, ComponentDecl>,
+    pad: str, mut out: str,
+) {
+    let leaves = Set.new<str>()
+    for c in project.controls {
+        if c.control_kind != "ChildCallback" && c.control_kind != "PeerChoices" {
+            let _ = leaves.insert(c.control_id.clone())
+        }
+    }
+    let keys = Vec.new<str>()
+    for c in ir.controls {
+        // A callback without a resolved leaf is unknown. Only rule out
+        // controls for which we can run the exact same collector as a tap.
+        if c.from_state == view.state_name.text && leaves.contains(c.control_id) {
+            keys.push("\"${escape_swift_str(sample_control_key(c.action_name, c.control_id))}\"")
+        }
+    }
+    if keys.is_empty() { return }
+    let ctx = CompWalkCtx {
+        sample: true, owner_qname: ir.flow_qname.clone(), state_name: view.state_name.text.clone(),
+        eff_params: Map.new<str, ParamDecl>(), comps: comps.clone(),
+        active_collectors: collect_active_collector_comps(project.modules),
+        control_map: build_control_track_map(ir.controls, Map.new<str, str>()),
+    }
+    let uid = 0u64
+    out.push("${pad}do {\n")
+    out.push("${pad}    var stebeMissing: Set<String> = [${std.text.join(keys, ", ")}]\n")
+    out.push("${pad}    let stebeHits = StebeHitCounter(), stebeExplicitRec = \"\"\n")
+    out.push("${pad}    _ = (stebeHits, stebeExplicitRec)\n")
+    emit_comp_walk_node(view.body, ctx, "$pad    ", mut uid, mut out)
+    out.push("${pad}    acc.unavailable = stebeMissing.sorted()\n${pad}}\n")
+}
+
+fn sample_control_key(action: str, id: str) -> str { "$action|$id" }

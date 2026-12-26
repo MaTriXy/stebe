@@ -1,9 +1,10 @@
 import {
-  decodeApplicationScreenGraph, decodeRenderedScreenElementBoxes, decodeLayoutAuditReport,
+  decodeApplicationScreenGraph, decodeRenderedScreenElementBoxes, decodeLayoutAuditReport, decodeScreenGeometryIndex,
 } from './protobuf_bundle_decoder.js'
 
 async function request(url, signal) {
-  const response = await fetch(url, { signal, cache: 'no-cache' })
+  const versioned = new URL(url, document.baseURI).searchParams.has('b')
+  const response = await fetch(url, { signal, cache: versioned ? 'default' : 'no-cache' })
   if (response.status === 404 || response.headers.get('content-type')?.includes('text/html')) return null
   if (!response.ok) throw Error('Could not load ' + url + ' (' + response.status + ')')
   return response
@@ -12,7 +13,7 @@ async function request(url, signal) {
 export async function discoverApps() {
   const response = await request('./apps.json')
   const manifest = await response?.json()
-  return manifest?.apps?.length ? manifest : null
+  return manifest?.apps?.length || manifest?.live ? manifest : null
 }
 
 async function binary(url, decode, signal) {
@@ -37,12 +38,11 @@ function directory(path) {
   return url
 }
 
-export async function loadBundle(basePath, preference, signal, params = new URLSearchParams()) {
-  let root = directory(basePath || '.')
+export async function loadBundle(basePath, preference, signal, params = new URLSearchParams(), live = false) {
+  let root = directory(basePath || (live ? './artifacts' : '.'))
   const readGraph = () => binary(new URL('application_screen_graph.pb', root), decodeApplicationScreenGraph, signal)
   let graph = await readGraph()
-  let live = false
-  if (!graph && !basePath) {
+  if (!graph && !basePath && !live) {
     root = directory('./artifacts')
     graph = await readGraph()
     live = true
@@ -59,7 +59,8 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
   const appearance = graph.lockedAppearance ||
     (appearances.has(preference) ? preference : appearances.has('light') ? 'light' : [...appearances][0])
   const captures = graph.renderedFragments.filter(f => f.appearance === appearance)
-  const worlds = [...new Set(captures.map(f => f.scenarioId).filter(Boolean))]
+  const rendered = new Set(captures.map(f => f.scenarioId).filter(Boolean))
+  const worlds = [...new Set([...graph.availableScenarioIds.filter(id => rendered.has(id)), ...rendered])]
   const requested = graph.journeys.find(j => j.journeyId === params.get('journey'))?.worldName ||
     params.get('sample') || params.get('state')
   const world = worlds.includes(requested) ? requested : worlds[0]
@@ -79,39 +80,41 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
         if (variants.some(v => v.deviceProfileId !== ref.deviceProfileId)) title.push(device?.displayName || ref.deviceProfileId)
         if (variants.some(v => v.dynamicTypeSize !== ref.dynamicTypeSize)) title.push(ref.dynamicTypeSize)
       }
-      // The exporter emits sibling filenames inside element_boxes.pb and
-      // bundle-relative paths in the graph.
-      const captureAsset = path => asset(path, path.includes('/') ? root : asset(ref.elementBoxesPbPath))
       screens.push({
-        site, ref, device, state, title: title.filter(Boolean).join(' · '), asset:captureAsset,
-        image: asset(ref.referencePngPath),
+        site, ref, device, state, title: title.filter(Boolean).join(' · '),
+        image: asset(ref.referencePngPath), thumbnail: asset(ref.thumbnailPngPath),
       })
     }
   }
   const dimensions = ['screenSiteId', 'stateId', 'deviceProfileId', 'appearance', 'dynamicTypeSize', 'scenarioId']
   const matches = (record, ref) => dimensions.every(k => !record[k] || record[k] === ref[k])
+  const geometry = new Map()
+  const key = ref => JSON.stringify(dimensions.map(k => ref[k]))
+  async function indexedBoxes(ref) {
+    const path = ref.geometryIndexPbPath
+    if (!path) return
+    if (!geometry.has(path)) {
+      geometry.set(path, measurement(asset(path), decodeScreenGeometryIndex, signal)
+        .then(index => new Map(index?.screens.map(boxes => [key(boxes), boxes]))))
+    }
+    return (await geometry.get(path)).get(key(ref))
+  }
   async function loadScreen(screen) {
     const { ref, device } = screen
+    // The exporter emits sibling filenames inside element_boxes.pb and
+    // bundle-relative paths in the graph.
+    screen.asset = path => asset(path, path.includes('/') ? root : asset(ref.elementBoxesPbPath))
     if (ref.elementBoxesPbPath) {
-      const boxes = await measurement(asset(ref.elementBoxesPbPath), decodeRenderedScreenElementBoxes, signal)
+      const boxes = await indexedBoxes(ref) ??
+        await measurement(asset(ref.elementBoxesPbPath), decodeRenderedScreenElementBoxes, signal)
       if (boxes && (ref.screenSiteId ? matches(boxes, ref) : boxes.appearance === ref.appearance)) screen.boxes = boxes
     }
-    screen.width = screen.boxes?.logicalWidthPt || device?.logicalWidthPt || 402
-    screen.height = screen.boxes?.logicalHeightPt || device?.logicalHeightPt || 874
+    screen.width = screen.boxes?.logicalWidthPt || device?.logicalWidthPt || screen.width || 402
+    screen.height = screen.boxes?.logicalHeightPt || device?.logicalHeightPt || screen.height || 874
     screen.scrolls = screen.boxes?.scrollRegions.filter(r => r.viewportFramePt && r.maxOffsetYPt > 0 &&
       (r.fullContentPngPath || r.offsetFrames.some(f => f.framePngPath))) || []
   }
-  // Journey captures have their own scroll heights and fixed bars. A step
-  // that added or removed rows must never borrow the initial geometry.
-  const steps = new Map()
-  for (const j of graph.journeys) {
-    if (world && j.worldName && j.worldName !== world) continue
-    for (const ref of [j.startCaptures, ...j.steps.map(s => s.captures)].flat()) {
-      if (ref?.appearance !== appearance || !ref.elementBoxesPbPath) continue
-      steps.set(ref.renderedPngPath, { ref, asset: path => asset(path, asset(ref.elementBoxesPbPath)) })
-    }
-  }
-  const queue = [...screens, ...steps.values()].values()
+  const queue = screens.values()
   const workers = Array.from({length:4}, async () => {
     for (const screen of queue) await loadScreen(screen)
   })
@@ -128,7 +131,7 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
     }
   }
   return {
-    graph, screens, steps, asset, appearance, live, worlds, world, locked: !!graph.lockedAppearance || appearances.size < 2,
+    graph, screens, loadScreen, asset, appearance, live, worlds, world, locked: !!graph.lockedAppearance || appearances.size < 2,
     auditError: outdated ? 'Audit is from a different build.' : !audit ? 'Layout audit unavailable.' : '',
   }
 }
@@ -144,37 +147,37 @@ export function resolveScreen(screens, siteId, stateId, world) {
 
 function pickJourneyCapture(captures, fallbackPath, appearance) {
   if (captures?.length) {
-    const exact = captures.find(c => (c.appearance || 'light').toLowerCase() === appearance && c.renderedPngPath)
-    return exact ? exact.renderedPngPath : ''
+    return captures.find(c => (c.appearance || 'light').toLowerCase() === appearance && c.renderedPngPath)
   }
-  return appearance === 'light' ? (fallbackPath || '') : ''
+  if (fallbackPath && appearance === 'light') return {renderedPngPath:fallbackPath}
 }
 
-export function journeys({graph, screens, steps, asset, appearance}) {
+export function journeys({graph, screens, asset, appearance, loadScreen}) {
   const mode = (appearance || 'light').toLowerCase()
   return graph.journeys.map(j => {
     const stops = []
-    function add(site, state, label, path, hasDedicatedCapture, summary = '') {
+    function add(site, state, label, ref, hasDedicatedCapture, summary = '') {
       const match = resolveScreen(screens, site, state, j.worldName)
       // A captured state need not have a preview. Borrow only the site's device geometry.
-      const screen = match || (path ? resolveScreen(screens, site) : undefined)
+      const screen = match || (hasDedicatedCapture ? resolveScreen(screens, site) : undefined)
       const title = match?.title || screen?.site.displayTitle || [site, state].filter(Boolean).join(' · ')
-      const frame = path ? {
-        image: asset(path), device: screen?.device, width: screen?.width || 402, height: screen?.height || 874,
-        ...steps?.get(path),
-      } : hasDedicatedCapture ? {
-        image: '', device: screen?.device, width: screen?.width || 402, height: screen?.height || 874,
+      // Only a focused step needs scroll geometry. Its content can differ
+      // from the screen's initial state, even on a self-transition.
+      const frame = hasDedicatedCapture ? {
+        ref, title, image: asset(ref?.renderedPngPath), thumbnail: asset(ref?.thumbnailPngPath),
+        device: screen?.device, width: screen?.width || 402, height: screen?.height || 874,
       } : screen
+      if (ref?.elementBoxesPbPath) frame.prepare = () => loadScreen(frame)
       stops.push({screen, frame, title, label, summary})
     }
     const startHasCapture = Boolean(j.startCaptures?.length || j.startRenderedPngPath)
-    const startPath = pickJourneyCapture(j.startCaptures, j.startRenderedPngPath, mode)
-    add(j.startScreenSiteId || j.steps[0]?.screenSiteId, j.steps[0]?.stateId, 'Start', startPath, startHasCapture)
+    const start = pickJourneyCapture(j.startCaptures, j.startRenderedPngPath, mode)
+    add(j.startScreenSiteId || j.steps[0]?.screenSiteId, j.steps[0]?.stateId, 'Start', start, startHasCapture)
     for (const [i, step] of j.steps.entries()) {
       const stepHasCapture = Boolean(step.captures?.length || step.renderedPngPath)
-      const stepPath = pickJourneyCapture(step.captures, step.renderedPngPath, mode)
+      const capture = pickJourneyCapture(step.captures, step.renderedPngPath, mode)
       add(step.targetScreenSiteId, step.targetStateId || j.steps[i + 1]?.stateId,
-        step.humanLabel || step.actionName, stepPath, stepHasCapture, step.stateSummary)
+        step.humanLabel || step.actionName, capture, stepHasCapture, step.stateSummary)
     }
     return { id: j.journeyId, title: j.displayTitle || j.journeyId, world:j.worldName, stops }
   })

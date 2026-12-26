@@ -11,6 +11,8 @@ test "live preview serves the viewer and current captures without exposing the b
         std.sys.write_text("/out/build_status.json", std.json.encode(build))?
         std.sys.write_text("/out/application_screen_graph.pb", "graph")?
         std.sys.write_text("/out/renders/list.reference.png", "current")?
+        std.sys.write_text("/out/renders/list.thumbnail.png", "preview")?
+        std.sys.write_text("/out/renders/0.geometry.pb", "geometry")?
         std.sys.write_text("/out/Product.swift", "source")?
         std.sys.write_text("/out/private.png", "private")?
         std.sys.Fs.symlink("/out/private.png", "/out/renders/link.png")?
@@ -20,6 +22,14 @@ test "live preview serves the viewer and current captures without exposing the b
         assert server.get("/artifacts/application_screen_graph.pb").body_text()? == "graph"
         assert server.get("/artifacts/renders/list.reference.png?b=first").body_text()? == "current"
         assert server.get("/artifacts/renders/list.reference.png?b=old").status == 409
+        let thumb = server.get("/artifacts/renders/list.thumbnail.png?b=first")
+        assert thumb.body_text()? == "preview"
+        assert (thumb.header("Cache-Control") ?? "") == "private, max-age=3600, immutable"
+        let plain = server.get("/artifacts/renders/list.thumbnail.png")
+        assert (plain.header("Cache-Control") ?? "") == "no-store"
+        assert server.get("/artifacts/renders/0.geometry.pb?b=first").body_text()? == "geometry"
+        assert server.get("/artifacts/renders/0.geometry.pb?b=old").status == 409
+        assert server.get("/artifacts/renders/0.geometry.pb?b=first&b=old").status == 400
         assert server.get("/artifacts/Product.swift").status == 404
         assert server.get("/artifacts/renders/link.png").status == 404
         assert server.get("/artifacts/renders/%2e%2e/private.png").status == 404

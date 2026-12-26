@@ -148,6 +148,9 @@ message NavigationTransitionEdge {
   string verification_source = 16; // "verified_mounted_tap", "verified_scrolled_tap", "verified_segmented_picker", "verified_menu_action", "verified_context_menu", "verified_tab_bar", "verified_navigation_back", "static_ast_only"
   uint32 folded_homogeneous_item_count = 17;
   string scenario_id = 18;
+  // The source view did not offer this control in the initial sample.
+  // False does not prove that the destination was visited.
+  bool unavailable_in_sample = 19;
 }
 
 message ViewBranchCoverageRecord {
@@ -267,6 +270,12 @@ message RenderedScreenElementBoxes {
   uint32 observed_text_count = 15;
 }
 
+// A single request for the active sample and appearance. Per-element data
+// stays in the individual element_boxes files for detailed inspection.
+message ScreenGeometryIndex {
+  repeated RenderedScreenElementBoxes screens = 1; // elements omitted
+}
+
 message RenderedScreenFragmentRef {
   string screen_site_id = 1;
   string state_id = 2;
@@ -280,6 +289,8 @@ message RenderedScreenFragmentRef {
   string reference_png_path = 10;
   string content_hash = 11;
   double content_diff_pct = 12;
+  string thumbnail_png_path = 13;
+  string geometry_index_pb_path = 14;
 }
 
 message SampleDataScenarioSummary {
@@ -299,6 +310,7 @@ message JourneyStepCaptureRef {
   string appearance = 1;
   string rendered_png_path = 2;
   string element_boxes_pb_path = 3;
+  string thumbnail_png_path = 4;
 }
 
 message CompiledJourneyStepRecord {

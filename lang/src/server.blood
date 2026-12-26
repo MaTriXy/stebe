@@ -80,8 +80,12 @@ priv layer PreviewRoutes(canvas: str, output: str): http.Exchange
 }
 
 priv fn static_file(req: http.Request, root: str, name: str) -> http.Response needs { std.sys.Fs } {
+    serve_asset(req, root, name, "no-store")
+}
+
+priv fn serve_asset(req: http.Request, root: str, name: str, cache: str) -> http.Response needs { std.sys.Fs } {
     let response = http.serve_file(std.path.OsPath.from_str(root), name, req, http.FileOptions {
-        index: .None, redirect_trailing_slash: false, cache_control: .Some("no-store"),
+        index: .None, redirect_trailing_slash: false, cache_control: .Some(cache.clone()),
         max_buffered_bytes: 64 * 1024 * 1024,
     })
     if name.ends_with(".pb") && (response.status == 200 || response.status == 206) {
@@ -95,7 +99,7 @@ priv fn static_file(req: http.Request, root: str, name: str) -> http.Response ne
 priv fn preview_file(req: http.Request, path: str, canvas: str, output: str) -> http.Response needs { std.sys.Fs } {
     if path.contains("/.") || path.contains("%") { return http.Response.status(404) }
     if path == "/apps.json" {
-        return http.Response.ok("{\"apps\":[]}").with_content_type("application/json").with_header("Cache-Control", "no-store")
+        return http.Response.ok("{\"apps\":[],\"live\":true}").with_content_type("application/json").with_header("Cache-Control", "no-store")
     }
     if path == "/" || path == "/index.html" { return static_file(req, canvas, "index.html") }
     if path == "/api/graph" { return static_file(req, output, "application_screen_graph.json") }
@@ -104,7 +108,7 @@ priv fn preview_file(req: http.Request, path: str, canvas: str, output: str) -> 
 
     if (try std.text.strip_prefix(path, "/artifacts/")) is .Ok(name) {
         let capture = name.starts_with("renders/") && name.split("/").len() == 2 &&
-            (name.ends_with(".element_boxes.pb") || name.ends_with(".png"))
+            (name.ends_with(".element_boxes.pb") || name.ends_with(".geometry.pb") || name.ends_with(".png"))
         if capture || name == "application_screen_graph.pb" || name == "sample_data_scenarios.pb" ||
             name == "layout_audit.pb" || name == "layout.png" {
             return versioned_file(req, output, name)
@@ -120,13 +124,18 @@ priv fn preview_file(req: http.Request, path: str, canvas: str, output: str) -> 
 // The compiler swaps the entire bundle atomically. Check the version after
 // the file read so a newer capture cannot appear under an older graph's URL.
 priv fn versioned_file(req: http.Request, output: str, name: str) -> http.Response needs { std.sys.Fs } {
-    let response = static_file(req, output, name)
-    if req.query().is_empty() { return move response }
+    if req.query().is_empty() { return static_file(req, output, name) }
     let .Ok(raw) = try std.bytes.to_str(req.query()) else { return http.Response.status(400) }
     let .Ok(pairs) = try http.parse_query_pairs(raw) else { return http.Response.status(400) }
-    let .Some(build) = published_preview(output) else { return http.Response.status(409) }
+    let version = ""
     for pair in pairs {
-        if pair.0 == "b" && pair.1 != build.build_id { return http.Response.status(409) }
+        if pair.0 != "b" { continue }
+        if pair.1.is_empty() || !version.is_empty() { return http.Response.status(400) }
+        version = pair.1.clone()
     }
+    if version.is_empty() { return static_file(req, output, name) }
+    let response = serve_asset(req, output, name, "private, max-age=3600, immutable")
+    let .Some(build) = published_preview(output) else { return http.Response.status(409) }
+    if build.build_id != version { return http.Response.status(409) }
     move response
 }

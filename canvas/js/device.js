@@ -1,9 +1,24 @@
 import { escape } from './ui.js'
 
 const position = r => `left:${r.x}px;top:${r.y}px;width:${r.width}px;height:${r.height}px`
-const image = (src, width, height, x = 0, y = 0) =>
-  `<img alt="" draggable="false" src="${escape(src)}" style="${position({x,y,width,height})}">`
+const image = (src, width, height, x = 0, y = 0, preview = false) =>
+  `<img alt="" draggable="false" decoding="async" ${preview?'data-src':'src'}="${escape(src)}" style="${position({x,y,width,height})}">`
 const clip = (frame, html) => `<div class="slice" style="${position(frame)}">${html}</div>`
+
+// Off-screen strips and gallery crops can reference many different captures.
+// In particular, one crop may reference a whole stitched scroll image.
+const visible = new IntersectionObserver(entries => {
+  for (const {target, isIntersecting} of entries) {
+    if (!target.isConnected) continue
+    if (isIntersecting) target.src = target.dataset.src
+    else target.removeAttribute('src')
+  }
+})
+
+export function observePreviews() {
+  visible.disconnect()
+  for (const img of document.querySelectorAll('img[data-src]')) visible.observe(img)
+}
 
 // Prefer the exporter's full stitched scroll capture when present; it already
 // spans (0, 0)..(screen.width, screen.height + maxOffsetYPt) in screen points
@@ -54,7 +69,7 @@ function pinnedRects(s) {
 export function device(s, interactive = false) {
   if (!s?.image) return '<div class="missing">Capture unavailable</div>'
   const cutout = s.device?.topCutoutKind
-  const scroll = interactive && s.scrolls.length
+  const scroll = interactive && s.scrolls?.length
   const fullScroll = scroll && s.scrolls.some(r => {
     const v = r.viewportFramePt
     return v.x <= 0 && v.y <= 0 && v.width >= s.width && v.height >= s.height
@@ -63,7 +78,7 @@ export function device(s, interactive = false) {
     clip(r, image(s.image,s.width,s.height,-r.x,-r.y))).join('') : ''
   return `<div class="device" style="width:${s.width+20}px;height:${s.height+20}px;--radius:${s.device?.cornerRadiusPt ?? 55}px">
     <div class="display" data-cutout="${escape(cutout || 'none')}">
-      ${fullScroll ? '' : image(s.image,s.width,s.height)}
+      ${fullScroll ? '' : image(interactive ? s.image : s.thumbnail || s.image,s.width,s.height,0,0,!interactive)}
       ${scroll ? s.scrolls.map((r,i) => scrollPort(s,r,i)).join('') + fixed : ''}
       <svg class="marks" viewBox="0 0 ${s.width} ${s.height}" aria-hidden="true"></svg>
     </div></div>`
@@ -85,7 +100,10 @@ export function unobscured(s, item) {
 function anchor(s, item) {
   const r = item.framePt
   if (!r) return null
-  const fixed = s.scrolls.some(v => v.pinnedBottomPt && covers(v.pinnedBottomPt,r))
+  // The sheet encloses its scrolling content. Its own frame stays put,
+  // including its toolbar, even when the last row is many screens away.
+  if (item.componentName && item.componentName === s.site?.swiftTypeName) return {r}
+  const fixed = pinnedRects(s).some(bar => covers(bar,r))
   const region = s.scrolls.find(v => overlaps(v.viewportFramePt,r)) ||
     (s.scrolls.length === 1 && r.y >= s.height ? s.scrolls[0] : null)
   if (!region || (fixed && !item.scrollStepIndex)) return {r}
@@ -100,16 +118,16 @@ export function crop(s, item) {
   const {r,region,frame,offset} = a
   if (!(r.width > 0 && r.height > 0)) return ''
   const scale = Math.min(1, 238/r.width, 128/r.height)
-  let src = s.image, w = s.width, h = s.height, x = r.x, y = r.y
+  let src = s.thumbnail || s.image, w = s.width, h = s.height, x = r.x, y = r.y
   if (region?.fullContentPngPath && (offset || !unobscured(s,item))) {
     src = s.asset(region.fullContentPngPath)
     w = s.width
     h = s.height + region.maxOffsetYPt
     y += offset
-  } else if (frame?.framePngPath) src = s.asset(frame.framePngPath)
+  } else if (offset && frame?.framePngPath) src = s.asset(frame.framePngPath)
   else if (offset) return ''
   return `<div class="specimen"><div class="crop" style="width:${r.width*scale}px;height:${r.height*scale}px">
-    ${image(src,w*scale,h*scale,-x*scale,-y*scale)}</div></div>`
+    ${image(src,w*scale,h*scale,-x*scale,-y*scale,true)}</div></div>`
 }
 
 export function badge(issue) {
@@ -184,7 +202,7 @@ export function inspect(node, s, {redline, selected, component, current}) {
       inner.style.transform = `translate3d(0,${-clamped}px,0)`
       const ratio = region.maxOffsetYPt > 0 ? clamped / region.maxOffsetYPt : 0
       indicator.style.transform = `translate3d(0,${ratio * (track - length)}px,0)`
-      redraw()
+      if (items.length) redraw()
     }
     port._setScroll = setScroll
     port._maxScroll = region.maxOffsetYPt

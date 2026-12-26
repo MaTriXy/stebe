@@ -795,6 +795,7 @@ public struct ExportedScreenArtifactSummary: Codable, Sendable {
     public let fragment_html_path: String
     public let element_boxes_json_path: String
     public let reference_png_path: String
+    public let thumbnail_png_path: String
     public let missing_expected_texts: [String]
     public let content_hash: String
     public let html_byte_count: Int

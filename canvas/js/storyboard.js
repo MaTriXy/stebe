@@ -13,7 +13,7 @@ export function storyboard({ graph, screens, world }) {
     Object.assign(screen, {index, incoming: [], outgoing: [], children: []})
   }
   for (const edge of graph.transitionEdges) {
-    if (world && edge.scenarioId && edge.scenarioId !== world) continue
+    if (edge.unavailableInSample || (world && edge.scenarioId && edge.scenarioId !== world)) continue
     const source = resolveScreen(screens, edge.sourceScreenSiteId, edge.sourceStateId, edge.scenarioId)
     const target = resolveScreen(screens, edge.targetScreenSiteId, edge.targetStateId, edge.scenarioId)
     if (!source || !target || source === target) continue
@@ -22,12 +22,17 @@ export function storyboard({ graph, screens, world }) {
     source.outgoing.push(link)
   }
   const roots = new Set([entry, ...regions.map(id => resolveScreen(screens, id)).filter(Boolean)])
+  const previews = []
   const visited = new Set(roots)
   const queue = [...roots]
   for (let i = 0; i < screens.length; i++) {
     if (!queue[i]) {
       const detached = screens.find(s => !visited.has(s))
-      roots.add(detached)
+      // These previews have no parent heading to disambiguate e.g. two
+      // recipe sheets belonging to different tabs.
+      const tab = graph.regions.find(r => r.regionKind === 'main_tab' && r.regionId === detached.site.regionId)
+      if (tab?.displayTitle) detached.previewTitle = tab.displayTitle + ' · ' + detached.title
+      previews.push(detached)
       queue.push(detached)
       visited.add(detached)
     }
@@ -61,7 +66,7 @@ export function storyboard({ graph, screens, world }) {
     else if (['modal_sheet', 'modal_surface'].includes(s.site.presentationKind) ||
       [transition('SHEET'), transition('POPOVER')].includes(kind)) s.role = 'modal'
     else if ([transition('WITHIN_SCREEN_STATE_CHANGE'), transition('REPLACE')].includes(kind) ||
-      s.site.presentationKind === 'root_screen' && !roots.has(s)) s.role = 'state'
+      s.site.presentationKind === 'root_screen' && s.link) s.role = 'state'
     else s.role = 'destination'
     s.size = s === entry ? 1.14 : .82
     s.w = (s.width + 20) * s.size
@@ -80,11 +85,16 @@ export function storyboard({ graph, screens, world }) {
       for (const c of children) list(c, level + 1)
     }
   }
-  for (const root of roots) {
-    if (root !== entry && !regions.includes(root.site.screenSiteId)) outline.push({label:'Other screens'})
-    list(root, 0)
-  }
-  return {entry, roots:[...roots], outline, ...layout([...roots], screens)}
+  for (const root of roots) list(root,0)
+  if (previews.length) outline.push({label:'Other previews'})
+  for (const root of previews) list(root,0)
+  // A detached preview should never turn a single flow into a tab gallery.
+  const home = roots.size === 1 && (entry.children.length || !previews.length) ? branch(entry) : null
+  return {entry, roots:[...roots], previews, home, outline, ...layout([...roots, ...previews], screens)}
+}
+
+export function branch(root) {
+  return [root, ...root.children.flatMap(branch)]
 }
 
 export function bounds(screens) {
@@ -92,6 +102,34 @@ export function bounds(screens) {
     left: Math.min(...screens.map(s => s.x)), right: Math.max(...screens.map(s => s.x + s.w)),
     top: Math.min(...screens.map(s => s.y)), bottom: Math.max(...screens.map(s => s.y + s.h)),
   }
+}
+
+// On a portrait display a wide fork has room for its siblings down the
+// page. Give each generation a column, preserving the same parents and order.
+export function branchColumns(screens, width, height) {
+  const rows = new Map(), routes = []
+  const leaves = screens.filter(s => !s.children.length).length
+  const row = Math.max(1280, ...screens.map(s => s.h + 270))
+  const pitch = Math.max(1300, row*leaves*width/(Math.max(1,height)*screens[0].depth))
+  let next = 0
+  function place(s, x) {
+    const children = s.children.map(c => place(c, x + pitch))
+    const cy = children.length ? (children[0].cy + children.at(-1).cy)/2 : next++ * row
+    const node = {...s, x:x-s.w/2, y:cy-s.h/2, cy}
+    rows.set(s,node)
+    for (const [index, child] of children.entries()) {
+      const start = x+s.w/2+40, fork = x+pitch/2, end = child.x-88
+      routes.push({
+        // Keep the original screen identities for route filtering and hover.
+        a:s, b:s.children[index], text:child.link.humanLabel || child.link.actionName,
+        direction:'right', span:end-fork, tag:[(fork+end)/2,child.cy-70],
+        points:[[start,cy],[fork,cy],[fork,child.cy],[end,child.cy]],
+      })
+    }
+    return node
+  }
+  place(screens[0],0)
+  return {screens:screens.map(s => rows.get(s)), routes, pitch}
 }
 
 function layout(roots, screens) {

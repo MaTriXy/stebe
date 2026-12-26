@@ -1,10 +1,11 @@
 import { $, button, escape, icon, mobile } from './ui.js'
 import { discoverApps, journeys, loadBundle } from './bundle.js'
-import { storyboard } from './storyboard.js'
-import { branch, overview } from './overview.js'
+import { branch, storyboard } from './storyboard.js'
+import { overview } from './overview.js'
 import { gallery, indexInspections, redline } from './inspection.js'
 import { journeyMenu, sequence, stepList, revealStep } from './journey.js'
-import { drawCanvas, rememberOverview, trace, zoomBy } from './viewport.js'
+import { clearCanvas, drawCanvas, rememberOverview, trace, zoomBy } from './viewport.js'
+import { observePreviews } from './device.js'
 
 const app = $('#app'), panel = $('#panel'), outline = $('#outline'), notice = $('#notice')
 const query = new URLSearchParams(location.search)
@@ -35,12 +36,13 @@ function locationState() {
   if (state.component) params.set('component',state.component.name)
   if (model.appearance === 'dark') params.set('theme','dark')
   if (document.documentElement.classList.contains('dark')) params.set('desk','dark')
-  history.replaceState(null,'',location.pathname+(params.size?'?'+params:''))
+  const search = params.size ? '?'+params : ''
+  if (location.search !== search) history.replaceState(null,'',location.pathname+search)
 }
 
 function restore(params) {
   state = initial()
-  const root = model.tree.roots.find(s => s.site.screenSiteId === params.get('tab'))
+  const root = [...model.tree.roots,...model.tree.previews].find(s => s.site.screenSiteId === params.get('tab'))
   if (root) state.branch = branch(root)
   state.fit = params.has('fit')
   state.focus = model.screens.find(s => s.site.screenSiteId === params.get('screen') &&
@@ -54,11 +56,12 @@ function restore(params) {
   } else if (params.get('view') === 'components') {
     state.mode = 'components'
     state.component = model.components.find(c => c.name === params.get('component')) || model.components[0]
+    if (!state.component?.instances.has(state.focus)) state.focus = null
     state.sheet = mobile() ? 'inspector' : ''
   } else if (params.get('view') === 'redline') {
     state.mode = 'redline'
     state.selected = model.issues[Number(params.get('issue'))-1]
-    if (state.selected) state.focus = state.selected.screen
+    state.focus = state.selected?.screen || state.focus || model.issues[0]?.screen || model.incomplete[0] || model.tree.entry
   }
 }
 
@@ -71,7 +74,7 @@ function watch() {
   })
   events.addEventListener('connected', event => {
     const data = JSON.parse(event.data)
-    if (data.buildId && data.buildId !== model.graph.buildId) load()
+    if (data.buildId && data.buildId !== model?.graph.buildId) load()
     else if (data.buildError) {
       notice.hidden = false
       notice.textContent = 'Build failed. Showing the previous build.'
@@ -87,7 +90,7 @@ async function load(params = new URLSearchParams(location.search)) {
   notice.textContent = 'Loading screens…'
   $('#appMenu b').textContent = entry?.name || ''
   try {
-    const next = await loadBundle(entry?.basePath,preference,controller.signal,params)
+    const next = await loadBundle(entry?.basePath,preference,controller.signal,params,catalog?.live)
     if (controller.signal.aborted) return
     next.tree = storyboard(next)
     next.order = next.tree.outline.filter(r => r.screen).map(r => r.screen)
@@ -124,7 +127,7 @@ function outlineRows() {
     ].filter(Boolean).join(' · ')
     return `<button class="outlineItem ${s.role} ${onPath?'onPath':''}" data-screen="${s.index}"
         style="--level:${Math.min(level,6)}" title="${escape(trace)}" aria-current="${!!active}">
-      <span>${escape(s.title)}</span>${extras?'<small>'+extras+'</small>':''}
+      <span>${escape(s.previewTitle || s.title)}</span>${extras?'<small>'+extras+'</small>':''}
       ${s.issues.length ? '<i class="findingDot"></i>' : ''}</button>`
   }).join('')
 }
@@ -181,7 +184,20 @@ function draw() {
   renderOutline()
   renderPanel()
   sequence(state)
-  if (!overview(model,state) && (!state.journey || state.focus)) drawCanvas(model,state)
+  if (overview(model,state) || (state.journey && !state.focus)) clearCanvas()
+  else {
+    drawCanvas(model,state)
+    const frame = state.journey?.stops[state.step].frame
+    if (frame?.prepare) {
+      frame.prepare().then(() => {
+        if (state.focus && state.journey?.stops[state.step].frame === frame) drawCanvas(model,state)
+      }).catch(error => {
+        if (error.name !== 'AbortError') fail(error)
+      })
+      frame.prepare = null
+    }
+  }
+  observePreviews()
   state.restoreOverview = false
   locationState()
 }
@@ -200,11 +216,12 @@ function chooseIssue(issue) {
 }
 
 function toggle(mode) {
+  if (!model) return
   if (state.mode === mode) return reset()
   const focus = state.journey ? null : state.focus
   state = {...initial(),mode}
   if (mode === 'redline') {
-    state.focus = focus || model.issues[0]?.screen || null
+    state.focus = focus || model.issues[0]?.screen || model.incomplete[0] || model.tree.entry
     state.selected = state.focus?.issues[0]
   } else {
     state.component = model.components[0]
@@ -227,6 +244,11 @@ function visit(i, zoom = true) {
 }
 
 function selectScreen(screen) {
+  if (state.component?.instances.has(screen)) {
+    state.focus = screen
+    state.sheet = ''
+    return draw()
+  }
   const audit = state.mode === 'redline'
   state = {...initial(),focus:screen}
   if (audit) state.mode = 'redline'
@@ -237,7 +259,8 @@ function cycle(delta) {
   const {journey, focus} = state
   if (state.component) {
     const matches = [...state.component.instances.keys()]
-    state.focus = matches[(Math.max(0,matches.indexOf(focus))+delta+matches.length)%matches.length]
+    const index = focus ? matches.indexOf(focus) : mobile() ? 0 : delta > 0 ? -1 : 0
+    state.focus = matches[(index+delta+matches.length)%matches.length]
     state.sheet = ''
     return draw()
   }
@@ -264,7 +287,7 @@ document.querySelector('main').onclick = event => {
   if (d.issue !== undefined) return chooseIssue(model.issues[+d.issue-1])
   if (d.screen !== undefined) {
     const screen = model.screens[d.screen]
-    if (target.matches('.phone.current') && !state.component) return
+    if (target.matches('.phone.current')) return
     return selectScreen(screen)
   }
   if (d.journey !== undefined) {
@@ -272,7 +295,7 @@ document.querySelector('main').onclick = event => {
     if (model.worlds.includes(next.world) && next.world !== model.world) {
       return load(new URLSearchParams({journey:next.id}))
     }
-    if (!state.journey && !state.mode && !state.focus) rememberOverview()
+    if (!state.journey && !state.mode && !state.focus && !state.branch && !state.fit) rememberOverview(model.tree)
     state = {...initial(),journey:model.journeys[d.journey]}
   } else if (d.component !== undefined) {
     state = {...initial(),mode:'components',component:model.components[d.component]}
@@ -298,8 +321,9 @@ $('#fit').onclick = () => {
 }
 $('#audit').onclick = () => toggle('redline')
 $('#gallery').onclick = () => toggle('components')
-$('#desk').onclick = () => { desk(!document.documentElement.classList.contains('dark')); locationState() }
+$('#desk').onclick = () => { desk(!document.documentElement.classList.contains('dark')); if (model) locationState() }
 $('#appearance').onclick = () => {
+  if (!model) return
   preference = model.appearance === 'dark' ? 'light' : 'dark'
   const params = new URLSearchParams(location.search)
   params.delete('issue')
@@ -316,9 +340,9 @@ $('#screensToggle').onclick = () => { railOpen = !railOpen; draw() }
 for (const el of [outline,$('#phones')]) {
   el.onmouseover = e => {
     if (!model || !$('#overview').hidden || state.journey || state.mode || state.focus || mobile()) return
-    trace(model.tree,model.screens[e.target.closest('[data-screen]')?.dataset.screen])
+    trace(model.screens[e.target.closest('[data-screen]')?.dataset.screen])
   }
-  el.onmouseleave = () => { if (model && !state.journey && $('#overview').hidden) trace(model.tree,null) }
+  el.onmouseleave = () => { if (model && !state.journey && $('#overview').hidden) trace(null) }
 }
 window.onkeydown = e => {
   if (!model || e.altKey || e.ctrlKey || e.metaKey || e.target.matches('select')) return
@@ -330,15 +354,22 @@ window.onkeydown = e => {
   const control = {f:'#fit', r:'#audit', c:'#gallery', d:'#appearance'}[key]
   if (control) $(control).click()
 }
+let resize
 window.onresize = () => {
-  if (!mobile()) state.sheet = ''
-  draw()
+  cancelAnimationFrame(resize)
+  resize = requestAnimationFrame(() => {
+    if (!mobile()) state.sheet = ''
+    draw()
+  })
 }
 function fail(error) {
   console.error(error)
   notice.hidden = false
   notice.textContent = error.message
-  $('#world').hidden = panel.hidden = outline.hidden = $('#sequence').hidden = true
+  for (const element of [$('#world'), $('#overview'), panel, outline, $('#sequence'), $('#context')]) element.hidden = true
+  clearCanvas()
+  for (const element of [$('#overview'), panel, outline, $('#sequence'), $('#context')]) element.replaceChildren()
+  observePreviews()
   model = null
 }
 

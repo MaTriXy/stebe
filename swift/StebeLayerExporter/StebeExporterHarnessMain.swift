@@ -141,6 +141,24 @@ private final class ExportSummaryCollector: @unchecked Sendable {
     }
 }
 
+// Downsample the native frame once, before PNG encoding. Overview images
+// must not require decoding a full device bitmap for every screen on a phone.
+private func thumbnailPNG(_ image: CGImage) throws -> Data {
+    let scale = min(1, 320.0 / Double(image.width), 768.0 / Double(image.height))
+    let width = max(1, Int((Double(image.width) * scale).rounded()))
+    let height = max(1, Int((Double(image.height) * scale).rounded()))
+    guard let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { throw CocoaError(.fileWriteUnknown) }
+    context.interpolationQuality = .high
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    guard let result = context.makeImage(), let data = UIImage(cgImage: result).pngData()
+    else { throw CocoaError(.fileWriteUnknown) }
+    return data
+}
+
 @MainActor
 public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegate {
     private var phoneWindow: PhoneWindow?
@@ -461,6 +479,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         let htmlFilename = "\(stem).fragment.html"
         let jsonFilename = "\(stem).element_boxes.json"
         let pngFilename = "\(stem).reference.png"
+        let thumbnailFilename = "\(stem).thumbnail.png"
 
         let outDir = outputDirectoryUrl!
         let htmlUrl = outDir.appendingPathComponent(htmlFilename)
@@ -510,6 +529,10 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
                 if let pngData {
                     try pngData.write(to: pngUrl, options: .atomic)
+                    guard let source = cgImage ?? UIImage(data: pngData)?.cgImage else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    try thumbnailPNG(source).write(to: outDir.appendingPathComponent(thumbnailFilename), options: .atomic)
                 }
 
                 for extra in extraImages {
@@ -544,6 +567,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     fragment_html_path: writeHtml ? htmlFilename : "",
                     element_boxes_json_path: jsonFilename,
                     reference_png_path: pngData != nil ? pngFilename : "",
+                    thumbnail_png_path: pngData != nil ? thumbnailFilename : "",
                     missing_expected_texts: missingExpectedTexts,
                     content_hash: contentHash,
                     html_byte_count: writeHtml ? fragmentHtml.utf8.count : 0,
