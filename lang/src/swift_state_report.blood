@@ -52,26 +52,26 @@ pub fn emit_flow_state_reporter(ir: FlowIR, mut out: str) {
     out.push("    #endif\n")
 }
 
-pub fn emit_flow_export_modal_fields(ir: FlowIR, sheet_locals: Vec<(str, str, str)>, mut out: str) {
-    if !ir.has_modals() && sheet_locals.is_empty() { return }
+pub fn emit_flow_export_modal_fields(ir: FlowIR, sheet_states: Vec<str>, mut out: str) {
+    if !ir.has_modals() && sheet_states.is_empty() { return }
     out.push("    #if STEBE_EXPORT_HOST\n")
     if ir.has_modals() {
         out.push("    private let stebeInitialModal: ActiveModal?\n")
         out.push("    @State private var stebeDidApplyInitialModal: Bool = false\n")
     }
-    for sl in sheet_locals {
-        out.push("    private let stebeSheetOverride_${swift_ident(sl.0)}_${swift_ident(sl.1)}: ${sl.2}?\n")
+    for sn in sheet_states {
+        out.push("    private let stebeSheetState_${swift_ident(sn)}: ${sn}.StebeState?\n")
     }
     out.push("    #endif\n")
 }
 
-pub fn emit_flow_inits(f: FlowDecl, ir: FlowIR, init_params: Vec<str>, sheet_locals: Vec<(str, str, str)>, mut out: str) {
+pub fn emit_flow_inits(f: FlowDecl, ir: FlowIR, init_params: Vec<str>, sheet_states: Vec<str>, mut out: str) {
     let has_routes = ir.has_routes()
     let has_modals = ir.has_modals()
     let has_non_focus_locals = for lv in f.locals { if !lv.is_focus { break true } } else { false }
-    if !has_modals && !has_non_focus_locals && sheet_locals.is_empty() {
-        emit_single_flow_init(f, ir, init_params, has_routes, false, false, Vec.new<(str, str, str)>(), mut out)
-        emit_typed_throws_init_if_eligible(f, ir, has_routes, false, false, Vec.new<(str, str, str)>(), mut out)
+    if !has_modals && !has_non_focus_locals && sheet_states.is_empty() {
+        emit_single_flow_init(f, ir, init_params, has_routes, false, false, Vec.new<str>(), mut out)
+        emit_typed_throws_init_if_eligible(f, ir, has_routes, false, false, Vec.new<str>(), mut out)
         return
     }
     let export_params = init_params.clone()
@@ -79,15 +79,15 @@ pub fn emit_flow_inits(f: FlowDecl, ir: FlowIR, init_params: Vec<str>, sheet_loc
     for lv in f.locals {
         if !lv.is_focus { export_params.push("initial_${swift_ident(lv.name.text)}: ${lv.ty} = ${lv.init_expr}") }
     }
-    for sl in sheet_locals {
-        export_params.push("initialSheet_${swift_ident(sl.0)}_${swift_ident(sl.1)}: ${sl.2}? = nil")
+    for sn in sheet_states {
+        export_params.push("initialSheetState_${swift_ident(sn)}: ${sn}.StebeState? = nil")
     }
     out.push("    #if STEBE_EXPORT_HOST\n")
-    emit_single_flow_init(f, ir, export_params, has_routes, has_modals, true, sheet_locals, mut out)
-    emit_typed_throws_init_if_eligible(f, ir, has_routes, has_modals, true, sheet_locals, mut out)
+    emit_single_flow_init(f, ir, export_params, has_routes, has_modals, true, sheet_states, mut out)
+    emit_typed_throws_init_if_eligible(f, ir, has_routes, has_modals, true, sheet_states, mut out)
     out.push("    #else\n")
-    emit_single_flow_init(f, ir, init_params, has_routes, false, false, Vec.new<(str, str, str)>(), mut out)
-    emit_typed_throws_init_if_eligible(f, ir, has_routes, false, false, Vec.new<(str, str, str)>(), mut out)
+    emit_single_flow_init(f, ir, init_params, has_routes, false, false, Vec.new<str>(), mut out)
+    emit_typed_throws_init_if_eligible(f, ir, has_routes, false, false, Vec.new<str>(), mut out)
     out.push("    #endif\n")
 }
 
@@ -129,7 +129,7 @@ priv fn emit_typed_throws_init_if_eligible(
     has_routes: bool,
     with_modals: bool,
     with_export_locals: bool,
-    sheet_locals: Vec<(str, str, str)>,
+    sheet_states: Vec<str>,
     mut out: str,
 ) {
     if ir.requests.is_empty() { return }
@@ -192,9 +192,9 @@ priv fn emit_typed_throws_init_if_eligible(
                 fwd.push("initial_$ln: initial_$ln")
             }
         }
-        for sl in sheet_locals {
-            let key = "initialSheet_${swift_ident(sl.0)}_${swift_ident(sl.1)}"
-            params.push("$key: ${sl.2}? = nil")
+        for sn in sheet_states {
+            let key = "initialSheetState_${swift_ident(sn)}"
+            params.push("$key: ${sn}.StebeState? = nil")
             fwd.push("$key: $key")
         }
     }
@@ -210,7 +210,7 @@ priv fn emit_single_flow_init(
     has_routes: bool,
     with_modals: bool,
     with_export_locals: bool,
-    sheet_locals: Vec<(str, str, str)>,
+    sheet_states: Vec<str>,
     mut out: str,
 ) {
     let fname = ir.name
@@ -235,10 +235,9 @@ priv fn emit_single_flow_init(
         out.push("        self.stebeInitialModal = initialModal\n")
     }
     if with_export_locals {
-        for sl in sheet_locals {
-            let sn = swift_ident(sl.0)
-            let ln = swift_ident(sl.1)
-            out.push("        self.stebeSheetOverride_${sn}_${ln} = initialSheet_${sn}_${ln}\n")
+        for sn in sheet_states {
+            let sni = swift_ident(sn)
+            out.push("        self.stebeSheetState_$sni = initialSheetState_$sni\n")
         }
     }
     out.push("    }\n")

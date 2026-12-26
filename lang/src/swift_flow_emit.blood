@@ -65,8 +65,8 @@ pub fn emit_flow_swift(
         else { out.push("    @State private var ${swift_ident(lv.name.text)}: ${lv.ty}\n") }
     }
     for rq in ir.requests { out.push("    @State private var pending_${rq.name}: Pending_${rq.name}? = nil\n") }
-    let sheet_locals = collect_flow_sheet_locals(ir, all_modules)
-    emit_flow_export_modal_fields(ir, sheet_locals, mut out)
+    let sheet_states = collect_flow_sheet_states(ir, all_modules)
+    emit_flow_export_modal_fields(ir, sheet_states, mut out)
 
     let init_params = Vec.new<str>()
     for p in f.params {
@@ -83,7 +83,7 @@ pub fn emit_flow_swift(
     }
     init_params.push("initialPhase: ${fname}Machine.Phase = $init_case")
     if has_routes { init_params.push("initialPath: [Route] = []") }
-    emit_flow_inits(f, ir, init_params, sheet_locals, mut out)
+    emit_flow_inits(f, ir, init_params, sheet_states, mut out)
 
     let clear_pendings = ""
     for rq in ir.requests { clear_pendings.push(" pending_${rq.name} = nil;") }
@@ -180,30 +180,30 @@ pub fn emit_flow_swift(
         for md in ir.modals {
             if md.kind != "sheet" { continue }
             let inst_id = "$fname.sheet.${md.name}.${md.target_component}"
-            let exp_extra = format_sheet_local_overrides(md.target_component, sheet_locals)
-            if md.param_ty.is_empty() {
-                let sargs = format_present_args_ir(md, "", flow_acts)
-                let exp_sargs = if exp_extra.is_empty() { sargs.clone() } else if sargs.is_empty() { exp_extra.clone() } else { "$sargs, $exp_extra" }
-                out.push("            case .${swift_ident(md.swift_case)}:\n")
-                out.push("                #if STEBE_EXPORT_HOST\n")
-                out.push("                ${md.target_component}($exp_sargs)\n")
-                out.push("                    .stebeTrackComponent(\"${md.target_component}\", instanceID: \"$inst_id\")\n")
-                out.push("                    .stebeWrapExportSheet()\n")
-                out.push("                #else\n")
-                out.push("                ${md.target_component}($sargs)\n")
-                out.push("                #endif\n")
+            let has_state = vec_contains_str(sheet_states, md.target_component)
+            let p_bind = if md.param_ty.is_empty() { "" } else { "(let ${md.param_name})" }
+            let sargs = format_present_args_ir(md, if md.param_ty.is_empty() { "" } else { md.param_name.clone() }, flow_acts)
+            out.push("            case .${swift_ident(md.swift_case)}$p_bind:\n")
+            out.push("                #if STEBE_EXPORT_HOST\n")
+            if has_state {
+                let st_args = format_present_args_from_state(md, all_modules, flow_acts, "stebeSt")
+                out.push("                if let stebeSt = stebeSheetState_${swift_ident(md.target_component)} {\n")
+                out.push("                    ${md.target_component}($st_args)\n")
+                out.push("                        .stebeTrackComponent(\"${md.target_component}\", instanceID: \"$inst_id\")\n")
+                out.push("                        .stebeWrapExportSheet()\n")
+                out.push("                } else {\n")
+                out.push("                    ${md.target_component}($sargs)\n")
+                out.push("                        .stebeTrackComponent(\"${md.target_component}\", instanceID: \"$inst_id\")\n")
+                out.push("                        .stebeWrapExportSheet()\n")
+                out.push("                }\n")
             } else {
-                let sargs = format_present_args_ir(md, md.param_name, flow_acts)
-                let exp_sargs = if exp_extra.is_empty() { sargs.clone() } else if sargs.is_empty() { exp_extra.clone() } else { "$sargs, $exp_extra" }
-                out.push("            case .${swift_ident(md.swift_case)}(let ${md.param_name}):\n")
-                out.push("                #if STEBE_EXPORT_HOST\n")
-                out.push("                ${md.target_component}($exp_sargs)\n")
+                out.push("                ${md.target_component}($sargs)\n")
                 out.push("                    .stebeTrackComponent(\"${md.target_component}\", instanceID: \"$inst_id\")\n")
                 out.push("                    .stebeWrapExportSheet()\n")
-                out.push("                #else\n")
-                out.push("                ${md.target_component}($sargs)\n")
-                out.push("                #endif\n")
             }
+            out.push("                #else\n")
+            out.push("                ${md.target_component}($sargs)\n")
+            out.push("                #endif\n")
         }
         let has_non_sheet = for md in ir.modals { if md.kind != "sheet" { break true } } else { false }
         if has_non_sheet { out.push("            default:\n                EmptyView()\n") }

@@ -136,6 +136,11 @@ pub fn eval_guard(guard: str, ints: Map<str, i64>, bools: Map<str, bool>, rec_id
 
 pub fn describe_guard_state(guard: str, ints: Map<str, i64>, rec_id: str, counts: Map<str, u64>) -> str {
     let s = trim_str(guard)
+    if find_substr(s, " && ") is .Some(p) {
+        let a = describe_guard_state(s[0..p], ints, rec_id, counts)
+        if !a.is_empty() { return move a }
+        return describe_guard_state(s[p + 4..s.len()], ints, rec_id, counts)
+    }
     if s.starts_with("!(") && s.ends_with(")") { s = s[2..s.len() - 1].clone() }
     let ops = [" >= ", " <= ", " == ", " != ", " > ", " < "]
     for op in ops {
@@ -148,6 +153,17 @@ pub fn describe_guard_state(guard: str, ints: Map<str, i64>, rec_id: str, counts
         }
     }
     ""
+}
+
+pub fn guard_has_true_conjunct(guard: str, ints: Map<str, i64>, bools: Map<str, bool>, rec_id: str, counts: Map<str, u64>) -> bool {
+    let ev = eval_guard(guard, ints, bools, rec_id, counts)
+    if ev == .Some(true) { return true }
+    if ev == .Some(false) { return false }
+    if find_substr(guard, " && ") is .Some(p) {
+        return guard_has_true_conjunct(guard[0..p], ints, bools, rec_id, counts)
+            || guard_has_true_conjunct(guard[p + 4..guard.len()], ints, bools, rec_id, counts)
+    }
+    false
 }
 
 pub fn build_copy_text_map(modules: Vec<StebeModule>) -> Map<str, str> {

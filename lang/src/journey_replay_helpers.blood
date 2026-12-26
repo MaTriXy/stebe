@@ -10,9 +10,8 @@ pub struct ReplayEmitOpts {
     stop_after_resolved_idx: i64,
 }
 
-pub struct SheetLocalOverride {
+pub struct SheetStateOverride {
     sheet_name: str,
-    local_name: str,
     swift_var: str,
 }
 
@@ -20,40 +19,50 @@ pub struct ReplayResult {
     final_ir: FlowIR,
     machine_var: str,
     sheet_override_sheet: str,
-    sheet_override_local: str,
     sheet_override_var: str,
     active_tab: str,
 }
 
-pub fn collect_flow_sheet_locals(ir: FlowIR, modules: Vec<StebeModule>) -> Vec<(str, str, str)> {
-    let out = Vec.new<(str, str, str)>()
+pub fn collect_flow_sheet_states(ir: FlowIR, modules: Vec<StebeModule>) -> Vec<str> {
+    let out = Vec.new<str>()
     let seen = Set.new<str>()
     for md in ir.modals {
         if md.kind != "sheet" { continue }
-        for m in modules {
-            for c in m.components {
-                if c.name.text != md.target_component { continue }
-                for lv in c.locals {
-                    if lv.is_focus { continue }
-                    let key = "${c.name.text}::${lv.name.text}"
-                    if seen.insert(move key) {
-                        out.push((c.name.text.clone(), lv.name.text.clone(), lv.ty.clone()))
-                    }
-                }
+        if find_sheet_component(modules, md.target_component) is .Some(c) {
+            let has_loc = for lv in c.locals { if !lv.is_focus { break true } } else { false }
+            if has_loc && seen.insert(c.name.text.clone()) {
+                out.push(c.name.text.clone())
             }
         }
     }
     move out
 }
 
-pub fn format_sheet_local_overrides(sheet_name: str, sheet_locals: Vec<(str, str, str)>) -> str {
-    let parts = Vec.new<str>()
-    for sl in sheet_locals {
-        if sl.0 != sheet_name { continue }
-        let sn = swift_ident(sl.0)
-        let ln = swift_ident(sl.1)
-        parts.push("stebeInitial_$ln: stebeSheetOverride_${sn}_${ln}")
+pub fn format_present_args_from_state(
+    md: IRModal,
+    modules: Vec<StebeModule>,
+    flow_acts: Set<str>,
+    st_var: str,
+) -> str {
+    let eff_by_label = Map.new<str, str>()
+    for a in md.present_args {
+        if !a.label.is_empty() {
+            let ev = if flow_acts.contains(a.expr) { "trigger_${a.expr}" } else { map_token_expr(a.expr) }
+            eff_by_label.insert(a.label.clone(), move ev)
+        }
     }
+    let parts = Vec.new<str>()
+    if find_sheet_component(modules, md.target_component) is .Some(c) {
+        for p in c.params {
+            let pn = swift_ident(p.name.text)
+            if p.is_effect {
+                if eff_by_label.lookup(p.name.text) is .Some(ev) { parts.push("$pn: $ev") }
+            } else {
+                parts.push("$pn: $st_var.$pn")
+            }
+        }
+    }
+    parts.push("stebeInitialState: $st_var")
     std.text.join(parts, ", ")
 }
 
@@ -64,6 +73,13 @@ pub fn find_sheet_component(modules: Vec<StebeModule>, sheet_name: str) -> Optio
         }
     }
     .None
+}
+
+pub fn sheet_has_state(modules: Vec<StebeModule>, sheet_name: str) -> bool {
+    if find_sheet_component(modules, sheet_name) is .Some(c) {
+        for lv in c.locals { if !lv.is_focus { return true } }
+    }
+    false
 }
 
 pub fn build_sheet_init_call_args(c: ComponentDecl, md: IRModal, payload_var: str) -> str {
@@ -158,35 +174,6 @@ pub fn find_route_by_name(ir: FlowIR, name: str) -> Option<IRRoute> {
     .None
 }
 
-pub fn find_sheet_local_draft_var(modules: Vec<StebeModule>, sheet_name: str) -> str {
-    for m in modules {
-        for c in m.components {
-            if c.name.text == sheet_name {
-                for lv in c.locals {
-                    if !lv.is_focus { return lv.name.text.clone() }
-                }
-            }
-        }
-    }
-    "edited"
-}
-
-pub fn find_sheet_draft_type(modules: Vec<StebeModule>, sheet_name: str) -> str {
-    for m in modules {
-        for c in m.components {
-            if c.name.text == sheet_name {
-                for lv in c.locals {
-                    if !lv.is_focus { return lv.ty.clone() }
-                }
-                for p in c.params {
-                    if p.name.text == "draft" { return p.ty.clone() }
-                }
-            }
-        }
-    }
-    ""
-}
-
 pub fn split_record_bindings(rb: str) -> Vec<str> {
     let out = Vec.new<str>()
     if rb.is_empty() { return move out }
@@ -221,31 +208,30 @@ pub fn journey_has_edit(rj: ResolvedJourney) -> bool {
     false
 }
 
-pub struct SheetScopeVars {
-    param_var: str,
-    draft_var: str,
-    draft_local_name: str,
-    is_new: str,
+priv fn emit_sheet_scope_bindings(pad: str, sheet_name: str, state_var: str, modules: Vec<StebeModule>, mut out: str) {
+    if state_var.is_empty() { return }
+    if find_sheet_component(modules, sheet_name) is .Some(c) {
+        for p in c.params {
+            if !p.is_effect { let pn = swift_ident(p.name.text); out.push("${pad}let $pn = $state_var.$pn; _ = $pn\n") }
+        }
+        for lv in c.locals {
+            if !lv.is_focus { let ln = swift_ident(lv.name.text); out.push("${pad}let $ln = $state_var.$ln; _ = $ln\n") }
+        }
+    }
 }
 
 pub fn emit_sheet_guard_check(
     pad: str,
     jname: str,
     rs: ResolvedJourneyStep,
-    sc: SheetScopeVars,
+    sheet_name: str,
+    state_var: str,
+    modules: Vec<StebeModule>,
     mut out: str,
 ) {
     if rs.control_guard_expr.is_empty() && rs.control_disabled_expr.is_empty() { return }
     out.push("${pad}do {\n")
-    if !sc.param_var.is_empty() {
-        out.push("${pad}    let draft = ${sc.param_var}; _ = draft\n")
-    }
-    if !sc.draft_var.is_empty() {
-        out.push("${pad}    let ${sc.draft_local_name} = ${sc.draft_var}; _ = ${sc.draft_local_name}\n")
-    }
-    if !sc.is_new.is_empty() {
-        out.push("${pad}    let isNew = ${sc.is_new}; _ = isNew\n")
-    }
+    emit_sheet_scope_bindings("$pad    ", sheet_name, state_var, modules, mut out)
     if !rs.control_guard_expr.is_empty() {
         let eg = escape_swift_str(rs.control_guard_expr)
         out.push("${pad}    precondition(${rs.control_guard_expr}, \"journey $jname: guard '$eg' is false for '${escape_swift_str(rs.human_label)}'\")\n")
@@ -260,24 +246,20 @@ pub fn emit_sheet_guard_check(
 pub fn emit_sheet_tap_effect(
     pad: str,
     rs: ResolvedJourneyStep,
-    sc: SheetScopeVars,
+    sheet_name: str,
+    state_var: str,
+    modules: Vec<StebeModule>,
     mut out: str,
 ) {
     if rs.sheet_save_effect.is_empty() { return }
-    let call_arg = if !rs.control_action_arg.is_empty() { rs.control_action_arg.clone() } else { sc.draft_local_name.clone() }
-    if !sc.draft_var.is_empty() {
+    let call_arg = rs.control_action_arg.clone()
+    if !state_var.is_empty() {
         out.push("${pad}do {\n")
-        if !sc.param_var.is_empty() {
-            out.push("${pad}    let draft = ${sc.param_var}; _ = draft\n")
-        }
-        out.push("${pad}    let ${sc.draft_local_name} = ${sc.draft_var}; _ = ${sc.draft_local_name}\n")
-        if !sc.is_new.is_empty() {
-            out.push("${pad}    let isNew = ${sc.is_new}; _ = isNew\n")
-        }
+        emit_sheet_scope_bindings("$pad    ", sheet_name, state_var, modules, mut out)
         out.push("${pad}    ${rs.sheet_save_effect}($call_arg)\n")
         out.push("${pad}}\n")
     } else if !rs.sheet_draft_expr.is_empty() {
-        out.push("${pad}do { let draft = ${rs.sheet_draft_expr}; let ${sc.draft_local_name} = draft; _ = draft; _ = ${sc.draft_local_name}; ${rs.sheet_save_effect}($call_arg) }\n")
+        out.push("${pad}do { let draft = ${rs.sheet_draft_expr}; _ = draft; ${rs.sheet_save_effect}($call_arg) }\n")
     }
 }
 

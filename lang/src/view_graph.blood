@@ -173,12 +173,15 @@ priv fn walk_wired_node(
     let then_ctx = cur_ctx.clone()
     let else_ctx = cur_ctx.clone()
     if node.kind == "foreach" {
+        let coll = if node.loop_source.starts_with("$") { node.loop_source[1..node.loop_source.len()].clone() } else { node.loop_source.clone() }
         let rb = "${node.loop_item} in ${node.loop_source}"
         then_ctx.record_binding = if cur_ctx.record_binding.is_empty() { move rb } else { "${cur_ctx.record_binding}; $rb" }
+        then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($coll).isEmpty")
     } else if node.kind == "when" && !node.let_name.is_empty() {
         let rb = "${node.let_name} = ${node.let_expr}"
         then_ctx.record_binding = if cur_ctx.record_binding.is_empty() { move rb } else { "${cur_ctx.record_binding}; $rb" }
-        else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "${node.let_expr} == nil")
+        then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "(${node.let_expr}) != nil")
+        else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "(${node.let_expr}) == nil")
     } else if node.kind == "when" && !node.args.is_empty() {
         let cond = node.args[0].expr.clone()
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)

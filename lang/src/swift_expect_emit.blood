@@ -46,14 +46,24 @@ priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, loop_item: 
         out.push("${ip}acc.texts += 1\n")
     } else if node.kind == "foreach" {
         let src = map_token_expr(ex_strip_dollar(node.loop_source))
-        let item = swift_ident(ex_strip_dollar(node.loop_item))
-        out.push("${ip}for $item in $src {\n${ip}    _ = $item\n")
-        emit_ex_children(node.children, comps, item, "$ip    ", mut out)
+        let raw_item = ex_strip_dollar(node.loop_item)
+        if raw_item == "_" {
+            out.push("${ip}for _ in $src {\n")
+            emit_ex_children(node.children, comps, "", "$ip    ", mut out)
+        } else {
+            let item = swift_ident(raw_item)
+            out.push("${ip}for $item in $src {\n${ip}    _ = $item\n")
+            emit_ex_children(node.children, comps, item, "$ip    ", mut out)
+        }
         out.push("${ip}}\n")
     } else if node.kind == "when" {
         if !node.let_name.is_empty() {
-            let lname = swift_ident(node.let_name)
-            out.push("${ip}if let $lname = ${map_token_expr(node.let_expr)} {\n${ip}    _ = $lname\n")
+            if node.let_name == "_" {
+                out.push("${ip}if (${map_token_expr(node.let_expr)}) != nil {\n")
+            } else {
+                let lname = swift_ident(node.let_name)
+                out.push("${ip}if let $lname = ${map_token_expr(node.let_expr)} {\n${ip}    _ = $lname\n")
+            }
             emit_ex_children(node.children, comps, loop_item, "$ip    ", mut out)
             if !node.else_children.is_empty() { out.push("${ip}} else {\n"); emit_ex_children(node.else_children, comps, loop_item, "$ip    ", mut out) }
             out.push("${ip}}\n")
@@ -126,23 +136,22 @@ priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, loop_item: 
 priv fn emit_ex_component_fn(c: ComponentDecl, comps: Map<str, ComponentDecl>, mut out: str) {
     let parts = Vec.new<str>()
     let init_args = Vec.new<str>()
+    let has_loc = for lv in c.locals { if !lv.is_focus { break true } } else { false }
     for p in c.params {
         if p.is_effect { continue }
         let pn = swift_ident(p.name.text)
         parts.push("$pn: ${p.ty}")
         init_args.push("$pn: $pn")
     }
-    for lv in c.locals {
-        if !lv.is_focus { parts.push("stebeInitial_${swift_ident(lv.name.text)}: ${lv.ty}? = nil") }
-    }
+    if has_loc { parts.push("stebeInitialState: ${c.name.text}.StebeState? = nil") }
     parts.push("acc: inout StebeExpectAcc")
     out.push("    @MainActor private static func expect_comp_${swift_ident(c.name.text)}(${std.text.join(parts, ", ")}) {\n")
-    for p in c.params { if !p.is_effect { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
-    for lv in c.locals {
-        if !lv.is_focus {
-            let ln = swift_ident(lv.name.text)
-            out.push("        let $ln: ${lv.ty} = stebeInitial_$ln ?? ${c.name.text}.stebeInit_$ln(${std.text.join(init_args, ", ")}); _ = $ln\n")
-        }
+    if has_loc {
+        out.push("        let stebeSt = stebeInitialState ?? ${c.name.text}.StebeState(${std.text.join(init_args, ", ")})\n")
+        for p in c.params { if !p.is_effect { let pn = swift_ident(p.name.text); out.push("        let $pn = stebeSt.$pn; _ = $pn\n") } }
+        for lv in c.locals { if !lv.is_focus { let ln = swift_ident(lv.name.text); out.push("        let $ln = stebeSt.$ln; _ = $ln\n") } }
+    } else {
+        for p in c.params { if !p.is_effect { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
     }
     emit_ex_node(c.body, comps, "", "        ", mut out)
     out.push("    }\n\n")
@@ -150,19 +159,19 @@ priv fn emit_ex_component_fn(c: ComponentDecl, comps: Map<str, ComponentDecl>, m
 
 priv fn emit_ex_flow_fn(f: FlowDecl, ir: FlowIR, modules: Vec<StebeModule>, comps: Map<str, ComponentDecl>, mut out: str) {
     let fname = ir.name
-    let sheet_locals = collect_flow_sheet_locals(ir, modules)
+    let sheet_states = collect_flow_sheet_states(ir, modules)
     let sig = Vec.new<str>()
     for p in f.params { if !p.is_effect && !p.is_binding { sig.push("${swift_ident(p.name.text)}: ${p.ty}") } }
     sig.push("phase: ${fname}Machine.Phase")
     if ir.has_routes() { sig.push("path: [${fname}Machine.Route]") }
     if ir.has_modals() { sig.push("activeModal: ${fname}Machine.ActiveModal?") }
     for lv in ir.locals { if !lv.is_focus { sig.push("${swift_ident(lv.name.text)}: ${lv.ty}") } }
-    for sl in sheet_locals { sig.push("initialSheet_${swift_ident(sl.0)}_${swift_ident(sl.1)}: ${sl.2}? = nil") }
+    for sn in sheet_states { sig.push("initialSheetState_${swift_ident(sn)}: ${sn}.StebeState? = nil") }
     out.push("    @MainActor private static func expect_flow_$fname(${std.text.join(sig, ", ")}) -> StebeExpectAcc {\n")
     out.push("        var acc = StebeExpectAcc()\n")
     for p in f.params { if !p.is_effect && !p.is_binding { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
     for lv in ir.locals { if !lv.is_focus { out.push("        _ = ${swift_ident(lv.name.text)}\n") } }
-    for sl in sheet_locals { out.push("        _ = initialSheet_${swift_ident(sl.0)}_${swift_ident(sl.1)}\n") }
+    for sn in sheet_states { out.push("        _ = initialSheetState_${swift_ident(sn)}\n") }
 
     if ir.has_modals() {
         out.push("        if let modal = activeModal {\n            switch modal {\n")
@@ -179,14 +188,20 @@ priv fn emit_ex_flow_fn(f: FlowDecl, ir: FlowIR, modules: Vec<StebeModule>, comp
                         }
                     }
                     if !md.param_ty.is_empty() && !md.param_name.is_empty() && !amap.contains(md.param_name) { amap.insert(md.param_name.clone(), md.param_name.clone()) }
-                    let extra = Vec.new<str>()
-                    for sl in sheet_locals {
-                        if sl.0 == md.target_component {
-                            let sn = swift_ident(sl.0); let ln = swift_ident(sl.1)
-                            extra.push("stebeInitial_$ln: initialSheet_${sn}_${ln}")
-                        }
+                    if vec_contains_str(sheet_states, md.target_component) {
+                        let sni = swift_ident(md.target_component)
+                        let st_map = Map.new<str, str>()
+                        for p in comp.params { if !p.is_effect { let pn = swift_ident(p.name.text); st_map.insert(p.name.text.clone(), "stebeSt.$pn") } }
+                        let extra = Vec.new<str>()
+                        extra.push("stebeInitialState: stebeSt")
+                        out.push("                if let stebeSt = initialSheetState_$sni {\n")
+                        out.push("                    expect_comp_${swift_ident(md.target_component)}(${ex_comp_call_args(st_map, comp, extra)})\n")
+                        out.push("                } else {\n")
+                        out.push("                    expect_comp_${swift_ident(md.target_component)}(${ex_comp_call_args(amap, comp, Vec.new<str>())})\n")
+                        out.push("                }\n")
+                    } else {
+                        out.push("                expect_comp_${swift_ident(md.target_component)}(${ex_comp_call_args(amap, comp, Vec.new<str>())})\n")
                     }
-                    out.push("                expect_comp_${swift_ident(md.target_component)}(${ex_comp_call_args(amap, comp, extra)})\n")
                 }
             } else {
                 let pbind = if md.param_ty.is_empty() { "" } else { "(_)" }
@@ -229,7 +244,7 @@ pub fn emit_expect_flow_call_expr(
     bindings: Vec<AppFlowBinding>,
     ir: FlowIR,
     machine_var: str,
-    sheet_ov: SheetLocalOverride,
+    sheet_ov: SheetStateOverride,
 ) -> str {
     let _ = app
     let args = Vec.new<str>()
@@ -249,7 +264,7 @@ pub fn emit_expect_flow_call_expr(
     let m_suffix = if machine_var == "m_0" { "" } else { "_${machine_var[2..machine_var.len()]}" }
     for lv in ir.locals { if !lv.is_focus { let ln = swift_ident(lv.name.text); args.push("$ln: $ln$m_suffix") } }
     if !sheet_ov.sheet_name.is_empty() && !sheet_ov.swift_var.is_empty() {
-        args.push("initialSheet_${swift_ident(sheet_ov.sheet_name)}_${swift_ident(sheet_ov.local_name)}: ${sheet_ov.swift_var}")
+        args.push("initialSheetState_${swift_ident(sheet_ov.sheet_name)}: ${sheet_ov.swift_var}")
     }
     "expect_flow_${ir.name}(${std.text.join(args, ", ")})"
 }

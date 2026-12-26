@@ -32,16 +32,27 @@ priv fn emit_component_swift(
         if p.is_binding { val_call_args.push("$pn: $pn.wrappedValue") }
         else { val_call_args.push("$pn: $pn") }
     }
-    let has_non_focus_locals = false
-    for lv in c.locals {
-        if !lv.is_focus {
-            has_non_focus_locals = true
-            let ln = swift_ident(lv.name.text)
-            out.push("    @MainActor public static func stebeInit_$ln(${std.text.join(val_params, ", ")}) -> ${lv.ty} {\n")
-            for p in c.params { if !p.is_effect { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
-            out.push("        return ${lv.init_expr}\n")
-            out.push("    }\n")
+    let has_non_focus_locals = for lv in c.locals { if !lv.is_focus { break true } } else { false }
+    if has_non_focus_locals {
+        out.push("    public struct StebeState {\n")
+        for p in c.params {
+            if !p.is_effect { out.push("        public let ${swift_ident(p.name.text)}: ${p.ty}\n") }
         }
+        for lv in c.locals {
+            if !lv.is_focus { out.push("        public var ${swift_ident(lv.name.text)}: ${lv.ty}\n") }
+        }
+        out.push("        @MainActor public init(${std.text.join(val_params, ", ")}) {\n")
+        for p in c.params {
+            if !p.is_effect { let pn = swift_ident(p.name.text); out.push("            self.$pn = $pn; _ = $pn\n") }
+        }
+        for lv in c.locals {
+            if !lv.is_focus {
+                let ln = swift_ident(lv.name.text)
+                out.push("            let $ln: ${lv.ty} = ${lv.init_expr}\n")
+                out.push("            self.$ln = $ln; _ = $ln\n")
+            }
+        }
+        out.push("        }\n    }\n")
     }
     let init_params = Vec.new<str>()
     for p in c.params {
@@ -54,32 +65,30 @@ priv fn emit_component_swift(
     }
     if has_non_focus_locals {
         let export_init_params = init_params.clone()
-        for lv in c.locals {
-            if !lv.is_focus { export_init_params.push("stebeInitial_${swift_ident(lv.name.text)}: ${lv.ty}? = nil") }
-        }
+        export_init_params.push("stebeInitialState: StebeState? = nil")
         out.push("    #if STEBE_EXPORT_HOST\n")
         out.push("    public init(${std.text.join(export_init_params, ", ")}) {\n")
+        out.push("        let stebeState = stebeInitialState ?? StebeState(${std.text.join(val_call_args, ", ")})\n")
         for p in c.params {
             let pn = swift_ident(p.name.text)
-            if p.is_binding { out.push("        self._$pn = $pn\n") } else { out.push("        self.$pn = $pn\n") }
+            if p.is_binding { out.push("        self._$pn = $pn\n") }
+            else if p.is_effect { out.push("        self.$pn = $pn\n") }
+            else { out.push("        self.$pn = stebeState.$pn\n") }
         }
         for lv in c.locals {
-            if !lv.is_focus {
-                let ln = swift_ident(lv.name.text)
-                out.push("        self._$ln = State(initialValue: stebeInitial_$ln ?? Self.stebeInit_$ln(${std.text.join(val_call_args, ", ")}))\n")
-            }
+            if !lv.is_focus { let ln = swift_ident(lv.name.text); out.push("        self._$ln = State(initialValue: stebeState.$ln)\n") }
         }
         out.push("    }\n    #else\n")
         out.push("    public init(${std.text.join(init_params, ", ")}) {\n")
+        out.push("        let stebeState = StebeState(${std.text.join(val_call_args, ", ")})\n")
         for p in c.params {
             let pn = swift_ident(p.name.text)
-            if p.is_binding { out.push("        self._$pn = $pn\n") } else { out.push("        self.$pn = $pn\n") }
+            if p.is_binding { out.push("        self._$pn = $pn\n") }
+            else if p.is_effect { out.push("        self.$pn = $pn\n") }
+            else { out.push("        self.$pn = stebeState.$pn\n") }
         }
         for lv in c.locals {
-            if !lv.is_focus {
-                let ln = swift_ident(lv.name.text)
-                out.push("        self._$ln = State(initialValue: Self.stebeInit_$ln(${std.text.join(val_call_args, ", ")}))\n")
-            }
+            if !lv.is_focus { let ln = swift_ident(lv.name.text); out.push("        self._$ln = State(initialValue: stebeState.$ln)\n") }
         }
         out.push("    }\n    #endif\n")
     } else {

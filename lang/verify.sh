@@ -380,6 +380,7 @@ if [ "$MUT6_RC" -eq 0 ]; then
     echo "FAIL: expected build to reject conditional TextField missing on Engineering" >&2
     exit 1
 fi
+grep -q "Precondition failed" "$WORK/mut_cond_title.txt"
 
 mkdir -p "$WORK/mut_cancel_saves"
 cp -R "$ROOT/examples/syncups"/. "$WORK/mut_cancel_saves/"

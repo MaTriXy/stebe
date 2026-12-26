@@ -166,7 +166,7 @@ pub fn resolve_and_verify_journey(
                     }
                     let ev = eval_guard(wc.guard_expr, local_ints, local_bools, sel_id, wsample.child_counts)
                     if ev == .Some(false) { failed_guard = wc.guard_expr.clone(); continue }
-                    if ev.is_none() && guard_requires_static_eval(wc.guard_expr, cur_ir.locals) {
+                    if ev.is_none() && guard_requires_static_eval(wc.guard_expr, cur_ir.locals) && !guard_has_true_conjunct(wc.guard_expr, local_ints, local_bools, sel_id, wsample.child_counts) {
                         unres_guard = wc.guard_expr.clone(); continue
                     }
                     live_cands.push(wc.clone())
@@ -189,7 +189,7 @@ pub fn resolve_and_verify_journey(
                     let avail = ""
                     for wc in cur_ir.controls {
                         if wc.from_state == cur_scr && wc.action_name != st.target && !wc.guard_expr.is_empty() {
-                            if eval_guard(wc.guard_expr, local_ints, local_bools, sel_id, wsample.child_counts) == .Some(true) {
+                            if guard_has_true_conjunct(wc.guard_expr, local_ints, local_bools, sel_id, wsample.child_counts) {
                                 avail = resolve_label(wc.label_expr, wc.action_name, copy_map); break
                             }
                         }
