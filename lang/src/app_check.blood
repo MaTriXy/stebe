@@ -38,6 +38,7 @@ pub fn check_single_app(
         }
     }
     check_app_services(app, m, modules, idx)?
+    check_app_store_needs_sync(app, modules)?
     let world_names = Set.new<str>()
     for pb in app.provides {
         let _ = world_names.insert(pb.world_name())
@@ -55,6 +56,36 @@ pub fn check_single_app(
         }
         if find_flow_ir(flow_irs, qflow) is .Some(fir) {
             let _ = resolve_and_verify_journey(app, j, fir, tab_flows, flow_irs, all_controls, modules)?
+        }
+    }
+}
+
+priv fn check_app_store_needs_sync(app: AppDecl, modules: Vec<StebeModule>) fails { Problem } {
+    if app.model_type.text.is_empty() { return }
+    for om in modules {
+        for st in om.stores {
+            if st.name.text != app.model_type.text { continue }
+            if st.needs.is_empty() { continue }
+            let has_live = for pb in app.provides {
+                if pb.env_name.text == "live" { break true }
+            } else { false }
+            if !has_live {
+                fail err_fix(st.name.span, "E_MISSING_PROVIDER",
+                    "store '${st.name.text}' declares `needs` services but app '${app.name.text}' omits `provide live { ... }`",
+                    "add `provide live { ... }` binding every service required by store '${st.name.text}'")
+            }
+            for need in st.needs {
+                for pb in app.provides {
+                    let found = for b in pb.bindings {
+                        if b.service_name.text == need.text { break true }
+                    } else { false }
+                    if !found {
+                        fail err_fix(need.span, "E_MISSING_PROVIDER",
+                            "store '${st.name.text}' needs service '${need.text}', which is not bound in `provide ${pb.world_name()}` of app '${app.name.text}'",
+                            "bind `${need.text}` in `provide ${pb.world_name()}` (and keep `model ${st.name.text} needs { ... }` in sync)")
+                    }
+                }
+            }
         }
     }
 }

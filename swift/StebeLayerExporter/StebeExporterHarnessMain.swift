@@ -346,7 +346,10 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     #if !targetEnvironment(simulator)
                     InvisibleCatalystHost.resetIsolatedAppStorageDefaults()
                     #endif
-                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002))
+                    let clearDeadline = Date(timeIntervalSinceNow: 0.25)
+                    repeat {
+                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.004))
+                    } while hasActiveModalPresentation(on: window) && Date() < clearDeadline
 
                     applyWindowVariantTraits(job, on: window)
                     captureCollector.reset()

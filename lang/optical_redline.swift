@@ -448,8 +448,9 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
             hops += 1
         }
         // Only treat unattributed elements inside fixed chrome as chrome when they do not belong to a
-        // tracked user component and are not an interactive user control overlapping the bar.
-        if (el.component_instance_id ?? "").isEmpty && el.is_interactive != true {
+        // tracked user component and are either non-interactive or unlabeled internal bar/tab sub-controls.
+        let hasText = !(el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if (el.component_instance_id ?? "").isEmpty && (el.is_interactive != true || !hasText) {
             for tr in fixedChromeRects {
                 if rectContains(tr, el.frame_pt, tolerance: 2.0) {
                     return true
@@ -583,9 +584,21 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
         }
     }
 
-    // 2. Dominant leading vertical rails in content area (excluding native DatePicker inline pills and nav bar chrome)
+    // 2. Dominant leading vertical rails in content area (leading half of screen; excluding native DatePicker
+    //    inline pills, nav bar chrome, and square icon-only accessibility buttons like SF Symbol checkboxes)
     let bodyTexts = textBoxes.filter { el in
-        guard el.frame_pt.y > 48 && el.frame_pt.y < H - 80 && el.frame_pt.x < W * 0.55 else {
+        let f = el.frame_pt
+        guard f.y > 48 && f.y < H - 80 && f.x < W * 0.48 else {
+            return false
+        }
+        if el.is_interactive == true && el.swift_component_name != "UILabel" && f.width <= 48 && f.height <= 64 {
+            return false
+        }
+        // Exclude square SF Symbol icon glyphs whose accessibility label is the symbol name (e.g. "Circle").
+        if el.swift_component_name != "UILabel"
+            && f.width >= 16 && f.width <= 32 && f.height >= 16 && f.height <= 32
+            && abs(f.width - f.height) <= 6
+        {
             return false
         }
         if isNativeDatePickerElement(el, byId: elementById, datePickerRects: datePickerRects) {
@@ -909,6 +922,12 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
             if (isNativeBarButtonChrome(a.swift_component_name) || isNativeBackButtonInnerElement(a, allElements: screen.elements))
                 && (isNativeBarButtonChrome(b.swift_component_name) || isNativeBackButtonInnerElement(b, allElements: screen.elements))
             {
+                continue
+            }
+            if isElementPartOfFixedChrome(a) && canScrollClearAboveBar(b.frame_pt, bar: a.frame_pt, scrollRegions: scrollRegions) {
+                continue
+            }
+            if isElementPartOfFixedChrome(b) && canScrollClearAboveBar(a.frame_pt, bar: b.frame_pt, scrollRegions: scrollRegions) {
                 continue
             }
             if let ov = overlapRect(a.frame_pt, b.frame_pt), ov.width > 6 && ov.height > 6 {

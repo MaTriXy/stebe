@@ -4983,8 +4983,11 @@ public final class LiveLayerToHtmlFragmentExporter {
             : nil
 
         let fixedChromeRects = collectFixedChromeRects(in: activeWindow, primaryWindow: window)
-        let initialTextLayouts = collector?.textLayouts ?? []
-        let initialComponentBounds = collector?.componentBounds ?? []
+        // When a modal sheet or UIAlertController is presented on top of primaryWindow,
+        // primaryWindow's root preference collector holds the dimmed background screen beneath it —
+        // never mix background Text.LayoutKey entries or component anchors into foreground modal audits.
+        let initialTextLayouts = activeTarget.isModalPresentation ? [] : (collector?.textLayouts ?? [])
+        let initialComponentBounds = activeTarget.isModalPresentation ? [] : (collector?.componentBounds ?? [])
         var consumedTextLayoutIndices = Set<Int>()
 
         func matchTextLayout(for rectPt: CGRect) -> CapturedTextLayoutEntry? {
@@ -4993,22 +4996,23 @@ public final class LiveLayerToHtmlFragmentExporter {
             let boxArea = max(1.0, Double(rectPt.width * rectPt.height))
             for (idx, entry) in initialTextLayouts.enumerated() {
                 let candidate = entry.windowRectPt
+                let heightDiff = abs(rectPt.height - candidate.height)
+                guard heightDiff <= max(10.0, min(rectPt.height, candidate.height) * 0.65) else { continue }
                 let inter = rectPt.intersection(candidate)
                 if !inter.isNull && inter.width > 0.5 && inter.height > 0.5 {
                     let interArea = Double(inter.width * inter.height)
                     let candArea = max(1.0, Double(candidate.width * candidate.height))
                     let iou = interArea / max(1.0, boxArea + candArea - interArea)
-                    let contain = interArea / min(boxArea, candArea)
-                    let score = iou * 0.6 + contain * 0.4
-                    if score > bestScore && score >= 0.30 {
-                        bestScore = score
+                    if iou > bestScore && iou >= 0.40 {
+                        bestScore = iou
                         bestIdx = idx
                     }
                 } else {
                     let dx = abs(rectPt.midX - candidate.midX)
                     let dy = abs(rectPt.midY - candidate.midY)
-                    if dx <= 8.0 && dy <= 6.0 {
-                        let score = 0.25 / (1.0 + Double(dx + dy))
+                    let dw = abs(rectPt.width - candidate.width)
+                    if dx <= 6.0 && dy <= 4.0 && dw <= 12.0 {
+                        let score = 0.35 / (1.0 + Double(dx + dy))
                         if score > bestScore {
                             bestScore = score
                             bestIdx = idx
@@ -5023,7 +5027,17 @@ public final class LiveLayerToHtmlFragmentExporter {
             return nil
         }
 
-        func matchComponentInstanceId(for rectPt: CGRect) -> String {
+        func isRectInsideFixedChrome(_ rectPt: CGRect) -> Bool {
+            for bar in fixedChromeRects {
+                if bar.insetBy(dx: -2.0, dy: -2.0).contains(rectPt) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func matchComponentInstanceId(for rectPt: CGRect, isFixedChrome: Bool = false) -> String {
+            if isFixedChrome { return "" }
             var bestId = ""
             var bestArea = Double.greatestFiniteMagnitude
             let center = CGPoint(x: rectPt.midX, y: rectPt.midY)
@@ -5198,6 +5212,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 var fastScore: Double = 0
                 let layerArea = max(1.0, Double(windowFramePt.width * windowFramePt.height))
                 for item in harvestedMetadata {
+                    if item.isImageOnly && item.uiLabelText == nil { continue }
                     let cand = (item.uiLabelText?.isEmpty == false ? item.uiLabelText! : item.accessibilityLabel)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !cand.isEmpty else { continue }
@@ -5267,7 +5282,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                         isTruncated = rawRuns.contains(where: { $0.truncated }) || fastTruncated || resolvedText.hasSuffix("…")
                     }
                 }
-                if !capturedViaCoreText && !fastMatchedText.isEmpty {
+                let isLikelySfSymbolIcon = windowFramePt.width <= 34 && windowFramePt.height <= 34 && abs(windowFramePt.width - windowFramePt.height) <= 8
+                if !capturedViaCoreText && !fastMatchedText.isEmpty && !isLikelySfSymbolIcon {
                     resolvedText = fastMatchedText
                     fontSizePt = fastFontPt > 0 ? fastFontPt : ProtoNumberFormatter.round2(Double(min(windowFramePt.height * 0.78, 34.0)))
                     isTruncated = fastTruncated || resolvedText.hasSuffix("…")
@@ -5280,8 +5296,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                     isTruncated = true
                 }
                 intrinsicWidthPt = max(intrinsicWidthPt, Double(layoutMatch.typographicRectPt.width))
-                if layoutMatch.typographicRectPt.width > reportedBoxRect.width + 1.0
-                    || layoutMatch.typographicRectPt.height > reportedBoxRect.height + 1.0
+                if layoutMatch.typographicRectPt.width > reportedBoxRect.width + 2.0
+                    || layoutMatch.typographicRectPt.height > reportedBoxRect.height + 2.0
                 {
                     isClipped = true
                 }
@@ -5294,7 +5310,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             }
             let matchedItem = matched?.item
             let meta = matchedItem?.metadata
-            if resolvedText.isEmpty, let matchedItem, matchedItem.isInteractive {
+            if resolvedText.isEmpty, let matchedItem, matchedItem.isInteractive, !(matchedItem.isImageOnly && matchedItem.uiLabelText == nil) {
                 let fallbackLabel = (matchedItem.uiLabelText?.isEmpty == false ? matchedItem.uiLabelText! : matchedItem.accessibilityLabel)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !fallbackLabel.isEmpty {
@@ -5365,7 +5381,11 @@ public final class LiveLayerToHtmlFragmentExporter {
                         design_token_names: meta?.designTokenNames ?? [],
                         source_location: sourceLocation,
                         is_clipped: isClipped,
-                        component_instance_id: matchComponentInstanceId(for: reportedBoxRect),
+                        component_instance_id: matchComponentInstanceId(
+                            for: reportedBoxRect,
+                            isFixedChrome: (matchedItem?.isInsideTabBar == true)
+                                || (isRectInsideFixedChrome(reportedBoxRect) && (layer.delegate is UILabel || layerClassName == "_UILabelLayer" || layerClassName == "_UIMultiLayer"))
+                        ),
                         control_id: meta?.controlId ?? ""
                     )
                 )
@@ -5399,7 +5419,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 let inter = r.intersection(framePt)
                 return !inter.isNull && inter.width > 4 && inter.height > 4
             }
-            let boxText = overlapsEmittedText
+            let boxText = (overlapsEmittedText || (item.isImageOnly && item.uiLabelText == nil))
                 ? ""
                 : (item.uiLabelText ?? item.accessibilityLabel).trimmingCharacters(in: .whitespacesAndNewlines)
             let nodeId = nextNodeId(item.metadata?.nodeId)
@@ -5428,14 +5448,96 @@ public final class LiveLayerToHtmlFragmentExporter {
             )
         }
 
-        // Surface any unmatched Text.LayoutKey entries that are truncated so zero SwiftUI truncation is ever missed.
-        for (idx, entry) in initialTextLayouts.enumerated() where !consumedTextLayoutIndices.contains(idx) {
+        let topSafeFloorPt: CGFloat = job.deviceProfile.safeAreaInsetsPt.top > 0
+            ? CGFloat(max(0, job.deviceProfile.safeAreaInsetsPt.top - 8.0))
+            : 0
+        func hasPushedNavigationStack(in view: UIView) -> Bool {
+            var stack: [UIView] = [view]
+            while let v = stack.popLast() {
+                if let vc = v.next as? UINavigationController, vc.viewControllers.count > 1 {
+                    return true
+                }
+                stack.append(contentsOf: v.subviews)
+            }
+            return false
+        }
+        let isPushedNavScreen = hasPushedNavigationStack(in: foregroundRootView)
+
+        // Surface unmatched foreground Text.LayoutKey entries (e.g. Metal-rendered RBLayer SwiftUI Text
+        // whose text lives in harvested accessibility metadata, or any truncated/clipped SwiftUI Text)
+        // while excluding occluded root-view ghosts that NavigationStack keeps off-left / under topViewController.
+        var foregroundVisibleTextLayoutIndices = Set<Int>()
+        for (idx, entry) in initialTextLayouts.enumerated() {
             let r = entry.windowRectPt
             guard r.width > 1, r.height > 1,
-                  r.maxY >= 0, r.minY <= window.bounds.height,
-                  entry.isTruncated
+                  r.minX >= -1, r.maxX <= window.bounds.width + 1,
+                  r.minY >= topSafeFloorPt, r.maxY <= window.bounds.height + 1
             else { continue }
+
+            if consumedTextLayoutIndices.contains(idx) {
+                foregroundVisibleTextLayoutIndices.insert(idx)
+                continue
+            }
+
+            let entryClipped = entry.typographicRectPt.width > r.width + 2.0
+                || entry.typographicRectPt.height > r.height + 2.0
+
+            // Check if a harvested accessibility text node matches this exact Text.LayoutKey rect
+            // (either tight IoU, tight single-row container, or smallest enclosing combined accessibility element).
+            var matchedText = ""
+            var bestTextScore: Double = 0
+            var fallbackContainingText = ""
+            var fallbackContainingArea = Double.greatestFiniteMagnitude
+            let rArea = max(1.0, Double(r.width * r.height))
+            for (itemIdx, item) in harvestedMetadata.enumerated() {
+                if item.isInsideTabBar { continue }
+                if isPushedNavScreen && consumedHarvestedIndices.contains(itemIdx) { continue }
+                if item.isImageOnly && item.uiLabelText == nil { continue }
+                if item.isInteractive && item.uiLabelText == nil
+                    && item.frameInWindowPt.width <= 48 && item.frameInWindowPt.height <= 48
+                {
+                    continue
+                }
+                let cand = (item.uiLabelText?.isEmpty == false ? item.uiLabelText! : item.accessibilityLabel)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cand.isEmpty, cand != "Toolbar", item.frameInWindowPt.minY >= topSafeFloorPt else { continue }
+                let ir = r.intersection(item.frameInWindowPt)
+                guard !ir.isNull, ir.width > 1, ir.height > 1 else { continue }
+                let interArea = Double(ir.width * ir.height)
+                let candArea = max(1.0, Double(item.frameInWindowPt.width * item.frameInWindowPt.height))
+                let iou = interArea / max(1.0, rArea + candArea - interArea)
+                let contain = interArea / rArea
+                let isSingleRowContainer = contain >= 0.85
+                    && item.frameInWindowPt.height <= max(72.0, r.height * 2.5)
+                    && candArea <= rArea * 40.0
+                if iou >= 0.35 || isSingleRowContainer {
+                    let score = iou * 0.7 + contain * 0.3 + (1.0 / (1.0 + candArea / 1000.0)) * 0.1
+                    if score > bestTextScore {
+                        bestTextScore = score
+                        matchedText = cand
+                    }
+                } else if contain >= 0.85 && candArea < fallbackContainingArea {
+                    fallbackContainingArea = candArea
+                    fallbackContainingText = cand
+                }
+            }
+            if matchedText.isEmpty && !fallbackContainingText.isEmpty {
+                matchedText = fallbackContainingText
+            }
+
+            // On a pushed NavigationStack screen, occluded previous view controllers still bubble
+            // Text.LayoutKey preferences up to the root host; skip entries that have no foreground
+            // accessibility/layer match on the active topViewController.
+            if isPushedNavScreen && matchedText.isEmpty {
+                continue
+            }
+
+            foregroundVisibleTextLayoutIndices.insert(idx)
+            consumedTextLayoutIndices.insert(idx)
             let nodeId = nextNodeId(nil)
+            let boxText = !matchedText.isEmpty
+                ? matchedText
+                : (entry.isTruncated ? "…" : (entryClipped ? "[clipped text]" : "SwiftUI.Text"))
             emittedElementBoxes.append(
                 ProtoRenderedElementBox(
                     node_id: nodeId,
@@ -5445,20 +5547,21 @@ public final class LiveLayerToHtmlFragmentExporter {
                     visual_origin: "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION",
                     text_source_kind: "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA",
                     copy_key: "",
-                    rendered_text: "…",
+                    rendered_text: boxText,
                     intrinsic_text_width_pt: ProtoNumberFormatter.round2(Double(entry.typographicRectPt.width)),
-                    is_text_truncated: true,
+                    is_text_truncated: entry.isTruncated,
                     corner_radius_pt: 0,
                     font_size_pt: ProtoNumberFormatter.round2(Double(min(entry.typographicRectPt.height * 0.78, 34.0))),
                     is_interactive: false,
                     horizontal_alignment_mode: classifyHorizontalAlignment(framePt: r),
                     design_token_names: [],
                     source_location: nil,
-                    is_clipped: false,
+                    is_clipped: entryClipped,
                     component_instance_id: matchComponentInstanceId(for: r),
                     control_id: ""
                 )
             )
+            emittedTextRects.append(r)
         }
 
         // Record step 0 component instance bounds and run dynamic multi-offset ScrollGeometry capture when scrollable.
@@ -5592,16 +5695,29 @@ public final class LiveLayerToHtmlFragmentExporter {
             }
         }
 
-        let visibleTextLayouts = initialTextLayouts.filter { entry in
-            let r = entry.windowRectPt
-            return r.maxY >= -4 && r.minY <= window.bounds.height + 4
-                && r.maxX >= -4 && r.minX <= window.bounds.width + 4
+        let visibleTextLayouts = initialTextLayouts.enumerated().filter { idx, _ in
+            foregroundVisibleTextLayoutIndices.contains(idx)
         }
-        let observedTextCount = UInt32(
-            emittedElementBoxes.filter { !$0.rendered_text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
-        )
+        let nonEmptyTextBoxes = emittedElementBoxes.filter {
+            !$0.rendered_text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        // A visible Text.LayoutKey entry is observed if it was directly matched/emitted OR lies
+        // strictly inside a captured non-empty combined accessibility element (e.g. a NavigationLink card).
+        let coveredVisibleLayoutCount = visibleTextLayouts.filter { idx, entry in
+            if consumedTextLayoutIndices.contains(idx) { return true }
+            let center = CGPoint(x: entry.windowRectPt.midX, y: entry.windowRectPt.midY)
+            return nonEmptyTextBoxes.contains { box in
+                let br = CGRect(x: box.frame_pt.x, y: box.frame_pt.y, width: box.frame_pt.width, height: box.frame_pt.height)
+                return br.insetBy(dx: -4, dy: -4).contains(center)
+            }
+        }.count
+        let observedTextCount = visibleTextLayouts.isEmpty
+            ? UInt32(nonEmptyTextBoxes.count)
+            : UInt32(coveredVisibleLayoutCount)
         let expectedTextCount = max(job.expectedTextCount, UInt32(visibleTextLayouts.count))
-        let textLayoutCaptured = (collector?.hasReceivedTextLayoutCallback ?? false) || !initialTextLayouts.isEmpty
+        let textLayoutCaptured = activeTarget.isModalPresentation
+            || (collector?.hasReceivedTextLayoutCallback ?? false)
+            || !initialTextLayouts.isEmpty
 
         let elementBoxes = ProtoRenderedScreenElementBoxes(
             screen_site_id: job.screenSiteId,

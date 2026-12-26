@@ -272,3 +272,44 @@ export flow AnchorFlow(store: DemoStore) {
     assert sw.contains(".stebeTrackComponent(\"RowCard\", instanceID: \"AnchorFlow.list.RowCard@L")
     assert sw.contains("recordID: stebeRecordID(item)")
 }
+
+test "gate1: store needs cannot drift from app provide worlds and dropped effect fails E_UNUSED_EFFECT" {
+    let store_src = r#"module StoreDrift;
+export service Clock { now() -> Date; }
+export service Network { connected() -> Bool; }
+export store DriftStore needs { Clock, Network } {
+    query title: String;
+}
+"#
+    let flow_src = r#"module DriftFlowMod;
+import DesignSystem;
+import StoreDrift;
+export copy DriftCopy { title = "Home"; del = "Delete"; }
+export sheet DriftEditor(onDelete: effect(String)) requires {
+    slot deleteAction;
+} {
+    slot deleteAction {
+        Button(DriftCopy.del, action: dismiss);
+    }
+}
+export flow DriftFlow(store: DriftStore) {
+    state home;
+    view home { Text(DriftCopy.title).role(cardTitle); }
+}
+export app DriftApp {
+    model DriftStore needs { Clock };
+    root -> DriftFlow(store);
+    provide live { Clock = LiveClock(); }
+    provide preview { Clock = PreviewClock(); }
+}
+"#
+    let mods = Vec.new<StebeModule>()
+    mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
+    mods.push(parse_module("StoreDrift.stebe", store_src)?)
+    mods.push(parse_module("DriftFlowMod.stebe", flow_src)?)
+    let msg = try { let _ = compile_modules_all(move mods)?; "" } catch { ProblemList { items } => format_problem_list(items) }
+    assert msg.contains("E_MISSING_PROVIDER")
+    assert msg.contains("Network")
+    assert msg.contains("E_UNUSED_EFFECT")
+    assert msg.contains("onDelete")
+}
