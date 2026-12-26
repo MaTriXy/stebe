@@ -1,0 +1,90 @@
+import { count, escape } from './ui.js'
+import { crop, badge } from './device.js'
+
+export function indexInspections(model) {
+  const components = new Map(), issues = []
+  function component(name) {
+    if (!components.has(name)) components.set(name, {name, instances:new Map(), sites:new Set(), total:0})
+    return components.get(name)
+  }
+  for (const record of model.graph.reusableComponents) {
+    const group = component(record.componentName)
+    for (const id of record.usedInScreenSiteIds) group.sites.add(id)
+  }
+  for (const screen of model.screens) {
+    // The same instance can be observed at several successive offsets.
+    const seen = new Set()
+    for (const instance of screen.boxes?.componentInstances || []) {
+      if (instance.instanceId) {
+        const key = JSON.stringify([instance.componentName, instance.instanceId, instance.recordId])
+        if (seen.has(key)) continue
+        seen.add(key)
+      }
+      const group = component(instance.componentName)
+      if (!group.instances.has(screen)) group.instances.set(screen, [])
+      group.instances.get(screen).push(instance)
+      group.total++
+    }
+    const status = screen.audit?.coverageStatus
+    screen.incomplete = status !== 'MEASUREMENT_COVERAGE_STATUS_COMPLETE'
+    screen.coverage = status === 'MEASUREMENT_COVERAGE_STATUS_BLIND' ? 'Blind capture' :
+      status === 'MEASUREMENT_COVERAGE_STATUS_INCOMPLETE' ? 'Incomplete' : 'Unverified'
+    screen.issues = []
+    for (const finding of screen.audit?.findings || []) {
+      const issue = {...finding, screen, number:issues.length+1, warn:finding.severity === 'AUDIT_SEVERITY_WARNING'}
+      screen.issues.push(issue)
+      issues.push(issue)
+    }
+  }
+  model.issues = issues
+  model.components = [...components.values()].filter(c => c.total)
+  model.incomplete = model.screens.filter(s => s.incomplete)
+}
+
+export function gallery(model, selected) {
+  const missing = model.screens.filter(s => !s.boxes).length
+  let html = missing ? `<p>Instance measurements unavailable for ${count(missing,'screen')}.</p>` : ''
+  if (!model.components.length) return html + '<p>No rendered component bounds in this appearance.</p>'
+  for (const [i,c] of model.components.entries()) {
+    let thumbnail = ''
+    for (const [screen,instances] of c.instances) {
+      for (const instance of instances) {
+        thumbnail = crop(screen,instance)
+        if (thumbnail) break
+      }
+      if (thumbnail) break
+    }
+    const uses = c.sites.size ? `<small>Declared on ${count(c.sites.size,'screen')}</small>` : ''
+    html += `<button class="sample ${c === selected?'active':''}" data-component="${i}" aria-pressed="${c===selected}">
+      ${thumbnail || '<small>Preview unavailable</small>'}
+      <span><strong>${escape(c.name)}</strong><small>${count(c.total,'rendered instance')} on ${count(c.instances.size,'capture')}</small>${uses}</span></button>`
+  }
+  return html
+}
+
+export function redline(model, selected) {
+  if (model.auditError) return `<div class="coverage"><i class="partial"></i> Unverified measurements</div><p>${model.auditError}</p>`
+  const {issues,incomplete} = model
+  const errors = issues.filter(f => f.severity === 'AUDIT_SEVERITY_ERROR').length
+  const warnings = issues.filter(f => f.warn).length
+  let html = incomplete.length ? `<div class="coverage"><i class="partial"></i> Unverified measurements on ${count(incomplete.length,'screen')}</div>` : ''
+  if (issues.length || !incomplete.length) html += `<p>${count(errors,'error')} · ${count(warnings,'warning')}</p>`
+  for (const screen of model.screens) {
+    if (!screen.issues.length && !screen.incomplete) continue
+    html += `<h3><button data-screen="${screen.index}">${escape(screen.title)}</button></h3>`
+    if (screen.incomplete) {
+      html += `<p>${screen.coverage}${screen.audit?.coverageNote ? ' · '+escape(screen.audit.coverageNote) : ''}</p>`
+    }
+    for (const f of screen.issues) {
+      const active = selected === f
+      html += `<button class="finding ${active?'active':''}" data-issue="${f.number}">${badge(f)}
+        <span><strong>${escape(f.summary || f.code)}</strong>
+        <small>${f.warn?'Warning':'Error'} · ${escape(f.affectedComponentName || f.affectedNodeId || f.code)}</small></span></button>`
+      if (active) html += `<section class="measurement">
+        <div>Measured<b>${escape(f.measuredValue || 'Unavailable')}</b></div>
+        <div>Expected<b>${escape(f.expectedValue || 'Unavailable')}</b></div>
+        <p>${escape(f.suggestedFix)}</p></section>`
+    }
+  }
+  return html
+}
