@@ -1,5 +1,15 @@
 namespace stebe
 
+// Only an exposed tab can be switched by the user. Modal presentations
+// block selection. An in-flight request loses its ticket on disappearance.
+priv struct ParkedTab {
+    phase: str,
+    nav: Vec<str>,
+    selected: str,
+    ints: Map<str, i64>,
+    bools: Map<str, bool>,
+}
+
 // Control-bound compile-time journey verifier and resolver shared by `check`,
 // `app_graph.pb` encoding, `StebeJourneyRunner.swift`, and `StebeStoryboardHost.swift`.
 
@@ -30,6 +40,8 @@ pub fn resolve_and_verify_journey(
     let loc_pair = init_flow_locals(cur_ir)
     let local_ints = move loc_pair.0
     let local_bools = move loc_pair.1
+    let active_tab = j.start_tab.text.clone()
+    let parked = Map.new<str, ParkedTab>()
     let start_site = "${cur_ir.name}.${cur_ir.initial_phase}"
     let wname = j.world_name.text
     let out_steps = Vec.new<ResolvedJourneyStep>()
@@ -45,10 +57,31 @@ pub fn resolve_and_verify_journey(
             let .Some(nf) = find_flow_ir(all_irs, qflow) else {
                 fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' tab '${st.target}' has no FlowIR")
             }
-            cur_ir = move nf; phase = cur_ir.initial_phase.clone(); nav = Vec.new<str>()
-            active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; modal_is_new = ""; pending_req = ""
-            let lp = init_flow_locals(cur_ir); local_ints = move lp.0; local_bools = move lp.1
-            let rs = mk_step(StepBase { kind: "tab", before: before_site, after: "${cur_ir.name}.$phase", world: wname.clone(), act: st.target.clone(), lbl: humanize_ident(st.target), exp_scr: phase.clone(), rec_id: sel_id.clone(), summary: humanize_ident(st.target) })
+            if !active_modal.is_empty() {
+                fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "cannot switch tabs through an active presentation")
+            }
+            parked.insert(active_tab.clone(), ParkedTab {
+                phase: move phase, nav: move nav, selected: move sel_id, ints: move local_ints, bools: move local_bools,
+            })
+            cur_ir = move nf
+            active_tab = st.target.clone()
+            pending_req = ""
+            if parked.remove(active_tab) is .Some(previous) {
+                phase = move previous.phase
+                nav = move previous.nav
+                sel_id = move previous.selected
+                local_ints = move previous.ints
+                local_bools = move previous.bools
+            } else {
+                phase = cur_ir.initial_phase.clone()
+                nav = []
+                sel_id = ""
+                let lp = init_flow_locals(cur_ir)
+                local_ints = move lp.0
+                local_bools = move lp.1
+            }
+            let target = if nav.is_empty() { phase.clone() } else { nav[nav.len()-1].clone() }
+            let rs = mk_step(StepBase { kind: "tab", before: before_site, after: "${cur_ir.name}.$target", world: wname.clone(), act: st.target.clone(), lbl: humanize_ident(st.target), exp_scr: target.clone(), rec_id: sel_id.clone(), summary: humanize_ident(st.target) })
             rs.step_value = st.value.clone()
             out_steps.push(move rs)
         } else if st.kind.text == "pop" {

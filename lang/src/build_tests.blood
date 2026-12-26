@@ -42,3 +42,45 @@ test "build: reject hidden Swift imports before emitting a view" {
     let source = "module Example; app Sample { swiftImport Network; }"
     assert compile_error([("Example.stebe", source)]).contains("E_SWIFT_IMPORT")
 }
+
+test "replay only uses non-production providers and keeps navigation in each tab" {
+    let source = r#"module Reading;
+import DesignSystem;
+
+export copy Titles { library = "Library"; books = "Books"; open = "Open"; }
+export flow Books navigation: stack {
+    state list;
+    route detail;
+    action openBook from list { push detail; }
+    view list { Button(Titles.open, action: openBook).role(primaryCta); }
+    view detail { Text(Titles.books).role(pageTitle); }
+}
+export flow Account {
+    state home;
+    view home { Text(Titles.library).role(pageTitle); }
+}
+app Reader {
+    tab books(Titles.books, Titles.open) -> Books;
+    tab account(Titles.library, Titles.open) -> Account;
+    provide preview {}
+    provide live {}
+    journey goBack from books using preview {
+        tap openBook;
+        tab account;
+        tab books;
+        pop;
+    }
+}
+"#
+    let mod = parse_module("Reading.stebe", source)?
+    let p = compile_modules([parse_module("DesignSystem.stebe", base_design_module())?, mod.clone()])?
+    let steps = p.app.journeys[0].steps
+    assert steps[2].target_screen_site_id == "Books.detail"
+    assert steps[3].target_screen_site_id == "Books.list"
+    let runner = emit_journey_runner_swift(mod.apps[0], p)
+    assert runner.contains("precondition(m_0.popRoute()")
+    let live = source.replace("using preview", "using live")
+    assert compile_error([("DesignSystem.stebe", base_design_module()), ("Reading.stebe", live)]).contains("E_LIVE_JOURNEY")
+    let aliased = source.replace(" -> Account;", " -> Books;")
+    assert compile_error([("DesignSystem.stebe", base_design_module()), ("Reading.stebe", aliased)]).contains("E_TAB_IDENTITY")
+}

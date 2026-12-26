@@ -23,6 +23,8 @@ pub fn emit_journey_replay_steps(
     let cur_ir = start_ir.clone()
     let active_tab = rj.start_tab.clone()
     let m_idx = 0u64
+    let machines = Map.new<str, u64>()
+    machines.insert(active_tab.clone(), m_idx)
     let step_idx = 0u64
     let draft_idx = 0u64
     let cur_state_var = ""
@@ -60,11 +62,16 @@ pub fn emit_journey_replay_steps(
             out.push("${pad}$mvar.invalidateActiveRequest()\n")
             cur_ir = move nir
             active_tab = rs.action_name.clone()
-            m_idx += 1
-            mvar = "m_$m_idx"
-            out.push("${pad}var $mvar = ${cur_ir.name}Machine()\n")
-            for lv in cur_ir.locals {
-                if !lv.is_focus {
+            if machines.lookup(active_tab) is .Some(existing) {
+                m_idx = existing
+                mvar = "m_$m_idx"
+            } else {
+                m_idx = machines.len()
+                machines.insert(active_tab.clone(), m_idx)
+                mvar = "m_$m_idx"
+                out.push("${pad}var $mvar = ${cur_ir.name}Machine()\n")
+                for lv in cur_ir.locals {
+                    if lv.is_focus { continue }
                     let kw = if journey_mutates_local(rj, cur_ir, lv.name.text) { "var" } else { "let" }
                     out.push("${pad}$kw ${swift_ident(lv.name.text)}_$m_idx: ${lv.ty} = ${lv.init_expr}\n")
                     out.push("${pad}_ = ${swift_ident(lv.name.text)}_$m_idx\n")
