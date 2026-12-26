@@ -370,6 +370,45 @@ type ExpectedScreensManifest struct {
 	Screens             []ExpectedScreenAudit `json:"screens"`
 }
 
+// ResolvedJourneyControl captures the exact control identity and human label executed by
+// `StebeJourneyRunner.swift` for a given journey step (disambiguating mutually exclusive controls).
+type ResolvedJourneyControl struct {
+	JourneyName string `json:"journey_name"`
+	StepIndex   int    `json:"step_index"`
+	ControlID   string `json:"control_id"`
+	HumanLabel  string `json:"human_label"`
+}
+
+// LoadResolvedJourneyControls reads `resolved_journey_controls.json` emitted alongside
+// `resolved_expected_screens.json` by `StebeJourneyRunner.swift`.
+func LoadResolvedJourneyControls(expectedScreensPath string) map[string]map[int]ResolvedJourneyControl {
+	if expectedScreensPath == "" {
+		return nil
+	}
+	ctrlPath := filepath.Join(filepath.Dir(expectedScreensPath), "resolved_journey_controls.json")
+	raw, err := os.ReadFile(ctrlPath)
+	if err != nil {
+		return nil
+	}
+	var items []ResolvedJourneyControl
+	if err := json.Unmarshal(raw, &items); err != nil || len(items) == 0 {
+		return nil
+	}
+	out := make(map[string]map[int]ResolvedJourneyControl)
+	for _, item := range items {
+		if item.JourneyName == "" || item.StepIndex < 0 {
+			continue
+		}
+		byStep, ok := out[item.JourneyName]
+		if !ok {
+			byStep = make(map[int]ResolvedJourneyControl)
+			out[item.JourneyName] = byStep
+		}
+		byStep[item.StepIndex] = item
+	}
+	return out
+}
+
 // LoadResolvedExpectedScreens reads runtime-resolved screen expectations emitted by
 // `StebeJourneyRunner.swift` from actual application state, returning nil if unavailable.
 func LoadResolvedExpectedScreens(path string) []ExpectedScreenAudit {

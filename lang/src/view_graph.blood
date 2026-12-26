@@ -10,6 +10,7 @@ pub struct WiredControlEdge {
     label_expr: str,
     action_name: str,
     action_arg: str,
+    present_summary: str,
     target_kind: str, // push | sheet | alert | dialog | state | pop | popToRoot | request | effect
     target_name: str,
     line: u64,
@@ -18,6 +19,7 @@ pub struct WiredControlEdge {
     record_binding: str,
     disabled_expr: str,
     scope_steps: Vec<str>,
+    call_args: Map<str, str>,
 }
 
 priv struct WalkCtx {
@@ -42,12 +44,15 @@ pub fn extract_wired_controls(modules: Vec<StebeModule>) -> Vec<WiredControlEdge
     let empty_acts = Map.new<str, ActionDecl>()
     let empty_reqs = Map.new<str, RequestDecl>()
     let empty_alerts = Map.new<str, bool>()
+    let empty_effs = Set.new<str>()
     for m in modules {
         for c in m.components {
             let cq = "${m.name.text}.${c.name.text}"
             let state_lbl = if c.is_sheet { "sheet" } else { "component" }
+            let comp_effs = Set.new<str>()
+            for p in c.params { if p.is_effect { let _ = comp_effs.insert(p.name.text.clone()) } }
             let ctx = WalkCtx { flow_qname: move cq, from_state: move state_lbl, surface_ctx: "", guard_expr: "", record_binding: "", disabled_expr: "", scope_steps: Vec.new<str>() }
-            walk_wired_node(c.body, ctx, empty_acts, empty_reqs, empty_alerts, mut edges)
+            walk_wired_node(c.body, ctx, empty_acts, empty_reqs, alert_is_dialog_empty(empty_alerts), comp_effs, mut edges)
         }
         for f in m.flows {
             let fq = "${m.name.text}.${f.name.text}"
@@ -59,7 +64,7 @@ pub fn extract_wired_controls(modules: Vec<StebeModule>) -> Vec<WiredControlEdge
             for al in f.alerts { alert_is_dialog.insert(al.name.text.clone(), al.is_dialog) }
             for vw in f.views {
                 let ctx = WalkCtx { flow_qname: fq.clone(), from_state: vw.state_name.text.clone(), surface_ctx: "", guard_expr: "", record_binding: "", disabled_expr: "", scope_steps: Vec.new<str>() }
-                walk_wired_node(vw.body, ctx, act_map, req_map, alert_is_dialog, mut edges)
+                walk_wired_node(vw.body, ctx, act_map, req_map, alert_is_dialog, empty_effs, mut edges)
             }
         }
     }
@@ -67,12 +72,15 @@ pub fn extract_wired_controls(modules: Vec<StebeModule>) -> Vec<WiredControlEdge
     move edges
 }
 
+priv fn alert_is_dialog_empty(m: Map<str, bool>) -> Map<str, bool> { m.clone() }
+
 priv fn walk_wired_node(
     node: ViewNode,
     ctx: WalkCtx,
     act_map: Map<str, ActionDecl>,
     req_map: Map<str, RequestDecl>,
     alert_is_dialog: Map<str, bool>,
+    comp_effs: Set<str>,
     mut edges: Vec<WiredControlEdge>,
 ) {
     let cur_surface = if node.name.text == "ToolbarItem" || node.name.text == "ToolbarItemGroup" {
@@ -99,10 +107,11 @@ priv fn walk_wired_node(
         edges.push(WiredControlEdge {
             flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
             control_kind: "PeerChoices", label_expr: node.peer_collection.clone(),
-            action_name: node.peer_action.text.clone(), action_arg: "choice",
+            action_name: node.peer_action.text.clone(), action_arg: "choice", present_summary: "",
             target_kind: move tgt.0, target_name: move tgt.1, line: node.peer_action.span.line,
             control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
             disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+            call_args: Map.new<str, str>(),
         })
     } else if node.kind == "view" && node.name.text == "NavigationLink" {
         for a in node.args {
@@ -114,10 +123,11 @@ priv fn walk_wired_node(
                 edges.push(WiredControlEdge {
                     flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
                     control_kind: "NavigationLink", label_expr: move lbl,
-                    action_name: move act_name, action_arg: move act_arg,
+                    action_name: move act_name, action_arg: move act_arg, present_summary: "",
                     target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line,
                     control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
                     disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+                    call_args: Map.new<str, str>(),
                 })
             }
         }
@@ -127,39 +137,49 @@ priv fn walk_wired_node(
         for a in node.args {
             if !a.is_action { continue }
             let tgt = resolve_action_target(a, act_map, req_map, alert_is_dialog)
-            let arg = format_action_arg(a.action_target, a.action_arg, act_map)
+            let psum = format_present_summary(a.action_target, act_map)
             edges.push(WiredControlEdge {
                 flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
                 control_kind: kind.clone(), label_expr: lbl.clone(),
-                action_name: a.action_target.clone(), action_arg: move arg,
+                action_name: a.action_target.clone(), action_arg: a.action_arg.clone(), present_summary: move psum,
                 target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line,
                 control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
                 disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+                call_args: Map.new<str, str>(),
             })
         }
     } else if node.kind == "view" {
+        let inv_args = Map.new<str, str>()
+        for a in node.args {
+            if !a.label.is_empty() {
+                let val = if a.is_action { a.action_target.clone() } else { a.expr.clone() }
+                inv_args.insert(a.label.clone(), move val)
+            }
+        }
         for a in node.args {
             if a.is_action {
                 let tgt = resolve_action_target(a, act_map, req_map, alert_is_dialog)
-                let arg = format_action_arg(a.action_target, a.action_arg, act_map)
+                let psum = format_present_summary(a.action_target, act_map)
                 edges.push(WiredControlEdge {
                     flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
                     control_kind: "ChildCallback", label_expr: "${node.name.text}.${a.label}",
-                    action_name: a.action_target.clone(), action_arg: move arg,
+                    action_name: a.action_target.clone(), action_arg: a.action_arg.clone(), present_summary: move psum,
                     target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line,
                     control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
                     disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+                    call_args: inv_args.clone(),
                 })
-            } else if act_map.contains(a.expr) || req_map.contains(a.expr) {
+            } else if act_map.contains(a.expr) || req_map.contains(a.expr) || comp_effs.contains(a.expr) {
                 let tgt = resolve_target_info(a.expr, act_map, req_map, alert_is_dialog)
-                let arg = format_action_arg(a.expr, "", act_map)
+                let psum = format_present_summary(a.expr, act_map)
                 edges.push(WiredControlEdge {
                     flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
                     control_kind: "ChildCallback", label_expr: "${node.name.text}.${a.label}",
-                    action_name: a.expr.clone(), action_arg: move arg,
+                    action_name: a.expr.clone(), action_arg: "", present_summary: move psum,
                     target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line,
                     control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
                     disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+                    call_args: inv_args.clone(),
                 })
             }
         }
@@ -176,7 +196,7 @@ priv fn walk_wired_node(
             record_binding: cur_ctx.record_binding.clone(), disabled_expr: cur_ctx.disabled_expr.clone(),
             scope_steps: cur_ctx.scope_steps.clone(),
         }
-        for mc in md.children { walk_wired_node(mc, mod_ctx, act_map, req_map, alert_is_dialog, mut edges) }
+        for mc in md.children { walk_wired_node(mc, mod_ctx, act_map, req_map, alert_is_dialog, comp_effs, mut edges) }
     }
 
     let then_ctx = cur_ctx.clone()
@@ -208,10 +228,10 @@ priv fn walk_wired_node(
         then_ctx.scope_steps.push("COND:!($cond)")
         else_ctx.scope_steps.push("COND:$cond")
     }
-    for ch in node.children { walk_wired_node(ch, then_ctx, act_map, req_map, alert_is_dialog, mut edges) }
-    for ec in node.else_children { walk_wired_node(ec, else_ctx, act_map, req_map, alert_is_dialog, mut edges) }
+    for ch in node.children { walk_wired_node(ch, then_ctx, act_map, req_map, alert_is_dialog, comp_effs, mut edges) }
+    for ec in node.else_children { walk_wired_node(ec, else_ctx, act_map, req_map, alert_is_dialog, comp_effs, mut edges) }
     for cl in node.extra_closures {
-        for ch in cl.children { walk_wired_node(ch, cur_ctx, act_map, req_map, alert_is_dialog, mut edges) }
+        for ch in cl.children { walk_wired_node(ch, cur_ctx, act_map, req_map, alert_is_dialog, comp_effs, mut edges) }
     }
 }
 
@@ -225,18 +245,17 @@ priv fn resolve_action_target(a: ViewArg, act_map: Map<str, ActionDecl>, req_map
     ("effect", move call_s)
 }
 
-priv fn format_action_arg(name: str, call_arg: str, act_map: Map<str, ActionDecl>) -> str {
+priv fn format_present_summary(name: str, act_map: Map<str, ActionDecl>) -> str {
     if act_map.lookup(name) is .Some(act) {
         if act.present_sheet is .Some(_) && !act.present_args.is_empty() {
             let parts = Vec.new<str>()
             for pa in act.present_args {
                 if pa.label.is_empty() { parts.push(pa.expr.clone()) } else { parts.push("${pa.label}=${pa.expr}") }
             }
-            let bind_s = std.text.join(parts, ", ")
-            return if call_arg.is_empty() { "[$bind_s]" } else { "$call_arg [$bind_s]" }
+            return "[${std.text.join(parts, ", ")}]"
         }
     }
-    call_arg.clone()
+    ""
 }
 
 priv fn resolve_target_info(name: str, act_map: Map<str, ActionDecl>, req_map: Map<str, RequestDecl>, alert_is_dialog: Map<str, bool>) -> (str, str) {

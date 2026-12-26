@@ -763,6 +763,32 @@ func BuildScreenGraphFromCompiled(
 	return graph, scenarioManifest
 }
 
+// ApplyResolvedJourneyControls updates compiled journey step `control_id` and `human_label`
+// with the exact control identity selected during executable replay (`StebeJourneyRunner.swift`).
+func ApplyResolvedJourneyControls(graph *stebev1.ApplicationScreenGraph, controls map[string]map[int]ResolvedJourneyControl) {
+	if graph == nil || len(controls) == 0 {
+		return
+	}
+	for _, j := range graph.Journeys {
+		byStep, ok := controls[j.JourneyId]
+		if !ok {
+			continue
+		}
+		for idx, st := range j.Steps {
+			rc, hit := byStep[idx]
+			if !hit {
+				continue
+			}
+			if strings.TrimSpace(rc.ControlID) != "" {
+				st.ControlId = rc.ControlID
+			}
+			if strings.TrimSpace(rc.HumanLabel) != "" {
+				st.HumanLabel = rc.HumanLabel
+			}
+		}
+	}
+}
+
 // parseJourneyStepSiteID recognizes per-step journey capture screen_site_ids emitted by
 // `StebeStoryboardHost.swift` in the form `journey.<journeyName>.start` (before step 0) or
 // `journey.<journeyName>.step_<idx>` (after step `idx`, 0-based).

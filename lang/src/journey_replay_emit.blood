@@ -74,7 +74,9 @@ pub fn emit_journey_replay_steps(
         } else if rs.kind == "edit" {
             emit_edit_candidates(pad, SheetOpCtx {
                 jname: rj.name.clone(), mvar: mvar.clone(), sheet_name: cur_sheet_name.clone(),
-                state_var: cur_state_var.clone(), check_guards: check_guards, rs: rs.clone(), modules: modules.clone(),
+                state_var: cur_state_var.clone(), check_guards: check_guards,
+                record_controls: record_expectations, resolved_step_idx: resolved_seen,
+                rs: rs.clone(), modules: modules.clone(),
             }, mut out)
         } else if rs.kind == "assert" {
             if check_guards {
@@ -84,13 +86,17 @@ pub fn emit_journey_replay_steps(
         } else if rs.kind == "dismiss" {
             emit_sheet_dismiss_candidates(pad, SheetOpCtx {
                 jname: rj.name.clone(), mvar: mvar.clone(), sheet_name: cur_sheet_name.clone(),
-                state_var: cur_state_var.clone(), check_guards: check_guards, rs: rs.clone(), modules: modules.clone(),
+                state_var: cur_state_var.clone(), check_guards: check_guards,
+                record_controls: record_expectations, resolved_step_idx: resolved_seen,
+                rs: rs.clone(), modules: modules.clone(),
             }, mut out)
             cur_state_var = ""; cur_sheet_name = ""; cur_modal_case = ""
         } else if rs.kind == "sheet_tap" {
             emit_sheet_tap_candidates(pad, SheetOpCtx {
                 jname: rj.name.clone(), mvar: mvar.clone(), sheet_name: cur_sheet_name.clone(),
-                state_var: cur_state_var.clone(), check_guards: check_guards, rs: rs.clone(), modules: modules.clone(),
+                state_var: cur_state_var.clone(), check_guards: check_guards,
+                record_controls: record_expectations, resolved_step_idx: resolved_seen,
+                rs: rs.clone(), modules: modules.clone(),
             }, mut out)
             if rs.expected_modal_case.is_empty() {
                 cur_state_var = ""; cur_sheet_name = ""; cur_modal_case = ""
@@ -134,6 +140,7 @@ pub fn emit_journey_replay_steps(
                 emit_tap_candidates(pad, TapOpCtx {
                     jname: rj.name.clone(), cur_scr: cur_scr.clone(), mvar: mvar.clone(), m_idx: m_idx,
                     hoisted_ticket: move hoisted_ticket, check_guards: check_guards,
+                    record_controls: record_expectations, resolved_step_idx: resolved_seen,
                     cur_ir: cur_ir.clone(), rs: rs.clone(), tr_opt: tr_opt.clone(), rq_opt: rq_opt.clone(), modules: modules.clone(),
                 }, mut out)
             } else if tr_opt is .Some(tr) {

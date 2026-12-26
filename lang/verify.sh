@@ -526,7 +526,55 @@ if [ "$MUT16_RC" -eq 0 ]; then
     exit 1
 fi
 grep -q "no enabled control matched 'openDetail' (record 'prod')" "$WORK/mut_filter_prod.txt"
-echo "PASS: Astra executable-binding & lexical control-op mutations verified (16/16 caught)"
+
+# Astra Round-8 checks: reusable Edit component (correct + broken + dual-invocation) & Edit/Revise runtime control identity
+mkdir -p "$WORK/mut_comp_edit_ok"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_comp_edit_ok/"
+cat >> "$WORK/mut_comp_edit_ok/SyncUpDetailScreen.stebe" <<'EOF'
+
+export component DetailEditAction(syncUp: SyncUp, onEdit: effect(SyncUp)) requires {
+    slot editTrigger;
+} {
+    slot editTrigger {
+        Button(SyncCopy.editLabel, action: onEdit(syncUp));
+    }
+}
+EOF
+sed -i '' 's/Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp));/DetailEditAction(syncUp: syncUp, onEdit: openEditSyncUp);/' "$WORK/mut_comp_edit_ok/SyncUpsFlow.stebe"
+"$WORK/stebe" build "$WORK/mut_comp_edit_ok" --out "$WORK/mut_comp_edit_ok_out" --no-render > "$WORK/mut_comp_edit_ok.txt" 2>&1
+
+mkdir -p "$WORK/mut_comp_edit_bad"
+cp -R "$WORK/mut_comp_edit_ok"/. "$WORK/mut_comp_edit_bad/"
+sed -i '' 's/public func syncUp(id:/public var firstSyncUp: SyncUp { syncUps[0] }\n    public func syncUp(id:/' "$WORK/mut_comp_edit_bad/SyncUpsStore.swift"
+sed -i '' 's/query syncUps: \[SyncUp\];/query syncUps: [SyncUp];\n    query firstSyncUp: SyncUp;/' "$WORK/mut_comp_edit_bad/SchemaAndWorld.stebe"
+sed -i '' 's/DetailEditAction(syncUp: syncUp, onEdit: openEditSyncUp);/when(syncUp.meetings.count > 0) { DetailEditAction(syncUp: syncUp, onEdit: openEditSyncUp); } else { DetailEditAction(syncUp: store.firstSyncUp, onEdit: openEditSyncUp); }/' "$WORK/mut_comp_edit_bad/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_comp_edit_bad" --out "$WORK/mut_comp_edit_bad_out" --no-render > "$WORK/mut_comp_edit_bad.txt" 2>&1
+MUT17_RC=$?
+set -e
+if [ "$MUT17_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject dual-invocation DetailEditAction passing store.firstSyncUp on Engineering" >&2
+    exit 1
+fi
+grep -q "Precondition failed" "$WORK/mut_comp_edit_bad.txt"
+
+mkdir -p "$WORK/mut_edit_revise_id"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_edit_revise_id/"
+sed -i '' 's/editLabel = "Edit";/editLabel = "Edit";\n    reviseLabel = "Revise";/' "$WORK/mut_edit_revise_id/CopyDeck.stebe"
+sed -i '' 's/Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp));/when(syncUp.meetings.count > 0) { Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp)); } else { Button(SyncCopy.reviseLabel, action: openEditSyncUp(syncUp)); }/' "$WORK/mut_edit_revise_id/SyncUpsFlow.stebe"
+"$WORK/stebe" build "$WORK/mut_edit_revise_id" --out "$WORK/mut_edit_revise_id_out" --no-render > "$WORK/mut_edit_revise_id.txt" 2>&1
+python3 - "$WORK/mut_edit_revise_id_out/application_screen_graph.json" <<'PY'
+import json, sys
+g = json.load(open(sys.argv[1]))
+by_id = {j["journeyId"]: j["steps"] for j in g.get("journeys", [])}
+d_step = by_id["editFromListAndDetail"][3]
+e_step1 = by_id["editSecondSyncUpCancelAndSave"][1]
+e_step4 = by_id["editSecondSyncUpCancelAndSave"][4]
+assert d_step["humanLabel"] == "Edit" and d_step["controlId"].endswith(".1"), f"Design step mismatch: {d_step}"
+assert e_step1["humanLabel"] == "Revise" and e_step1["controlId"].endswith(".2"), f"Eng step1 mismatch: {e_step1}"
+assert e_step4["humanLabel"] == "Revise" and e_step4["controlId"].endswith(".2"), f"Eng step4 mismatch: {e_step4}"
+PY
+echo "PASS: Astra executable-binding, reusable-component & runtime control-identity checks verified (19/19)"
 
 echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"

@@ -1,5 +1,12 @@
 namespace stebe
 
+priv fn format_wired_arg_display(wc: WiredControlEdge) -> str {
+    if !wc.action_arg.is_empty() && !wc.present_summary.is_empty() { return "(${wc.action_arg} ${wc.present_summary})" }
+    if !wc.action_arg.is_empty() { return "(${wc.action_arg})" }
+    if !wc.present_summary.is_empty() { return "(${wc.present_summary})" }
+    ""
+}
+
 pub fn format_text_map(modules: Vec<StebeModule>, idx: SymbolIndex, design: DesignTable, variant: str) -> str {
     let out = "STEBE COMPILED MAP (variant=$variant, modules=${modules.len()})\n\n"
     let wired = extract_wired_controls(modules)
@@ -54,7 +61,7 @@ pub fn format_text_map(modules: Vec<StebeModule>, idx: SymbolIndex, design: Desi
             out.push("  - $cq [$vis $kind] slots=[${std.text.join(slots, ", ")}]\n")
             for wc in wired {
                 if wc.flow_qname != cq { continue }
-                let arg_s = if wc.action_arg.is_empty() { "" } else { "(${wc.action_arg})" }
+                let arg_s = format_wired_arg_display(wc)
                 out.push("      wired [${wc.from_state}] ${wc.control_kind} ${wc.label_expr} -> ${wc.target_kind} ${wc.target_name} via ${wc.action_name}$arg_s\n")
             }
         }
@@ -94,7 +101,7 @@ pub fn format_text_map(modules: Vec<StebeModule>, idx: SymbolIndex, design: Desi
             let fq = "${m.name.text}.${f.name.text}"
             for wc in wired {
                 if wc.flow_qname != fq { continue }
-                let arg_s = if wc.action_arg.is_empty() { "" } else { "(${wc.action_arg})" }
+                let arg_s = format_wired_arg_display(wc)
                 out.push("      wired [${wc.from_state}] ${wc.control_kind} ${wc.label_expr} -> ${wc.target_kind} ${wc.target_name} via ${wc.action_name}$arg_s\n")
             }
         }
@@ -322,12 +329,12 @@ pub fn compare_projects(
 
     let after_wired = Set.new<str>()
     for wc in extract_wired_controls(after_mods) {
-        let _ = after_wired.insert("${wc.flow_qname}.${wc.from_state}|${wc.control_kind}|${wc.label_expr}|${wc.action_name}|${wc.action_arg}|${wc.target_kind}|${wc.target_name}")
+        let _ = after_wired.insert("${wc.flow_qname}.${wc.from_state}|${wc.control_kind}|${wc.label_expr}|${wc.action_name}|${wc.action_arg}|${wc.present_summary}|${wc.target_kind}|${wc.target_name}")
     }
     for wc in extract_wired_controls(before_mods) {
-        let key = "${wc.flow_qname}.${wc.from_state}|${wc.control_kind}|${wc.label_expr}|${wc.action_name}|${wc.action_arg}|${wc.target_kind}|${wc.target_name}"
+        let key = "${wc.flow_qname}.${wc.from_state}|${wc.control_kind}|${wc.label_expr}|${wc.action_name}|${wc.action_arg}|${wc.present_summary}|${wc.target_kind}|${wc.target_name}"
         if !after_wired.contains(key) {
-            let arg_s = if wc.action_arg.is_empty() { "" } else { "(${wc.action_arg})" }
+            let arg_s = format_wired_arg_display(wc)
             report.push("- changed/removed wired control ${wc.flow_qname}.${wc.from_state}: ${wc.control_kind} ${wc.label_expr} -> ${wc.target_kind} ${wc.target_name} via ${wc.action_name}$arg_s\n")
             regressed = true
         }

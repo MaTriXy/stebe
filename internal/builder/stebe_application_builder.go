@@ -420,6 +420,7 @@ func buildStebeLangApplicationArtifacts(
 		nowMs,
 		res.RenderSkipped,
 	)
+	stebelang.ApplyResolvedJourneyControls(graph, stebelang.LoadResolvedJourneyControls(prep.ExpectedScreensOutPath))
 	if usedSimulatorRenderer {
 		graph.RenderBackend = "stebe_lang_native_simulator"
 	}
