@@ -13,7 +13,7 @@ function move(x,y,z) {
   scale = z
   world.style.transform = `translate3d(${x}px,${y}px,0) scale(${z})`
   world.style.setProperty('--canvas-zoom', z)
-  world.classList.toggle('tiny', z < .119)
+  world.classList.toggle('tiny', z < .065)
   world.classList.toggle('compact', z < .19)
 }
 
@@ -86,8 +86,8 @@ export function drawCanvas(model, state) {
   const {left, right, top, bottom} = bounds(group)
   const w = stage.clientWidth, h = stage.clientHeight
   const reserve = journey ? $('#sequence').offsetHeight : 0
-  const margin = redline ? 86 : mobile() ? 28 : 74
-  const header = single ? 59 : 85
+  const margin = redline ? 86 : mobile() ? (single ? 24 : 18) : 74
+  const header = single ? 59 : mobile() ? 66 : 85
   const z = Math.max(.001, Math.min(1.05/group[0].size, (w-margin)/(right-left),
     (h-reserve-header-28)/(bottom-top)))
   if (state.restoreOverview && overview?.tree === tree && overview.w === w && overview.h === h) {
@@ -126,6 +126,8 @@ export function zoomBy(factor) {
   zoom(scale*factor,stage.clientWidth/2,stage.clientHeight/2)
 }
 
+let activeScroller = null
+
 stage.onwheel = e => {
   if (e.target.closest('#sequence')) return
   const rect = stage.getBoundingClientRect()
@@ -134,15 +136,20 @@ stage.onwheel = e => {
     zoom(scale*Math.exp(-e.deltaY*.008),e.clientX-rect.left,e.clientY-rect.top)
     return
   }
-  if (e.target.closest('.scroller')) return
   e.preventDefault()
-  const port = e.target.closest('.phone')?.querySelector('.scroller')
-  if (port) port.scrollTop += e.deltaY
+  const port = e.target.closest('.scroller') || e.target.closest('.phone.current')?.querySelector('.scroller')
+  if (port?._setScroll) port._setScroll((port._scrollY || 0) + e.deltaY)
   else move(tx-e.deltaX,ty-e.deltaY,scale)
 }
 stage.onpointerdown = e => {
-  if (!points.size) dragged = false
-  if (e.target.closest('.scroller,#sequence,button') || e.button !== 0) return
+  if (!points.size) {
+    dragged = false
+    const port = e.target.closest('.scroller')
+    activeScroller = port?.closest('.phone.current') ? port : null
+  } else {
+    activeScroller = null
+  }
+  if (e.target.closest('#sequence,button') || e.button !== 0) return
   points.set(e.pointerId, {x:e.clientX, y:e.clientY})
 }
 window.addEventListener('pointermove', e => {
@@ -152,14 +159,26 @@ window.addEventListener('pointermove', e => {
   if (!dragged && Math.hypot(dx,dy) < 5) return
   dragged = true
   points.set(e.pointerId,{x:e.clientX,y:e.clientY})
-  if (points.size === 1) return move(tx+dx,ty+dy,scale)
+  if (points.size === 1) {
+    if (activeScroller?._setScroll) {
+      const phone = activeScroller.closest('.phone')
+      const factor = phone ? (phone.getBoundingClientRect().height / phone.offsetHeight) || scale : scale
+      activeScroller._setScroll((activeScroller._scrollY || 0) - dy / factor)
+      return
+    }
+    return move(tx+dx,ty+dy,scale)
+  }
+  activeScroller = null
   const other = [...points].find(([id]) => id !== e.pointerId)[1]
   const before = Math.hypot(last.x-other.x,last.y-other.y)
   const r = stage.getBoundingClientRect()
   if (before > 8) zoom(scale*Math.hypot(e.clientX-other.x,e.clientY-other.y)/before,
     (e.clientX+other.x)/2-r.left,(e.clientY+other.y)/2-r.top)
 })
-for (const event of ['pointerup','pointercancel']) window.addEventListener(event,e => points.delete(e.pointerId))
+for (const event of ['pointerup','pointercancel']) window.addEventListener(event,e => {
+  points.delete(e.pointerId)
+  if (!points.size) activeScroller = null
+})
 stage.addEventListener('click', e => {
   if (dragged && e.detail) e.stopPropagation()
 }, true)

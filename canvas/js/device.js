@@ -5,24 +5,19 @@ const image = (src, width, height, x = 0, y = 0) =>
   `<img alt="" draggable="false" src="${escape(src)}" style="${position({x,y,width,height})}">`
 const clip = (frame, html) => `<div class="slice" style="${position(frame)}">${html}</div>`
 
-// Prefer complete screen captures when available. They provide a common
-// coordinate space with measured frames, even for an inset scroll viewport.
+// Prefer the exporter's full stitched scroll capture when present; it already
+// spans (0, 0)..(screen.width, screen.height + maxOffsetYPt) in screen points
+// with zero fixed-bar seams. Fall back to multi-step slices when absent.
 function content(s, region) {
   const v = region.viewportFramePt
+  if (region.fullContentPngPath) {
+    return image(s.asset(region.fullContentPngPath), s.width, s.height + region.maxOffsetYPt, -v.x, -v.y)
+  }
   const frames = new Map([[0,s.image]])
   for (const f of region.offsetFrames) {
     if (f.framePngPath) frames.set(f.offsetYPt, s.asset(f.framePngPath))
   }
   const sorted = [...frames].sort(([a],[b]) => a - b)
-  const complete = frames.has(region.maxOffsetYPt) &&
-    sorted.every(([y],i) => !i || y - sorted[i-1][0] <= v.height)
-  if (!complete && region.fullContentPngPath) {
-    const inset = region.contentInsetsPt
-    return image(s.asset(region.fullContentPngPath), region.contentWidthPt || v.width,
-      region.contentHeightPt || v.height + region.maxOffsetYPt, inset?.leading || 0, inset?.top || 0)
-  }
-  // Split the overlap between adjacent screenshots, keeping the capture
-  // edges (which can include fixed bars) out of the middle of the list.
   let start = 0
   return sorted.map(([y,src],i) => {
     const next = sorted[i+1]?.[0] ?? y+v.height
@@ -34,22 +29,37 @@ function content(s, region) {
   }).join('')
 }
 
+function topChromeInset(s, v) {
+  let maxY = 0
+  for (const r of s.boxes?.fixedChromeRectsPt || []) {
+    if (r.y <= v.y + 4 && r.y + r.height < v.y + v.height * 0.5) {
+      maxY = Math.max(maxY, r.y + r.height - v.y)
+    }
+  }
+  return maxY
+}
+
 function scrollPort(s, r, index) {
   const v = r.viewportFramePt
+  const thumbTop = v.y + topChromeInset(s, v) + 6
   return `<div class="scroller" data-region="${index}" tabindex="0" aria-label="${escape(s.title)}"
-    style="${position(v)}"><div class="content" style="height:${v.height + r.maxOffsetYPt}px">${content(s,r)}</div></div>
-    <div class="thumb" style="left:${v.x+v.width-8}px;top:${v.y+5}px"></div>`
+    style="${position(v)}"><div class="content" style="width:${v.width}px;height:${v.height + r.maxOffsetYPt}px">${content(s,r)}</div></div>
+    <div class="thumb" data-thumb-top="${thumbTop}" style="left:${v.x+v.width-8}px;top:${thumbTop}px"></div>`
 }
 
 export function device(s, interactive = false) {
   if (!s?.image) return '<div class="missing">Capture unavailable</div>'
   const cutout = s.device?.topCutoutKind
   const scroll = interactive && s.scrolls.length
+  const fullScroll = scroll && s.scrolls.some(r => {
+    const v = r.viewportFramePt
+    return v.x <= 0 && v.y <= 0 && v.width >= s.width && v.height >= s.height
+  })
   const fixed = scroll ? s.boxes.fixedChromeRectsPt.map(r =>
     clip(r, image(s.image,s.width,s.height,-r.x,-r.y))).join('') : ''
   return `<div class="device" style="width:${s.width+20}px;height:${s.height+20}px;--radius:${s.device?.cornerRadiusPt ?? 55}px">
     <div class="display" data-cutout="${escape(cutout || 'none')}">
-      ${image(s.image,s.width,s.height)}
+      ${fullScroll ? '' : image(s.image,s.width,s.height)}
       ${scroll ? s.scrolls.map((r,i) => scrollPort(s,r,i)).join('') + fixed : ''}
       <svg class="marks" viewBox="0 0 ${s.width} ${s.height}" aria-hidden="true"></svg>
     </div></div>`
@@ -81,12 +91,10 @@ export function crop(s, item) {
   let src = s.image, w = s.width, h = s.height, x = r.x, y = r.y
   if (frame?.framePngPath) src = s.asset(frame.framePngPath)
   else if (region?.fullContentPngPath && (offset || r.y+r.height > s.height)) {
-    const v = region.viewportFramePt
     src = s.asset(region.fullContentPngPath)
-    w = region.contentWidthPt || v.width
-    h = region.contentHeightPt || v.height + region.maxOffsetYPt
-    x -= v.x + (region.contentInsetsPt?.leading || 0)
-    y += offset - v.y - (region.contentInsetsPt?.top || 0)
+    w = s.width
+    h = s.height + region.maxOffsetYPt
+    y += offset
   } else if (offset) return ''
   return `<div class="specimen"><div class="crop" style="width:${r.width*scale}px;height:${r.height*scale}px">
     ${image(src,w*scale,h*scale,-x*scale,-y*scale)}</div></div>`
@@ -134,7 +142,7 @@ export function inspect(node, s, {redline, selected, component, current}) {
       const a = anchor(s,item)
       if (!a) continue
       const {r,region,offset} = a
-      const y = r.y + (region ? offset - (ports.get(region)?.scrollTop || 0) : 0)
+      const y = r.y + (region ? offset - (ports.get(region)?._scrollY || 0) : 0)
       const v = region?.viewportFramePt
       const top = v ? Math.max(v.y,y) : y
       const bottom = v ? Math.min(v.y+v.height,y+r.height) : y+r.height
@@ -150,21 +158,38 @@ export function inspect(node, s, {redline, selected, component, current}) {
   for (const port of node.querySelectorAll('.scroller')) {
     const region = s.scrolls[port.dataset.region]
     ports.set(region,port)
+    const inner = port.firstElementChild
     const indicator = port.nextElementSibling
-    const track = port.clientHeight-10
-    const length = Math.max(20,track*port.clientHeight/port.scrollHeight)
-    indicator.style.height = length+'px'
-    const update = () => {
-      indicator.style.transform = 'translateY('+port.scrollTop*(track-length)/region.maxOffsetYPt+'px)'
+    const v = region.viewportFramePt
+    const thumbTop = Number(indicator.dataset.thumbTop) || (v.y + 6)
+    const track = Math.max(40, v.y + v.height - thumbTop - 10)
+    const totalH = v.height + region.maxOffsetYPt
+    const length = Math.max(24, track * v.height / totalH)
+    indicator.style.height = length + 'px'
+    const setScroll = nextY => {
+      const clamped = Math.max(0, Math.min(region.maxOffsetYPt, nextY))
+      port._scrollY = clamped
+      inner.style.transform = `translate3d(0,${-clamped}px,0)`
+      const ratio = region.maxOffsetYPt > 0 ? clamped / region.maxOffsetYPt : 0
+      indicator.style.transform = `translate3d(0,${ratio * (track - length)}px,0)`
       redraw()
     }
-    port.onscroll = update
+    port._setScroll = setScroll
+    port._maxScroll = region.maxOffsetYPt
+    port.onkeydown = e => {
+      const step = e.key === 'PageDown' ? v.height * 0.7 : e.key === 'PageUp' ? -v.height * 0.7
+        : e.key === 'ArrowDown' ? 60 : e.key === 'ArrowUp' ? -60
+        : e.key === 'Home' ? -region.maxOffsetYPt : e.key === 'End' ? region.maxOffsetYPt : 0
+      if (!step) return
+      e.preventDefault()
+      setScroll((port._scrollY || 0) + step)
+    }
     const a = selected && anchor(s,selected)
     if (a?.region === region) {
-      const v = region.viewportFramePt
-      port.scrollTop = a.offset + a.r.y + a.r.height/2 - v.y - v.height/2
+      setScroll(a.offset + a.r.y + a.r.height/2 - v.y - v.height/2)
+    } else {
+      setScroll(port._scrollY || 0)
     }
-    update()
   }
   redraw()
 }

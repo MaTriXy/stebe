@@ -52,7 +52,7 @@ function restore(params) {
     state.mode = 'redline'
     state.selected = model.issues[Number(params.get('issue'))-1]
     if (state.selected) state.focus = state.selected.screen
-  } else if (mobile() && !state.focus) state.focus = model.tree.entry
+  }
 }
 
 function watch() {
@@ -140,7 +140,8 @@ function renderPanel() {
   panel.classList.toggle('expanded', !!sheet)
   const audit = mode === 'redline'
   const title = audit ? 'Redline' : mode ? 'Components' : focus?.title || journey?.title || 'App Tree'
-  const detail = audit ? [selected?.measuredValue, model.incomplete.length ? 'Unverified' : ''].filter(Boolean).join(' · ') : component?.name
+  const auditSummary = selected?.measuredValue || (model.issues.length ? `${model.issues.length} findings` : '0 errors · 0 warnings')
+  const detail = audit ? [auditSummary, model.incomplete.length ? 'Unverified' : ''].filter(Boolean).join(' · ') : component?.name
   const heading = mode ? 'inspector' : journey ? 'journeys' : 'screens'
   const toggle = (id,name) => `<button class="${id}Switch" data-do="${id}" aria-expanded="${sheet===id}">${name}</button>`
   let html = ''
@@ -182,7 +183,6 @@ function reset(fit = false) {
   const restoreOverview = !!state.journey && !fit
   state = initial()
   state.restoreOverview = restoreOverview
-  if (mobile() && !fit && !restoreOverview) state.focus = model.tree.entry
   draw()
 }
 
@@ -197,9 +197,8 @@ function toggle(mode) {
   const focus = state.journey ? null : state.focus
   state = {...initial(),mode}
   if (mode === 'redline') {
-    state.focus = focus || model.issues[0]?.screen || model.tree.entry
-    state.selected = state.focus.issues[0]
-    if (mobile() && !state.selected) state.sheet = 'inspector'
+    state.focus = focus || model.issues[0]?.screen || null
+    state.selected = state.focus?.issues[0]
   } else {
     state.component = model.components[0]
     if (mobile()) state.sheet = 'inspector'
@@ -274,7 +273,7 @@ function options(open) {
 }
 $('#more').onclick = () => options(!$('header').classList.contains('options'))
 document.addEventListener('click',e => { if (!e.target.closest('#more')) options(false) })
-$('#home').onclick = $('#tree').onclick = () => reset()
+$('#home').onclick = $('#tree').onclick = () => reset(true)
 $('#fit').onclick = () => {
   if (state.mode === 'redline') {
     state = {...initial(),mode:'redline'}
