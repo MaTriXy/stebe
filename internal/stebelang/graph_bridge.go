@@ -763,27 +763,38 @@ func BuildScreenGraphFromCompiled(
 	return graph, scenarioManifest
 }
 
-// ApplyResolvedJourneyControls updates compiled journey step `control_id` and `human_label`
-// with the exact control identity selected during executable replay (`StebeJourneyRunner.swift`).
-func ApplyResolvedJourneyControls(graph *stebev1.ApplicationScreenGraph, controls map[string]map[int]ResolvedJourneyControl) {
-	if graph == nil || len(controls) == 0 {
+// ApplyResolvedJourneyControls updates compiled journey step `control_id`, `human_label`,
+// and runtime-derived `state_summary` captions from `StebeJourneyRunner.swift` outputs.
+func ApplyResolvedJourneyControls(
+	graph *stebev1.ApplicationScreenGraph,
+	controls map[string]map[int]ResolvedJourneyControl,
+	expectedScreens []ExpectedScreenAudit,
+) {
+	if graph == nil {
 		return
 	}
-	for _, j := range graph.Journeys {
-		byStep, ok := controls[j.JourneyId]
-		if !ok {
-			continue
+	navByKey := make(map[string]string, len(expectedScreens))
+	for _, es := range expectedScreens {
+		if nt := strings.TrimSpace(es.NavTitle); nt != "" {
+			navByKey[es.ScreenSiteID+"|"+es.StateID] = nt
 		}
+	}
+	for _, j := range graph.Journeys {
+		byStep := controls[j.JourneyId]
 		for idx, st := range j.Steps {
-			rc, hit := byStep[idx]
-			if !hit {
-				continue
+			if rc, hit := byStep[idx]; hit {
+				if strings.TrimSpace(rc.ControlID) != "" {
+					st.ControlId = rc.ControlID
+				}
+				if strings.TrimSpace(rc.HumanLabel) != "" {
+					st.HumanLabel = rc.HumanLabel
+				}
 			}
-			if strings.TrimSpace(rc.ControlID) != "" {
-				st.ControlId = rc.ControlID
-			}
-			if strings.TrimSpace(rc.HumanLabel) != "" {
-				st.HumanLabel = rc.HumanLabel
+			if !strings.HasPrefix(st.StateSummary, "Edit ") && !strings.HasPrefix(st.StateSummary, "Speaker ") {
+				siteKey := fmt.Sprintf("journey.%s.step_%d|%s", j.JourneyId, idx, j.WorldName)
+				if nt := navByKey[siteKey]; nt != "" {
+					st.StateSummary = nt
+				}
 			}
 		}
 	}

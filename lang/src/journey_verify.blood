@@ -27,9 +27,6 @@ pub fn resolve_and_verify_journey(
     let modal_is_new = ""
     let pending_req = ""
     let sel_id = ""
-    let pending_edit_title = ""
-    let last_saved_title = ""
-    let live_titles = Map.new<str, str>()
     let loc_pair = init_flow_locals(cur_ir)
     let local_ints = move loc_pair.0
     let local_bools = move loc_pair.1
@@ -59,8 +56,7 @@ pub fn resolve_and_verify_journey(
             if nav.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot 'pop' on empty navigation stack in state '$phase'") }
             nav = drop_last_str(nav); pending_req = ""
             let nxt_scr = if !nav.is_empty() { nav[nav.len() - 1].clone() } else { phase.clone() }
-            let sum = if nxt_scr == phase && !last_saved_title.is_empty() { "${humanize_ident(nxt_scr)} ($last_saved_title)" } else { humanize_ident(nxt_scr) }
-            out_steps.push(mk_step(StepBase { kind: "pop", before: before_site, after: "${cur_ir.name}.$nxt_scr", world: wname.clone(), act: "pop", lbl: "Back", exp_scr: nxt_scr, rec_id: sel_id.clone(), summary: sum }))
+            out_steps.push(mk_step(StepBase { kind: "pop", before: before_site, after: "${cur_ir.name}.$nxt_scr", world: wname.clone(), act: "pop", lbl: "Back", exp_scr: nxt_scr.clone(), rec_id: sel_id.clone(), summary: humanize_ident(nxt_scr) }))
         } else if st.kind.text == "edit" {
             if active_modal.is_empty() || modal_kind != "sheet" {
                 fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' uses 'edit ${st.target}' when no sheet is active")
@@ -69,7 +65,6 @@ pub fn resolve_and_verify_journey(
             let fc = fcs[0].clone()
             let clean_val = strip_quotes(st.value)
             let disp_val = if clean_val.is_empty() { st.value.clone() } else { clean_val.clone() }
-            if st.target == "title" && !clean_val.is_empty() { pending_edit_title = clean_val.clone() }
             let rs = mk_step(StepBase { kind: "edit", before: before_site.clone(), after: before_site, world: wname.clone(), act: st.target.clone(), lbl: "Edit ${st.target}", exp_scr: cur_scr, rec_id: sel_id.clone(), summary: "Edit ${st.target} = $disp_val" })
             rs.expected_modal_case = active_modal.clone(); rs.step_value = st.value.clone()
             rs.control_action_arg = fc.binding_path.clone(); rs.field_range_expr = fc.range_expr.clone(); rs.field_step_expr = fc.step_expr.clone()
@@ -95,11 +90,8 @@ pub fn resolve_and_verify_journey(
                 cid = wc.control_id.clone(); hlbl = resolve_label(wc.label_expr, "dismiss", copy_map); cg = wc.guard_expr.clone(); cd = wc.disabled_expr.clone()
                 dcands = candidates_from_controls(wcs, copy_map)
             }
-            let was_edit = !pending_edit_title.is_empty()
-            let rtitle = rec_title_for(sel_id, live_titles, wsample)
-            let sum = if was_edit && !rtitle.is_empty() { "$rtitle (cancelled)" } else if !rtitle.is_empty() { rtitle } else { humanize_ident(cur_scr) }
-            active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; modal_is_new = ""; pending_req = ""; pending_edit_title = ""
-            let rs = mk_step(StepBase { kind: "dismiss", before: before_site, after: "${cur_ir.name}.$cur_scr", world: wname.clone(), act: "dismiss", lbl: hlbl, exp_scr: cur_scr, rec_id: sel_id.clone(), summary: sum })
+            active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; modal_is_new = ""; pending_req = ""
+            let rs = mk_step(StepBase { kind: "dismiss", before: before_site, after: "${cur_ir.name}.$cur_scr", world: wname.clone(), act: "dismiss", lbl: hlbl.clone(), exp_scr: cur_scr.clone(), rec_id: sel_id.clone(), summary: humanize_ident(cur_scr) })
             rs.control_id = move cid; rs.control_guard_expr = move cg; rs.control_disabled_expr = move cd; rs.candidates = move dcands
             out_steps.push(move rs)
         } else if st.kind.text == "tap" && !active_modal.is_empty() && modal_kind == "sheet" {
@@ -113,18 +105,13 @@ pub fn resolve_and_verify_journey(
                 if pa.label == st.target { save_eff = pa.expr.clone() }
                 if pa.label == "draft" { draft_ex = pa.expr.clone() }
             }
-            if !pending_edit_title.is_empty() && !sel_id.is_empty() {
-                live_titles.insert(sel_id.clone(), pending_edit_title.clone())
-                last_saved_title = pending_edit_title.clone()
-            }
-            let cur_title = rec_title_for(sel_id, live_titles, wsample)
-            let sum = if !cur_title.is_empty() { "$cur_title (saved)" } else { "${resolve_label(ctrl.label_expr, st.target, copy_map)} (saved)" }
+            let lbl = resolve_label(ctrl.label_expr, st.target, copy_map)
             let saved_is_new = modal_is_new.clone()
             if ctrl.target_kind == "dismiss" || ctrl.target_name.ends_with("+dismiss") {
-                active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; modal_is_new = ""; pending_edit_title = ""
+                active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; modal_is_new = ""
             }
             let after_site = active_site_id(ActiveSiteInfo { ir_name: cur_ir.name.clone(), cur_scr: cur_scr.clone(), active_modal: active_modal.clone(), modal_kind: modal_kind.clone(), modal_name: modal_name.clone() })
-            let rs = mk_step(StepBase { kind: "sheet_tap", before: before_site, after: after_site, world: wname.clone(), act: st.target.clone(), lbl: resolve_label(ctrl.label_expr, st.target, copy_map), exp_scr: cur_scr, rec_id: sel_id.clone(), summary: sum })
+            let rs = mk_step(StepBase { kind: "sheet_tap", before: before_site, after: after_site, world: wname.clone(), act: st.target.clone(), lbl: lbl.clone(), exp_scr: cur_scr, rec_id: sel_id.clone(), summary: lbl })
             rs.control_id = ctrl.control_id.clone(); rs.expected_modal_case = active_modal.clone()
             rs.step_value = st.value.clone(); rs.sheet_save_effect = move save_eff; rs.sheet_draft_expr = move draft_ex
             rs.control_action_arg = raw_action_arg(ctrl.action_arg)
@@ -228,7 +215,7 @@ pub fn resolve_and_verify_journey(
                     active_modal = tr.target_modal_case.clone()
                     modal_kind = if tr.kind == "present_sheet" { "sheet" } else { "alert" }
                     modal_name = if tr.kind == "present_sheet" { tr.name.clone() } else { tr.target_modal_name.clone() }
-                    modal_sheet_q = ""; modal_bools = Map.new<str, bool>(); modal_present_args = Vec.new<ViewArg>(); modal_is_new = ""; pending_edit_title = ""
+                    modal_sheet_q = ""; modal_bools = Map.new<str, bool>(); modal_present_args = Vec.new<ViewArg>(); modal_is_new = ""
                     if tr.kind == "present_sheet" {
                         for om in modules { for c in om.components { if c.name.text == tr.target_modal_name { modal_sheet_q = "${om.name.text}.${c.name.text}" } } }
                         if cur_ir.find_modal_by_case(tr.target_modal_case) is .Some(md) {
@@ -240,15 +227,12 @@ pub fn resolve_and_verify_journey(
                         }
                     }
                 } else { phase = tr.target_state.clone(); nav = Vec.new<str>() }
-                let rtitle = rec_title_for(sel_id, live_titles, wsample)
                 if !tr.set_var.is_empty() && tr.set_var == "speakerIndex" {
                     let spk = (local_ints.lookup("speakerIndex") ?? 0i64) + 1
                     if wsample.child_counts.lookup("$sel_id.attendees") is .Some(tot) { step_sum = "Speaker $spk of $tot" }
                     else { step_sum = "Speaker $spk" }
                 } else if tr.kind == "present_sheet" {
-                    step_sum = if modal_is_new == "true" { "New ${tr.target_modal_name}" } else if !rtitle.is_empty() { "Editing $rtitle" } else { "Editing" }
-                } else if tr.kind == "push" && !rtitle.is_empty() {
-                    step_sum = move rtitle
+                    step_sum = humanize_ident(tr.name)
                 } else {
                     step_sum = humanize_ident(if !nav.is_empty() { nav[nav.len() - 1] } else { phase })
                 }

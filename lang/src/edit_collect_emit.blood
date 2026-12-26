@@ -130,17 +130,26 @@ pub fn emit_component_edit_collectors(modules: Vec<StebeModule>, comps: Map<str,
             let cq = "${m.name.text}.${c.name.text}"
             let sig = Vec.new<str>()
             let bparams = Set.new<str>()
+            let has_st = comp_has_non_focus_local(c)
+            let st_args = Vec.new<str>()
             for p in c.params {
                 if p.is_effect { continue }
                 let pn = swift_ident(p.name.text)
                 sig.push("$pn: ${p.ty}")
+                st_args.push("$pn: $pn")
                 if p.is_binding { let _ = bparams.insert(p.name.text.clone()) }
             }
             for p in c.params {
                 if p.is_binding { sig.push("stebeEdit_${swift_ident(p.name.text)}: @escaping @MainActor (String, String, ClosedRange<Double>?, Double?) -> Void = { _, _, _, _ in }") }
             }
             out.push("    @MainActor private static func stebeCollectEdit_${c.name.text}(${std.text.join(sig, ", ")}) {\n")
-            for p in c.params { if !p.is_effect { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
+            if has_st {
+                out.push("        let stebeSt = ${c.name.text}.StebeState(${std.text.join(st_args, ", ")})\n")
+                for p in c.params { if !p.is_effect { let pn = swift_ident(p.name.text); out.push("        let $pn = stebeSt.$pn; _ = $pn\n") } }
+                for lv in c.locals { if !lv.is_focus { let ln = swift_ident(lv.name.text); out.push("        let $ln = stebeSt.$ln; _ = $ln\n") } }
+            } else {
+                for p in c.params { if !p.is_effect { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
+            }
             emit_edit_walk_node(c.body, cq, bparams, comps, edit_comps, "        ", mut out)
             out.push("    }\n\n")
         }

@@ -635,7 +635,59 @@ assert d_step["humanLabel"] == "Edit" and d_step["controlId"].endswith(".1"), f"
 assert e_step1["humanLabel"] == "Revise" and e_step1["controlId"].endswith(".2"), f"Eng step1 mismatch: {e_step1}"
 assert e_step4["humanLabel"] == "Revise" and e_step4["controlId"].endswith(".2"), f"Eng step4 mismatch: {e_step4}"
 PY
-echo "PASS: Astra executable-binding, reusable-component & runtime control-identity checks verified (19/19)"
+
+# Astra Round-10 checks: honest runtime-derived captions (cleared title -> Untitled, rejected duplicate -> Engineering) & reusable bound field with local Bool
+mkdir -p "$WORK/mut_clear_title"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_clear_title/"
+sed -i '' 's/edit title = "Platform";/edit title = "";/g; s/store.syncUp(id: "eng")?.title == "Platform"/store.syncUp(id: "eng")?.title == ""/' "$WORK/mut_clear_title/SyncUpsApp.stebe"
+"$WORK/stebe" build "$WORK/mut_clear_title" --out "$WORK/mut_clear_title_out" --no-render > "$WORK/mut_clear_title.txt" 2>&1
+python3 - "$WORK/mut_clear_title_out/application_screen_graph.json" <<'PY'
+import json, sys
+g = json.load(open(sys.argv[1]))
+by_id = {j["journeyId"]: j["steps"] for j in g.get("journeys", [])}
+s6 = by_id["editSecondSyncUpCancelAndSave"][6]
+assert s6["stateSummary"] == "Untitled", f"Expected runtime nav title Untitled after clearing title, got: {s6}"
+PY
+
+mkdir -p "$WORK/mut_dup_reject"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_dup_reject/"
+sed -i '' 's/syncUps\[idx\] = cleaned/if !syncUps.contains(where: { $0.id != cleaned.id \&\& $0.title == cleaned.title }) { syncUps[idx] = cleaned }/' "$WORK/mut_dup_reject/SyncUpsStore.swift"
+sed -i '' 's/edit title = "Platform";/edit title = "Design";/g; s/store.syncUp(id: "eng")?.title == "Platform"/store.syncUp(id: "eng")?.title == "Engineering"/' "$WORK/mut_dup_reject/SyncUpsApp.stebe"
+"$WORK/stebe" build "$WORK/mut_dup_reject" --out "$WORK/mut_dup_reject_out" --no-render > "$WORK/mut_dup_reject.txt" 2>&1
+python3 - "$WORK/mut_dup_reject_out/application_screen_graph.json" <<'PY'
+import json, sys
+g = json.load(open(sys.argv[1]))
+by_id = {j["journeyId"]: j["steps"] for j in g.get("journeys", [])}
+s6 = by_id["editSecondSyncUpCancelAndSave"][6]
+assert s6["stateSummary"] == "Engineering", f"Expected runtime nav title Engineering when duplicate rejected, got: {s6}"
+PY
+
+mkdir -p "$WORK/mut_bound_field_local"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_bound_field_local/"
+cat >> "$WORK/mut_bound_field_local/SyncUpFormControls.stebe" <<'EOF'
+
+export component GuardedTitleField(title: binding(String), placeholder: LocalizedStringResource) requires {
+    slot input;
+} {
+    local canEdit: Bool = false;
+    slot input {
+        when(canEdit) {
+            TextField(placeholder, text: $title);
+        }
+    }
+}
+EOF
+sed -i '' 's/TextField(SyncCopy.titlePlaceholder, text: \$edited.title);/GuardedTitleField(title: $edited.title, placeholder: SyncCopy.titlePlaceholder);/' "$WORK/mut_bound_field_local/SyncUpFormSheet.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_bound_field_local" --out "$WORK/mut_bound_field_local_out" --no-render > "$WORK/mut_bound_field_local.txt" 2>&1
+MUT20_RC=$?
+set -e
+if [ "$MUT20_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject editing GuardedTitleField whose local canEdit is false" >&2
+    exit 1
+fi
+grep -q "Precondition failed" "$WORK/mut_bound_field_local.txt"
+echo "PASS: Astra executable-binding, reusable-component, honest-caption & local-bound-field checks verified (24/24)"
 
 echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"
@@ -649,9 +701,16 @@ grep -q "start_screen_site_id:" "$WORK/syncups_graph.txt"
 grep -q "display_title:" "$WORK/syncups_graph.txt"
 grep -q "expected_text_count:" "$WORK/syncups_graph.txt"
 grep -q "expected_components:" "$WORK/syncups_graph.txt"
-grep -q 'state_summary: "Engineering"' "$WORK/syncups_graph.txt"
-grep -q 'state_summary: "Platform (saved)"' "$WORK/syncups_graph.txt"
 grep -q 'state_summary: "Speaker 6 of 6"' "$WORK/syncups_graph.txt"
+python3 - "$WORK/gen_syncups/application_screen_graph.json" <<'PY'
+import json, sys
+g = json.load(open(sys.argv[1]))
+by_id = {j["journeyId"]: j["steps"] for j in g.get("journeys", [])}
+steps = by_id["editSecondSyncUpCancelAndSave"]
+assert steps[0]["stateSummary"] == "Engineering", steps[0]
+assert steps[3]["stateSummary"] == "Engineering", steps[3]
+assert steps[6]["stateSummary"] == "Platform", steps[6]
+PY
 grep -q "journey.editSecondSyncUpCancelAndSave.step_0" "$WORK/gen_syncups/StebeStoryboardHost.swift"
 grep -q "journey.editSecondSyncUpCancelAndSave.step_7" "$WORK/gen_syncups/StebeStoryboardHost.swift"
 grep -q "journey.lastSpeakerSaveOnlyAlert.step_6" "$WORK/gen_syncups/StebeStoryboardHost.swift"

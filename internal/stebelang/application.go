@@ -361,6 +361,7 @@ type ExpectedScreenAudit struct {
 	ExpectedComponents       []string `json:"expected_components,omitempty"`
 	ExpectedComponentRecords []string `json:"expected_component_records,omitempty"`
 	ExpectedTexts            []string `json:"expected_texts,omitempty"`
+	NavTitle                 string   `json:"nav_title,omitempty"`
 }
 
 // ExpectedScreensManifest wraps compiler/runner-resolved screen expectations alongside the exact
