@@ -215,6 +215,34 @@ message RenderedElementBox {
   string horizontal_alignment_mode = 14;
   repeated string design_token_names = 15;
   SourceCodeLocation source_location = 16;
+  bool is_clipped = 17;
+  string component_instance_id = 18;
+  string control_id = 19;
+}
+
+message ComponentInstanceBounds {
+  string instance_id = 1;
+  string component_name = 2;
+  string record_id = 3;
+  RectPoints frame_pt = 4;
+  uint32 scroll_step_index = 5;
+}
+
+message ScrollOffsetFrame {
+  uint32 step_index = 1;
+  double offset_y_pt = 2;
+  string frame_png_path = 3;
+}
+
+message ScrollRegionCapture {
+  string scroll_id = 1;
+  RectPoints viewport_frame_pt = 2;
+  double content_width_pt = 3;
+  double content_height_pt = 4;
+  double max_offset_y_pt = 5;
+  EdgeInsetsPoints content_insets_pt = 6;
+  repeated ScrollOffsetFrame offset_frames = 7;
+  string full_content_png_path = 8;
 }
 
 message RenderedScreenElementBoxes {
@@ -227,6 +255,12 @@ message RenderedScreenElementBoxes {
   double logical_width_pt = 7;
   double logical_height_pt = 8;
   repeated RenderedElementBox elements = 9;
+  repeated ComponentInstanceBounds component_instances = 10;
+  repeated ScrollRegionCapture scroll_regions = 11;
+  repeated RectPoints fixed_chrome_rects_pt = 12;
+  bool text_layout_captured = 13;
+  uint32 expected_text_count = 14;
+  uint32 observed_text_count = 15;
 }
 
 message RenderedScreenFragmentRef {
@@ -257,6 +291,82 @@ message SampleDataScenarioManifest {
   repeated SampleDataScenarioSummary scenarios = 3;
 }
 
+message CompiledJourneyStepRecord {
+  string screen_site_id = 1;
+  string state_id = 2;
+  string action_name = 3;
+  string human_label = 4;
+  string control_id = 5;
+  string target_screen_site_id = 6;
+  string target_state_id = 7;
+}
+
+message CompiledJourneyRecord {
+  string journey_id = 1;
+  string display_title = 2;
+  string world_name = 3;
+  string start_screen_site_id = 4;
+  repeated CompiledJourneyStepRecord steps = 5;
+}
+
+enum AuditSeverity {
+  AUDIT_SEVERITY_UNSPECIFIED = 0;
+  AUDIT_SEVERITY_WARNING = 1;
+  AUDIT_SEVERITY_ERROR = 2;
+}
+
+enum MeasurementCoverageStatus {
+  MEASUREMENT_COVERAGE_STATUS_UNSPECIFIED = 0;
+  MEASUREMENT_COVERAGE_STATUS_COMPLETE = 1;
+  MEASUREMENT_COVERAGE_STATUS_INCOMPLETE = 2;
+  MEASUREMENT_COVERAGE_STATUS_BLIND = 3;
+}
+
+message AlignmentRail {
+  double x_pt = 1;
+  uint32 member_count = 2;
+  double min_y_pt = 3;
+  double max_y_pt = 4;
+  repeated string member_node_ids = 5;
+}
+
+message OpticalAuditFinding {
+  string finding_id = 1;
+  AuditSeverity severity = 2;
+  string code = 3;
+  RectPoints frame_pt = 4;
+  string affected_node_id = 5;
+  string affected_component_name = 6;
+  string summary = 7;
+  string measured_value = 8;
+  string expected_value = 9;
+  string suggested_fix = 10;
+  uint32 scroll_step_index = 11;
+}
+
+message ScreenLayoutAudit {
+  string screen_site_id = 1;
+  string state_id = 2;
+  string device_profile_id = 3;
+  string appearance = 4;
+  string dynamic_type_size = 5;
+  string scenario_id = 6;
+  MeasurementCoverageStatus coverage_status = 7;
+  string coverage_note = 8;
+  repeated AlignmentRail rails = 9;
+  repeated OpticalAuditFinding findings = 10;
+}
+
+message LayoutAuditReport {
+  uint32 schema_version = 1;
+  string build_id = 2;
+  uint32 total_screens = 3;
+  uint32 error_count = 4;
+  uint32 warning_count = 5;
+  uint32 incomplete_count = 6;
+  repeated ScreenLayoutAudit screens = 7;
+}
+
 message ApplicationScreenGraph {
   uint32 schema_version = 1;
   string app_identifier = 2;
@@ -284,4 +394,7 @@ message ApplicationScreenGraph {
   uint32 total_view_branch_count = 23;
   uint32 executed_view_branch_count = 24;
   repeated ViewBranchCoverageRecord view_branches = 25;
+  repeated CompiledJourneyRecord journeys = 26;
+  string layout_audit_pb_path = 27;
+  string entry_screen_site_id = 28;
 }
