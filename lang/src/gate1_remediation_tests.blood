@@ -1,0 +1,276 @@
+namespace stebe
+
+// Gate 1 remediation regression tests proving every Astra mutation fails at compile time
+// and verifying the shared executable journey + storyboard + export tracking contracts.
+
+priv fn compile_all_errors(files: Vec<(str, str)>) -> str {
+    let mods = Vec.new<StebeModule>()
+    for pair in files {
+        let parsed: Option<StebeModule> = try { .Some(parse_module(pair.0, pair.1)?) } catch {
+            Problem { code, message, .. } => return "[$code] $message"
+        }
+        if parsed is .Some(m) { mods.push(move m) }
+    }
+    try { let _ = compile_modules_all(move mods)?; "" } catch { ProblemList { items } => format_problem_list(items) }
+}
+
+test "remediation: always-false guards and permanently disabled controls fail compile time" {
+    let dead_del = r#"module DeadDeleteMod;
+import DesignSystem;
+export copy DelCopy { del = "Delete"; done = "Done"; }
+export sheet DeadSheet(draft: String, onSave: effect(String), onDelete: effect(String)) requires {
+    slot deleteAction;
+} {
+    VStack {
+        slot deleteAction {
+            when(false) {
+                Button(DelCopy.del, role: .destructive, action: onDelete(draft), dismiss);
+            }
+        }
+        Button(DelCopy.done, action: onSave(draft), dismiss).role(primaryCta);
+    }
+}
+"#
+    let msg1 = compile_all_errors([("DesignSystem.stebe", base_design_module()), ("DeadDeleteMod.stebe", dead_del)])
+    assert msg1.contains("E_DEAD_GUARD")
+    assert msg1.contains("E_UNUSED_EFFECT")
+
+    let dead_cmp = r#"module DeadCmpMod;
+import DesignSystem;
+export copy DelCopy { del = "Delete"; done = "Done"; }
+export sheet DeadCmpSheet(draft: String, onSave: effect(String), onDelete: effect(String)) {
+    VStack {
+        when(0 == 1) { Button(DelCopy.del, action: onDelete(draft), dismiss); }
+        Button(DelCopy.done, action: onSave(draft), dismiss).role(primaryCta);
+    }
+}
+"#
+    let msg2 = compile_all_errors([("DesignSystem.stebe", base_design_module()), ("DeadCmpMod.stebe", dead_cmp)])
+    assert msg2.contains("E_DEAD_GUARD")
+    assert msg2.contains("E_UNUSED_EFFECT")
+
+    let dead_not = r#"module DeadNotMod;
+import DesignSystem;
+export copy DelCopy { del = "Delete"; done = "Done"; }
+export sheet DeadNotSheet(draft: String, onSave: effect(String), onDelete: effect(String)) {
+    VStack {
+        when(!true) { Button(DelCopy.del, action: onDelete(draft), dismiss); }
+        Button(DelCopy.done, action: onSave(draft), dismiss).role(primaryCta);
+    }
+}
+"#
+    assert compile_all_errors([("DesignSystem.stebe", base_design_module()), ("DeadNotMod.stebe", dead_not)]).contains("E_DEAD_GUARD")
+
+    let disabled_done = r#"module DisabledDoneMod;
+import DesignSystem;
+export copy DelCopy { cancel = "Cancel"; done = "Done"; }
+export sheet DisabledSheet(draft: String, onSave: effect(String)) {
+    VStack {
+        Button(DelCopy.cancel, action: dismiss).role(peerChoice);
+        Button(DelCopy.done, action: onSave(draft), dismiss).role(primaryCta).disabled(true);
+    }
+}
+"#
+    let msg4 = compile_all_errors([("DesignSystem.stebe", base_design_module()), ("DisabledDoneMod.stebe", disabled_done)])
+    assert msg4.contains("E_CONTROL_DISABLED")
+    assert msg4.contains("E_UNUSED_EFFECT")
+
+    let disabled_expr = r#"module DisabledExprMod;
+import DesignSystem;
+export copy DelCopy { done = "Done"; }
+export sheet DisabledExprSheet(draft: String, onSave: effect(String)) {
+    Button(DelCopy.done, action: onSave(draft), dismiss).role(primaryCta).disabled(!false);
+}
+"#
+    assert compile_all_errors([("DesignSystem.stebe", base_design_module()), ("DisabledExprMod.stebe", disabled_expr)]).contains("E_CONTROL_DISABLED")
+}
+
+priv fn typed_entity_modules(journey_body: str, extra_done_mod: str) -> Vec<StebeModule> fails { Problem } {
+    let rec_mod = r#"module TypedSyncMod;
+import DesignSystem;
+export sample demoCatalog: DemoCatalog from "demo.textproto";
+export copy TsCopy {
+    start = "Start";
+    nextSpeaker = "Next Speaker";
+    finishLastSpeaker = "Finish Last Speaker";
+    endT = "End?";
+    endM = "Save?";
+    save = "Save";
+    cancel = "Cancel";
+    done = "Done";
+}
+export store DemoStore {
+    query syncUps: [SyncUp];
+    query syncUp(id: String) -> SyncUp?;
+    command updateSyncUp(_ edited: SyncUp);
+}
+export sheet EditSyncSheet(draft: SyncUp, isNew: Bool, onSave: effect(SyncUp)) {
+    local edited: SyncUp = draft;
+    NavigationStack {
+        Text(edited.title).role(pageTitle)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(TsCopy.cancel, action: dismiss); }
+                ToolbarItem(placement: .confirmationAction) { Button(TsCopy.done, action: onSave(edited), dismiss)__EXTRA__; }
+            }
+    }
+}
+export component RecView(
+    syncUp: SyncUp,
+    isLastSpeaker: Bool,
+    onNextSpeaker: effect(String),
+    onFinishLastSpeaker: effect(String),
+) {
+    VStack {
+        when(isLastSpeaker) {
+            Button(TsCopy.finishLastSpeaker, action: onFinishLastSpeaker(syncUp.id)).role(primaryCta);
+        } else {
+            Button(TsCopy.nextSpeaker, action: onNextSpeaker(syncUp.id)).role(primaryCta);
+        }
+    }
+}
+export flow TypedMainFlow(store: DemoStore) navigation: stack {
+    local speakerIndex: Int = 0;
+    state list;
+    route detail(syncUpId: String) sample: store.sampleId;
+    route recording(syncUpId: String) sample: store.sampleId;
+    alert endSaveOnly(syncUpId: String) sample: store.sampleId {
+        title: TsCopy.endT;
+        message: TsCopy.endM;
+        button TsCopy.save -> pop;
+        button TsCopy.cancel(cancel) -> dismiss;
+    }
+    action openDetail(syncUpId: String) from list { push detail(syncUpId); }
+    action openEdit(syncUp: SyncUp) from detail sample: store.sampleSyncUp {
+        present EditSyncSheet(draft: store.prepareDraft(syncUp), isNew: false, onSave: store.updateSyncUp);
+    }
+    action startMeeting(syncUpId: String) from detail { set speakerIndex = 0, push recording(syncUpId); }
+    action nextSpeaker(syncUpId: String) from recording { set speakerIndex += 1, stay; }
+    action finishLastSpeaker(syncUpId: String) from recording { present alert endSaveOnly(syncUpId); }
+    view list {
+        List {
+            ForEach(store.syncUps) { item in
+                NavigationLink(to: openDetail(item.id)) { Text(item.title); }
+            }
+        }
+    }
+    view detail {
+        when(let syncUp = store.syncUp(id: syncUpId)) {
+            VStack {
+                Button(TsCopy.start, action: startMeeting(syncUp.id)).role(primaryCta);
+                Button(TsCopy.done, action: openEdit(syncUp)).role(peerChoice);
+            }
+        }
+    }
+    view recording {
+        when(let syncUp = store.syncUp(id: syncUpId)) {
+            RecView(
+                syncUp: syncUp,
+                isLastSpeaker: speakerIndex + 1 >= syncUp.attendees.count,
+                onNextSpeaker: nextSpeaker,
+                onFinishLastSpeaker: finishLastSpeaker,
+            );
+        }
+    }
+}
+"#
+    let patched = std.text.replace(rec_mod, "__EXTRA__", extra_done_mod)
+    let app_src = "module TypedApp;\nimport TypedSyncMod;\napp TypedDemoApp {\n    model DemoStore;\n    root -> TypedMainFlow(store: model);\n    provide preview { seed: demoCatalog; }\n    journey j1 using preview {\n$journey_body\n    }\n}\n"
+    let sample_txt = "sync_ups { id: \"design\" title: \"Design\" attendees { id: \"a1\" } attendees { id: \"a2\" } attendees { id: \"a3\" } attendees { id: \"a4\" } attendees { id: \"a5\" } attendees { id: \"a6\" } }\nsync_ups { id: \"eng\" title: \"Engineering\" attendees { id: \"e1\" } attendees { id: \"e2\" } }\n"
+    let rec_m = parse_module("TypedSyncMod.stebe", patched)?
+    // Put Attendee BEFORE SyncUp in summaries to prove type-safe selection never picks "a1"!
+    rec_m.sample_files.push(ParsedSampleFile {
+        name: "demoCatalog", message: "DemoCatalog", path: "demo.textproto",
+        summaries: [
+            SampleEntitySummary { entity_type: "Attendee", entity_ids: ["a1", "a2", "a3", "a4", "a5", "a6", "e1", "e2"] },
+            SampleEntitySummary { entity_type: "SyncUp", entity_ids: ["design", "eng"] },
+        ],
+        refs: Vec.new<SampleEntityRef>(),
+        child_counts: parse_textproto_child_counts(sample_txt),
+    })
+    rec_m.sample_titles = parse_textproto_titles(sample_txt)
+    let mods = Vec.new<StebeModule>()
+    mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
+    mods.push(move rec_m)
+    mods.push(parse_module("TypedApp.stebe", app_src)?)
+    move mods
+}
+
+test "remediation: Attendee ID rejected for SyncUp route and unparameterized finishLastSpeaker cheat fails" {
+    // 1. Selecting Attendee ID "a1" on openDetail(syncUpId) fails with E_UNKNOWN_RECORD_ID!
+    let bad_id_mods = typed_entity_modules("        tap openDetail(\"a1\");\n", "")?
+    let bad_id_msg = try { let _ = compile_modules_all(move bad_id_mods)?; "" } catch { ProblemList { items } => format_problem_list(items) }
+    assert bad_id_msg.contains("E_UNKNOWN_RECORD_ID")
+    assert bad_id_msg.contains("Attendee")
+    assert bad_id_msg.contains("SyncUp")
+
+    // 2. Skipping straight to finishLastSpeaker WITHOUT specifying a record fails (defaults to SyncUp "design", NOT Attendee "a1")!
+    let no_id_cheat = typed_entity_modules("        tap openDetail;\n        tap startMeeting;\n        tap finishLastSpeaker;\n", "")?
+    let cheat_msg = try { let _ = compile_modules_all(move no_id_cheat)?; "" } catch { ProblemList { items } => format_problem_list(items) }
+    assert cheat_msg.contains("E_JOURNEY_GUARD_FALSE")
+    assert cheat_msg.contains("1 of 6")
+
+    // 3. Real edit + cancel + assert + save + dynamic .disabled check emits live Swift checks and journey step captures!
+    let edit_body = "        tap openDetail(\"eng\");\n        tap openEdit;\n        edit title = \"Platform\";\n        dismiss;\n        assert store.syncUp(id: \"eng\")?.title == \"Engineering\";\n        tap openEdit;\n        edit title = \"Platform\";\n        tap onSave;\n        assert store.syncUp(id: \"eng\")?.title == \"Platform\";\n        pop;\n"
+    let ok_mods = typed_entity_modules(edit_body, ".disabled(edited.title.isEmpty)")?
+    let proj = compile_modules(move ok_mods)?
+    let jrun = emit_journey_runner_swift(proj.modules[2].apps[0], proj.modules[2], proj.modules, proj.flow_irs)
+    assert jrun.contains("stebeDraft_1.title = \"Platform\"")
+    assert jrun.contains("precondition(!(edited.title.isEmpty)")
+    assert jrun.contains("precondition(store.syncUp(id: \"eng\")?.title == \"Engineering\"")
+    assert jrun.contains("precondition(store.syncUp(id: \"eng\")?.title == \"Platform\"")
+    assert jrun.contains("m_0.openEdit(syncUp)")
+    let host = emit_storyboard_host(proj.modules[2].apps[0], proj.modules[2], proj.modules)
+    assert host.contains("screenSiteId: \"journey.j1.step_0\"")
+    assert host.contains("screenSiteId: \"journey.j1.step_2\"")
+    assert host.contains("stebeDraft_1.title = \"Platform\"")
+}
+
+test "remediation: single store.needs source of truth and export text/control/sheet hooks" {
+    let store_mod = r#"module SingleNeedsStore;
+export service Clock { now() -> String; }
+export service SystemSettings { open() -> Void; }
+export store SingleStore needs { Clock, SystemSettings } {
+    query label: String;
+}
+"#
+    let flow_mod = r#"module SingleNeedsFlow;
+import DesignSystem;
+import SingleNeedsStore;
+export copy SnCopy { hi = "Hi"; }
+export flow SnFlow(store: SingleStore) {
+    state home;
+    view home { Text(SnCopy.hi).role(pageTitle); }
+}
+export app SnApp {
+    model SingleStore;
+    root -> SnFlow(store: model);
+    provide live { Clock.Live; SystemSettings.Live; }
+    provide preview { Clock.Fixed("now"); SystemSettings.Preview; }
+}
+"#
+    let mods = Vec.new<StebeModule>()
+    mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
+    mods.push(parse_module("SingleNeedsStore.stebe", store_mod)?)
+    mods.push(parse_module("SingleNeedsFlow.stebe", flow_mod)?)
+    let proj = compile_modules(move mods)?
+    let entry = emit_application_entry(proj.modules[2].apps[0], proj.modules)?
+    assert entry.contains("clock: LiveClock()")
+    assert entry.contains("systemSettings: LiveSystemSettings()")
+
+    // Explicit app `model SingleStore needs { Clock };` omitting SystemSettings fails E_STORE_NEEDS_MISMATCH!
+    let mismatch_flow = std.text.replace(flow_mod, "model SingleStore;", "model SingleStore needs { Clock };")
+    let mm_mods = Vec.new<StebeModule>()
+    mm_mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
+    mm_mods.push(parse_module("SingleNeedsStore.stebe", store_mod)?)
+    mm_mods.push(parse_module("SingleNeedsFlow.stebe", mismatch_flow)?)
+    let mm_msg = try { let _ = compile_modules_all(move mm_mods)?; "" } catch { ProblemList { items } => format_problem_list(items) }
+    assert mm_msg.contains("E_STORE_NEEDS_MISMATCH")
+
+    // Verify shared Track B export hooks in StebeViewSupport.swift!
+    let sup = emit_view_support_swift()
+    assert sup.contains("public struct StebeTextBoundsKey: PreferenceKey")
+    assert sup.contains("public struct StebeControlBoundsKey: PreferenceKey")
+    assert sup.contains("public enum StebeExportModalHook")
+    assert sup.contains("func stebeWrapExportSheet() -> AnyView")
+    assert sup.contains("transformAnchorPreference")
+}

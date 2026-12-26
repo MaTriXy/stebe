@@ -63,19 +63,23 @@ pub fn emit_flow_export_modal_fields(ir: FlowIR, mut out: str) {
 pub fn emit_flow_inits(f: FlowDecl, ir: FlowIR, init_params: Vec<str>, mut out: str) {
     let has_routes = ir.has_routes()
     let has_modals = ir.has_modals()
-    if !has_modals {
-        emit_single_flow_init(f, ir, init_params, has_routes, false, mut out)
-        emit_typed_throws_init_if_eligible(f, ir, has_routes, false, mut out)
+    let has_non_focus_locals = for lv in f.locals { if !lv.is_focus { break true } } else { false }
+    if !has_modals && !has_non_focus_locals {
+        emit_single_flow_init(f, ir, init_params, has_routes, false, false, mut out)
+        emit_typed_throws_init_if_eligible(f, ir, has_routes, false, false, mut out)
         return
     }
     let export_params = init_params.clone()
-    export_params.push("initialModal: ActiveModal? = nil")
+    if has_modals { export_params.push("initialModal: ActiveModal? = nil") }
+    for lv in f.locals {
+        if !lv.is_focus { export_params.push("initial_${swift_ident(lv.name.text)}: ${lv.ty} = ${lv.init_expr}") }
+    }
     out.push("    #if STEBE_EXPORT_HOST\n")
-    emit_single_flow_init(f, ir, export_params, has_routes, true, mut out)
-    emit_typed_throws_init_if_eligible(f, ir, has_routes, true, mut out)
+    emit_single_flow_init(f, ir, export_params, has_routes, has_modals, true, mut out)
+    emit_typed_throws_init_if_eligible(f, ir, has_routes, has_modals, true, mut out)
     out.push("    #else\n")
-    emit_single_flow_init(f, ir, init_params, has_routes, false, mut out)
-    emit_typed_throws_init_if_eligible(f, ir, has_routes, false, mut out)
+    emit_single_flow_init(f, ir, init_params, has_routes, false, false, mut out)
+    emit_typed_throws_init_if_eligible(f, ir, has_routes, false, false, mut out)
     out.push("    #endif\n")
 }
 
@@ -116,6 +120,7 @@ priv fn emit_typed_throws_init_if_eligible(
     ir: FlowIR,
     has_routes: bool,
     with_modals: bool,
+    with_export_locals: bool,
     mut out: str,
 ) {
     if ir.requests.is_empty() { return }
@@ -170,6 +175,15 @@ priv fn emit_typed_throws_init_if_eligible(
         params.push("initialModal: ActiveModal? = nil")
         fwd.push("initialModal: initialModal")
     }
+    if with_export_locals {
+        for lv in f.locals {
+            if !lv.is_focus {
+                let ln = swift_ident(lv.name.text)
+                params.push("initial_$ln: ${lv.ty} = ${lv.init_expr}")
+                fwd.push("initial_$ln: initial_$ln")
+            }
+        }
+    }
     out.push("    public init(${std.text.join(params, ", ")}) {\n")
     out.push("        self.init(${std.text.join(fwd, ", ")})\n")
     out.push("    }\n")
@@ -181,6 +195,7 @@ priv fn emit_single_flow_init(
     params: Vec<str>,
     has_routes: bool,
     with_modals: bool,
+    with_export_locals: bool,
     mut out: str,
 ) {
     let fname = ir.name
@@ -195,7 +210,11 @@ priv fn emit_single_flow_init(
     if has_routes { m_args.push("path: initialPath") }
     out.push("        self._machine = State(initialValue: ${fname}Machine(${std.text.join(m_args, ", ")}))\n")
     for lv in f.locals {
-        if !lv.is_focus { out.push("        self._${swift_ident(lv.name.text)} = State(initialValue: ${lv.init_expr})\n") }
+        if !lv.is_focus {
+            let ln = swift_ident(lv.name.text)
+            let iv = if with_export_locals { "initial_$ln" } else { lv.init_expr.clone() }
+            out.push("        self._$ln = State(initialValue: $iv)\n")
+        }
     }
     if with_modals {
         out.push("        self.stebeInitialModal = initialModal\n")

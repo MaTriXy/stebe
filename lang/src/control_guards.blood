@@ -1,118 +1,7 @@
 namespace stebe
 
-// Cross-component guard/label propagation, deterministic control IDs,
-// and shift-left slot + effect wiring verification (catches empty required slots
-// and unwired effect(...) parameters at compile time).
-
-priv fn slot_has_content(node: ViewNode) -> bool {
-    for ch in node.children {
-        if node_has_real_content(ch) { return true }
-    }
-    false
-}
-
-priv fn node_has_real_content(node: ViewNode) -> bool {
-    if node.kind == "slot" { return slot_has_content(node) }
-    if node.kind == "when" || node.kind == "unless" {
-        for ch in node.children { if node_has_real_content(ch) { return true } }
-        for ec in node.else_children { if node_has_real_content(ec) { return true } }
-        return false
-    }
-    if node.kind == "foreach" {
-        for ch in node.children { if node_has_real_content(ch) { return true } }
-        return false
-    }
-    if node.kind == "peerChoices" { return true }
-    if node.kind == "view" {
-        let nm = node.name.text
-        if nm == "EmptyView" { return false }
-        if nm == "VStack" || nm == "HStack" || nm == "ZStack" || nm == "Group" || nm == "Section" {
-            for ch in node.children { if node_has_real_content(ch) { return true } }
-            return false
-        }
-        return true
-    }
-    false
-}
-
-priv fn check_non_empty_slots(node: ViewNode, owner: str, mut errors: Vec<Problem>) {
-    if node.kind == "slot" && !slot_has_content(node) {
-        errors.push(err_fix(
-            node.name.span,
-            "E_EMPTY_SLOT",
-            "required slot '${node.slot_name}' in '$owner' is empty",
-            "place real view/control content inside `slot ${node.slot_name} { ... }`",
-        ))
-    }
-    for md in node.mods {
-        for mc in md.children { check_non_empty_slots(mc, owner, mut errors) }
-    }
-    for ch in node.children { check_non_empty_slots(ch, owner, mut errors) }
-    for ec in node.else_children { check_non_empty_slots(ec, owner, mut errors) }
-    for cl in node.extra_closures {
-        for ch in cl.children { check_non_empty_slots(ch, owner, mut errors) }
-    }
-}
-
-priv fn collect_wired_effect_refs(node: ViewNode, effect_names: Set<str>, mut used: Set<str>) {
-    if node.kind == "peerChoices" {
-        if effect_names.contains(node.peer_action.text) { let _ = used.insert(node.peer_action.text.clone()) }
-    } else if node.kind == "view" {
-        for a in node.args {
-            if a.is_action {
-                if effect_names.contains(a.action_target) { let _ = used.insert(a.action_target.clone()) }
-                if effect_names.contains(a.root_ident) { let _ = used.insert(a.root_ident.clone()) }
-            } else if effect_names.contains(a.expr) {
-                let _ = used.insert(a.expr.clone())
-            }
-        }
-    }
-    for md in node.mods {
-        if md.name.text == "onDelete" || md.name.text == "onMove" {
-            for a in md.args {
-                if effect_names.contains(a.expr) { let _ = used.insert(a.expr.clone()) }
-                if effect_names.contains(a.root_ident) { let _ = used.insert(a.root_ident.clone()) }
-            }
-        }
-        for mc in md.children { collect_wired_effect_refs(mc, effect_names, mut used) }
-    }
-    for ch in node.children { collect_wired_effect_refs(ch, effect_names, mut used) }
-    for ec in node.else_children { collect_wired_effect_refs(ec, effect_names, mut used) }
-    for cl in node.extra_closures {
-        for ch in cl.children { collect_wired_effect_refs(ch, effect_names, mut used) }
-    }
-}
-
-pub fn check_component_slots_and_effects(modules: Vec<StebeModule>, mut errors: Vec<Problem>) {
-    for m in modules {
-        for c in m.components {
-            check_non_empty_slots(c.body, c.name.text, mut errors)
-            let eff_names = Set.new<str>()
-            for p in c.params {
-                if p.is_effect { let _ = eff_names.insert(p.name.text.clone()) }
-            }
-            if !eff_names.is_empty() {
-                let used = Set.new<str>()
-                collect_wired_effect_refs(c.body, eff_names, mut used)
-                let kind = if c.is_sheet { "sheet" } else { "component" }
-                for p in c.params {
-                    if p.is_effect && !used.contains(p.name.text) {
-                        errors.push(err_fix(
-                            p.name.span,
-                            "E_UNUSED_EFFECT",
-                            "$kind '${c.name.text}' declares effect parameter '${p.name.text}' but no interactive control wires it",
-                            "bind a Button or interactive control to `action: ${p.name.text}` (or forward it to a child component)",
-                        ))
-                    }
-                }
-            }
-        }
-        for v in m.variants {
-            if v.is_flow_variant { continue }
-            check_non_empty_slots(v.body, v.name.text, mut errors)
-        }
-    }
-}
+// Cross-component guard/disabled/label propagation, deterministic control IDs,
+// and flow wired-action / data-editor graph queries.
 
 priv fn is_ident_char(c: u8) -> bool {
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
@@ -226,28 +115,46 @@ priv fn propagate_one_pass(
             if !callee_q.is_empty() && !param.is_empty() {
                 if comp_edge_map.lookup("$callee_q::$param") is .Some(inner_list) {
                     if !inner_list.is_empty() {
-                        let has_unguarded = for inr in inner_list {
-                            if inr.guard_expr.is_empty() { break true }
-                        } else { false }
-                        let picked = inner_list[0].clone()
-                        for inr in inner_list {
-                            if inr.guard_expr.is_empty() { picked = inr.clone(); break }
-                        }
-                        if !has_unguarded && !picked.guard_expr.is_empty() {
-                            let owner_key = "${edges[i].flow_qname}::${edges[i].from_state}"
-                            let amap = Map.new<str, str>()
-                            if calls_by_owner.lookup(owner_key) is .Some(csites) {
-                                for cs in csites {
-                                    if cs.callee_name == callee {
-                                        amap = cs.arg_map.clone()
-                                        break
-                                    }
-                                }
+                        let owner_key = "${edges[i].flow_qname}::${edges[i].from_state}"
+                        let amap = Map.new<str, str>()
+                        if calls_by_owner.lookup(owner_key) is .Some(csites) {
+                            for cs in csites {
+                                if cs.callee_name == callee { amap = cs.arg_map.clone(); break }
                             }
-                            let sub_guard = subst_guard_params(picked.guard_expr, amap)
-                            let merged = combine_guards(edges[i].guard_expr, sub_guard)
+                        }
+                        let sub_guards = Vec.new<str>()
+                        let has_open_guard = false
+                        let all_disabled = true
+                        let picked_dis = ""
+                        for inr in inner_list {
+                            let sg = subst_guard_params(inr.guard_expr, amap)
+                            let sd = subst_guard_params(inr.disabled_expr, amap)
+                            if sd.is_empty() || is_const_false(sd) { all_disabled = false }
+                            else if picked_dis.is_empty() { picked_dis = sd.clone() }
+                            if !is_const_true(sd) {
+                                if sg.is_empty() || is_const_true(sg) { has_open_guard = true }
+                                else { sub_guards.push(move sg) }
+                            }
+                        }
+                        if !has_open_guard && sub_guards.len() >= 2 {
+                            for ga in sub_guards {
+                                for gb in sub_guards {
+                                    if are_complementary_guards(ga, gb) { has_open_guard = true; break }
+                                }
+                                if has_open_guard { break }
+                            }
+                        }
+                        if !has_open_guard && !sub_guards.is_empty() {
+                            let merged = combine_guards(edges[i].guard_expr, sub_guards[0])
                             if merged != edges[i].guard_expr {
                                 edges[i].guard_expr = move merged
+                                changed = true
+                            }
+                        }
+                        if all_disabled && !picked_dis.is_empty() {
+                            let merged_d = combine_or(edges[i].disabled_expr, picked_dis)
+                            if merged_d != edges[i].disabled_expr {
+                                edges[i].disabled_expr = move merged_d
                                 changed = true
                             }
                         }
@@ -323,4 +230,56 @@ pub fn finalize_wired_controls(modules: Vec<StebeModule>, mut edges: Vec<WiredCo
         edges[i].control_id = "$base.$next"
         i += 1
     }
+}
+
+pub fn check_wired_actions_for_flow(ir: FlowIR, mut errors: Vec<Problem>) {
+    let wired = Set.new<str>()
+    for e in ir.controls {
+        if is_const_false(e.guard_expr) || is_const_true(e.disabled_expr) { continue }
+        let _ = wired.insert("${e.from_state}::${e.action_name}")
+    }
+    for tr in ir.transitions {
+        if tr.is_event { continue }
+        for fs in tr.from_states {
+            if !wired.contains("$fs::${tr.name}") {
+                errors.push(err(span_of(ir.file_path, tr.line, 1), "E_UNWIRED_ACTION",
+                    "action '${tr.name}' is declared from '$fs' in '${ir.name}' but no control in view '$fs' invokes it (use 'event' if system-triggered)"))
+            }
+        }
+    }
+    for rq in ir.requests {
+        for fs in rq.from_states {
+            if !wired.contains("$fs::${rq.name}") {
+                errors.push(err_fix(span_of(ir.file_path, rq.line, 1), "E_UNWIRED_REQUEST",
+                    "request '${rq.name}' is declared from '$fs' in '${ir.name}' but no control in view '$fs' triggers it",
+                    "wire a Button/control in `view $fs` to `action: ${rq.name}` or remove '$fs' from its `from` states"))
+            }
+        }
+    }
+}
+
+pub fn extract_data_editor_bindings(modules: Vec<StebeModule>, edges: Vec<WiredControlEdge>) -> Vec<DataEditorBinding> {
+    let out = Vec.new<DataEditorBinding>()
+    let known_data = Set.new<str>()
+    for m in modules {
+        for pf in m.proto_files { for msg in pf.messages { let _ = known_data.insert(msg.name.clone()) } }
+    }
+    for m in modules {
+        for c in m.components {
+            if !c.is_sheet { continue }
+            let sq = "${m.name.text}.${c.name.text}"
+            for p in c.params {
+                if p.is_effect || !known_data.contains(p.ty) { continue }
+                let sites = Vec.new<str>()
+                for e in edges {
+                    if e.target_kind == "sheet" && e.target_name == c.name.text {
+                        let arg_part = if e.action_arg.is_empty() { "" } else { "(${e.action_arg})" }
+                        sites.push("${e.flow_qname}.${e.from_state} [${e.control_kind} ${e.label_expr} -> ${e.action_name}$arg_part]")
+                    }
+                }
+                out.push(DataEditorBinding { data_type: p.ty.clone(), sheet_qname: sq.clone(), param_name: p.name.text.clone(), entry_sites: move sites })
+            }
+        }
+    }
+    move out
 }

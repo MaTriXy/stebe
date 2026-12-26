@@ -109,6 +109,20 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
             let steps = Vec.new<JourneyStep>()
             while !p.eat("}") {
                 let sk = p.expect_ident()?
+                if sk.text == "edit" {
+                    let target = p.parse_dotted_path()?.0
+                    p.expect("=")?
+                    let val = p.parse_journey_expr_until_semi()?
+                    p.expect_semi()?
+                    steps.push(JourneyStep { kind: move sk, target: move target, value: move val })
+                    continue
+                }
+                if sk.text == "assert" {
+                    let val = p.parse_journey_expr_until_semi()?
+                    p.expect_semi()?
+                    steps.push(JourneyStep { kind: move sk, target: "", value: move val })
+                    continue
+                }
                 let target = if sk.text == "dismiss" || sk.text == "pop" { "" } else { p.parse_dotted_path()?.0 }
                 let val = ""
                 if p.eat("(") && !p.eat(")") {
@@ -135,4 +149,49 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
         root_flow_args: move root_flow_args,
         tabs: move tabs, sheets: move sheets, provides: move provides, journeys: move journeys,
     }
+}
+
+priv fn is_journey_binop(t: str) -> bool {
+    t == "==" || t == "!=" || t == ">=" || t == "<=" || t == ">" || t == "<"
+        || t == "&&" || t == "||" || t == "+" || t == "="
+}
+
+priv fn Parser.parse_journey_expr_until_semi(mut p: Parser) -> str fails { Problem } {
+    let out = ""
+    let prev = ""
+    let prev_is_word = false
+    while p.at().kind != TokenKind.Eof && p.at().text != ";" && p.at().text != "}" {
+        let tok = p.at()
+        p.pos += 1
+        let is_word = tok.kind == TokenKind.Ident || tok.kind == TokenKind.Number
+        if tok.kind == TokenKind.StringLit {
+            if prev_is_word { out.push(" ") }
+            out.push("\"${tok.text}\"")
+            prev = "\"\""
+            prev_is_word = false
+        } else if is_journey_binop(tok.text) {
+            out.push(" ${tok.text} ")
+            prev = tok.text.clone()
+            prev_is_word = false
+        } else if tok.text == "-" {
+            if prev.is_empty() || prev == "(" || prev == "," || prev == ":" || is_journey_binop(prev) {
+                out.push("-")
+            } else {
+                out.push(" - ")
+            }
+            prev = "-"
+            prev_is_word = false
+        } else if tok.text == ":" || tok.text == "," {
+            out.push("${tok.text} ")
+            prev = tok.text.clone()
+            prev_is_word = false
+        } else {
+            if is_word && prev_is_word { out.push(" ") }
+            out.push(tok.text)
+            prev = tok.text.clone()
+            prev_is_word = is_word
+        }
+    }
+    if out.is_empty() { fail err(p.at().span, "E_PARSE", "expected expression in journey step") }
+    move out
 }

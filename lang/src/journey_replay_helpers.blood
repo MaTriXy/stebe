@@ -1,0 +1,177 @@
+namespace stebe
+
+// Helper utilities shared by `journey_replay_emit.blood`, `swift_journey_emit.blood`,
+// and `journey_storyboard_emit.blood`.
+
+pub struct ReplayResult {
+    final_ir: FlowIR,
+    machine_var: str,
+    modal_override_expr: str,
+    active_tab: str,
+}
+
+pub fn sample_arg_for_transition(ir: FlowIR, tr: IRTransition) -> str {
+    let needs_param = !tr.param_ty.is_empty() && (
+        tr.kind == "present_sheet"
+        || ((tr.kind == "present_alert" || tr.kind == "present_dialog") && !tr.target_arg.is_empty())
+        || ((tr.kind == "push" || tr.kind == "become") && !tr.target_arg.is_empty())
+    )
+    if !needs_param { return "" }
+    if !tr.sample_expr.is_empty() { return map_token_expr(tr.sample_expr) }
+    if tr.kind == "push" {
+        for r in ir.routes {
+            if r.name == tr.target_state && !r.sample_expr.is_empty() { return map_token_expr(r.sample_expr) }
+        }
+    } else if tr.kind == "become" {
+        for p in ir.phases {
+            if p.name == tr.target_state && !p.sample_expr.is_empty() { return map_token_expr(p.sample_expr) }
+        }
+    } else if tr.kind == "present_alert" || tr.kind == "present_dialog" {
+        for md in ir.modals {
+            if md.swift_case == tr.target_modal_case && !md.sample_expr.is_empty() { return map_token_expr(md.sample_expr) }
+        }
+    }
+    if tr.param_ty == "String" { return "\"stebe-sample\"" }
+    ""
+}
+
+pub fn escape_swift_str(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92 { out.push("\\\\") }
+        else if c == 34 { out.push("\\\"") }
+        else { out.push(s[i..i + 1]) }
+        i += 1
+    }
+    move out
+}
+
+pub fn split_record_binding_eq(rb: str) -> (str, str) {
+    let i = 0u64
+    if rb.len() < 3 { return ("", "") }
+    while i + 3 <= rb.len() {
+        if rb[i..i + 3] == " = " {
+            return (rb[0..i].clone(), rb[i + 3..rb.len()].clone())
+        }
+        i += 1
+    }
+    ("", "")
+}
+
+pub fn split_record_binding_in(rb: str) -> (str, str) {
+    let i = 0u64
+    if rb.len() < 4 { return ("", "") }
+    while i + 4 <= rb.len() {
+        if rb[i..i + 4] == " in " {
+            return (rb[0..i].clone(), rb[i + 4..rb.len()].clone())
+        }
+        i += 1
+    }
+    ("", "")
+}
+
+pub fn find_route_by_name(ir: FlowIR, name: str) -> Option<IRRoute> {
+    for r in ir.routes { if r.name == name { return .Some(r.clone()) } }
+    .None
+}
+
+pub fn find_sheet_local_draft_var(modules: Vec<StebeModule>, sheet_name: str) -> str {
+    for m in modules {
+        for c in m.components {
+            if c.name.text == sheet_name {
+                for lv in c.locals {
+                    if lv.init_expr == "draft" { return lv.name.text.clone() }
+                }
+            }
+        }
+    }
+    "edited"
+}
+
+pub fn find_sheet_draft_type(modules: Vec<StebeModule>, sheet_name: str) -> str {
+    for m in modules {
+        for c in m.components {
+            if c.name.text == sheet_name {
+                for p in c.params {
+                    if p.name.text == "draft" { return p.ty.clone() }
+                }
+            }
+        }
+    }
+    ""
+}
+
+pub fn split_record_bindings(rb: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if rb.is_empty() { return move out }
+    let start = 0u64
+    let i = 0u64
+    while i + 2 <= rb.len() {
+        if rb[i..i + 2] == "; " {
+            out.push(rb[start..i].clone())
+            start = i + 2
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if start < rb.len() { out.push(rb[start..rb.len()].clone()) }
+    move out
+}
+
+pub fn journey_mutates_local(rj: ResolvedJourney, ir: FlowIR, local_name: str) -> bool {
+    for rs in rj.steps {
+        if rs.kind == "tap" || rs.kind == "emit" {
+            if ir.find_transition(rs.action_name) is .Some(tr) {
+                if tr.set_var == local_name { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn journey_has_edit(rj: ResolvedJourney) -> bool {
+    for rs in rj.steps { if rs.kind == "edit" { return true } }
+    false
+}
+
+pub fn emit_sheet_guard_check(
+    pad: str,
+    jname: str,
+    rs: ResolvedJourneyStep,
+    cur_draft_var: str,
+    cur_draft_local_name: str,
+    cur_sheet_is_new: str,
+    mut out: str,
+) {
+    if rs.control_guard_expr.is_empty() && rs.control_disabled_expr.is_empty() { return }
+    out.push("${pad}do {\n")
+    if !cur_draft_var.is_empty() {
+        out.push("${pad}    let $cur_draft_local_name = $cur_draft_var; _ = $cur_draft_local_name\n")
+    }
+    if !cur_sheet_is_new.is_empty() {
+        out.push("${pad}    let isNew = $cur_sheet_is_new; _ = isNew\n")
+    }
+    if !rs.control_guard_expr.is_empty() {
+        let eg = escape_swift_str(rs.control_guard_expr)
+        out.push("${pad}    precondition(${rs.control_guard_expr}, \"journey $jname: guard '$eg' is false for '${escape_swift_str(rs.human_label)}'\")\n")
+    }
+    if !rs.control_disabled_expr.is_empty() {
+        let ed = escape_swift_str(rs.control_disabled_expr)
+        out.push("${pad}    precondition(!(${rs.control_disabled_expr}), \"Control '${escape_swift_str(rs.human_label)}' is disabled in state '${rs.screen_site_id}' ($ed)\")\n")
+    }
+    out.push("${pad}}\n")
+}
+
+pub fn extract_screen_from_site(site_id: str) -> str {
+    let last_dot = 0u64
+    let found = false
+    let i = 0u64
+    while i < site_id.len() {
+        if site_id.byte(i) == 46 { last_dot = i; found = true }
+        i += 1
+    }
+    if found { site_id[last_dot + 1..site_id.len()].clone() } else { site_id.clone() }
+}

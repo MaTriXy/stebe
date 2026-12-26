@@ -219,6 +219,30 @@ pub fn bind_contracts(mut modules: Vec<StebeModule>, path: str, project_dir: str
                 if s.name.text == f.name && s.message_name.text == f.message && s.rel_path.text == f.path {
                     let enriched = enrich_sample_refs(f, project_dir, out_dir)
                     modules[i].sample_files.push(move enriched)
+                    if !project_dir.is_empty() {
+                        let raw_tp: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(project_dir, f.path))?) } catch {
+                            std.sys.IoError { .. } => .None,
+                            std.Malformed { .. } => .None,
+                        }
+                        if raw_tp is .Some(tp_src) {
+                            let titles = parse_textproto_titles(tp_src)
+                            for tk in titles.keys_view() {
+                                if titles.lookup(tk) is .Some(tv) { modules[i].sample_titles.insert(tk.clone(), tv.clone()) }
+                            }
+                        } else if !out_dir.is_empty() {
+                            let sw_path = std.path.join(std.path.join(out_dir, "swift"), "StebeAppData.swift")
+                            let raw_sw: Option<str> = try { .Some(std.sys.Fs.read_text(sw_path)?) } catch {
+                                std.sys.IoError { .. } => .None,
+                                std.Malformed { .. } => .None,
+                            }
+                            if raw_sw is .Some(sw_src) {
+                                let titles = parse_swift_sample_titles(sw_src)
+                                for tk in titles.keys_view() {
+                                    if titles.lookup(tk) is .Some(tv) { modules[i].sample_titles.insert(tk.clone(), tv.clone()) }
+                                }
+                            }
+                        }
+                    }
                     break true
                 }
             } else { false }

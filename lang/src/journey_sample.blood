@@ -1,0 +1,293 @@
+namespace stebe
+
+// Entity-typed sample world index and action-to-entity-type resolution for journeys.
+// Prevents cross-entity ID spoofing (e.g. passing an Attendee ID to a SyncUp route)
+// and resolves deterministic default sample IDs by entity type instead of arbitrary first ID.
+
+pub struct WorldSampleData {
+    default_id: str,
+    all_ids: Set<str>,
+    ids_by_type: Map<str, Vec<str>>,
+    type_order: Vec<str>,
+    child_counts: Map<str, u64>,
+    entity_titles: Map<str, str>,
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+        i += 1
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn strip_id_suffix(param_name: str) -> str {
+    let lo = to_ascii_lower(param_name)
+    if lo.ends_with("_id") && lo.len() > 3 { return lo[0..lo.len() - 3].clone() }
+    if lo.ends_with("id") && lo.len() > 2 { return lo[0..lo.len() - 2].clone() }
+    move lo
+}
+
+priv fn extract_type_base(raw_ty: str) -> str {
+    let s = raw_ty.clone()
+    if s.starts_with("[") && s.ends_with("]") && s.len() >= 2 { s = s[1..s.len() - 1].clone() }
+    if s.ends_with("?") && s.len() >= 1 { s = s[0..s.len() - 1].clone() }
+    move s
+}
+
+priv fn find_store_member_return_entity(expr: str, modules: Vec<StebeModule>, ids_by_type: Map<str, Vec<str>>) -> str {
+    // Handles "<store>.<member>" or "<store>.<member>(...)"
+    let dot = 0u64
+    let has_dot = false
+    let i = 0u64
+    while i < expr.len() {
+        let c = expr.byte(i)
+        if c == 40 { break }
+        if c == 46 { dot = i; has_dot = true; break }
+        i += 1
+    }
+    if !has_dot { return "" }
+    let rest = expr[dot + 1..expr.len()]
+    let end = 0u64
+    while end < rest.len() && rest.byte(end) != 40 && rest.byte(end) != 46 && rest.byte(end) != 32 { end += 1 }
+    let mem_name = rest[0..end].clone()
+    if mem_name.is_empty() { return "" }
+    for m in modules {
+        for st in m.stores {
+            for mem in st.members {
+                if mem.name.text == mem_name {
+                    let base = extract_type_base(mem.return_ty)
+                    if ids_by_type.contains(base) { return move base }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn binding_rhs(rb: str, sep: str) -> str {
+    let i = 0u64
+    if rb.len() < sep.len() { return "" }
+    let lim = rb.len() - sep.len()
+    while i <= lim {
+        if rb[i..i + sep.len()] == sep { return rb[i + sep.len()..rb.len()].clone() }
+        i += 1
+    }
+    ""
+}
+
+pub fn build_world_sample(app: AppDecl, world_name: str, modules: Vec<StebeModule>) -> WorldSampleData {
+    let seed_name = ""
+    for pb in app.provides {
+        if pb.world_name() == world_name { seed_name = pb.seed_sample.clone(); break }
+    }
+    let default_id = ""
+    let all_ids = Set.new<str>()
+    let ids_by_type = Map.new<str, Vec<str>>()
+    let type_order = Vec.new<str>()
+    let counts = Map.new<str, u64>()
+    let titles = Map.new<str, str>()
+    if !seed_name.is_empty() {
+        for m in modules {
+            for tk in m.sample_titles.keys_view() {
+                if m.sample_titles.lookup(tk) is .Some(tv) { titles.insert(tk.clone(), tv.clone()) }
+            }
+            for sf in m.sample_files {
+                if sf.name != seed_name { continue }
+                for sum in sf.summaries {
+                    if !ids_by_type.contains(sum.entity_type) { type_order.push(sum.entity_type.clone()) }
+                    let list = ids_by_type.lookup(sum.entity_type) ?? Vec.new<str>()
+                    for eid in sum.entity_ids {
+                        if default_id.is_empty() { default_id = eid.clone() }
+                        let _ = all_ids.insert(eid.clone())
+                        list.push(eid.clone())
+                    }
+                    ids_by_type.insert(sum.entity_type.clone(), move list)
+                }
+                for cc in sf.child_counts {
+                    counts.insert("${cc.entity_id}.${cc.field_name}", cc.count)
+                }
+            }
+        }
+    }
+    WorldSampleData {
+        default_id: move default_id, all_ids: move all_ids, ids_by_type: move ids_by_type,
+        type_order: move type_order, child_counts: move counts, entity_titles: move titles,
+    }
+}
+
+pub fn resolve_action_entity_type(
+    cur_ir: FlowIR,
+    action_name: str,
+    modules: Vec<StebeModule>,
+    wsample: WorldSampleData,
+) -> str {
+    let .Some(tr) = cur_ir.find_transition(action_name) else { return "" }
+    if !tr.param_ty.is_empty() && wsample.ids_by_type.contains(tr.param_ty) {
+        return tr.param_ty.clone()
+    }
+    for wc in cur_ir.controls {
+        if wc.action_name != action_name || wc.record_binding.is_empty() { continue }
+        let rhs_in = binding_rhs(wc.record_binding, " in ")
+        if !rhs_in.is_empty() {
+            let et = find_store_member_return_entity(rhs_in, modules, wsample.ids_by_type)
+            if !et.is_empty() { return move et }
+        }
+        let rhs_eq = binding_rhs(wc.record_binding, " = ")
+        if !rhs_eq.is_empty() {
+            let et = find_store_member_return_entity(rhs_eq, modules, wsample.ids_by_type)
+            if !et.is_empty() { return move et }
+        }
+    }
+    if tr.kind == "push" && !tr.target_state.is_empty() {
+        for wc in cur_ir.controls {
+            if wc.from_state != tr.target_state || wc.record_binding.is_empty() { continue }
+            let rhs_eq = binding_rhs(wc.record_binding, " = ")
+            if !rhs_eq.is_empty() {
+                let et = find_store_member_return_entity(rhs_eq, modules, wsample.ids_by_type)
+                if !et.is_empty() { return move et }
+            }
+        }
+    }
+    if !tr.param_name.is_empty() {
+        let stem = strip_id_suffix(tr.param_name)
+        for et in wsample.type_order {
+            if to_ascii_lower(et) == stem { return et.clone() }
+        }
+        for et in wsample.type_order {
+            let lo = to_ascii_lower(et)
+            if lo.ends_with(stem) || lo.starts_with(stem) { return et.clone() }
+        }
+    }
+    ""
+}
+
+pub fn find_other_entity_type_for_id(wsample: WorldSampleData, rec_id: str, skip_type: str) -> str {
+    for et in wsample.type_order {
+        if et == skip_type { continue }
+        if wsample.ids_by_type.lookup(et) is .Some(ids) {
+            for x in ids { if x == rec_id { return et.clone() } }
+        }
+    }
+    ""
+}
+
+pub fn guard_requires_static_eval(guard: str, locals: Vec<LocalVarDecl>) -> bool {
+    if guard.is_empty() { return false }
+    if guard.contains(".count") { return true }
+    for lv in locals {
+        if !lv.is_focus && !lv.name.text.is_empty() && guard.contains(lv.name.text) {
+            // Only numeric/bool locals that static eval tracks (skip String locals like searchQuery.isEmpty).
+            if lv.ty == "Int" || lv.ty == "Bool" { return true }
+        }
+    }
+    false
+}
+
+priv fn tp_is_ident(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+priv fn tp_read_quoted(src: str, start: u64) -> (str, u64) {
+    let i = start + 1
+    let n = src.len()
+    let b = std.bytes.Bytes.new()
+    while i < n && src.byte(i) != 34 {
+        if src.byte(i) == 92 && i + 1 < n { b.push_byte(src.byte(i + 1)); i += 2 }
+        else { b.push_byte(src.byte(i)); i += 1 }
+    }
+    let out = try { b.to_str()? } catch { std.Malformed { .. } => "<invalid>" }
+    (move out, if i < n { i + 1 } else { i })
+}
+
+pub fn parse_textproto_titles(src: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let i = 0u64
+    let n = src.len()
+    while i < n {
+        let c = src.byte(i)
+        if c == 35 { while i < n && src.byte(i) != 10 { i += 1 }; continue }
+        if !tp_is_ident(c) { i += 1; continue }
+        while i < n && tp_is_ident(src.byte(i)) { i += 1 }
+        while i < n && (src.byte(i) == 32 || src.byte(i) == 9 || src.byte(i) == 10 || src.byte(i) == 13 || src.byte(i) == 58) { i += 1 }
+        if i >= n || src.byte(i) != 123 { continue }
+        i += 1
+        let depth = 1u64
+        let cur_id = ""
+        let cur_title = ""
+        while i < n && depth > 0 {
+            let bc = src.byte(i)
+            if bc == 35 { while i < n && src.byte(i) != 10 { i += 1 }; continue }
+            if bc == 123 { depth += 1; i += 1; continue }
+            if bc == 125 { depth -= 1; i += 1; continue }
+            if bc == 34 { i = tp_read_quoted(src, i).1; continue }
+            if depth == 1 && tp_is_ident(bc) {
+                let fs = i
+                while i < n && tp_is_ident(src.byte(i)) { i += 1 }
+                let fname = src[fs..i].clone()
+                while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
+                if i < n && src.byte(i) == 58 {
+                    i += 1
+                    while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
+                    if i < n && src.byte(i) == 34 {
+                        let q = tp_read_quoted(src, i); i = q.1
+                        if fname == "id" { cur_id = q.0 }
+                        else if fname == "title" || (fname == "name" && cur_title.is_empty()) { cur_title = q.0 }
+                    }
+                }
+                continue
+            }
+            i += 1
+        }
+        if !cur_id.is_empty() && !cur_title.is_empty() {
+            out.insert(move cur_id, move cur_title)
+        }
+    }
+    move out
+}
+
+pub fn parse_swift_sample_titles(src: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let i = 0u64
+    let n = src.len()
+    let id_stack = Vec.new<str>()
+    while i < n {
+        let c = src.byte(i)
+        if c == 34 { i = tp_read_quoted(src, i).1; continue }
+        if c == 40 { id_stack.push(""); i += 1; continue }
+        if c == 41 {
+            if !id_stack.is_empty() {
+                let _ = try { id_stack.pop()? } catch { std.NotFound { .. } => "root" }
+            }
+            i += 1; continue
+        }
+        if tp_is_ident(c) {
+            let s = i
+            while i < n && tp_is_ident(src.byte(i)) { i += 1 }
+            let word = src[s..i].clone()
+            while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
+            if i < n && src.byte(i) == 58 {
+                i += 1
+                while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
+                if i < n && src.byte(i) == 34 {
+                    let q = tp_read_quoted(src, i); i = q.1
+                    if word == "id" && !id_stack.is_empty() {
+                        id_stack[id_stack.len() - 1] = q.0
+                    } else if (word == "title" || word == "name") && !id_stack.is_empty() {
+                        let cid = id_stack[id_stack.len() - 1].clone()
+                        if !cid.is_empty() && (!out.contains(cid) || word == "title") {
+                            out.insert(move cid, q.0)
+                        }
+                    }
+                    continue
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    move out
+}

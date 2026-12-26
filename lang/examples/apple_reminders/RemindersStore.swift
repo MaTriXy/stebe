@@ -25,6 +25,16 @@ public struct InMemoryPersistence: Persistence {
     public func saveCatalog(catalog: RemindersCatalog) throws {}
 }
 
+public struct FailingPersistence: Persistence {
+    public init() {}
+
+    public func loadCatalog() throws -> RemindersCatalog? {
+        throw CocoaError(.fileReadCorruptFile)
+    }
+
+    public func saveCatalog(catalog: RemindersCatalog) throws {}
+}
+
 // Pure-Foundation helpers on Protobuf types (zero SwiftUI imports).
 
 private enum ReminderDateCodec {

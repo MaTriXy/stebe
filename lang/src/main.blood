@@ -39,7 +39,7 @@ fn parse_project(dir: str) -> Vec<StebeModule> needs { std.sys.Fs } fails { Prob
 }
 
 pub fn load_project_dir(dir: str) -> CompiledProject needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed } {
-    load_project_dir_with_out(dir, "")?
+    load_project_dir_with_out(dir, dir)?
 }
 
 pub fn load_project_dir_with_out(dir: str, out_dir: str) -> CompiledProject needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed } {
@@ -70,6 +70,7 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
     check_sample_relational_integrity(modules, mut errors)
     check_stores(modules, idx, mut errors)
     check_component_slots_and_effects(modules, mut errors)
+    check_dead_guards_and_disabled(modules, mut errors)
     let wired_edges = extract_wired_controls(modules)
     let flow_irs = lower_project_flow_irs(modules, wired_edges)
     check_flows_and_apps(modules, idx, flow_irs, mut errors)
@@ -200,7 +201,7 @@ pub fn main() -> u8 {
                 }
                 for m in proj.modules {
                     for app in m.apps {
-                        let entry = try { emit_application_entry(app)? } catch {
+                        let entry = try { emit_application_entry(app, proj.modules)? } catch {
                             Problem { at, code, message, fix } => {
                                 std.sys.Stdio.eprintln(format_problem(Problem { at, code, message, fix }))
                                 return 1

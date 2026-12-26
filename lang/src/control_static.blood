@@ -1,0 +1,290 @@
+namespace stebe
+
+// Constant boolean expression folding and compile-time rejection of dead guards
+// (`E_DEAD_GUARD`) and permanently disabled interactive controls (`E_CONTROL_DISABLED`).
+
+priv fn cs_trim(s: str) -> str {
+    let lo = 0u64
+    let hi = s.len()
+    while lo < hi && (s.byte(lo) == 32 || s.byte(lo) == 9 || s.byte(lo) == 10 || s.byte(lo) == 13) { lo += 1 }
+    while hi > lo && (s.byte(hi - 1) == 32 || s.byte(hi - 1) == 9 || s.byte(hi - 1) == 10 || s.byte(hi - 1) == 13) { hi -= 1 }
+    s[lo..hi].clone()
+}
+
+priv fn strip_outer_parens(raw: str) -> str {
+    let s = cs_trim(raw)
+    while s.len() >= 2 && s.byte(0) == 40 && s.byte(s.len() - 1) == 41 {
+        let depth = 0i64
+        let matched = true
+        let i = 0u64
+        while i + 1 < s.len() {
+            let c = s.byte(i)
+            if c == 40 { depth += 1 }
+            else if c == 41 { depth -= 1 }
+            if depth == 0 { matched = false; break }
+            i += 1
+        }
+        if !matched { break }
+        s = cs_trim(s[1..s.len() - 1])
+    }
+    move s
+}
+
+priv fn find_top_level_op(s: str, op: str) -> Option<u64> {
+    if op.is_empty() || s.len() < op.len() { return .None }
+    let depth = 0i64
+    let in_str = false
+    let i = 0u64
+    let lim = s.len() - op.len()
+    while i <= lim {
+        let c = s.byte(i)
+        if c == 34 { in_str = !in_str; i += 1; continue }
+        if !in_str {
+            if c == 40 || c == 91 { depth += 1 }
+            else if c == 41 || c == 93 { depth -= 1 }
+            else if depth == 0 && s[i..i + op.len()] == op {
+                // Avoid matching '=' inside '==', '!=', '<=', '>=' or '<'/'>' inside '<='/'>='.
+                if op == "<" || op == ">" {
+                    if i + 1 < s.len() && s.byte(i + 1) == 61 { i += 1; continue }
+                }
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn eval_const_int(raw: str) -> Option<i64> {
+    let s = strip_outer_parens(raw)
+    if s.is_empty() { return .None }
+    if find_top_level_op(s, " + ") is .Some(p) {
+        let a = eval_const_int(s[0..p])?
+        let b = eval_const_int(s[p + 3..s.len()])?
+        return .Some(a + b)
+    }
+    if find_top_level_op(s, " - ") is .Some(p) {
+        let a = eval_const_int(s[0..p])?
+        let b = eval_const_int(s[p + 3..s.len()])?
+        return .Some(a - b)
+    }
+    if s.starts_with("-") && s.len() > 1 {
+        let v = eval_const_int(s[1..s.len()])?
+        return .Some(-v)
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if parsed is .Some(u) { return .Some(u.to_i64()) }
+    .None
+}
+
+priv fn is_pure_symbolic_expr(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 40 || c == 41 { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn eval_const_bool(raw: str) -> Option<bool> {
+    let s = strip_outer_parens(raw)
+    if s.is_empty() { return .None }
+    if find_top_level_op(s, "||") is .Some(p) {
+        let a = eval_const_bool(s[0..p])
+        let b = eval_const_bool(s[p + 2..s.len()])
+        if a == .Some(true) || b == .Some(true) { return .Some(true) }
+        if a == .Some(false) && b == .Some(false) { return .Some(false) }
+        return .None
+    }
+    if find_top_level_op(s, "&&") is .Some(p) {
+        let a = eval_const_bool(s[0..p])
+        let b = eval_const_bool(s[p + 2..s.len()])
+        if a == .Some(false) || b == .Some(false) { return .Some(false) }
+        if a == .Some(true) && b == .Some(true) { return .Some(true) }
+        return .None
+    }
+    if s.starts_with("!") {
+        let inner = eval_const_bool(s[1..s.len()])
+        if inner is .Some(v) { return .Some(!v) }
+        return .None
+    }
+    if s == "true" { return .Some(true) }
+    if s == "false" { return .Some(false) }
+    let ops = ["==", "!=", ">=", "<=", ">", "<"]
+    for op in ops {
+        if find_top_level_op(s, op) is .Some(p) {
+            let lhs = cs_trim(s[0..p])
+            let rhs = cs_trim(s[p + op.len()..s.len()])
+            if eval_const_int(lhs) is .Some(lv) {
+                if eval_const_int(rhs) is .Some(rv) {
+                    if op == "==" { return .Some(lv == rv) }
+                    if op == "!=" { return .Some(lv != rv) }
+                    if op == ">=" { return .Some(lv >= rv) }
+                    if op == "<=" { return .Some(lv <= rv) }
+                    if op == ">" { return .Some(lv > rv) }
+                    if op == "<" { return .Some(lv < rv) }
+                }
+            }
+            if lhs == rhs && is_pure_symbolic_expr(lhs) {
+                if op == "==" || op == ">=" || op == "<=" { return .Some(true) }
+                return .Some(false)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn is_const_false(expr: str) -> bool {
+    if expr.is_empty() { return false }
+    eval_const_bool(expr) == .Some(false)
+}
+
+pub fn is_const_true(expr: str) -> bool {
+    if expr.is_empty() { return false }
+    eval_const_bool(expr) == .Some(true)
+}
+
+pub fn combine_or(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if a == b { return a.clone() }
+    "$a || $b"
+}
+
+pub fn node_disabled_expr(node: ViewNode) -> str {
+    let out = ""
+    for md in node.mods {
+        if md.name.text == "disabled" && !md.args.is_empty() {
+            out = combine_or(out, md.args[0].expr)
+        }
+    }
+    move out
+}
+
+pub fn is_interactive_control_node(node: ViewNode) -> bool {
+    if node.kind == "peerChoices" { return true }
+    if node.kind == "view" {
+        if node.name.text == "Button" || node.name.text == "NavigationLink" { return true }
+        for a in node.args { if a.is_action { return true } }
+    }
+    false
+}
+
+priv fn subtree_has_interactive_control(node: ViewNode) -> bool {
+    if is_interactive_control_node(node) { return true }
+    for md in node.mods {
+        for mc in md.children { if subtree_has_interactive_control(mc) { return true } }
+    }
+    for ch in node.children { if subtree_has_interactive_control(ch) { return true } }
+    for ec in node.else_children { if subtree_has_interactive_control(ec) { return true } }
+    for cl in node.extra_closures {
+        for ch in cl.children { if subtree_has_interactive_control(ch) { return true } }
+    }
+    false
+}
+
+priv fn check_node_dead_and_disabled(node: ViewNode, owner: str, enclosing_disabled: str, mut errors: Vec<Problem>) {
+    let my_dis = combine_or(enclosing_disabled, node_disabled_expr(node))
+    if is_interactive_control_node(node) && is_const_true(my_dis) {
+        errors.push(err_fix(
+            node.name.span,
+            "E_CONTROL_DISABLED",
+            "control '${node.name.text}' in '$owner' is permanently disabled by '.disabled($my_dis)'",
+            "remove constant '.disabled($my_dis)' or guard it with a live state condition",
+        ))
+    }
+    if node.kind == "when" && node.let_name.is_empty() && !node.args.is_empty() {
+        let cond = node.args[0].expr
+        if is_const_false(cond) {
+            let has_ctrl = for ch in node.children { if subtree_has_interactive_control(ch) { break true } } else { false }
+            if has_ctrl {
+                errors.push(err_fix(
+                    node.name.span,
+                    "E_DEAD_GUARD",
+                    "always-false guard 'when($cond)' in '$owner' makes interactive control unreachable",
+                    "remove the dead guard or replace '$cond' with a live state condition",
+                ))
+            }
+        }
+        if is_const_true(cond) && !node.else_children.is_empty() {
+            let has_ctrl = for ec in node.else_children { if subtree_has_interactive_control(ec) { break true } } else { false }
+            if has_ctrl {
+                errors.push(err_fix(
+                    node.name.span,
+                    "E_DEAD_GUARD",
+                    "else branch of always-true guard 'when($cond)' in '$owner' makes interactive control unreachable",
+                    "remove the dead branch or replace '$cond' with a live state condition",
+                ))
+            }
+        }
+    } else if node.kind == "unless" && !node.args.is_empty() {
+        let cond = node.args[0].expr
+        if is_const_true(cond) {
+            let has_ctrl = for ch in node.children { if subtree_has_interactive_control(ch) { break true } } else { false }
+            if has_ctrl {
+                errors.push(err_fix(
+                    node.name.span,
+                    "E_DEAD_GUARD",
+                    "always-false guard 'unless($cond)' in '$owner' makes interactive control unreachable",
+                    "remove the dead guard or replace '$cond' with a live state condition",
+                ))
+            }
+        }
+        if is_const_false(cond) && !node.else_children.is_empty() {
+            let has_ctrl = for ec in node.else_children { if subtree_has_interactive_control(ec) { break true } } else { false }
+            if has_ctrl {
+                errors.push(err_fix(
+                    node.name.span,
+                    "E_DEAD_GUARD",
+                    "else branch of always-true guard 'unless($cond)' in '$owner' makes interactive control unreachable",
+                    "remove the dead branch or replace '$cond' with a live state condition",
+                ))
+            }
+        }
+    }
+    for md in node.mods {
+        for mc in md.children { check_node_dead_and_disabled(mc, owner, my_dis, mut errors) }
+    }
+    for ch in node.children { check_node_dead_and_disabled(ch, owner, my_dis, mut errors) }
+    for ec in node.else_children { check_node_dead_and_disabled(ec, owner, my_dis, mut errors) }
+    for cl in node.extra_closures {
+        for ch in cl.children { check_node_dead_and_disabled(ch, owner, my_dis, mut errors) }
+    }
+}
+
+pub fn check_dead_guards_and_disabled(modules: Vec<StebeModule>, mut errors: Vec<Problem>) {
+    for m in modules {
+        for c in m.components {
+            check_node_dead_and_disabled(c.body, "${m.name.text}.${c.name.text}", "", mut errors)
+        }
+        for f in m.flows {
+            for vw in f.views {
+                check_node_dead_and_disabled(vw.body, "${m.name.text}.${f.name.text}.${vw.state_name.text}", "", mut errors)
+            }
+        }
+        for v in m.variants {
+            if v.is_flow_variant {
+                for fv in v.flow_views {
+                    check_node_dead_and_disabled(fv.body, "${m.name.text}.${v.name.text}.${fv.state_name.text}", "", mut errors)
+                }
+            } else {
+                check_node_dead_and_disabled(v.body, "${m.name.text}.${v.name.text}", "", mut errors)
+            }
+        }
+    }
+}
+
+pub fn are_complementary_guards(a: str, b: str) -> bool {
+    let ta = strip_outer_parens(a)
+    let tb = strip_outer_parens(b)
+    if ta.is_empty() || tb.is_empty() { return false }
+    if tb.starts_with("!") && strip_outer_parens(tb[1..tb.len()]) == ta { return true }
+    if ta.starts_with("!") && strip_outer_parens(ta[1..ta.len()]) == tb { return true }
+    false
+}

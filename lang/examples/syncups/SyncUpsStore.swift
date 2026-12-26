@@ -25,6 +25,16 @@ public struct InMemoryPersistence: Persistence {
     public func saveSyncUps(items: [SyncUp]) throws {}
 }
 
+public struct FailingPersistence: Persistence {
+    public init() {}
+
+    public func loadSyncUps() throws -> [SyncUp]? {
+        throw CocoaError(.fileReadCorruptFile)
+    }
+
+    public func saveSyncUps(items: [SyncUp]) throws {}
+}
+
 public struct PreviewSystemSettings: SystemSettings {
     public init() {}
 

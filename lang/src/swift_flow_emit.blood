@@ -4,7 +4,15 @@ namespace stebe
 // All state (phase, path, exclusive ActiveModal, activeTicket) lives inside the pure-Foundation
 // `<Flow>Machine`. Every action guards `machine.<action>()` BEFORE running `store.effect()`.
 
-pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, comp_names: Set<str>, mut out: str) {
+pub fn emit_flow_swift(
+    f: FlowDecl,
+    ir: FlowIR,
+    views: Vec<StateViewDecl>,
+    comp_names: Set<str>,
+    control_map: Map<str, (str, str)>,
+    copy_keys: Set<str>,
+    mut out: str,
+) {
     let vis = if ir.exported { "public " } else { "internal " }
     let fname = ir.name
     let has_routes = ir.has_routes()
@@ -127,7 +135,9 @@ pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, comp_
         else { out.push("        case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
         let vctx = ViewEmitCtx {
             in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
+            flow_qname: ir.flow_qname.clone(), state_name: vw.state_name.text.clone(),
             comp_names: comp_names.clone(), flow_acts: flow_acts.clone(), push_routes: push_routes.clone(),
+            control_map: control_map.clone(), copy_keys: copy_keys.clone(),
         }
         emit_view_swift(vw.body, 3, vctx, mut out)
     }
@@ -146,7 +156,9 @@ pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, comp_
             else { out.push("                    case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
             let vctx = ViewEmitCtx {
                 in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
+                flow_qname: ir.flow_qname.clone(), state_name: vw.state_name.text.clone(),
                 comp_names: comp_names.clone(), flow_acts: flow_acts.clone(), push_routes: push_routes.clone(),
+                control_map: control_map.clone(), copy_keys: copy_keys.clone(),
             }
             emit_view_swift(vw.body, 6, vctx, mut out)
         }
@@ -161,12 +173,27 @@ pub fn emit_flow_swift(f: FlowDecl, ir: FlowIR, views: Vec<StateViewDecl>, comp_
         out.push("\n        .sheet(item: Binding(get: { machine.activeSheetModal }, set: { if $$0 == nil { _ = machine.dismissModal() } })) { modal in\n            switch modal {\n")
         for md in ir.modals {
             if md.kind != "sheet" { continue }
+            let inst_id = "$fname.sheet.${md.name}.${md.target_component}"
             if md.param_ty.is_empty() {
                 let sargs = format_present_args_ir(md, "", flow_acts)
-                out.push("            case .${swift_ident(md.swift_case)}:\n                ${md.target_component}($sargs)\n")
+                out.push("            case .${swift_ident(md.swift_case)}:\n")
+                out.push("                #if STEBE_EXPORT_HOST\n")
+                out.push("                ${md.target_component}($sargs)\n")
+                out.push("                    .stebeTrackComponent(\"${md.target_component}\", instanceID: \"$inst_id\")\n")
+                out.push("                    .stebeWrapExportSheet()\n")
+                out.push("                #else\n")
+                out.push("                ${md.target_component}($sargs)\n")
+                out.push("                #endif\n")
             } else {
                 let sargs = format_present_args_ir(md, md.param_name, flow_acts)
-                out.push("            case .${swift_ident(md.swift_case)}(let ${md.param_name}):\n                ${md.target_component}($sargs)\n")
+                out.push("            case .${swift_ident(md.swift_case)}(let ${md.param_name}):\n")
+                out.push("                #if STEBE_EXPORT_HOST\n")
+                out.push("                ${md.target_component}($sargs)\n")
+                out.push("                    .stebeTrackComponent(\"${md.target_component}\", instanceID: \"$inst_id\")\n")
+                out.push("                    .stebeWrapExportSheet()\n")
+                out.push("                #else\n")
+                out.push("                ${md.target_component}($sargs)\n")
+                out.push("                #endif\n")
             }
         }
         let has_non_sheet = for md in ir.modals { if md.kind != "sheet" { break true } } else { false }
@@ -225,4 +252,38 @@ priv fn format_present_args_ir(md: IRModal, item_var: str, flow_acts: Set<str>) 
         }
     }
     std.text.join(parts, ", ")
+}
+
+pub fn emit_flow_alerts_ir_swift(modals: Vec<IRModal>, mut out: str) {
+    for md in modals {
+        if md.kind == "sheet" { continue }
+        let aname = md.name
+        let scase = swift_ident(md.swift_case)
+        let bind_expr = "Binding(get: { if case .$scase = machine.activeModal { return true }; return false }, set: { if !$$0 { machine.swiftUIBindingDismiss() } })"
+        if !md.param_ty.is_empty() {
+            if md.kind == "dialog" {
+                out.push("\n        .confirmationDialog(${md.title_expr}, isPresented: $bind_expr, titleVisibility: .visible, presenting: machine.alertPayload_$aname) { ${md.param_name} in\n")
+            } else {
+                out.push("\n        .alert(${md.title_expr}, isPresented: $bind_expr, presenting: machine.alertPayload_$aname) { ${md.param_name} in\n")
+            }
+            emit_alert_buttons_ir_swift(md, mut out)
+            out.push("        } message: { _ in\n            Text(${md.message_expr})\n        }")
+        } else {
+            if md.kind == "dialog" {
+                out.push("\n        .confirmationDialog(${md.title_expr}, isPresented: $bind_expr, titleVisibility: .visible) {\n")
+            } else {
+                out.push("\n        .alert(${md.title_expr}, isPresented: $bind_expr) {\n")
+            }
+            emit_alert_buttons_ir_swift(md, mut out)
+            out.push("        } message: {\n            Text(${md.message_expr})\n        }")
+        }
+    }
+}
+
+priv fn emit_alert_buttons_ir_swift(md: IRModal, mut out: str) {
+    for btn in md.buttons {
+        let rarg = if btn.role_kind.is_empty() { "" } else { ", role: .${btn.role_kind}" }
+        let eff = if btn.emit_effect.is_empty() { "" } else { " ${btn.emit_effect}(${btn.emit_arg})" }
+        out.push("            Button(${btn.label_expr}$rarg) { guard machine.confirm_${md.name}_${btn.index}() else { return };$eff }\n")
+    }
 }
