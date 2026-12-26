@@ -436,15 +436,22 @@ func buildStebeLangApplicationArtifacts(
 
 	if !res.RenderSkipped {
 		if _, mErr := os.Stat(filepath.Join(rendersDir, "render_manifest.json")); mErr == nil {
-			if _, err := stebelang.InspectLayoutWithReport(rendersDir, stagingDir, buildID); err != nil {
+			expectedScreens := stebelang.ExpectedScreensFromCompiledGraph(compiledGraph)
+			auditReport, err := stebelang.InspectLayoutWithExpected(rendersDir, stagingDir, buildID, expectedScreens)
+			if err != nil {
 				diagDir := preserveRedlineArtifacts(stagingDir, absOutDir)
 				return nil, fmt.Errorf("%w (diagnostics preserved at %s and %s)",
 					err, filepath.Join(diagDir, "layout.txt"), filepath.Join(diagDir, "layout.png"))
 			}
+			stebelang.ApplyLayoutAuditCoverage(graph, auditReport, res.RenderSkipped)
 			graph.AllScreensContactSheetPath = "layout.png"
 			graph.LayoutAuditPbPath = "layout_audit.pb"
 			res.ContactSheetPath = filepath.Join(absOutDir, "layout.png")
+		} else {
+			stebelang.ApplyLayoutAuditCoverage(graph, nil, res.RenderSkipped)
 		}
+	} else {
+		stebelang.ApplyLayoutAuditCoverage(graph, nil, true)
 	}
 
 	if err := writeProtoAndJSON(stagingDir, "application_screen_graph", graph); err != nil {

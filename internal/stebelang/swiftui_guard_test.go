@@ -76,7 +76,8 @@ public final class PureDomainStore {
 		t.Fatal(err)
 	}
 
-	// Dedicated Adapters/ files may use ambient OS APIs and non-UI persistence/OS frameworks.
+	// Dedicated Adapters/ files may use ambient OS APIs and non-UI persistence/OS frameworks,
+	// regardless of filename (e.g. ClockLive.swift or ProductionServices.swift).
 	adaptersDir := filepath.Join(dir, "Adapters")
 	if err := os.MkdirAll(adaptersDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -85,7 +86,11 @@ public final class PureDomainStore {
 import SwiftData
 import SQLite3
 
-public struct ClockLive {
+public protocol ClockService {
+    func nowIso() -> String
+}
+
+public struct ProductionClock: ClockService {
     public init() {}
     public func nowIso() -> String { Date.now.ISO8601Format() }
     public func nextId() -> String { UUID().uuidString }
@@ -94,7 +99,7 @@ public struct ClockLive {
     }
 }
 `
-	if err := os.WriteFile(filepath.Join(adaptersDir, "ClockLive.swift"), []byte(liveAdapter), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(adaptersDir, "ProductionServices.swift"), []byte(liveAdapter), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -334,6 +339,28 @@ public struct SettingsLive {
 				"Adapters/SettingsLive.swift:5: error[E_EMPTY_ADAPTER_BODY]",
 				"Adapters/SettingsLive.swift:6: error[E_EMPTY_ADAPTER_BODY]",
 				"Adapters/SettingsLive.swift:9: error[E_EMPTY_ADAPTER_BODY]",
+			},
+		},
+		{
+			name:    "Adapters/ProductionServices.swift (renamed live adapter) still rejects empty {} and comment-only bodies",
+			relPath: "Adapters/ProductionServices.swift",
+			source: `import Foundation
+
+public protocol SystemSettings {
+    func openAppSettings()
+}
+
+public struct LiveSystemSettings: SystemSettings {
+    public init() {}
+    public func openAppSettings() {}
+    public func flushLogs() {
+        // intentionally empty stub
+    }
+}
+`,
+			wantHits: []string{
+				"Adapters/ProductionServices.swift:9: error[E_EMPTY_ADAPTER_BODY]",
+				"Adapters/ProductionServices.swift:10: error[E_EMPTY_ADAPTER_BODY]",
 			},
 		},
 	}

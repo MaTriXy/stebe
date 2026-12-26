@@ -3,6 +3,7 @@ package stebelang
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -349,15 +350,62 @@ func resolveCompiledRedlinerBinary(scriptPath string) (string, error) {
 	return binPath, nil
 }
 
+// ExpectedScreenAudit carries independent compiler-supplied audit expectations for a single
+// storyboard screen so `optical_redline.swift` never relies on exporter self-reporting.
+type ExpectedScreenAudit struct {
+	ScreenSiteID       string   `json:"screen_site_id"`
+	ExpectedTextCount  uint32   `json:"expected_text_count"`
+	ExpectedComponents []string `json:"expected_components,omitempty"`
+}
+
+// ExpectedScreensFromCompiledGraph derives the independent audit expectations list directly from
+// the compiler's `CompiledApplicationGraph.storyboard_screens`.
+func ExpectedScreensFromCompiledGraph(cg *CompiledApplicationGraph) []ExpectedScreenAudit {
+	if cg == nil || len(cg.StoryboardScreens) == 0 {
+		return nil
+	}
+	declaredCompShorts := make(map[string]bool, len(cg.Components))
+	for _, c := range cg.Components {
+		declaredCompShorts[shortGraphSymbol(c.QualifiedName)] = true
+	}
+
+	out := make([]ExpectedScreenAudit, 0, len(cg.StoryboardScreens))
+	seen := make(map[string]bool, len(cg.StoryboardScreens))
+	for _, sc := range cg.StoryboardScreens {
+		if !sc.HasStoryboardJob || sc.ScreenSiteID == "" || seen[sc.ScreenSiteID] {
+			continue
+		}
+		seen[sc.ScreenSiteID] = true
+		comps := append([]string(nil), sc.ExpectedComponents...)
+		if len(comps) == 0 && sc.TargetComponent != "" {
+			shortTarget := shortGraphSymbol(sc.TargetComponent)
+			if declaredCompShorts[shortTarget] {
+				comps = []string{shortTarget}
+			}
+		}
+		out = append(out, ExpectedScreenAudit{
+			ScreenSiteID:       sc.ScreenSiteID,
+			ExpectedTextCount:  sc.ExpectedTextCount,
+			ExpectedComponents: comps,
+		})
+	}
+	return out
+}
+
 func InspectLayout(renders, output string) error {
 	_, err := InspectLayoutWithReport(renders, output, "")
 	return err
 }
 
-// InspectLayoutWithReport runs `optical_redline.swift` to produce `layout.png`, `layout.txt`,
-// and the structured binary Protobuf `layout_audit.pb` (plus `layout_audit.json` mirror)
-// decoded directly from structured JSON emitted by `optical_redline` (zero regex parsing).
+// InspectLayoutWithReport runs `optical_redline.swift` without an external expected-screens manifest.
 func InspectLayoutWithReport(renders, output, buildID string) (*stebev1.LayoutAuditReport, error) {
+	return InspectLayoutWithExpected(renders, output, buildID, nil)
+}
+
+// InspectLayoutWithExpected runs `optical_redline.swift` against compiler-supplied expectations to
+// produce `layout.png`, `layout.txt`, and the structured binary Protobuf `layout_audit.pb`
+// (plus `layout_audit.json` mirror) decoded directly from structured JSON (zero regex parsing).
+func InspectLayoutWithExpected(renders, output, buildID string, expected []ExpectedScreenAudit) (*stebev1.LayoutAuditReport, error) {
 	script := stebe.EnsureEmbeddedRuntimeScript("lang/optical_redline.swift")
 	binPath, err := resolveCompiledRedlinerBinary(script)
 	if err != nil {
@@ -368,6 +416,17 @@ func InspectLayoutWithReport(renders, output, buildID string) (*stebev1.LayoutAu
 	args := []string{renders, outPng, "4", "--report-json", reportJSONPath}
 	if buildID != "" {
 		args = append(args, "--build-id", buildID)
+	}
+	if len(expected) > 0 {
+		expectedPath := filepath.Join(output, "expected_screens.json")
+		rawExpected, mErr := json.MarshalIndent(expected, "", "  ")
+		if mErr != nil {
+			return nil, fmt.Errorf("marshal expected_screens.json: %w", mErr)
+		}
+		if wErr := os.WriteFile(expectedPath, append(rawExpected, '\n'), 0o644); wErr != nil {
+			return nil, fmt.Errorf("write expected_screens.json: %w", wErr)
+		}
+		args = append(args, "--expected-screens", expectedPath)
 	}
 	c := exec.Command(binPath, args...)
 	var stdoutBuf, stderrBuf strings.Builder

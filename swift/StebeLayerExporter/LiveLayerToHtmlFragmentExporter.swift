@@ -455,20 +455,76 @@ public struct ResolvedComponentInstanceBounds: Sendable, Equatable {
     }
 }
 
+public struct ResolvedTextBounds: Sendable, Equatable {
+    public let text: String
+    public let copyKey: String
+    public let framePt: CGRect
+
+    public init(
+        text: String,
+        copyKey: String,
+        framePt: CGRect
+    ) {
+        self.text = text
+        self.copyKey = copyKey
+        self.framePt = framePt
+    }
+}
+
+public struct ResolvedControlBounds: Sendable, Equatable {
+    public let controlId: String
+    public let label: String
+    public let framePt: CGRect
+
+    public init(
+        controlId: String,
+        label: String,
+        framePt: CGRect
+    ) {
+        self.controlId = controlId
+        self.label = label
+        self.framePt = framePt
+    }
+}
+
 /// Plain non-@Observable MainActor box holding the latest resolved SwiftUI preference geometry
-/// (`Text.LayoutKey` and `StebeComponentBoundsKey`) without triggering SwiftUI invalidation loops.
+/// (`Text.LayoutKey`, `StebeComponentBoundsKey`, `StebeTextBoundsKey`, and `StebeControlBoundsKey`)
+/// without triggering SwiftUI invalidation loops. Holds a separate `modalCollector` for presented
+/// SwiftUI `.sheet(...)` modals so sheet geometry never mixes with dimmed background screens.
 @MainActor
 public final class LiveCaptureCollectorBox {
     public var textLayouts: [CapturedTextLayoutEntry] = []
     public var hasReceivedTextLayoutCallback: Bool = false
     public var componentBounds: [ResolvedComponentInstanceBounds] = []
+    public var trackedTexts: [ResolvedTextBounds] = []
+    public var trackedControls: [ResolvedControlBounds] = []
+    public var lastRootOriginPt: CGPoint = .zero
+    public let modalCollector: LiveCaptureCollectorBox?
 
-    public init() {}
+    public var hasReceivedAnyCallback: Bool {
+        hasReceivedTextLayoutCallback
+            || !textLayouts.isEmpty
+            || !componentBounds.isEmpty
+            || !trackedTexts.isEmpty
+            || !trackedControls.isEmpty
+    }
+
+    public init(includeModalCollector: Bool = true) {
+        self.modalCollector = includeModalCollector ? LiveCaptureCollectorBox(includeModalCollector: false) : nil
+    }
 
     public func reset() {
         textLayouts = []
         hasReceivedTextLayoutCallback = false
         componentBounds = []
+        trackedTexts = []
+        trackedControls = []
+        lastRootOriginPt = .zero
+        modalCollector?.reset()
+    }
+
+    public func updateRootOrigin(_ origin: CGPoint) {
+        lastRootOriginPt = origin
     }
 
     public func updateTextLayouts(_ entries: [CapturedTextLayoutEntry]) {
@@ -478,6 +534,14 @@ public final class LiveCaptureCollectorBox {
 
     public func updateComponentBounds(_ bounds: [ResolvedComponentInstanceBounds]) {
         componentBounds = bounds
+    }
+
+    public func updateTrackedTexts(_ texts: [ResolvedTextBounds]) {
+        trackedTexts = texts
+    }
+
+    public func updateTrackedControls(_ controls: [ResolvedControlBounds]) {
+        trackedControls = controls
     }
 }
 
@@ -4942,7 +5006,8 @@ public final class LiveLayerToHtmlFragmentExporter {
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         format.opaque = true
-        let safeTopPt = min(viewportRectPt.maxY - 1, max(viewportRectPt.minY, topFixedChromeMaxY))
+        let effectiveTopChromeMaxY: CGFloat = topFixedChromeMaxY > 0 ? (topFixedChromeMaxY + 14.0) : 0
+        let safeTopPt = min(viewportRectPt.maxY - 1, max(viewportRectPt.minY, effectiveTopChromeMaxY))
         let safeBottomPt = min(viewportRectPt.maxY, bottomFixedChromeMinY ?? viewportRectPt.maxY)
         let safeHeightPt = max(1, safeBottomPt - safeTopPt)
         return UIGraphicsImageRenderer(size: CGSize(width: windowSizePt.width, height: totalHeightPt), format: format).image { ctx in
@@ -4996,10 +5061,146 @@ public final class LiveLayerToHtmlFragmentExporter {
         let fixedChromeRects = collectFixedChromeRects(in: activeWindow, primaryWindow: window)
         // When a modal sheet or UIAlertController is presented on top of primaryWindow,
         // primaryWindow's root preference collector holds the dimmed background screen beneath it —
-        // never mix background Text.LayoutKey entries or component anchors into foreground modal audits.
-        let initialTextLayouts = activeTarget.isModalPresentation ? [] : (collector?.textLayouts ?? [])
-        let initialComponentBounds = activeTarget.isModalPresentation ? [] : (collector?.componentBounds ?? [])
+        // never mix background entries into foreground modal audits. Instead, SwiftUI `.sheet(...)`
+        // modals populate `collector.modalCollector` via `StebeExportModalHook.wrapSheet`.
+        let activeCollector: LiveCaptureCollectorBox?
+        let collectorOffset: CGPoint
+        if activeTarget.isModalPresentation {
+            if let modal = collector?.modalCollector, modal.hasReceivedAnyCallback {
+                activeCollector = modal
+                let sheetOrigin = ViewAndAccessibilityMetadataHarvester.convertRectToPrimaryWindow(
+                    foregroundRootView.bounds,
+                    from: foregroundRootView,
+                    activeWindow: activeWindow,
+                    primaryWindow: window
+                ).origin
+                if (sheetOrigin.y > 4.0 || sheetOrigin.x > 4.0)
+                    && abs(modal.lastRootOriginPt.y) <= 2.0
+                    && abs(modal.lastRootOriginPt.x) <= 2.0
+                {
+                    collectorOffset = sheetOrigin
+                } else {
+                    collectorOffset = .zero
+                }
+            } else {
+                activeCollector = nil
+                collectorOffset = .zero
+            }
+        } else {
+            activeCollector = collector
+            collectorOffset = .zero
+        }
+
+        func shiftRect(_ rect: CGRect) -> CGRect {
+            if collectorOffset == .zero { return rect }
+            return rect.offsetBy(dx: collectorOffset.x, dy: collectorOffset.y)
+        }
+
+        let initialTextLayouts: [CapturedTextLayoutEntry] = (activeCollector?.textLayouts ?? []).map { entry in
+            if collectorOffset == .zero { return entry }
+            return CapturedTextLayoutEntry(
+                originPt: CGPoint(x: entry.originPt.x + collectorOffset.x, y: entry.originPt.y + collectorOffset.y),
+                typographicRectPt: entry.typographicRectPt,
+                windowRectPt: shiftRect(entry.windowRectPt),
+                lineCount: entry.lineCount,
+                isTruncated: entry.isTruncated
+            )
+        }
+        let initialComponentBounds: [ResolvedComponentInstanceBounds] = (activeCollector?.componentBounds ?? []).map { cb in
+            if collectorOffset == .zero { return cb }
+            return ResolvedComponentInstanceBounds(
+                instanceId: cb.instanceId,
+                componentName: cb.componentName,
+                recordId: cb.recordId,
+                framePt: shiftRect(cb.framePt)
+            )
+        }
+        let initialTrackedTexts: [ResolvedTextBounds] = (activeCollector?.trackedTexts ?? []).map { tt in
+            if collectorOffset == .zero { return tt }
+            return ResolvedTextBounds(text: tt.text, copyKey: tt.copyKey, framePt: shiftRect(tt.framePt))
+        }
+        let initialTrackedControls: [ResolvedControlBounds] = (activeCollector?.trackedControls ?? []).map { ctrl in
+            if collectorOffset == .zero { return ctrl }
+            return ResolvedControlBounds(controlId: ctrl.controlId, label: ctrl.label, framePt: shiftRect(ctrl.framePt))
+        }
         var consumedTextLayoutIndices = Set<Int>()
+        var matchedTrackedControlIds = Set<String>()
+
+        func matchTrackedText(for rectPt: CGRect) -> ResolvedTextBounds? {
+            guard !initialTrackedTexts.isEmpty, rectPt.width > 0.5, rectPt.height > 0.5 else { return nil }
+            let boxArea = max(1.0, Double(rectPt.width * rectPt.height))
+            var bestIoUMatch: (score: Double, item: ResolvedTextBounds)?
+            var bestContainingMatch: (area: Double, item: ResolvedTextBounds)?
+            for item in initialTrackedTexts {
+                let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                let cand = item.framePt
+                guard cand.width > 0.5, cand.height > 0.5 else { continue }
+                let inter = rectPt.intersection(cand)
+                if !inter.isNull && inter.width > 0.5 && inter.height > 0.5 {
+                    let interArea = Double(inter.width * inter.height)
+                    let candArea = max(1.0, Double(cand.width * cand.height))
+                    let iou = interArea / max(1.0, boxArea + candArea - interArea)
+                    let contain = interArea / boxArea
+                    let reverseContain = interArea / candArea
+                    if iou >= 0.35 || (contain >= 0.80 && reverseContain >= 0.45) {
+                        let score = iou * 0.8 + contain * 0.2
+                        if bestIoUMatch == nil || score > bestIoUMatch!.score {
+                            bestIoUMatch = (score, item)
+                        }
+                    } else if contain >= 0.70 && cand.height <= max(76.0, rectPt.height * 2.8) {
+                        if bestContainingMatch == nil || candArea < bestContainingMatch!.area {
+                            bestContainingMatch = (candArea, item)
+                        }
+                    }
+                } else {
+                    let dx = abs(rectPt.midX - cand.midX)
+                    let dy = abs(rectPt.midY - cand.midY)
+                    let dw = abs(rectPt.width - cand.width)
+                    if dx <= 6.0 && dy <= 4.0 && dw <= 16.0 {
+                        let score = 0.34 / (1.0 + Double(dx + dy))
+                        if bestIoUMatch == nil || score > bestIoUMatch!.score {
+                            bestIoUMatch = (score, item)
+                        }
+                    }
+                }
+            }
+            return bestIoUMatch?.item ?? bestContainingMatch?.item
+        }
+
+        func matchTrackedControl(for rectPt: CGRect, text: String = "", isInteractive: Bool = false) -> ResolvedControlBounds? {
+            guard !initialTrackedControls.isEmpty, rectPt.width > 0.5, rectPt.height > 0.5 else { return nil }
+            let boxArea = max(1.0, Double(rectPt.width * rectPt.height))
+            let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var bestMatch: (score: Double, area: Double, item: ResolvedControlBounds)?
+            for ctrl in initialTrackedControls {
+                guard !ctrl.controlId.isEmpty else { continue }
+                let cand = ctrl.framePt
+                guard cand.width > 0.5, cand.height > 0.5 else { continue }
+                let inter = rectPt.intersection(cand)
+                guard !inter.isNull, inter.width > 1.0, inter.height > 1.0 else { continue }
+                let interArea = Double(inter.width * inter.height)
+                let candArea = max(1.0, Double(cand.width * cand.height))
+                let iou = interArea / max(1.0, boxArea + candArea - interArea)
+                let boxInCtrl = interArea / boxArea
+                let ctrlInBox = interArea / candArea
+                let matchedByGeometry = iou >= 0.35 || boxInCtrl >= 0.75 || ctrlInBox >= 0.75
+                guard matchedByGeometry else { continue }
+
+                let ctrlLabel = ctrl.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let labelBonus: Double = (!trimmedText.isEmpty && !ctrlLabel.isEmpty && (trimmedText == ctrlLabel || trimmedText.contains(ctrlLabel) || ctrlLabel.contains(trimmedText))) ? 0.25 : 0.0
+                let interactiveBonus: Double = isInteractive ? 0.08 : 0.0
+                let score = iou * 0.7 + max(boxInCtrl, ctrlInBox) * 0.3 + labelBonus + interactiveBonus
+                if bestMatch == nil || score > bestMatch!.score || (abs(score - bestMatch!.score) < 0.02 && candArea < bestMatch!.area) {
+                    bestMatch = (score, candArea, ctrl)
+                }
+            }
+            if let matched = bestMatch?.item {
+                matchedTrackedControlIds.insert(matched.controlId)
+                return matched
+            }
+            return nil
+        }
 
         func matchTextLayout(for rectPt: CGRect) -> CapturedTextLayoutEntry? {
             var bestIdx: Int?
@@ -5190,6 +5391,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             }
 
             var resolvedText = ""
+            var resolvedCopyKey = ""
             var fontSizePt: Double = 0
             var intrinsicWidthPt: Double = Double(windowFramePt.width)
             var isTruncated = false
@@ -5302,6 +5504,21 @@ public final class LiveLayerToHtmlFragmentExporter {
                 }
             }
 
+            if let trackedText = matchTrackedText(for: reportedBoxRect) {
+                if resolvedText.isEmpty {
+                    let isLikelySfSymbolIcon = windowFramePt.width <= 34 && windowFramePt.height <= 34 && abs(windowFramePt.width - windowFramePt.height) <= 8
+                    if layerClassName == "CGDrawingLayer" && !isLikelySfSymbolIcon {
+                        resolvedText = trackedText.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if fontSizePt == 0 {
+                            fontSizePt = ProtoNumberFormatter.round2(Double(min(reportedBoxRect.height * 0.78, 34.0)))
+                        }
+                    }
+                }
+                if resolvedCopyKey.isEmpty && !trackedText.copyKey.isEmpty {
+                    resolvedCopyKey = trackedText.copyKey
+                }
+            }
+
             if !resolvedText.isEmpty, let layoutMatch = matchTextLayout(for: reportedBoxRect) {
                 if layoutMatch.isTruncated {
                     isTruncated = true
@@ -5358,10 +5575,6 @@ public final class LiveLayerToHtmlFragmentExporter {
                     ? "ELEMENT_VISUAL_ORIGIN_NATIVE_APPLE_CONTROL"
                     : (meta?.visualOrigin ?? "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION")
 
-                let textSourceKind = effectiveHasText
-                    ? (meta?.textSourceKind ?? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA")
-                    : "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED"
-
                 let sourceLocation: ProtoSourceCodeLocation? = {
                     guard let meta, (!meta.sourceFile.isEmpty || meta.sourceLine > 0) else { return nil }
                     return ProtoSourceCodeLocation(
@@ -5373,6 +5586,27 @@ public final class LiveLayerToHtmlFragmentExporter {
                     )
                 }()
 
+                let effectiveCopyKey = (meta?.copyKey.isEmpty == false) ? meta!.copyKey : resolvedCopyKey
+                let effectiveControlId: String = {
+                    if let cid = meta?.controlId, !cid.isEmpty {
+                        matchedTrackedControlIds.insert(cid)
+                        return cid
+                    }
+                    return matchTrackedControl(for: reportedBoxRect, text: resolvedText, isInteractive: isInteractive)?.controlId ?? ""
+                }()
+
+                let effectiveTextSourceKind: String = {
+                    if !effectiveHasText {
+                        return "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED"
+                    }
+                    if let metaKind = meta?.textSourceKind, metaKind != "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED" {
+                        return metaKind
+                    }
+                    return effectiveCopyKey.isEmpty
+                        ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA"
+                        : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY"
+                }()
+
                 emittedElementBoxes.append(
                     ProtoRenderedElementBox(
                         node_id: nodeId,
@@ -5380,8 +5614,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                         frame_pt: ProtoRectPoints(rect: reportedBoxRect),
                         swift_component_name: componentName,
                         visual_origin: visualOrigin,
-                        text_source_kind: textSourceKind,
-                        copy_key: meta?.copyKey ?? "",
+                        text_source_kind: effectiveTextSourceKind,
+                        copy_key: effectiveCopyKey,
                         rendered_text: resolvedText,
                         intrinsic_text_width_pt: ProtoNumberFormatter.round2(intrinsicWidthPt),
                         is_text_truncated: isTruncated,
@@ -5397,7 +5631,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                             isFixedChrome: (matchedItem?.isInsideTabBar == true)
                                 || (isRectInsideFixedChrome(reportedBoxRect) && (layer.delegate is UILabel || layerClassName == "_UILabelLayer" || layerClassName == "_UIMultiLayer"))
                         ),
-                        control_id: meta?.controlId ?? ""
+                        control_id: effectiveControlId
                     )
                 )
                 if hasText {
@@ -5440,6 +5674,15 @@ public final class LiveLayerToHtmlFragmentExporter {
                 ? ""
                 : (item.uiLabelText ?? item.accessibilityLabel).trimmingCharacters(in: .whitespacesAndNewlines)
             let nodeId = nextNodeId(item.metadata?.nodeId)
+            let trackedTextForItem = matchTrackedText(for: framePt)
+            let itemCopyKey = (item.metadata?.copyKey.isEmpty == false) ? item.metadata!.copyKey : (trackedTextForItem?.copyKey ?? "")
+            let itemControlId: String = {
+                if let cid = item.metadata?.controlId, !cid.isEmpty {
+                    matchedTrackedControlIds.insert(cid)
+                    return cid
+                }
+                return matchTrackedControl(for: framePt, text: boxText, isInteractive: item.isInteractive)?.controlId ?? ""
+            }()
             emittedElementBoxes.append(
                 ProtoRenderedElementBox(
                     node_id: nodeId,
@@ -5447,8 +5690,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                     frame_pt: ProtoRectPoints(rect: framePt),
                     swift_component_name: item.metadata?.swiftComponentName.isEmpty == false ? item.metadata!.swiftComponentName : item.uiViewClassName,
                     visual_origin: item.metadata?.visualOrigin ?? "ELEMENT_VISUAL_ORIGIN_NATIVE_APPLE_CONTROL",
-                    text_source_kind: boxText.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED" : "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA",
-                    copy_key: item.metadata?.copyKey ?? "",
+                    text_source_kind: boxText.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED" : (itemCopyKey.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA" : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY"),
+                    copy_key: itemCopyKey,
                     rendered_text: boxText,
                     intrinsic_text_width_pt: ProtoNumberFormatter.round2(item.uiLabelIntrinsicWidthPt),
                     is_text_truncated: item.uiLabelIsTruncated,
@@ -5460,7 +5703,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                     source_location: nil,
                     is_clipped: false,
                     component_instance_id: matchComponentInstanceId(for: framePt),
-                    control_id: item.metadata?.controlId ?? ""
+                    control_id: itemControlId
                 )
             )
         }
@@ -5554,12 +5797,25 @@ public final class LiveLayerToHtmlFragmentExporter {
                 continue
             }
 
+            let trackedTextMatch = matchTrackedText(for: r)
+            let finalText: String
+            let finalCopyKey: String
+            if let trackedTextMatch {
+                let tt = trackedTextMatch.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                finalText = !tt.isEmpty ? tt : matchedText
+                finalCopyKey = trackedTextMatch.copyKey
+            } else {
+                finalText = matchedText
+                finalCopyKey = ""
+            }
+
             foregroundVisibleTextLayoutIndices.insert(idx)
             consumedTextLayoutIndices.insert(idx)
             let nodeId = nextNodeId(nil)
-            let boxText = !matchedText.isEmpty
-                ? matchedText
+            let boxText = !finalText.isEmpty
+                ? finalText
                 : (entry.isTruncated ? "…" : (entryClipped ? "[clipped text]" : "SwiftUI.Text"))
+            let layoutControlId = matchTrackedControl(for: r, text: boxText, isInteractive: false)?.controlId ?? ""
             emittedElementBoxes.append(
                 ProtoRenderedElementBox(
                     node_id: nodeId,
@@ -5567,8 +5823,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                     frame_pt: ProtoRectPoints(rect: r),
                     swift_component_name: "SwiftUI.Text",
                     visual_origin: "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION",
-                    text_source_kind: "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA",
-                    copy_key: "",
+                    text_source_kind: finalCopyKey.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA" : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY",
+                    copy_key: finalCopyKey,
                     rendered_text: boxText,
                     intrinsic_text_width_pt: ProtoNumberFormatter.round2(Double(entry.typographicRectPt.width)),
                     is_text_truncated: entry.isTruncated,
@@ -5580,10 +5836,111 @@ public final class LiveLayerToHtmlFragmentExporter {
                     source_location: nil,
                     is_clipped: entryClipped,
                     component_instance_id: matchComponentInstanceId(for: r),
-                    control_id: ""
+                    control_id: layoutControlId
                 )
             )
             emittedTextRects.append(r)
+        }
+
+        // Emit any onscreen tracked SwiftUI text anchor that wasn't already covered by a CGDrawingLayer,
+        // UILabel, or Text.LayoutKey box so compiler-tracked UTF-8 text and copy_key are never lost.
+        for tt in initialTrackedTexts {
+            let trimmed = tt.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let r = tt.framePt
+            guard !trimmed.isEmpty,
+                  r.width > 1, r.height > 1,
+                  r.minX >= -1, r.maxX <= window.bounds.width + 1,
+                  r.minY >= topSafeFloorPt, r.maxY <= window.bounds.height + 1
+            else { continue }
+            if isPushedNavScreen && hasForegroundSwiftUIAccessibility {
+                let hasForegroundOverlap = harvestedMetadata.contains { item in
+                    !item.isInsideTabBar && !r.intersection(item.frameInWindowPt).isNull
+                }
+                if !hasForegroundOverlap { continue }
+            }
+            let rArea = max(1.0, Double(r.width * r.height))
+            let alreadyCovered = emittedTextRects.contains { existing in
+                let inter = r.intersection(existing)
+                guard !inter.isNull, inter.width > 1, inter.height > 1 else { return false }
+                let interArea = Double(inter.width * inter.height)
+                let exArea = max(1.0, Double(existing.width * existing.height))
+                let iou = interArea / max(1.0, rArea + exArea - interArea)
+                return iou >= 0.35 || (interArea / rArea) >= 0.70 || (interArea / exArea) >= 0.70
+            }
+            if alreadyCovered { continue }
+            let nodeId = nextNodeId(nil)
+            let ctrlId = matchTrackedControl(for: r, text: trimmed, isInteractive: false)?.controlId ?? ""
+            emittedElementBoxes.append(
+                ProtoRenderedElementBox(
+                    node_id: nodeId,
+                    parent_node_id: "",
+                    frame_pt: ProtoRectPoints(rect: r),
+                    swift_component_name: "SwiftUI.Text",
+                    visual_origin: "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION",
+                    text_source_kind: tt.copyKey.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA" : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY",
+                    copy_key: tt.copyKey,
+                    rendered_text: trimmed,
+                    intrinsic_text_width_pt: ProtoNumberFormatter.round2(Double(r.width)),
+                    is_text_truncated: false,
+                    corner_radius_pt: 0,
+                    font_size_pt: ProtoNumberFormatter.round2(Double(min(r.height * 0.78, 34.0))),
+                    is_interactive: false,
+                    horizontal_alignment_mode: classifyHorizontalAlignment(framePt: r),
+                    design_token_names: [],
+                    source_location: nil,
+                    is_clipped: false,
+                    component_instance_id: matchComponentInstanceId(for: r),
+                    control_id: ctrlId
+                )
+            )
+            emittedTextRects.append(r)
+        }
+
+        // Ensure every onscreen compiler-tracked control has a real `control_id` element box even on
+        // iOS Simulator runs where SwiftUI does not populate UIAccessibilityElement nodes.
+        for ctrl in initialTrackedControls {
+            guard !ctrl.controlId.isEmpty, !matchedTrackedControlIds.contains(ctrl.controlId) else { continue }
+            let r = ctrl.framePt
+            guard r.width > 1, r.height > 1,
+                  r.maxX >= 0, r.minX <= window.bounds.width,
+                  r.maxY >= 0, r.minY <= window.bounds.height
+            else { continue }
+            if isPushedNavScreen && hasForegroundSwiftUIAccessibility {
+                let hasForegroundOverlap = harvestedMetadata.contains { item in
+                    !item.isInsideTabBar && !r.intersection(item.frameInWindowPt).isNull
+                }
+                if !hasForegroundOverlap { continue }
+            }
+            matchedTrackedControlIds.insert(ctrl.controlId)
+            let inTopBar = isRectInsideFixedChrome(r) && r.maxY <= 124.0
+            let overlapsText = emittedTextRects.contains { existing in
+                let inter = r.intersection(existing)
+                return !inter.isNull && inter.width > 4 && inter.height > 4
+            }
+            let ctrlText = overlapsText ? "" : ctrl.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            emittedElementBoxes.append(
+                ProtoRenderedElementBox(
+                    node_id: nextNodeId(ctrl.controlId),
+                    parent_node_id: "",
+                    frame_pt: ProtoRectPoints(rect: r),
+                    swift_component_name: inTopBar ? "_UIBarButtonItem" : "SwiftUI.Control",
+                    visual_origin: "ELEMENT_VISUAL_ORIGIN_NATIVE_APPLE_CONTROL",
+                    text_source_kind: ctrlText.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED" : "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA",
+                    copy_key: "",
+                    rendered_text: ctrlText,
+                    intrinsic_text_width_pt: ProtoNumberFormatter.round2(Double(r.width)),
+                    is_text_truncated: false,
+                    corner_radius_pt: 0,
+                    font_size_pt: 0,
+                    is_interactive: true,
+                    horizontal_alignment_mode: classifyHorizontalAlignment(framePt: r),
+                    design_token_names: [],
+                    source_location: nil,
+                    is_clipped: false,
+                    component_instance_id: matchComponentInstanceId(for: r, isFixedChrome: inTopBar),
+                    control_id: ctrl.controlId
+                )
+            )
         }
 
         func coalesceComponentInstances(
@@ -5683,9 +6040,19 @@ public final class LiveLayerToHtmlFragmentExporter {
                         )
                     )
 
-                    if let stepComponents = collector?.componentBounds {
+                    if let stepComponents = activeCollector?.componentBounds {
+                        let shiftedStepComponents = stepComponents.map { cb in
+                            collectorOffset == .zero
+                                ? cb
+                                : ResolvedComponentInstanceBounds(
+                                    instanceId: cb.instanceId,
+                                    componentName: cb.componentName,
+                                    recordId: cb.recordId,
+                                    framePt: shiftRect(cb.framePt)
+                                )
+                        }
                         allComponentInstances.append(
-                            contentsOf: coalesceComponentInstances(stepComponents, scrollStepIndex: stepIdx)
+                            contentsOf: coalesceComponentInstances(shiftedStepComponents, scrollStepIndex: stepIdx)
                         )
                     }
 
@@ -5747,26 +6114,15 @@ public final class LiveLayerToHtmlFragmentExporter {
         let visibleTextLayouts = initialTextLayouts.enumerated().filter { idx, _ in
             foregroundVisibleTextLayoutIndices.contains(idx)
         }
-        let nonEmptyTextBoxes = emittedElementBoxes.filter {
-            !$0.rendered_text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let realTextBoxes = emittedElementBoxes.filter {
+            let t = $0.rendered_text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !t.isEmpty && t != "SwiftUI.Text" && t != "[clipped text]"
         }
-        // A visible Text.LayoutKey entry is observed if it was directly matched/emitted OR lies
-        // strictly inside a captured non-empty combined accessibility element (e.g. a NavigationLink card).
-        let coveredVisibleLayoutCount = visibleTextLayouts.filter { idx, entry in
-            if consumedTextLayoutIndices.contains(idx) { return true }
-            let center = CGPoint(x: entry.windowRectPt.midX, y: entry.windowRectPt.midY)
-            return nonEmptyTextBoxes.contains { box in
-                let br = CGRect(x: box.frame_pt.x, y: box.frame_pt.y, width: box.frame_pt.width, height: box.frame_pt.height)
-                return br.insetBy(dx: -4, dy: -4).contains(center)
-            }
-        }.count
-        let observedTextCount = visibleTextLayouts.isEmpty
-            ? UInt32(nonEmptyTextBoxes.count)
-            : UInt32(coveredVisibleLayoutCount)
+        let observedTextCount = UInt32(realTextBoxes.count)
         let expectedTextCount = max(job.expectedTextCount, UInt32(visibleTextLayouts.count))
-        let textLayoutCaptured = activeTarget.isModalPresentation
-            || (collector?.hasReceivedTextLayoutCallback ?? false)
+        let textLayoutCaptured = (activeCollector?.hasReceivedTextLayoutCallback ?? false)
             || !initialTextLayouts.isEmpty
+            || (activeTarget.isModalPresentation && activeCollector == nil)
 
         let elementBoxes = ProtoRenderedScreenElementBoxes(
             screen_site_id: job.screenSiteId,

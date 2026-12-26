@@ -114,6 +114,7 @@ func encodeTestCompiledGraphBytes() []byte {
 	wc = pbAppendString(wc, 9, "ctrl.detail.delete")
 	wc = pbAppendString(wc, 10, "model.canDelete")
 	wc = pbAppendString(wc, 11, "selectedSyncUp.id")
+	wc = pbAppendString(wc, 12, "model.isBusy")
 	flow = pbAppendMsg(flow, 10, wc)
 
 	root = pbAppendMsg(root, 5, flow)
@@ -140,6 +141,7 @@ func encodeTestCompiledGraphBytes() []byte {
 	step1 = pbAppendString(step1, 5, "ctrl.list.openDetail")
 	step1 = pbAppendString(step1, 6, "SyncUpsMainFlow.detail")
 	step1 = pbAppendString(step1, 7, "defaultWorld")
+	step1 = pbAppendString(step1, 9, "Opened Engineering detail")
 
 	var step2 []byte
 	step2 = pbAppendString(step2, 1, "SyncUpsMainFlow.detail")
@@ -149,6 +151,7 @@ func encodeTestCompiledGraphBytes() []byte {
 	step2 = pbAppendString(step2, 5, "ctrl.detail.edit")
 	step2 = pbAppendString(step2, 6, "SyncUpsMainFlow.sheet.openEditSyncUp")
 	step2 = pbAppendString(step2, 7, "defaultWorld")
+	step2 = pbAppendString(step2, 9, "Editing Engineering draft")
 
 	var journey []byte
 	journey = pbAppendString(journey, 1, "editSyncUpJourney")
@@ -162,6 +165,19 @@ func encodeTestCompiledGraphBytes() []byte {
 	root = pbAppendMsg(root, 8, journey)
 
 	root = pbAppendString(root, 12, "SyncUpsFlow.SyncUpsMainFlow")
+
+	var sbScreen []byte
+	sbScreen = pbAppendString(sbScreen, 1, "SyncUpsMainFlow.sheet.openEditSyncUp")
+	sbScreen = pbAppendString(sbScreen, 2, "SyncUpsFlow.SyncUpsMainFlow")
+	sbScreen = pbAppendString(sbScreen, 3, "SyncUpsMainFlow")
+	sbScreen = pbAppendString(sbScreen, 4, "openEditSyncUp")
+	sbScreen = pbAppendString(sbScreen, 5, "modal_sheet")
+	sbScreen = pbAppendString(sbScreen, 6, "Edit Sync-Up")
+	sbScreen = pbAppendString(sbScreen, 7, "SyncUpFormSheet")
+	sbScreen = pbAppendBool(sbScreen, 10, true)
+	sbScreen = pbAppendUint64(sbScreen, 11, 5)
+	sbScreen = pbAppendString(sbScreen, 12, "SyncUpFormSheet")
+	root = pbAppendMsg(root, 14, sbScreen)
 
 	return root
 }
@@ -179,10 +195,13 @@ func TestDecodeAndTranslateCompiledGraphContract(t *testing.T) {
 		t.Fatalf("expected 1 wired control, got %d", len(cg.Flows[0].WiredControls))
 	}
 	wc := cg.Flows[0].WiredControls[0]
-	if wc.ControlID != "ctrl.detail.delete" || wc.GuardExpr != "model.canDelete" || wc.RecordBinding != "selectedSyncUp.id" {
+	if wc.ControlID != "ctrl.detail.delete" || wc.GuardExpr != "model.canDelete" || wc.RecordBinding != "selectedSyncUp.id" || wc.DisabledExpr != "model.isBusy" {
 		t.Fatalf("unexpected decoded wired control metadata: %+v", wc)
 	}
-	if len(cg.Journeys) != 1 || len(cg.Journeys[0].ResolvedSteps) != 2 {
+	if len(cg.StoryboardScreens) != 1 || cg.StoryboardScreens[0].ExpectedTextCount != 5 || len(cg.StoryboardScreens[0].ExpectedComponents) != 1 || cg.StoryboardScreens[0].ExpectedComponents[0] != "SyncUpFormSheet" {
+		t.Fatalf("unexpected decoded storyboard screen expectations: %+v", cg.StoryboardScreens)
+	}
+	if len(cg.Journeys) != 1 || len(cg.Journeys[0].ResolvedSteps) != 2 || cg.Journeys[0].ResolvedSteps[0].StateSummary != "Opened Engineering detail" {
 		t.Fatalf("unexpected decoded journeys: %+v", cg.Journeys)
 	}
 
@@ -311,5 +330,131 @@ func TestDecodeAndTranslateCompiledGraphContract(t *testing.T) {
 	}
 	if matchedTrigger == nil || matchedTrigger.Y != 620 || matchedTrigger.Height != 48 {
 		t.Fatalf("expected delete edge TriggerFramePt to bind directly via control_id, got %+v", matchedTrigger)
+	}
+}
+
+func TestJourneyStepPNGWiringAndHonestOverallCoverageStatus(t *testing.T) {
+	cg, err := DecodeCompiledGraph(encodeTestCompiledGraphBytes())
+	if err != nil {
+		t.Fatalf("DecodeCompiledGraph failed: %v", err)
+	}
+
+	// 1. renderSkipped=true must report DECLARED_IN_SOURCE_CODE (never EXHAUSTIVELY_CHECKED).
+	skippedGraph, _ := BuildScreenGraphFromCompiled(cg, "/tmp/syncups", "deadbeef1234", "b-skip", 1700000000000, true)
+	if skippedGraph.OverallCoverageStatus != stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE {
+		t.Fatalf("renderSkipped OverallCoverageStatus = %v, want DECLARED_IN_SOURCE_CODE", skippedGraph.OverallCoverageStatus)
+	}
+
+	// 2. Non-skipped graph with external event unverified_sites must report PARTIALLY_CHECKED_WITHIN_LIMIT.
+	graph, scenarios := BuildScreenGraphFromCompiled(cg, "/tmp/syncups", "deadbeef1234", "b-run", 1700000000000, false)
+	if len(graph.UnverifiedSites) == 0 {
+		t.Fatalf("expected showSpeechDenied external event to populate UnverifiedSites")
+	}
+	if graph.OverallCoverageStatus != stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT {
+		t.Fatalf("OverallCoverageStatus with unverified sites = %v, want PARTIALLY_CHECKED_WITHIN_LIMIT", graph.OverallCoverageStatus)
+	}
+
+	// 3. Reconciling journey.<name>.step_<k> renders wires PNG paths directly onto CompiledJourneyRecord
+	//    without duplicating phone nodes in graph.ScreenSites or graph.RenderedFragments.
+	origSiteCount := len(graph.ScreenSites)
+	refs := []*stebev1.RenderedScreenFragmentRef{
+		{
+			ScreenSiteId:     "SyncUpsMainFlow.list",
+			StateId:          "defaultWorld",
+			DeviceProfileId:  "iphone-17-pro",
+			Appearance:       "light",
+			DynamicTypeSize:  "default",
+			ScenarioId:       "defaultWorld",
+			ReferencePngPath: "renders/SyncUpsMainFlow.list.reference.png",
+		},
+		{
+			ScreenSiteId:     "journey.editSyncUpJourney.step_0",
+			StateId:          "defaultWorld",
+			DeviceProfileId:  "iphone-17-pro",
+			Appearance:       "light",
+			DynamicTypeSize:  "default",
+			ScenarioId:       "defaultWorld",
+			ReferencePngPath: "renders/journey.editSyncUpJourney.step_0.reference.png",
+		},
+		{
+			ScreenSiteId:     "journey.editSyncUpJourney.step_1",
+			StateId:          "defaultWorld",
+			DeviceProfileId:  "iphone-17-pro",
+			Appearance:       "light",
+			DynamicTypeSize:  "default",
+			ScenarioId:       "defaultWorld",
+			ReferencePngPath: "renders/journey.editSyncUpJourney.step_1.reference.png",
+		},
+		{
+			ScreenSiteId:     "journey.editSyncUpJourney.step_2",
+			StateId:          "defaultWorld",
+			DeviceProfileId:  "iphone-17-pro",
+			Appearance:       "light",
+			DynamicTypeSize:  "default",
+			ScenarioId:       "defaultWorld",
+			ReferencePngPath: "renders/journey.editSyncUpJourney.step_2.reference.png",
+		},
+	}
+	ReconcileGraphWithRenderedArtifacts(graph, scenarios, refs, nil)
+
+	if len(graph.ScreenSites) != origSiteCount {
+		t.Fatalf("journey step renders polluted ScreenSites: got %d, want %d", len(graph.ScreenSites), origSiteCount)
+	}
+	for _, s := range graph.ScreenSites {
+		if s.ScreenSiteId == "journey.editSyncUpJourney.step_0" {
+			t.Fatalf("journey step leaked into ScreenSites: %+v", s)
+		}
+	}
+	if len(graph.RenderedFragments) != 1 || graph.RenderedFragments[0].ScreenSiteId != "SyncUpsMainFlow.list" {
+		t.Fatalf("journey steps leaked into RenderedFragments: %+v", graph.RenderedFragments)
+	}
+
+	jr := graph.Journeys[0]
+	if jr.StartRenderedPngPath != "renders/journey.editSyncUpJourney.step_0.reference.png" {
+		t.Fatalf("StartRenderedPngPath = %q, want step_0 PNG", jr.StartRenderedPngPath)
+	}
+	if jr.Steps[0].RenderedPngPath != "renders/journey.editSyncUpJourney.step_1.reference.png" {
+		t.Fatalf("Steps[0].RenderedPngPath = %q, want step_1 PNG", jr.Steps[0].RenderedPngPath)
+	}
+	if jr.Steps[0].StateSummary != "Opened Engineering detail" {
+		t.Fatalf("Steps[0].StateSummary = %q, want Opened Engineering detail", jr.Steps[0].StateSummary)
+	}
+	if jr.Steps[1].RenderedPngPath != "renders/journey.editSyncUpJourney.step_2.reference.png" {
+		t.Fatalf("Steps[1].RenderedPngPath = %q, want step_2 PNG", jr.Steps[1].RenderedPngPath)
+	}
+
+	// 4. ApplyLayoutAuditCoverage refuses EXHAUSTIVELY_CHECKED when any screen is INCOMPLETE/BLIND,
+	//    and awards EXHAUSTIVELY_CHECKED only when all screens are COMPLETE and UnverifiedSites is empty.
+	cleanGraph := &stebev1.ApplicationScreenGraph{
+		ScreenSites: []*stebev1.ScreenSiteDefinition{
+			{ScreenSiteId: "Flow.list", CoverageStatus: stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED},
+			{ScreenSiteId: "Flow.detail", CoverageStatus: stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED},
+		},
+		NamedFlows: []*stebev1.NamedUserFlow{
+			{FlowId: "Flow", OrderedScreenSiteIds: []string{"Flow.list", "Flow.detail"}},
+		},
+	}
+
+	ApplyLayoutAuditCoverage(cleanGraph, &stebev1.LayoutAuditReport{
+		TotalScreens:    2,
+		IncompleteCount: 1,
+		Screens: []*stebev1.ScreenLayoutAudit{
+			{ScreenSiteId: "Flow.list", CoverageStatus: stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_COMPLETE},
+			{ScreenSiteId: "Flow.detail", CoverageStatus: stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_INCOMPLETE},
+		},
+	}, false)
+	if cleanGraph.OverallCoverageStatus != stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT {
+		t.Fatalf("expected PARTIALLY_CHECKED_WITHIN_LIMIT with INCOMPLETE screen, got %v", cleanGraph.OverallCoverageStatus)
+	}
+
+	ApplyLayoutAuditCoverage(cleanGraph, &stebev1.LayoutAuditReport{
+		TotalScreens: 2,
+		Screens: []*stebev1.ScreenLayoutAudit{
+			{ScreenSiteId: "Flow.list", CoverageStatus: stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_COMPLETE},
+			{ScreenSiteId: "Flow.detail", CoverageStatus: stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_COMPLETE},
+		},
+	}, false)
+	if cleanGraph.OverallCoverageStatus != stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED {
+		t.Fatalf("expected EXHAUSTIVELY_CHECKED when all screens COMPLETE and zero unverified sites, got %v", cleanGraph.OverallCoverageStatus)
 	}
 }

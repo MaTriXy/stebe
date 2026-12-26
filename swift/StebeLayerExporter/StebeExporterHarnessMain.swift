@@ -28,10 +28,18 @@ public enum StebeExporterJobRegistry {
     public nonisolated(unsafe) static var compiledManifestProvider: (@MainActor () -> Data?)?
     public nonisolated(unsafe) static var defaultOutputDirectoryPath: String = "/tmp/stebe-layer-export"
     public nonisolated(unsafe) static var componentBoundsRootWrapper: (@MainActor (AnyView, @escaping @MainActor ([ResolvedComponentInstanceBounds]) -> Void) -> AnyView)?
+    public nonisolated(unsafe) static var preferenceCollectorWrapper: (@MainActor (AnyView, LiveCaptureCollectorBox) -> AnyView)?
+    public nonisolated(unsafe) static var activeModalCollector: LiveCaptureCollectorBox?
+
+    @MainActor
+    public static func wrapModalSheetContent(_ content: AnyView) -> AnyView {
+        guard let modalCollector = activeModalCollector else { return content }
+        return AnyView(StebePreferenceCaptureView(collector: modalCollector, content: content))
+    }
 
     @MainActor
     public static func installComponentBoundsBridgeIfPresent() {
-        guard componentBoundsRootWrapper == nil else { return }
+        guard preferenceCollectorWrapper == nil && componentBoundsRootWrapper == nil else { return }
         guard let bridgeCls = NSClassFromString("StebeComponentBoundsBridge") as? NSObject.Type else { return }
         let sel = NSSelectorFromString("install")
         if bridgeCls.responds(to: sel) {
@@ -47,20 +55,22 @@ private final class LiveVariantEnvironmentBox {
     var colorScheme: ColorScheme = .light
 }
 
-private struct LiveVariantEnvironmentHost<Content: View>: View {
-    let box: LiveVariantEnvironmentBox
+@MainActor
+private struct StebePreferenceCaptureView: View {
     let collector: LiveCaptureCollectorBox
-    let content: Content
+    let content: AnyView
 
     var body: some View {
         let baseContent: AnyView = {
-            let wrapped = AnyView(content)
+            if let prefWrapper = StebeExporterJobRegistry.preferenceCollectorWrapper {
+                return prefWrapper(content, collector)
+            }
             if let componentWrapper = StebeExporterJobRegistry.componentBoundsRootWrapper {
-                return componentWrapper(wrapped) { resolved in
+                return componentWrapper(content) { resolved in
                     collector.updateComponentBounds(resolved)
                 }
             }
-            return wrapped
+            return content
         }()
 
         baseContent
@@ -92,10 +102,21 @@ private struct LiveVariantEnvironmentHost<Content: View>: View {
                             isTruncated: truncated
                         )
                     }
+                    let _ = collector.updateRootOrigin(rootOrigin)
                     let _ = collector.updateTextLayouts(resolved)
                     Color.clear
                 }
             }
+    }
+}
+
+private struct LiveVariantEnvironmentHost<Content: View>: View {
+    let box: LiveVariantEnvironmentBox
+    let collector: LiveCaptureCollectorBox
+    let content: Content
+
+    var body: some View {
+        StebePreferenceCaptureView(collector: collector, content: AnyView(content))
             .environment(\.dynamicTypeSize, box.dynamicTypeSize)
             .environment(\.colorScheme, box.colorScheme)
             .preferredColorScheme(box.colorScheme)
@@ -140,6 +161,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         willConnectTo session: UISceneSession,
         options connectionOptions: UIScene.ConnectionOptions
     ) {
+        StebeExporterJobRegistry.activeModalCollector = captureCollector.modalCollector
         StebeExporterJobRegistry.installComponentBoundsBridgeIfPresent()
         #if !targetEnvironment(simulator)
         InvisibleCatalystHost.configureSceneHeadlessState()

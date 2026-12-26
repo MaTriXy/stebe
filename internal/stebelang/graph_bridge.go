@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -52,6 +53,11 @@ func BuildScreenGraphFromCompiled(
 		layoutAuditPbPath = "layout_audit.pb"
 	}
 
+	initialOverallCoverage := stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT
+	if renderSkipped {
+		initialOverallCoverage = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE
+	}
+
 	graph := &stebev1.ApplicationScreenGraph{
 		SchemaVersion:         3,
 		AppIdentifier:         appID,
@@ -62,7 +68,7 @@ func BuildScreenGraphFromCompiled(
 		RenderBackend:         renderBackend,
 		LockedAppearance:      lockedAppearance,
 		LayoutAuditPbPath:     layoutAuditPbPath,
-		OverallCoverageStatus: stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED,
+		OverallCoverageStatus: initialOverallCoverage,
 		DeviceProfiles: []*stebev1.DeviceHardwareProfile{
 			{
 				ProfileId:       "iphone-17-pro",
@@ -712,38 +718,258 @@ func BuildScreenGraphFromCompiled(
 				ControlId:          rs.ControlID,
 				TargetScreenSiteId: rs.TargetScreenSiteID,
 				TargetStateId:      rs.TargetStateID,
+				RenderedPngPath:    rs.RenderedPngPath,
+				StateSummary:       rs.StateSummary,
 			})
 		}
 		graph.Journeys = append(graph.Journeys, &stebev1.CompiledJourneyRecord{
-			JourneyId:         j.Name,
-			DisplayTitle:      displayTitle,
-			WorldName:         worldName,
-			StartScreenSiteId: startSite,
-			Steps:             steps,
+			JourneyId:            j.Name,
+			DisplayTitle:         displayTitle,
+			WorldName:            worldName,
+			StartScreenSiteId:    startSite,
+			Steps:                steps,
+			StartRenderedPngPath: j.StartRenderedPngPath,
 		})
+	}
+
+	// Derive initial honest coverage status from compiled graph state (updated again once
+	// native layout audit completes via ApplyLayoutAuditCoverage).
+	if renderSkipped {
+		graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE
+		for _, s := range graph.ScreenSites {
+			if s.CoverageStatus == stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED {
+				s.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE
+			}
+		}
+		for _, f := range graph.NamedFlows {
+			f.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE
+		}
+	} else {
+		hasUnverifiedOrUnreached := len(graph.UnverifiedSites) > 0
+		for _, s := range graph.ScreenSites {
+			if s.PresentationKind == "static_unreached" || len(s.UnverifiedSites) > 0 ||
+				s.CoverageStatus != stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED {
+				hasUnverifiedOrUnreached = true
+				break
+			}
+		}
+		if hasUnverifiedOrUnreached {
+			graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT
+		} else {
+			graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED
+		}
 	}
 
 	return graph, scenarioManifest
 }
 
+// parseJourneyStepSiteID recognizes per-step journey capture screen_site_ids emitted by
+// `StebeStoryboardHost.swift` in the form `journey.<journeyName>.step_<idx>`.
+func parseJourneyStepSiteID(siteID string) (journeyName string, stepIdx int, ok bool) {
+	if !strings.HasPrefix(siteID, "journey.") {
+		return "", 0, false
+	}
+	rest := strings.TrimPrefix(siteID, "journey.")
+	marker := strings.LastIndex(rest, ".step_")
+	if marker <= 0 {
+		return "", 0, false
+	}
+	name := rest[:marker]
+	idxStr := rest[marker+len(".step_"):]
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil || idx < 0 {
+		return "", 0, false
+	}
+	return name, idx, true
+}
+
+// ApplyLayoutAuditCoverage propagates honest measurement coverage from `LayoutAuditReport`
+// into `ApplicationScreenGraph.overall_coverage_status`, per-screen `coverage_status`, and
+// `named_flows`. Never claims EXHAUSTIVELY_CHECKED when rendering was skipped, any screen is
+// BLIND/INCOMPLETE/missing, or unverified interaction sites remain.
+func ApplyLayoutAuditCoverage(
+	graph *stebev1.ApplicationScreenGraph,
+	audit *stebev1.LayoutAuditReport,
+	renderSkipped bool,
+) {
+	if graph == nil {
+		return
+	}
+	if renderSkipped {
+		graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE
+		for _, s := range graph.ScreenSites {
+			if s.CoverageStatus == stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED {
+				s.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE
+			}
+		}
+		for _, f := range graph.NamedFlows {
+			f.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE
+		}
+		return
+	}
+
+	hasIncompleteOrBlind := audit == nil
+	hasUnverifiedOrUnreached := len(graph.UnverifiedSites) > 0
+	auditBySite := map[string][]*stebev1.ScreenLayoutAudit{}
+
+	if audit != nil {
+		if audit.ErrorCount > 0 || audit.IncompleteCount > 0 {
+			hasIncompleteOrBlind = true
+		}
+		for _, sc := range audit.Screens {
+			auditBySite[sc.ScreenSiteId] = append(auditBySite[sc.ScreenSiteId], sc)
+			if sc.CoverageStatus != stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_COMPLETE {
+				hasIncompleteOrBlind = true
+			}
+			for _, f := range sc.Findings {
+				if f.Code == "E_MISSING_CAPTURE" || f.Code == "E_CAPTURE_BLIND" {
+					hasIncompleteOrBlind = true
+				}
+			}
+		}
+	}
+
+	siteByID := make(map[string]*stebev1.ScreenSiteDefinition, len(graph.ScreenSites))
+	for _, site := range graph.ScreenSites {
+		siteByID[site.ScreenSiteId] = site
+		if site.PresentationKind == "static_unreached" || len(site.UnverifiedSites) > 0 {
+			hasUnverifiedOrUnreached = true
+		}
+		if audit == nil {
+			if site.CoverageStatus == stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED {
+				site.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT
+			}
+			continue
+		}
+		siteAudits := auditBySite[site.ScreenSiteId]
+		if len(siteAudits) == 0 {
+			if site.PresentationKind != "static_unreached" {
+				site.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_UNVERIFIED
+				hasIncompleteOrBlind = true
+			}
+			continue
+		}
+		anyBlind := false
+		anyIncomplete := false
+		for _, sa := range siteAudits {
+			switch sa.CoverageStatus {
+			case stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_BLIND:
+				anyBlind = true
+			case stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_COMPLETE:
+				// complete
+			default:
+				anyIncomplete = true
+			}
+		}
+		switch {
+		case anyBlind:
+			site.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_UNVERIFIED
+			hasIncompleteOrBlind = true
+		case anyIncomplete || len(site.UnverifiedSites) > 0:
+			site.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT
+			if anyIncomplete {
+				hasIncompleteOrBlind = true
+			}
+		default:
+			site.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED
+		}
+	}
+
+	if hasIncompleteOrBlind || hasUnverifiedOrUnreached {
+		graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT
+	} else {
+		graph.OverallCoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED
+	}
+
+	for _, flow := range graph.NamedFlows {
+		flowComplete := !hasIncompleteOrBlind
+		for _, sid := range flow.OrderedScreenSiteIds {
+			if s, ok := siteByID[sid]; ok && s.CoverageStatus != stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED {
+				flowComplete = false
+				break
+			}
+		}
+		if flowComplete {
+			flow.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED
+		} else {
+			flow.CoverageStatus = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT
+		}
+	}
+}
+
 // ReconcileGraphWithRenderedArtifacts attaches native rendered fragments onto the compiled graph,
-// aligns scenario/state IDs with the emitted storyboard frames so `stebe serve` shows every tile,
-// and enriches outgoing transition edges with real trigger hitboxes from `element_boxes.pb`.
+// wires per-step journey renders (`journey.<name>.step_<idx>`) directly onto `graph.Journeys`
+// without polluting top-level App Tree `screen_sites`, aligns scenario/state IDs with the emitted
+// storyboard frames so `stebe serve` shows every tile, and enriches outgoing transition edges with
+// real trigger hitboxes from `element_boxes.pb`.
 func ReconcileGraphWithRenderedArtifacts(
 	graph *stebev1.ApplicationScreenGraph,
 	scenarios *stebev1.SampleDataScenarioManifest,
 	refs []*stebev1.RenderedScreenFragmentRef,
 	boxesBySiteState map[string]*stebev1.RenderedScreenElementBoxes,
 ) {
-	graph.RenderedFragments = refs
-	if len(refs) == 0 {
+	screenRefs := make([]*stebev1.RenderedScreenFragmentRef, 0, len(refs))
+	var journeyStepRefs []*stebev1.RenderedScreenFragmentRef
+	for _, r := range refs {
+		if _, _, isJourneyStep := parseJourneyStepSiteID(r.ScreenSiteId); isJourneyStep {
+			journeyStepRefs = append(journeyStepRefs, r)
+		} else {
+			screenRefs = append(screenRefs, r)
+		}
+	}
+
+	// Wire per-step journey PNG captures directly onto CompiledJourneyRecord without duplicating screen_sites.
+	if len(journeyStepRefs) > 0 && len(graph.Journeys) > 0 {
+		journeyByID := make(map[string]*stebev1.CompiledJourneyRecord, len(graph.Journeys))
+		for _, j := range graph.Journeys {
+			journeyByID[j.JourneyId] = j
+		}
+		isBaselineRef := func(r *stebev1.RenderedScreenFragmentRef) bool {
+			return (r.DeviceProfileId == "" || r.DeviceProfileId == "iphone-17-pro") &&
+				(r.Appearance == "" || r.Appearance == "light") &&
+				(r.DynamicTypeSize == "" || r.DynamicTypeSize == "default")
+		}
+		assignedBaseline := map[string]bool{}
+		for _, r := range journeyStepRefs {
+			if r.ReferencePngPath == "" {
+				continue
+			}
+			jName, stepIdx, ok := parseJourneyStepSiteID(r.ScreenSiteId)
+			if !ok {
+				continue
+			}
+			jr := journeyByID[jName]
+			if jr == nil {
+				continue
+			}
+			slotKey := fmt.Sprintf("%s|%d", jName, stepIdx)
+			baseline := isBaselineRef(r)
+			if assignedBaseline[slotKey] && !baseline {
+				continue
+			}
+			if stepIdx == 0 {
+				jr.StartRenderedPngPath = r.ReferencePngPath
+				if baseline {
+					assignedBaseline[slotKey] = true
+				}
+			} else if stepIdx-1 < len(jr.Steps) {
+				jr.Steps[stepIdx-1].RenderedPngPath = r.ReferencePngPath
+				if baseline {
+					assignedBaseline[slotKey] = true
+				}
+			}
+		}
+	}
+
+	graph.RenderedFragments = screenRefs
+	if len(screenRefs) == 0 {
 		return
 	}
 
 	renderedScenarioSet := map[string]bool{}
 	var renderedScenarioOrder []string
 	scenarioForSiteState := map[string]string{}
-	for _, r := range refs {
+	for _, r := range screenRefs {
 		if r.ScenarioId != "" && !renderedScenarioSet[r.ScenarioId] {
 			renderedScenarioSet[r.ScenarioId] = true
 			renderedScenarioOrder = append(renderedScenarioOrder, r.ScenarioId)
@@ -785,7 +1011,7 @@ func ReconcileGraphWithRenderedArtifacts(
 		}
 	}
 
-	for _, r := range refs {
+	for _, r := range screenRefs {
 		site, ok := siteByID[r.ScreenSiteId]
 		if !ok {
 			regionID := ""
