@@ -47,6 +47,11 @@ func BuildScreenGraphFromCompiled(
 		lockedAppearance = cg.Appearance
 	}
 
+	layoutAuditPbPath := ""
+	if !renderSkipped {
+		layoutAuditPbPath = "layout_audit.pb"
+	}
+
 	graph := &stebev1.ApplicationScreenGraph{
 		SchemaVersion:         3,
 		AppIdentifier:         appID,
@@ -56,6 +61,7 @@ func BuildScreenGraphFromCompiled(
 		BuiltAtUnixMs:         builtAtUnixMs,
 		RenderBackend:         renderBackend,
 		LockedAppearance:      lockedAppearance,
+		LayoutAuditPbPath:     layoutAuditPbPath,
 		OverallCoverageStatus: stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED,
 		DeviceProfiles: []*stebev1.DeviceHardwareProfile{
 			{
@@ -310,6 +316,7 @@ func BuildScreenGraphFromCompiled(
 		// Prioritize direct UI controls (ToolbarButton/Button/NavigationLink) over ChildCallback;
 		// for ChildCallback, resolve the child component's actual UI control label when available.
 		wiredLabelByKey := map[string]string{}
+		wiredControlIDByKey := map[string]string{}
 		wiredIsDirect := map[string]bool{}
 		for _, wc := range flow.WiredControls {
 			key := wc.FromState + "|" + wc.ActionName
@@ -327,8 +334,16 @@ func BuildScreenGraphFromCompiled(
 				if lbl != "" {
 					wiredLabelByKey[key] = lbl
 				}
-			} else if wiredLabelByKey[key] == "" && lbl != "" {
-				wiredLabelByKey[key] = lbl
+				if wc.ControlID != "" {
+					wiredControlIDByKey[key] = wc.ControlID
+				}
+			} else {
+				if wiredLabelByKey[key] == "" && lbl != "" {
+					wiredLabelByKey[key] = lbl
+				}
+				if wiredControlIDByKey[key] == "" && wc.ControlID != "" {
+					wiredControlIDByKey[key] = wc.ControlID
+				}
 			}
 		}
 
@@ -346,6 +361,9 @@ func BuildScreenGraphFromCompiled(
 			initialState = flow.States[0]
 		}
 		initialSiteID := flowName + "." + initialState
+		if graph.EntryScreenSiteId == "" {
+			graph.EntryScreenSiteId = initialSiteID
+		}
 
 		regionKind := "root_flow"
 		if isMultiFlow {
@@ -605,6 +623,7 @@ func BuildScreenGraphFromCompiled(
 						EdgeId:             edgeID,
 						SourceScreenSiteId: sourceSiteID,
 						SourceStateId:      w.Name,
+						TriggerNodeId:      wiredControlIDByKey[fs+"|"+tr.ActionName],
 						TargetScreenSiteId: targetSiteID,
 						TargetStateId:      w.Name,
 						ActionName:         tr.ActionName,
@@ -666,6 +685,41 @@ func BuildScreenGraphFromCompiled(
 		graph.DesignTokens = append(graph.DesignTokens, &stebev1.DesignTokenDeclaration{
 			TokenAxis: "role",
 			TokenName: r.QualifiedName,
+		})
+	}
+
+	// Copy compiler-resolved journeys verbatim (never invent or reconstruct journeys in Go).
+	for _, j := range cg.Journeys {
+		displayTitle := strings.TrimSpace(j.DisplayTitle)
+		if displayTitle == "" {
+			displayTitle = humanizeGraphSymbol(j.Name)
+		}
+		worldName := strings.TrimSpace(j.WorldName)
+		if worldName == "" {
+			worldName = defaultScenarioID
+		}
+		startSite := strings.TrimSpace(j.StartScreenSiteID)
+		if startSite == "" && len(j.ResolvedSteps) > 0 {
+			startSite = j.ResolvedSteps[0].ScreenSiteID
+		}
+		steps := make([]*stebev1.CompiledJourneyStepRecord, 0, len(j.ResolvedSteps))
+		for _, rs := range j.ResolvedSteps {
+			steps = append(steps, &stebev1.CompiledJourneyStepRecord{
+				ScreenSiteId:       rs.ScreenSiteID,
+				StateId:            rs.StateID,
+				ActionName:         rs.ActionName,
+				HumanLabel:         rs.HumanLabel,
+				ControlId:          rs.ControlID,
+				TargetScreenSiteId: rs.TargetScreenSiteID,
+				TargetStateId:      rs.TargetStateID,
+			})
+		}
+		graph.Journeys = append(graph.Journeys, &stebev1.CompiledJourneyRecord{
+			JourneyId:         j.Name,
+			DisplayTitle:      displayTitle,
+			WorldName:         worldName,
+			StartScreenSiteId: startSite,
+			Steps:             steps,
 		})
 	}
 
@@ -786,7 +840,8 @@ func ReconcileGraphWithRenderedArtifacts(
 		claimedByKey[key][matched.NodeId] = true
 	}
 
-	// Pass 1: exact text and toolbar-icon matches claim their trigger nodes first.
+	// Pass 0: bind directly via compiler-supplied control_id (zero guessing).
+	// Pass 1: exact text match fallback only when the compiler did not emit a control_id.
 	for _, edge := range graph.TransitionEdges {
 		key := edge.SourceScreenSiteId + "|" + edge.SourceStateId
 		if sc, ok := scenarioForSiteState[key]; ok {
@@ -805,28 +860,28 @@ func ReconcileGraphWithRenderedArtifacts(
 		if boxes == nil || len(boxes.Elements) == 0 {
 			continue
 		}
+		if edge.TriggerNodeId != "" {
+			if matched := matchEdgeTriggerBoxByControlID(edge.TriggerNodeId, boxes.Elements); matched != nil {
+				claimBox(key, edge, matched)
+				continue
+			}
+		}
 		if matched := matchEdgeTriggerBoxDirect(edge, boxes.Elements); matched != nil {
 			claimBox(key, edge, matched)
 		}
 	}
+}
 
-	// Pass 2: NavigationLink row fallback skips interactive rows already claimed in Pass 1.
-	for _, edge := range graph.TransitionEdges {
-		if edge.TriggerFramePt != nil && edge.TriggerFramePt.Width >= 10 && edge.TriggerFramePt.Height >= 10 {
+func matchEdgeTriggerBoxByControlID(controlID string, elements []*stebev1.RenderedElementBox) *stebev1.RenderedElementBox {
+	for _, el := range elements {
+		if el.FramePt == nil || el.FramePt.Width < 1 || el.FramePt.Height < 1 {
 			continue
 		}
-		if edge.TransitionKind != stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_PUSH {
-			continue
-		}
-		key := edge.SourceScreenSiteId + "|" + edge.SourceStateId
-		boxes := boxesBySiteState[key]
-		if boxes == nil || len(boxes.Elements) == 0 {
-			continue
-		}
-		if matched := matchUnclaimedPushRowBox(boxes.Elements, claimedByKey[key]); matched != nil {
-			claimBox(key, edge, matched)
+		if el.ControlId == controlID || el.NodeId == controlID {
+			return el
 		}
 	}
+	return nil
 }
 
 func elementTextMatchesLabel(txt, wanted string) bool {
@@ -875,63 +930,7 @@ func matchEdgeTriggerBoxDirect(edge *stebev1.NavigationTransitionEdge, elements 
 	if fallback != nil {
 		return fallback
 	}
-	// Match top-right native toolbar icon button (`+`) when SwiftUI's Accessibility label is empty.
-	if isToolbarAdd {
-		for _, el := range elements {
-			if el.FramePt == nil || !el.IsInteractive {
-				continue
-			}
-			if el.FramePt.Y >= 40 && el.FramePt.Y <= 115 && el.FramePt.X >= 300 && el.FramePt.Width >= 28 && el.FramePt.Height >= 28 {
-				return el
-			}
-		}
-	}
 	return nil
-}
-
-func matchUnclaimedPushRowBox(elements []*stebev1.RenderedElementBox, claimed map[string]bool) *stebev1.RenderedElementBox {
-	for _, el := range elements {
-		if el.FramePt == nil || !el.IsInteractive || claimed[el.NodeId] {
-			continue
-		}
-		if el.FramePt.Y >= 120 && el.FramePt.Width >= 160 && el.FramePt.Height >= 40 {
-			return el
-		}
-	}
-	// Fallback for SwiftUI NavigationLinks inside inset grouped VStack cards where Catalyst emits
-	// indented icon+title row labels without an outer interactive AccessibilityNode.
-	var claimedEls []*stebev1.RenderedElementBox
-	for _, el := range elements {
-		if el.FramePt != nil && claimed[el.NodeId] {
-			claimedEls = append(claimedEls, el)
-		}
-	}
-	var firstCardRow *stebev1.RenderedElementBox
-	for _, el := range elements {
-		if el.FramePt == nil || claimed[el.NodeId] {
-			continue
-		}
-		txt := strings.TrimSpace(el.RenderedText)
-		if txt == "" || el.FramePt.Y < 140 || el.FramePt.Y > 780 || el.FramePt.X < 48 || el.FramePt.X > 140 {
-			continue
-		}
-		insideClaimed := false
-		for _, cel := range claimedEls {
-			cr := cel.FramePt
-			if el.FramePt.X >= cr.X-2 && el.FramePt.X <= cr.X+cr.Width+2 &&
-				el.FramePt.Y >= cr.Y-2 && el.FramePt.Y <= cr.Y+cr.Height+2 {
-				insideClaimed = true
-				break
-			}
-		}
-		if insideClaimed {
-			continue
-		}
-		if firstCardRow == nil || el.FramePt.Y < firstCardRow.FramePt.Y {
-			firstCardRow = el
-		}
-	}
-	return firstCardRow
 }
 
 func shortGraphSymbol(qname string) string {

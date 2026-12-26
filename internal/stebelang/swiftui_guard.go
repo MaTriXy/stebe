@@ -395,6 +395,9 @@ func validateHandWrittenSwiftFile(fullPath, displayName, content string, isAdapt
 	violations = append(violations, scanSwiftUIAttributes(displayName, tokens)...)
 	if isAdapter {
 		violations = append(violations, scanAdapterExtensions(displayName, tokens)...)
+		if isLiveAdapterFile(displayName) {
+			violations = append(violations, scanEmptyLiveAdapterBodies(displayName, tokens)...)
+		}
 	} else {
 		violations = append(violations, scanAmbientSideEffects(displayName, tokens)...)
 	}
@@ -452,6 +455,146 @@ func scanAdapterExtensions(fileName string, tokens []swiftToken) []swiftBoundary
 				line:    tok.line,
 				code:    "E_ADAPTER_EXTENSION",
 				message: "adapter file under Adapters/ declares an `extension`; adapters must only declare concrete service types conforming to declared Stebe services",
+			})
+		}
+	}
+	return violations
+}
+
+func isLiveAdapterFile(fileName string) bool {
+	return strings.HasSuffix(filepath.Base(fileName), "Live.swift")
+}
+
+var swiftFuncSignatureStopKeywords = map[string]bool{
+	"func":           true,
+	"struct":         true,
+	"class":          true,
+	"enum":           true,
+	"actor":          true,
+	"protocol":       true,
+	"extension":      true,
+	"var":            true,
+	"let":            true,
+	"init":           true,
+	"deinit":         true,
+	"typealias":      true,
+	"associatedtype": true,
+	"subscript":      true,
+	"import":         true,
+}
+
+// scanEmptyLiveAdapterBodies rejects empty `{}` (or comment-only) method/function bodies inside
+// `Adapters/*Live.swift` using structured Swift tokenization (zero regexes) so stubbed live adapters
+// such as `func openSettings() {}` fail `stebe check` at compile time.
+func scanEmptyLiveAdapterBodies(fileName string, tokens []swiftToken) []swiftBoundaryViolation {
+	var violations []swiftBoundaryViolation
+	n := len(tokens)
+
+	for i := 0; i < n; i++ {
+		tok := tokens[i]
+		if tok.kind != tokIdent || tok.quoted || tok.text != "func" {
+			continue
+		}
+		if i > 0 && tokens[i-1].kind == tokDot {
+			continue
+		}
+		// Ignore `import func Module.symbol`.
+		if i > 0 && tokens[i-1].kind == tokIdent && !tokens[i-1].quoted && tokens[i-1].text == "import" {
+			continue
+		}
+
+		pos := i + 1
+		if pos >= n {
+			continue
+		}
+
+		// Extract function name (or operator symbol).
+		funcName := tokens[pos].text
+		pos++
+
+		// Advance to parameter list '(' skipping optional generic parameters <...> or multi-token operator names.
+		for pos < n {
+			if tokens[pos].kind == tokLParen {
+				break
+			}
+			if tokens[pos].kind == tokLAngle {
+				next := skipBalancedTokens(tokens, pos, tokLAngle, tokRAngle)
+				if next < 0 {
+					pos = n
+					break
+				}
+				pos = next
+				continue
+			}
+			if tokens[pos].kind == tokLBrace || tokens[pos].kind == tokRBrace || tokens[pos].kind == tokSemi {
+				pos = n
+				break
+			}
+			pos++
+		}
+		if pos >= n || tokens[pos].kind != tokLParen {
+			continue
+		}
+
+		// Skip balanced parameter list `(...)`.
+		pos = skipBalancedTokens(tokens, pos, tokLParen, tokRParen)
+		if pos < 0 {
+			continue
+		}
+
+		// Walk return/effect/where clauses at nesting depth 0 until we find the function body '{'
+		// or reach a delimiter indicating a bodyless protocol requirement.
+		depthParen := 0
+		depthAngle := 0
+		depthBracket := 0
+		bodyBraceIdx := -1
+		for pos < n {
+			tk := tokens[pos]
+			switch tk.kind {
+			case tokLParen:
+				depthParen++
+			case tokRParen:
+				if depthParen > 0 {
+					depthParen--
+				}
+			case tokLAngle:
+				depthAngle++
+			case tokRAngle:
+				if depthAngle > 0 {
+					depthAngle--
+				}
+			case tokLBracket:
+				depthBracket++
+			case tokRBracket:
+				if depthBracket > 0 {
+					depthBracket--
+				}
+			case tokLBrace:
+				if depthParen == 0 && depthAngle == 0 && depthBracket == 0 {
+					bodyBraceIdx = pos
+					pos = n
+					continue
+				}
+			case tokRBrace, tokSemi:
+				if depthParen == 0 && depthAngle == 0 && depthBracket == 0 {
+					pos = n
+					continue
+				}
+			case tokIdent:
+				if depthParen == 0 && depthAngle == 0 && depthBracket == 0 && !tk.quoted && swiftFuncSignatureStopKeywords[tk.text] {
+					pos = n
+					continue
+				}
+			}
+			pos++
+		}
+
+		if bodyBraceIdx >= 0 && bodyBraceIdx+1 < n && tokens[bodyBraceIdx+1].kind == tokRBrace {
+			violations = append(violations, swiftBoundaryViolation{
+				file:    fileName,
+				line:    tok.line,
+				code:    "E_EMPTY_ADAPTER_BODY",
+				message: fmt.Sprintf("live adapter method '%s' has an empty '{}' body; implement real OS/service behavior in Adapters/*Live.swift instead of a no-op stub", funcName),
 			})
 		}
 	}

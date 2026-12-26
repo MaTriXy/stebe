@@ -27,6 +27,17 @@ public enum StebeExporterJobRegistry {
     public nonisolated(unsafe) static var renderJobsProvider: (@MainActor () -> [ScreenRenderJob])?
     public nonisolated(unsafe) static var compiledManifestProvider: (@MainActor () -> Data?)?
     public nonisolated(unsafe) static var defaultOutputDirectoryPath: String = "/tmp/stebe-layer-export"
+    public nonisolated(unsafe) static var componentBoundsRootWrapper: (@MainActor (AnyView, @escaping @MainActor ([ResolvedComponentInstanceBounds]) -> Void) -> AnyView)?
+
+    @MainActor
+    public static func installComponentBoundsBridgeIfPresent() {
+        guard componentBoundsRootWrapper == nil else { return }
+        guard let bridgeCls = NSClassFromString("StebeComponentBoundsBridge") as? NSObject.Type else { return }
+        let sel = NSSelectorFromString("install")
+        if bridgeCls.responds(to: sel) {
+            _ = bridgeCls.perform(sel)
+        }
+    }
 }
 
 @MainActor
@@ -38,13 +49,73 @@ private final class LiveVariantEnvironmentBox {
 
 private struct LiveVariantEnvironmentHost<Content: View>: View {
     let box: LiveVariantEnvironmentBox
+    let collector: LiveCaptureCollectorBox
     let content: Content
 
     var body: some View {
-        content
+        let baseContent: AnyView = {
+            let wrapped = AnyView(content)
+            if let componentWrapper = StebeExporterJobRegistry.componentBoundsRootWrapper {
+                return componentWrapper(wrapped) { resolved in
+                    collector.updateComponentBounds(resolved)
+                }
+            }
+            return wrapped
+        }()
+
+        baseContent
+            .backgroundPreferenceValue(Text.LayoutKey.self) { anchoredLayouts in
+                GeometryReader { proxy in
+                    let rootOrigin = proxy.frame(in: .global).origin
+                    let resolved: [CapturedTextLayoutEntry] = anchoredLayouts.map { anchored in
+                        let localOrigin = proxy[anchored.origin]
+                        let globalOrigin = CGPoint(x: localOrigin.x + rootOrigin.x, y: localOrigin.y + rootOrigin.y)
+                        var unionRect = CGRect.null
+                        for line in anchored.layout {
+                            unionRect = unionRect.union(line.typographicBounds.rect)
+                        }
+                        if unionRect.isNull {
+                            unionRect = .zero
+                        }
+                        let windowRect = unionRect.offsetBy(dx: globalOrigin.x, dy: globalOrigin.y)
+                        let truncated: Bool
+                        if #available(iOS 18.0, *) {
+                            truncated = anchored.layout.isTruncated
+                        } else {
+                            truncated = false
+                        }
+                        return CapturedTextLayoutEntry(
+                            originPt: globalOrigin,
+                            typographicRectPt: unionRect,
+                            windowRectPt: windowRect,
+                            lineCount: anchored.layout.count,
+                            isTruncated: truncated
+                        )
+                    }
+                    let _ = collector.updateTextLayouts(resolved)
+                    Color.clear
+                }
+            }
             .environment(\.dynamicTypeSize, box.dynamicTypeSize)
             .environment(\.colorScheme, box.colorScheme)
             .preferredColorScheme(box.colorScheme)
+    }
+}
+
+private final class ExportSummaryCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(Int, ExportedScreenArtifactSummary)] = []
+
+    func append(index: Int, summary: ExportedScreenArtifactSummary) {
+        lock.lock()
+        entries.append((index, summary))
+        lock.unlock()
+    }
+
+    func orderedSummaries() -> [ExportedScreenArtifactSummary] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.sorted { $0.0 < $1.0 }.map { $0.1 }
     }
 }
 
@@ -54,21 +125,22 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
     private let exporter = LiveLayerToHtmlFragmentExporter()
     private var pendingJobs: [ScreenRenderJob] = []
     private var compiledManifestData: Data?
-    private var exportedSummaries: [(Int, ExportedScreenArtifactSummary)] = []
+    private let summaryCollector = ExportSummaryCollector()
     private let ioQueue = DispatchQueue(label: "stebe.exporter.io", qos: .userInitiated, attributes: .concurrent)
     private let ioGroup = DispatchGroup()
-    private let summaryLock = NSLock()
     private var outputDirectoryUrl: URL!
     private var runStartTime = Date()
 
     private var activeMountedStateGroupKey: String = ""
     private let envBox = LiveVariantEnvironmentBox()
+    private let captureCollector = LiveCaptureCollectorBox()
 
     public func scene(
         _ scene: UIScene,
         willConnectTo session: UISceneSession,
         options connectionOptions: UIScene.ConnectionOptions
     ) {
+        StebeExporterJobRegistry.installComponentBoundsBridgeIfPresent()
         #if !targetEnvironment(simulator)
         InvisibleCatalystHost.configureSceneHeadlessState()
         #endif
@@ -277,7 +349,12 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002))
 
                     applyWindowVariantTraits(job, on: window)
-                    let wrappedRoot = LiveVariantEnvironmentHost(box: envBox, content: job.viewBuilder())
+                    captureCollector.reset()
+                    let wrappedRoot = LiveVariantEnvironmentHost(
+                        box: envBox,
+                        collector: captureCollector,
+                        content: job.viewBuilder()
+                    )
                     let hostingController = UIHostingController(rootView: wrappedRoot)
                     hostingController.view.frame = window.bounds
                     hostingController.view.backgroundColor = .clear
@@ -315,7 +392,8 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                 let result = exporter.export(
                     window: window,
                     job: job,
-                    expectedSourceTexts: []
+                    expectedSourceTexts: [],
+                    collector: captureCollector
                 )
                 writeArtifacts(result: result, job: job, jobIndex: jobIndex)
             }
@@ -344,6 +422,10 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         let preEncodedPng = result.referencePngData
         let cgImage = result.referenceImage?.cgImage
         let imageScale = result.referenceImage?.scale ?? 2.0
+        let extraImages: [(filename: String, cgImage: CGImage, scale: CGFloat)] = result.extraPngImages.compactMap { item in
+            guard let cg = item.image.cgImage else { return nil }
+            return (item.filename, cg, item.image.scale)
+        }
         let existingHash = result.contentHash
         let missingExpectedTexts = result.missingExpectedTexts
         let vectorTextCount = result.vectorTextCount
@@ -357,9 +439,10 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         let dynamicTypeRaw = job.dynamicTypePreset.rawValue
         let scenarioId = job.scenarioId
 
+        let collector = summaryCollector
         ioGroup.enter()
-        ioQueue.async { [weak self] in
-            defer { self?.ioGroup.leave() }
+        ioQueue.async { [ioGroup] in
+            defer { ioGroup.leave() }
             do {
                 if writeHtml {
                     try Data(fragmentHtml.utf8).write(to: htmlUrl, options: .atomic)
@@ -376,6 +459,13 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
                 if let pngData {
                     try pngData.write(to: pngUrl, options: .atomic)
+                }
+
+                for extra in extraImages {
+                    let extraUrl = outDir.appendingPathComponent(extra.filename)
+                    if let extraData = UIImage(cgImage: extra.cgImage, scale: extra.scale, orientation: .up).pngData() {
+                        try extraData.write(to: extraUrl, options: .atomic)
+                    }
                 }
 
                 let contentHash: String
@@ -411,11 +501,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     gpu_fallback_slice_count: gpuFallbackSliceCount,
                     export_duration_ms: exportDurationMs
                 )
-                if let self {
-                    self.summaryLock.lock()
-                    self.exportedSummaries.append((jobIndex, summary))
-                    self.summaryLock.unlock()
-                }
+                collector.append(index: jobIndex, summary: summary)
             } catch {
                 fputs("stebe-layer-exporter: failed writing artifacts for \(stem): \(error)\n", stderr)
                 exit(1)
@@ -425,7 +511,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
     private func finishRunAndExit() {
         ioGroup.wait()
-        let orderedSummaries = exportedSummaries.sorted { $0.0 < $1.0 }.map { $0.1 }
+        let orderedSummaries = summaryCollector.orderedSummaries()
 
         if let manifestData = compiledManifestData {
             let compiledManifestUrl = outputDirectoryUrl.appendingPathComponent("derived_runtime_manifest.json")

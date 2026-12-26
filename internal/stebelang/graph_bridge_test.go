@@ -111,6 +111,9 @@ func encodeTestCompiledGraphBytes() []byte {
 	wc = pbAppendString(wc, 6, "alert")
 	wc = pbAppendString(wc, 7, "deleteConfirm")
 	wc = pbAppendUint64(wc, 8, 121)
+	wc = pbAppendString(wc, 9, "ctrl.detail.delete")
+	wc = pbAppendString(wc, 10, "model.canDelete")
+	wc = pbAppendString(wc, 11, "selectedSyncUp.id")
 	flow = pbAppendMsg(flow, 10, wc)
 
 	root = pbAppendMsg(root, 5, flow)
@@ -128,6 +131,38 @@ func encodeTestCompiledGraphBytes() []byte {
 	w1 = pbAppendString(w1, 2, "SyncUpsStore.sampleStore")
 	root = pbAppendMsg(root, 7, w1)
 
+	// CompiledJourney with resolved_steps, display_title, and start_screen_site_id
+	var step1 []byte
+	step1 = pbAppendString(step1, 1, "SyncUpsMainFlow.list")
+	step1 = pbAppendString(step1, 2, "defaultWorld")
+	step1 = pbAppendString(step1, 3, "openDetail")
+	step1 = pbAppendString(step1, 4, "Design Sync")
+	step1 = pbAppendString(step1, 5, "ctrl.list.openDetail")
+	step1 = pbAppendString(step1, 6, "SyncUpsMainFlow.detail")
+	step1 = pbAppendString(step1, 7, "defaultWorld")
+
+	var step2 []byte
+	step2 = pbAppendString(step2, 1, "SyncUpsMainFlow.detail")
+	step2 = pbAppendString(step2, 2, "defaultWorld")
+	step2 = pbAppendString(step2, 3, "openEditSyncUp")
+	step2 = pbAppendString(step2, 4, "Edit")
+	step2 = pbAppendString(step2, 5, "ctrl.detail.edit")
+	step2 = pbAppendString(step2, 6, "SyncUpsMainFlow.sheet.openEditSyncUp")
+	step2 = pbAppendString(step2, 7, "defaultWorld")
+
+	var journey []byte
+	journey = pbAppendString(journey, 1, "editSyncUpJourney")
+	journey = pbAppendString(journey, 3, "defaultWorld")
+	journey = pbAppendString(journey, 4, "openDetail")
+	journey = pbAppendString(journey, 4, "openEditSyncUp")
+	journey = pbAppendMsg(journey, 5, step1)
+	journey = pbAppendMsg(journey, 5, step2)
+	journey = pbAppendString(journey, 6, "Edit Sync-Up")
+	journey = pbAppendString(journey, 7, "SyncUpsMainFlow.list")
+	root = pbAppendMsg(root, 8, journey)
+
+	root = pbAppendString(root, 12, "SyncUpsFlow.SyncUpsMainFlow")
+
 	return root
 }
 
@@ -140,10 +175,36 @@ func TestDecodeAndTranslateCompiledGraphContract(t *testing.T) {
 	if cg.AppName != "SyncUps" || len(cg.Flows) != 1 || len(cg.Worlds) != 1 {
 		t.Fatalf("unexpected decoded graph: app=%q flows=%d worlds=%d", cg.AppName, len(cg.Flows), len(cg.Worlds))
 	}
+	if len(cg.Flows[0].WiredControls) != 1 {
+		t.Fatalf("expected 1 wired control, got %d", len(cg.Flows[0].WiredControls))
+	}
+	wc := cg.Flows[0].WiredControls[0]
+	if wc.ControlID != "ctrl.detail.delete" || wc.GuardExpr != "model.canDelete" || wc.RecordBinding != "selectedSyncUp.id" {
+		t.Fatalf("unexpected decoded wired control metadata: %+v", wc)
+	}
+	if len(cg.Journeys) != 1 || len(cg.Journeys[0].ResolvedSteps) != 2 {
+		t.Fatalf("unexpected decoded journeys: %+v", cg.Journeys)
+	}
 
 	graph, scenarios := BuildScreenGraphFromCompiled(cg, "/tmp/syncups", "deadbeef1234", "b-test-1", 1700000000000, false)
 	if graph.AppDisplayName != "SyncUps" {
 		t.Fatalf("AppDisplayName = %q, want SyncUps", graph.AppDisplayName)
+	}
+	if graph.EntryScreenSiteId != "SyncUpsMainFlow.list" {
+		t.Fatalf("EntryScreenSiteId = %q, want SyncUpsMainFlow.list", graph.EntryScreenSiteId)
+	}
+	if graph.LayoutAuditPbPath != "layout_audit.pb" {
+		t.Fatalf("LayoutAuditPbPath = %q, want layout_audit.pb", graph.LayoutAuditPbPath)
+	}
+	if len(graph.Journeys) != 1 {
+		t.Fatalf("expected 1 compiled journey record, got %d", len(graph.Journeys))
+	}
+	jr := graph.Journeys[0]
+	if jr.JourneyId != "editSyncUpJourney" || jr.DisplayTitle != "Edit Sync-Up" || jr.StartScreenSiteId != "SyncUpsMainFlow.list" || len(jr.Steps) != 2 {
+		t.Fatalf("unexpected compiled journey record: %+v", jr)
+	}
+	if jr.Steps[0].ControlId != "ctrl.list.openDetail" || jr.Steps[1].TargetScreenSiteId != "SyncUpsMainFlow.sheet.openEditSyncUp" {
+		t.Fatalf("unexpected journey steps: %+v", jr.Steps)
 	}
 	if scenarios.DefaultScenarioId != "defaultWorld" || len(scenarios.Scenarios) != 1 {
 		t.Fatalf("unexpected scenario manifest: default=%q count=%d", scenarios.DefaultScenarioId, len(scenarios.Scenarios))
@@ -232,7 +293,8 @@ func TestDecodeAndTranslateCompiledGraphContract(t *testing.T) {
 			Elements: []*stebev1.RenderedElementBox{
 				{
 					NodeId:        "delete-btn",
-					RenderedText:  "Delete",
+					ControlId:     "ctrl.detail.delete",
+					RenderedText:  "Remove Item",
 					IsInteractive: true,
 					FramePt:       &stebev1.RectPoints{X: 20, Y: 620, Width: 362, Height: 48},
 				},
@@ -248,6 +310,6 @@ func TestDecodeAndTranslateCompiledGraphContract(t *testing.T) {
 		}
 	}
 	if matchedTrigger == nil || matchedTrigger.Y != 620 || matchedTrigger.Height != 48 {
-		t.Fatalf("expected delete edge TriggerFramePt to bind from element boxes, got %+v", matchedTrigger)
+		t.Fatalf("expected delete edge TriggerFramePt to bind directly via control_id, got %+v", matchedTrigger)
 	}
 }

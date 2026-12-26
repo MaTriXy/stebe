@@ -127,6 +127,9 @@ func (s *SpatialCanvasHTTPServer) registerRoutes() {
 	s.mux.HandleFunc("GET /api/scenarios", s.handleGetProtoArtifact("sample_data_scenarios.pb", func() proto.Message {
 		return &stebev1.SampleDataScenarioManifest{}
 	}))
+	s.mux.HandleFunc("GET /api/audit", s.handleGetProtoArtifact("layout_audit.pb", func() proto.Message {
+		return &stebev1.LayoutAuditReport{}
+	}))
 	s.mux.HandleFunc("POST /api/rebuild", s.handleRebuild)
 	s.mux.HandleFunc("GET /api/events", s.handleServerSentEvents)
 	s.mux.HandleFunc("GET /apps.json", func(w http.ResponseWriter, r *http.Request) {

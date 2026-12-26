@@ -13,6 +13,9 @@ import (
 	"sync"
 
 	stebe "github.com/joshp123/stebe"
+	"github.com/joshp123/stebe/gen/go/stebev1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 // PreparedApplication holds staged Swift sources produced by `stebe-lang build`
@@ -347,35 +350,67 @@ func resolveCompiledRedlinerBinary(scriptPath string) (string, error) {
 }
 
 func InspectLayout(renders, output string) error {
+	_, err := InspectLayoutWithReport(renders, output, "")
+	return err
+}
+
+// InspectLayoutWithReport runs `optical_redline.swift` to produce `layout.png`, `layout.txt`,
+// and the structured binary Protobuf `layout_audit.pb` (plus `layout_audit.json` mirror)
+// decoded directly from structured JSON emitted by `optical_redline` (zero regex parsing).
+func InspectLayoutWithReport(renders, output, buildID string) (*stebev1.LayoutAuditReport, error) {
 	script := stebe.EnsureEmbeddedRuntimeScript("lang/optical_redline.swift")
 	binPath, err := resolveCompiledRedlinerBinary(script)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	outPng := filepath.Join(output, "layout.png")
-	c := exec.Command(binPath, renders, outPng, "4")
+	reportJSONPath := filepath.Join(output, "layout_audit.json")
+	args := []string{renders, outPng, "4", "--report-json", reportJSONPath}
+	if buildID != "" {
+		args = append(args, "--build-id", buildID)
+	}
+	c := exec.Command(binPath, args...)
 	var stdoutBuf, stderrBuf strings.Builder
 	c.Stdout = io.MultiWriter(os.Stdout, &stdoutBuf)
 	c.Stderr = io.MultiWriter(os.Stderr, &stderrBuf)
 	runErr := c.Run()
 
 	// Always write layout.txt even when optical_redline exits non-zero on optical errors
-	// so developers and agents can inspect every diagnostic alongside layout.png.
+	// so developers and agents can inspect every diagnostic alongside layout.png and layout_audit.pb.
 	if stdoutBuf.Len() > 0 {
 		cleanReport := strings.ReplaceAll(stdoutBuf.String(), outPng, "layout.png")
 		if wErr := os.WriteFile(filepath.Join(output, "layout.txt"), []byte(cleanReport), 0o644); wErr != nil {
 			if runErr != nil {
-				return fmt.Errorf("optical layout audit failed (%w) and writing layout.txt failed: %v", runErr, wErr)
+				return nil, fmt.Errorf("optical layout audit failed (%w) and writing layout.txt failed: %v", runErr, wErr)
 			}
-			return fmt.Errorf("write layout.txt: %w", wErr)
+			return nil, fmt.Errorf("write layout.txt: %w", wErr)
 		}
 	}
+
+	var auditReport *stebev1.LayoutAuditReport
+	if rawJSON, rErr := os.ReadFile(reportJSONPath); rErr == nil {
+		var parsed stebev1.LayoutAuditReport
+		if uErr := (protojson.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(rawJSON, &parsed); uErr != nil {
+			return nil, fmt.Errorf("decode structured layout_audit.json into stebe.v1.LayoutAuditReport: %w", uErr)
+		}
+		pbBytes, mErr := proto.Marshal(&parsed)
+		if mErr != nil {
+			return nil, fmt.Errorf("marshal layout_audit.pb: %w", mErr)
+		}
+		if wErr := os.WriteFile(filepath.Join(output, "layout_audit.pb"), pbBytes, 0o644); wErr != nil {
+			return nil, fmt.Errorf("write layout_audit.pb: %w", wErr)
+		}
+		auditReport = &parsed
+	} else if runErr == nil {
+		return nil, fmt.Errorf("optical_redline succeeded without emitting %s: %w", reportJSONPath, rErr)
+	}
+
 	if runErr != nil {
 		detail := strings.TrimSpace(stderrBuf.String())
 		if detail != "" {
-			return fmt.Errorf("optical layout audit failed: %s", detail)
+			return auditReport, fmt.Errorf("optical layout audit failed: %s", detail)
 		}
-		return fmt.Errorf("inspect rendered layouts: %w", runErr)
+		return auditReport, fmt.Errorf("inspect rendered layouts: %w", runErr)
 	}
-	return nil
+	return auditReport, nil
 }

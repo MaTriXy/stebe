@@ -23,6 +23,19 @@ type CompiledApplicationGraph struct {
 	RootFlow          string
 	Tabs              []CompiledTab
 	StoryboardScreens []CompiledStoryboardScreen
+	Palettes          []CompiledPalette
+	Services          []CompiledService
+}
+
+type CompiledPalette struct {
+	QualifiedName string
+	EnumName      string
+	CaseNames     []string
+}
+
+type CompiledService struct {
+	QualifiedName string
+	MethodNames   []string
 }
 
 type CompiledModule struct {
@@ -113,14 +126,17 @@ type CompiledStoryboardScreen struct {
 }
 
 type CompiledWiredControl struct {
-	FromState   string
-	ControlKind string
-	LabelExpr   string
-	ActionName  string
-	ActionArg   string
-	TargetKind  string
-	TargetName  string
-	Line        uint64
+	FromState     string
+	ControlKind   string
+	LabelExpr     string
+	ActionName    string
+	ActionArg     string
+	TargetKind    string
+	TargetName    string
+	Line          uint64
+	ControlID     string
+	GuardExpr     string
+	RecordBinding string
 }
 
 type CompiledTransition struct {
@@ -147,11 +163,24 @@ type CompiledWorld struct {
 	FixtureExpr string
 }
 
+type CompiledJourneyStep struct {
+	ScreenSiteID       string
+	StateID            string
+	ActionName         string
+	HumanLabel         string
+	ControlID          string
+	TargetScreenSiteID string
+	TargetStateID      string
+}
+
 type CompiledJourney struct {
-	Name      string
-	StartTab  string
-	WorldName string
-	Steps     []string
+	Name              string
+	StartTab          string
+	WorldName         string
+	Steps             []string
+	ResolvedSteps     []CompiledJourneyStep
+	DisplayTitle      string
+	StartScreenSiteID string
 }
 
 type CompiledProtoMessage struct {
@@ -366,6 +395,28 @@ func DecodeCompiledGraph(raw []byte) (*CompiledApplicationGraph, error) {
 				return 0, err
 			}
 			out.StoryboardScreens = append(out.StoryboardScreens, sc)
+			return n, nil
+		case num == 15 && typ == protowire.BytesType:
+			sub, n, err := takeBytes(b)
+			if err != nil {
+				return 0, err
+			}
+			pal, err := decodeCompiledPalette(sub)
+			if err != nil {
+				return 0, err
+			}
+			out.Palettes = append(out.Palettes, pal)
+			return n, nil
+		case num == 16 && typ == protowire.BytesType:
+			sub, n, err := takeBytes(b)
+			if err != nil {
+				return 0, err
+			}
+			svc, err := decodeCompiledService(sub)
+			if err != nil {
+				return 0, err
+			}
+			out.Services = append(out.Services, svc)
 			return n, nil
 		}
 		return 0, nil
@@ -656,6 +707,12 @@ func decodeCompiledWiredControl(raw []byte) (CompiledWiredControl, error) {
 			return takeString(b, &out.TargetName)
 		case num == 8 && typ == protowire.VarintType:
 			return takeUint64(b, &out.Line)
+		case num == 9 && typ == protowire.BytesType:
+			return takeString(b, &out.ControlID)
+		case num == 10 && typ == protowire.BytesType:
+			return takeString(b, &out.GuardExpr)
+		case num == 11 && typ == protowire.BytesType:
+			return takeString(b, &out.RecordBinding)
 		}
 		return 0, nil
 	})
@@ -722,6 +779,60 @@ func decodeCompiledWorld(raw []byte) (CompiledWorld, error) {
 	return out, err
 }
 
+func decodeCompiledPalette(raw []byte) (CompiledPalette, error) {
+	var out CompiledPalette
+	err := walkProtoFields("CompiledPalette", raw, func(num protowire.Number, typ protowire.Type, b []byte) (int, error) {
+		switch {
+		case num == 1 && typ == protowire.BytesType:
+			return takeString(b, &out.QualifiedName)
+		case num == 2 && typ == protowire.BytesType:
+			return takeString(b, &out.EnumName)
+		case num == 3 && typ == protowire.BytesType:
+			return appendString(b, &out.CaseNames)
+		}
+		return 0, nil
+	})
+	return out, err
+}
+
+func decodeCompiledService(raw []byte) (CompiledService, error) {
+	var out CompiledService
+	err := walkProtoFields("CompiledService", raw, func(num protowire.Number, typ protowire.Type, b []byte) (int, error) {
+		switch {
+		case num == 1 && typ == protowire.BytesType:
+			return takeString(b, &out.QualifiedName)
+		case num == 2 && typ == protowire.BytesType:
+			return appendString(b, &out.MethodNames)
+		}
+		return 0, nil
+	})
+	return out, err
+}
+
+func decodeCompiledJourneyStep(raw []byte) (CompiledJourneyStep, error) {
+	var out CompiledJourneyStep
+	err := walkProtoFields("CompiledJourneyStep", raw, func(num protowire.Number, typ protowire.Type, b []byte) (int, error) {
+		switch {
+		case num == 1 && typ == protowire.BytesType:
+			return takeString(b, &out.ScreenSiteID)
+		case num == 2 && typ == protowire.BytesType:
+			return takeString(b, &out.StateID)
+		case num == 3 && typ == protowire.BytesType:
+			return takeString(b, &out.ActionName)
+		case num == 4 && typ == protowire.BytesType:
+			return takeString(b, &out.HumanLabel)
+		case num == 5 && typ == protowire.BytesType:
+			return takeString(b, &out.ControlID)
+		case num == 6 && typ == protowire.BytesType:
+			return takeString(b, &out.TargetScreenSiteID)
+		case num == 7 && typ == protowire.BytesType:
+			return takeString(b, &out.TargetStateID)
+		}
+		return 0, nil
+	})
+	return out, err
+}
+
 func decodeCompiledJourney(raw []byte) (CompiledJourney, error) {
 	var out CompiledJourney
 	err := walkProtoFields("CompiledJourney", raw, func(num protowire.Number, typ protowire.Type, b []byte) (int, error) {
@@ -734,6 +845,21 @@ func decodeCompiledJourney(raw []byte) (CompiledJourney, error) {
 			return takeString(b, &out.WorldName)
 		case num == 4 && typ == protowire.BytesType:
 			return appendString(b, &out.Steps)
+		case num == 5 && typ == protowire.BytesType:
+			sub, n, err := takeBytes(b)
+			if err != nil {
+				return 0, err
+			}
+			step, err := decodeCompiledJourneyStep(sub)
+			if err != nil {
+				return 0, err
+			}
+			out.ResolvedSteps = append(out.ResolvedSteps, step)
+			return n, nil
+		case num == 6 && typ == protowire.BytesType:
+			return takeString(b, &out.DisplayTitle)
+		case num == 7 && typ == protowire.BytesType:
+			return takeString(b, &out.StartScreenSiteID)
 		}
 		return 0, nil
 	})

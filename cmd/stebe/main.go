@@ -209,7 +209,7 @@ func runBuildCommand(args []string) int {
 		fmt.Printf("  Renders:       SKIPPED (--no-render / --skip-render; static graph + Swift/store checks only)\n")
 	} else {
 		renderKind := "HTML/Protobuf"
-		if res.Graph.RenderBackend == "stebe_lang_native_catalyst" {
+		if res.Graph.RenderBackend == "stebe_lang_native_catalyst" || res.Graph.RenderBackend == "stebe_lang_native_simulator" {
 			renderKind = "native PNG/Protobuf"
 		}
 		fmt.Printf("  Renders:       %d %s screen variants exported\n", len(res.Graph.RenderedFragments), renderKind)

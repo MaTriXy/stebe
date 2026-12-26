@@ -20,8 +20,8 @@ SIM_UDID="${4:-${STEBE_SIM_UDID:-booted}}"
 mkdir -p "$OUT_DIR/renders"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CACHE_ROOT="${TMPDIR:-/tmp}/stebe-sim-storyboard-cache-v1"
-mkdir -p "$CACHE_ROOT/core" "$CACHE_ROOT/hosts"
+CACHE_ROOT="${TMPDIR:-/tmp}/stebe-sim-storyboard-cache-v2"
+mkdir -p "$CACHE_ROOT/core" "$CACHE_ROOT/dylib" "$CACHE_ROOT/hosts"
 
 SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 IOS_SDK_VERSION="${STEBE_IOS_SDK_VERSION:-$(xcrun --sdk iphonesimulator --show-sdk-version)}"
@@ -30,26 +30,36 @@ TARGET_TRIPLE="arm64-apple-ios${IOS_DEPLOYMENT_TARGET}-simulator"
 BUNDLE_ID="local.stebe.sim-storyboard-host"
 
 eval "$(python3 - "$SWIFT_DIR" "$STORYBOARD_HOST_SWIFT" "$SCRIPT_DIR" "$IOS_SDK_VERSION:$IOS_DEPLOYMENT_TARGET" <<'PY'
-import hashlib, pathlib, re, shlex, sys
+import hashlib, pathlib, shlex, sys
 
 swift_dir = pathlib.Path(sys.argv[1]).resolve()
 storyboard_host = pathlib.Path(sys.argv[2]).resolve()
 exp_dir = pathlib.Path(sys.argv[3]).resolve()
 sdk_ver = sys.argv[4]
 
+def file_has_at_main(txt: str) -> bool:
+    for line in txt.splitlines():
+        if line.lstrip().startswith("@main"):
+            return True
+    return False
+
 host_text = storyboard_host.read_text(encoding="utf-8", errors="ignore")
-host_has_main = bool(re.search(r'(?m)^\s*@main\b', host_text))
+host_has_main = file_has_at_main(host_text)
 
 app_swift_files = []
+has_component_bounds_key = False
 for p in sorted(swift_dir.glob("*.swift")):
     rp = p.resolve()
     if rp == storyboard_host or p.name == storyboard_host.name:
         continue
-    if host_has_main and p.name == "Application.swift":
-        txt = p.read_text(encoding="utf-8", errors="ignore")
-        if re.search(r'(?m)^\s*@main\b', txt):
-            continue
+    txt = p.read_text(encoding="utf-8", errors="ignore")
+    if host_has_main and p.name == "Application.swift" and file_has_at_main(txt):
+        continue
+    if "struct StebeComponentBoundsKey" in txt:
+        has_component_bounds_key = True
     app_swift_files.append(str(rp))
+if "struct StebeComponentBoundsKey" in host_text:
+    has_component_bounds_key = True
 
 exp_files = [
     str(exp_dir / "InvisibleCatalystHost.swift"),
@@ -69,21 +79,43 @@ def hash_files(tag, paths):
         h.update(b"\0")
     return h.hexdigest()[:20]
 
-core_hash = hash_files(f"sim-core-v1:{sdk_ver}:", exp_files)
+dylib_src = str(exp_dir / "IosCoreTextDynamicTypeInterposer.c")
+dylib_hash = hash_files(f"sim-dylib-v2:{sdk_ver}:", [dylib_src])
+core_hash = hash_files(f"sim-core-v2:{sdk_ver}:", exp_files)
 app_inputs = app_swift_files + [str(storyboard_host)]
-host_hash = hash_files(f"sim-host-v1:{sdk_ver}:{core_hash}:", app_inputs)
+host_hash = hash_files(f"sim-host-v2:{sdk_ver}:{dylib_hash}:{core_hash}:{int(has_component_bounds_key)}:", app_inputs)
 
+print(f"DYLIB_HASH={shlex.quote(dylib_hash)}")
 print(f"CORE_HASH={shlex.quote(core_hash)}")
 print(f"HOST_HASH={shlex.quote(host_hash)}")
+print(f"HAS_COMPONENT_BOUNDS_KEY={1 if has_component_bounds_key else 0}")
 print("EXP_INPUTS=(" + " ".join(shlex.quote(p) for p in exp_files) + ")")
 print("APP_INPUTS=(" + " ".join(shlex.quote(p) for p in app_inputs) + ")")
 PY
 )"
 
+DYLIB_PATH="$CACHE_ROOT/dylib/libStebeSimInterposer-${DYLIB_HASH}.dylib"
 CORE_DIR="$CACHE_ROOT/core/$CORE_HASH"
 CORE_OBJ="$CORE_DIR/StebeLayerExporterCore.o"
 CACHE_DIR="$CACHE_ROOT/hosts/$HOST_HASH"
 APP_BUNDLE="$CACHE_DIR/StebeSimStoryboardHost.app"
+
+if [[ ! -f "$DYLIB_PATH" ]]; then
+    DYLIB_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stebe-sim-dylib.XXXXXX")"
+    xcrun --sdk iphonesimulator clang \
+        -isysroot "$SDK_PATH" \
+        -target "$TARGET_TRIPLE" \
+        -dynamiclib \
+        -install_name @rpath/libStebeSimInterposer.dylib \
+        "$SCRIPT_DIR/IosCoreTextDynamicTypeInterposer.c" \
+        -framework CoreText \
+        -framework CoreGraphics \
+        -framework CoreFoundation \
+        -o "$DYLIB_TMP/libStebeSimInterposer.dylib"
+    codesign -s - --force "$DYLIB_TMP/libStebeSimInterposer.dylib" >/dev/null 2>&1
+    mv "$DYLIB_TMP/libStebeSimInterposer.dylib" "$DYLIB_PATH"
+    rm -r "$DYLIB_TMP"
+fi
 
 if [[ ! -f "$CORE_OBJ" ]]; then
     CORE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stebe-sim-core.XXXXXX")"
@@ -110,7 +142,8 @@ fi
 
 if [[ ! -d "$APP_BUNDLE" ]]; then
     BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stebe-sim-build.XXXXXX")"
-    mkdir -p "$BUILD_TMP/StebeSimStoryboardHost.app"
+    mkdir -p "$BUILD_TMP/StebeSimStoryboardHost.app/Frameworks"
+    cp "$DYLIB_PATH" "$BUILD_TMP/StebeSimStoryboardHost.app/Frameworks/libStebeSimInterposer.dylib"
     cat > "$BUILD_TMP/StebeSimStoryboardHost.app/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -130,6 +163,46 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
 </dict></plist>
 EOF
 
+    EXTRA_HOST_INPUTS=()
+    if [[ "$HAS_COMPONENT_BOUNDS_KEY" -eq 1 ]]; then
+        BRIDGE_SWIFT="$BUILD_TMP/StebeComponentBoundsBridge.swift"
+        cat > "$BRIDGE_SWIFT" <<'SWIFT_EOF'
+#if STEBE_EXPORT_HOST
+import Foundation
+import SwiftUI
+import StebeLayerExporterCore
+
+@MainActor
+@objc(StebeComponentBoundsBridge)
+final class StebeComponentBoundsBridge: NSObject {
+    @objc static func install() {
+        StebeExporterJobRegistry.componentBoundsRootWrapper = { content, onUpdate in
+            AnyView(
+                content.backgroundPreferenceValue(StebeComponentBoundsKey.self) { entries in
+                    GeometryReader { proxy in
+                        let rootOrigin = proxy.frame(in: .global).origin
+                        let resolved = entries.map { entry in
+                            let rect = proxy[entry.anchor].offsetBy(dx: rootOrigin.x, dy: rootOrigin.y)
+                            return ResolvedComponentInstanceBounds(
+                                instanceId: entry.instanceID,
+                                componentName: entry.componentName,
+                                recordId: entry.recordID,
+                                framePt: rect
+                            )
+                        }
+                        let _ = onUpdate(resolved)
+                        Color.clear
+                    }
+                }
+            )
+        }
+    }
+}
+#endif
+SWIFT_EOF
+        EXTRA_HOST_INPUTS+=("$BRIDGE_SWIFT")
+    fi
+
     xcrun --sdk iphonesimulator swiftc \
         -sdk "$SDK_PATH" \
         -target "$TARGET_TRIPLE" \
@@ -137,13 +210,18 @@ EOF
         -parse-as-library \
         -Onone \
         -I "$CORE_DIR" \
+        -L "$BUILD_TMP/StebeSimStoryboardHost.app/Frameworks" \
+        -lStebeSimInterposer \
+        -Xlinker -rpath -Xlinker @executable_path/Frameworks \
         -D STEBE_EXPORT_HOST \
         -D STEBE_NATIVE_STORYBOARD_ONLY \
         -module-name StebeSimStoryboardHost \
         "${APP_INPUTS[@]}" \
+        "${EXTRA_HOST_INPUTS[@]}" \
         "$CORE_OBJ" \
         -o "$BUILD_TMP/StebeSimStoryboardHost.app/StebeSimStoryboardHost"
 
+    codesign -s - --force "$BUILD_TMP/StebeSimStoryboardHost.app/Frameworks/libStebeSimInterposer.dylib" >/dev/null 2>&1
     codesign -s - --force "$BUILD_TMP/StebeSimStoryboardHost.app" >/dev/null 2>&1
     mkdir -p "$CACHE_DIR"
     if [[ -d "$APP_BUNDLE" ]]; then rm -r "$APP_BUNDLE"; fi
