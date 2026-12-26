@@ -1,117 +1,24 @@
 namespace stebe
 
-// Per-control lexical operation emitter shared by `StebeJourneyRunner.swift` and
-// `StebeStoryboardHost.swift`. Every UI control (`tap`, `sheet_tap`, `dismiss`, `edit`)
-// is compiled inside its exact enclosing `scope_steps` (`COND:`, `DIS:`, `LET:`, `FOR:`),
-// preserving shadowing, conditions, record identity, and arguments together.
+// Direct compositional AST emitter for executable UI operations (`tap`, `sheet_tap`,
+// `dismiss`, `edit`), invoking per-component `stebeCollect_<Comp>` / `stebeCollectEdit_<Comp>`
+// helpers with zero textual flattening, zero branch merging, and zero sample fallbacks.
 
 pub struct TapOpCtx {
-    jname: str,
-    cur_scr: str,
-    mvar: str,
-    m_idx: u64,
-    hoisted_ticket: str,
-    check_guards: bool,
-    record_controls: bool,
-    resolved_step_idx: i64,
-    cur_ir: FlowIR,
-    rs: ResolvedJourneyStep,
-    tr_opt: Option<IRTransition>,
-    rq_opt: Option<IRRequest>,
-    modules: Vec<StebeModule>,
+    jname: str, cur_scr: str, mvar: str, m_idx: u64, hoisted_ticket: str,
+    check_guards: bool, record_controls: bool, resolved_step_idx: i64,
+    cur_ir: FlowIR, rs: ResolvedJourneyStep, tr_opt: Option<IRTransition>, rq_opt: Option<IRRequest>, modules: Vec<StebeModule>,
 }
 
 pub struct SheetOpCtx {
-    jname: str,
-    mvar: str,
-    sheet_name: str,
-    state_var: str,
-    check_guards: bool,
-    record_controls: bool,
-    resolved_step_idx: i64,
-    rs: ResolvedJourneyStep,
-    modules: Vec<StebeModule>,
+    jname: str, mvar: str, sheet_name: str, state_var: str, sheet_init_args: str,
+    check_guards: bool, record_controls: bool, resolved_step_idx: i64,
+    rs: ResolvedJourneyStep, modules: Vec<StebeModule>,
 }
 
-priv fn has_later_for_step(steps: Vec<str>, after_idx: u64) -> bool {
-    let j = after_idx + 1
-    while j < steps.len() {
-        if steps[j].starts_with("FOR:") { return true }
-        j += 1
-    }
-    false
-}
+pub struct MatchDispatchInfo { jname: str, what: str, where_lbl: str, record_controls: bool, resolved_step_idx: i64 }
 
-priv fn emit_scope_steps_open(steps: Vec<str>, explicit_rec: str, pad: str, mut out: str) -> (str, Vec<str>) {
-    let cur_pad = pad.clone()
-    let closers = Vec.new<str>()
-    let si = 0u64
-    while si < steps.len() {
-        let s = steps[si].clone()
-        if s.starts_with("COND:") {
-            let ex = map_token_expr(s[5..s.len()].clone())
-            out.push("${cur_pad}if ($ex) {\n")
-            closers.push("${cur_pad}}\n")
-            cur_pad = "$cur_pad    "
-        } else if s.starts_with("DIS:") {
-            let ex = map_token_expr(s[4..s.len()].clone())
-            out.push("${cur_pad}if !($ex) {\n")
-            closers.push("${cur_pad}}\n")
-            cur_pad = "$cur_pad    "
-        } else if s.starts_with("LET:") {
-            let body = s[4..s.len()].clone()
-            let eq = 0u64
-            while eq < body.len() && body.byte(eq) != 61 { eq += 1 }
-            if eq < body.len() {
-                let nm = body[0..eq].clone()
-                let rhs = map_token_expr(body[eq + 1..body.len()].clone())
-                if nm == "_" {
-                    out.push("${cur_pad}if ($rhs) != nil {\n")
-                } else {
-                    out.push("${cur_pad}if let $nm = $rhs {\n")
-                    out.push("${cur_pad}    _ = $nm\n")
-                }
-                closers.push("${cur_pad}}\n")
-                cur_pad = "$cur_pad    "
-            }
-        } else if s.starts_with("FOR:") {
-            let p = split_record_binding_in(s[4..s.len()].clone())
-            if !p.0.is_empty() {
-                let coll = map_token_expr(p.1)
-                if p.0 == "_" {
-                    out.push("${cur_pad}if !($coll).isEmpty {\n")
-                    closers.push("${cur_pad}}\n")
-                    cur_pad = "$cur_pad    "
-                } else if !explicit_rec.is_empty() && !has_later_for_step(steps, si) {
-                    let esc_rec = escape_swift_str(explicit_rec)
-                    out.push("${cur_pad}for ${p.0} in ($coll) {\n")
-                    out.push("${cur_pad}    _ = ${p.0}\n")
-                    out.push("${cur_pad}    if stebeRecordID(${p.0}) != \"$esc_rec\" { continue }\n")
-                    closers.push("${cur_pad}}\n")
-                    cur_pad = "$cur_pad    "
-                } else {
-                    out.push("${cur_pad}for ${p.0} in ($coll) {\n")
-                    out.push("${cur_pad}    _ = ${p.0}\n")
-                    out.push("${cur_pad}    let stebeBeforeFor_$si = stebeMatched.count\n")
-                    closers.push("${cur_pad}    if stebeMatched.count > stebeBeforeFor_$si { break }\n${cur_pad}}\n")
-                    cur_pad = "$cur_pad    "
-                }
-            }
-        }
-        si += 1
-    }
-    (move cur_pad, move closers)
-}
-
-priv fn emit_scope_steps_close(closers: Vec<str>, mut out: str) {
-    let i = closers.len()
-    while i > 0 { i -= 1; out.push(closers[i]) }
-}
-
-priv struct MatchDispatchInfo { jname: str, what: str, where_lbl: str, record_controls: bool, resolved_step_idx: i64 }
-priv struct BoundsCheckInfo { jname: str, field_name: str, val_expr: str, range_ex: str, step_ex: str }
-
-priv fn emit_match_dispatch(pad: str, info: MatchDispatchInfo, mut out: str) {
+pub fn emit_match_dispatch(pad: str, info: MatchDispatchInfo, mut out: str) {
     let esc_j = escape_swift_str(info.jname)
     let esc_w = escape_swift_str(info.what)
     let esc_wh = escape_swift_str(info.where_lbl)
@@ -126,102 +33,245 @@ priv fn emit_match_dispatch(pad: str, info: MatchDispatchInfo, mut out: str) {
     out.push("${pad}stebeMatched[0].3()\n")
 }
 
-priv fn emit_cand_bounds_check(pad: str, b: BoundsCheckInfo, mut out: str) {
-    if b.range_ex.is_empty() && b.step_ex.is_empty() { return }
-    let esc_j = escape_swift_str(b.jname)
-    let esc_f = escape_swift_str(b.field_name)
-    out.push("${pad}do {\n")
-    out.push("${pad}    let stebeVal = Double(${b.val_expr})\n")
-    if !b.range_ex.is_empty() {
-        out.push("${pad}    let stebeLo = Double((${b.range_ex}).lowerBound)\n")
-        out.push("${pad}    let stebeHi = Double((${b.range_ex}).upperBound)\n")
-        out.push("${pad}    precondition(stebeVal >= stebeLo && stebeVal <= stebeHi, \"journey $esc_j: value ${b.val_expr} for '$esc_f' is outside allowed range ${b.range_ex}\")\n")
-        if !b.step_ex.is_empty() {
-            out.push("${pad}    let stebeStep = Double(${b.step_ex})\n")
-            out.push("${pad}    if stebeStep > 0 { let stebeSteps = (stebeVal - stebeLo) / stebeStep; precondition(abs(stebeSteps - stebeSteps.rounded()) < 1e-6, \"journey $esc_j: value ${b.val_expr} for '$esc_f' is not aligned to step ${b.step_ex}\") }\n")
+priv fn find_flow_view_body(modules: Vec<StebeModule>, flow_qname: str, state_name: str) -> Option<ViewNode> {
+    for m in modules {
+        for f in m.flows {
+            if "${m.name.text}.${f.name.text}" != flow_qname { continue }
+            for vw in f.views {
+                if vw.state_name.text == state_name { return .Some(vw.body.clone()) }
+            }
         }
-    } else if !b.step_ex.is_empty() {
-        out.push("${pad}    let stebeStep = Double(${b.step_ex})\n")
-        out.push("${pad}    if stebeStep > 0 { let stebeSteps = stebeVal / stebeStep; precondition(abs(stebeSteps - stebeSteps.rounded()) < 1e-6, \"journey $esc_j: value ${b.val_expr} for '$esc_f' is not aligned to step ${b.step_ex}\") }\n")
     }
-    out.push("${pad}}\n")
+    .None
+}
+
+priv fn emit_transition_append(
+    pad: str,
+    ctx: TapOpCtx,
+    cid_expr: str,
+    lbl_expr: str,
+    raw_arg_expr: str,
+    arg_is_bound: bool,
+    mut out: str,
+) {
+    let explicit_rec = strip_quotes(ctx.rs.step_value)
+    if ctx.tr_opt is .Some(tr) {
+        let needs_param = !tr.param_ty.is_empty() && (tr.kind == "present_sheet" || !tr.target_arg.is_empty())
+        let needs_arg = needs_param || (!tr.emit_effect.is_empty() && !tr.param_name.is_empty())
+        if needs_arg && raw_arg_expr.is_empty() {
+            out.push("${pad}preconditionFailure(\"journey ${ctx.jname}: control invokes '${tr.name}' without a typed argument\")\n")
+            return
+        }
+        let has_arg = !raw_arg_expr.is_empty() && needs_arg
+        let call_arg = ""
+        let key_expr = "\"\""
+        if has_arg {
+            if !arg_is_bound { out.push("${pad}let stebeArg = $raw_arg_expr\n") }
+            key_expr = "String(describing: stebeArg)"
+            if needs_param { call_arg = "stebeArg" }
+        }
+        let ap = pad.clone()
+        let did_rec_guard = !explicit_rec.is_empty() && has_arg
+        if did_rec_guard {
+            let esc_rec = escape_swift_str(explicit_rec)
+            out.push("${pad}if stebeMatchesExplicitRec(stebeArg, \"$esc_rec\") {\n")
+            ap = "$pad    "
+        }
+        out.push("${ap}stebeHits.count += 1\n")
+        out.push("${ap}stebeMatched.append(($cid_expr, $lbl_expr, $key_expr, {\n")
+        out.push("${ap}    precondition(${ctx.mvar}.${swift_ident(tr.name)}($call_arg), \"journey ${ctx.jname}: ${tr.name} failed\")\n")
+        if ctx.check_guards {
+            emit_post_push_binding_check("$ap    ", ctx.jname, ctx.mvar, tr, ctx.cur_ir, ctx.modules, mut out)
+        }
+        if !tr.set_var.is_empty() {
+            let lvar = if ctx.m_idx == 0 { swift_ident(tr.set_var) } else { "${swift_ident(tr.set_var)}_${ctx.m_idx}" }
+            out.push("${ap}    $lvar ${tr.set_op} ${tr.set_expr}\n")
+        }
+        if !tr.emit_effect.is_empty() {
+            if tr.emit_arg.is_empty() { out.push("${ap}    ${tr.emit_effect}()\n") }
+            else if !tr.param_name.is_empty() && has_arg {
+                out.push("${ap}    do { let ${tr.param_name} = stebeArg; ${tr.emit_effect}(${tr.emit_arg}) }\n")
+            } else if tr.param_name.is_empty() {
+                out.push("${ap}    ${tr.emit_effect}(${tr.emit_arg})\n")
+            }
+        }
+        out.push("${ap}}))\n")
+        if did_rec_guard { out.push("${pad}}\n") }
+    } else if ctx.rq_opt is .Some(rq) {
+        out.push("${pad}stebeHits.count += 1\n")
+        out.push("${pad}stebeMatched.append(($cid_expr, $lbl_expr, \"\", {\n")
+        out.push("${pad}    guard let t_val = ${ctx.mvar}.start_${rq.name}() else { preconditionFailure(\"journey ${ctx.jname}: start_${rq.name} failed\") }\n")
+        out.push("${pad}    ${ctx.hoisted_ticket} = t_val\n")
+        out.push("${pad}}))\n")
+    }
+}
+
+priv struct FlowWalkState {
+    ctx: TapOpCtx,
+    comps: Map<str, ComponentDecl>,
+    active_collectors: Set<str>,
+    control_map: Map<str, (str, str)>,
+}
+
+priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid: u64, mut out: str) {
+    let vis = node_visibility_guard(node)
+    let dis = node_disabled_expr(node)
+    if is_const_false(vis) || is_const_true(dis) { return }
+    let cur_pad = pad.clone(); let closes = 0u64
+    if !vis.is_empty() { out.push("${cur_pad}if (${map_token_expr(vis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
+    if !dis.is_empty() { out.push("${cur_pad}if !(${map_token_expr(dis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
+    let target_act = fw.ctx.rs.action_name
+    if node.kind == "slot" {
+        for ch in node.children { emit_flow_walk_node(ch, fw, cur_pad, mut uid, mut out) }
+    } else if node.kind == "when" {
+        if !node.let_name.is_empty() {
+            let rhs = map_token_expr(node.let_expr)
+            if node.let_name == "_" { out.push("${cur_pad}if ($rhs) != nil {\n") }
+            else { out.push("${cur_pad}if let ${node.let_name} = $rhs {\n${cur_pad}    _ = ${node.let_name}\n") }
+            for ch in node.children { emit_flow_walk_node(ch, fw, "$cur_pad    ", mut uid, mut out) }
+            if !node.else_children.is_empty() { out.push("${cur_pad}} else {\n"); for ec in node.else_children { emit_flow_walk_node(ec, fw, "$cur_pad    ", mut uid, mut out) } }
+            out.push("${cur_pad}}\n")
+        } else if !node.args.is_empty() {
+            out.push("${cur_pad}if (${map_token_expr(node.args[0].expr)}) {\n")
+            for ch in node.children { emit_flow_walk_node(ch, fw, "$cur_pad    ", mut uid, mut out) }
+            if !node.else_children.is_empty() { out.push("${cur_pad}} else {\n"); for ec in node.else_children { emit_flow_walk_node(ec, fw, "$cur_pad    ", mut uid, mut out) } }
+            out.push("${cur_pad}}\n")
+        }
+    } else if node.kind == "unless" && !node.args.is_empty() {
+        out.push("${cur_pad}if !(${map_token_expr(node.args[0].expr)}) {\n")
+        for ch in node.children { emit_flow_walk_node(ch, fw, "$cur_pad    ", mut uid, mut out) }
+        if !node.else_children.is_empty() { out.push("${cur_pad}} else {\n"); for ec in node.else_children { emit_flow_walk_node(ec, fw, "$cur_pad    ", mut uid, mut out) } }
+        out.push("${cur_pad}}\n")
+    } else if node.kind == "foreach" {
+        let coll = map_token_expr(strip_leading_dollar(node.loop_source))
+        let item = strip_leading_dollar(node.loop_item)
+        let inner_for = nodes_contain_foreach(node.children) || mods_contain_foreach(node.mods)
+        if item == "_" {
+            out.push("${cur_pad}if !($coll).isEmpty {\n")
+            for ch in node.children { emit_flow_walk_node(ch, fw, "$cur_pad    ", mut uid, mut out) }
+            for md in node.mods { for mc in md.children { emit_flow_walk_node(mc, fw, "$cur_pad    ", mut uid, mut out) } }
+            out.push("${cur_pad}}\n")
+        } else {
+            let fid = uid; uid += 1
+            out.push("${cur_pad}for $item in ($coll) {\n${cur_pad}    _ = $item\n")
+            if !inner_for { out.push("${cur_pad}    if !stebeExplicitRec.isEmpty && stebeRecordID($item) != stebeExplicitRec { continue }\n") }
+            out.push("${cur_pad}    let stebeBeforeFor_$fid = stebeHits.count\n")
+            for ch in node.children { emit_flow_walk_node(ch, fw, "$cur_pad    ", mut uid, mut out) }
+            for md in node.mods { for mc in md.children { emit_flow_walk_node(mc, fw, "$cur_pad    ", mut uid, mut out) } }
+            out.push("${cur_pad}    if stebeExplicitRec.isEmpty && stebeHits.count > stebeBeforeFor_$fid { break }\n${cur_pad}}\n")
+        }
+    } else if node.kind == "peerChoices" && node.peer_action.text == target_act {
+        let idp = lookup_ctrl_identity(fw.control_map, fw.ctx.cur_ir.flow_qname, fw.ctx.cur_scr, node.peer_action.span, target_act)
+        let fid = uid; uid += 1
+        out.push("${cur_pad}for choice in (${map_token_expr(node.peer_collection)}) {\n${cur_pad}    let stebeBeforeFor_$fid = stebeHits.count\n")
+        emit_transition_append("$cur_pad    ", fw.ctx, "\"${escape_swift_str(idp.0)}\"", "choice.title", "choice", false, mut out)
+        out.push("${cur_pad}    if stebeExplicitRec.isEmpty && stebeHits.count > stebeBeforeFor_$fid { break }\n${cur_pad}}\n")
+    } else if node.kind == "view" {
+        if node.name.text == "Button" {
+            for a in node.args {
+                if a.is_action && a.action_target == target_act {
+                    let idp = lookup_ctrl_identity(fw.control_map, fw.ctx.cur_ir.flow_qname, fw.ctx.cur_scr, a.span, target_act)
+                    out.push("${cur_pad}do {\n")
+                    emit_transition_append("$cur_pad    ", fw.ctx, "\"${escape_swift_str(idp.0)}\"", "\"${escape_swift_str(idp.1)}\"", map_token_expr(a.action_arg), false, mut out)
+                    out.push("${cur_pad}}\n")
+                }
+            }
+        } else if node.name.text == "NavigationLink" {
+            for a in node.args {
+                if a.label == "to" && a.root_ident == target_act {
+                    let idp = lookup_ctrl_identity(fw.control_map, fw.ctx.cur_ir.flow_qname, fw.ctx.cur_scr, a.span, target_act)
+                    out.push("${cur_pad}do {\n")
+                    emit_transition_append("$cur_pad    ", fw.ctx, "\"${escape_swift_str(idp.0)}\"", "\"${escape_swift_str(idp.1)}\"", map_token_expr(extract_call_arg(a.expr)), false, mut out)
+                    out.push("${cur_pad}}\n")
+                }
+            }
+        } else if fw.active_collectors.contains(node.name.text) {
+            if fw.comps.lookup(node.name.text) is .Some(child_comp) { emit_flow_child_call(node, child_comp, fw.ctx, cur_pad, mut out) }
+        }
+        for md in node.mods { for mc in md.children { emit_flow_walk_node(mc, fw, cur_pad, mut uid, mut out) } }
+        for ch in node.children { emit_flow_walk_node(ch, fw, cur_pad, mut uid, mut out) }
+        for cl in node.extra_closures { for ch in cl.children { emit_flow_walk_node(ch, fw, cur_pad, mut uid, mut out) } }
+    }
+    while closes > 0 { closes -= 1; let k = 0u64; let cpad = pad.clone(); while k < closes { cpad.push("    "); k += 1 }; out.push("${cpad}}\n") }
+}
+
+priv fn emit_flow_child_call(node: ViewNode, child: ComponentDecl, ctx: TapOpCtx, pad: str, mut out: str) {
+    let by_lbl = Map.new<str, ViewArg>()
+    for a in node.args { if !a.label.is_empty() { by_lbl.insert(a.label.clone(), a.clone()) } }
+    let has_target = for p in child.params {
+        if !p.is_effect { continue }
+        if by_lbl.lookup(p.name.text) is .Some(a) {
+            if (!a.is_action && a.expr == ctx.rs.action_name) || (a.is_action && a.action_target == ctx.rs.action_name) {
+                break true
+            }
+        }
+    } else { false }
+    if !has_target { return }
+    let parts = Vec.new<str>()
+    for p in child.params {
+        if p.is_effect { continue }
+        if by_lbl.lookup(p.name.text) is .Some(a) {
+            parts.push("${swift_ident(p.name.text)}: ${map_token_expr(strip_leading_dollar(a.expr))}")
+        }
+    }
+    parts.push("stebeExplicitRec: stebeExplicitRec")
+    parts.push("stebeHits: stebeHits")
+    for p in child.params {
+        if !p.is_effect { continue }
+        let .Some(a) = by_lbl.lookup(p.name.text) else { continue }
+        let pn = swift_ident(p.name.text)
+        let n_in = count_type_args(p.effect_arg_ty)
+        if !a.is_action && a.expr == ctx.rs.action_name {
+            let abind = if n_in == 0 { "" } else if n_in == 1 { ", stebeArg" } else { ", stebeArg" }
+            let body = ""
+            emit_transition_append("$pad    ", ctx, "stebeCid", "stebeLbl", if n_in > 0 { "stebeArg" } else { "" }, n_in > 0, mut body)
+            parts.push("$pn: { stebeCid, stebeLbl, _$abind in\n$body$pad}")
+        } else if a.is_action && a.action_target == ctx.rs.action_name {
+            let ign = ""; let k = 0u64
+            while k < n_in { ign.push(", _"); k += 1 }
+            let body = ""
+            emit_transition_append("$pad    ", ctx, "stebeCid", "stebeLbl", map_token_expr(a.action_arg), false, mut body)
+            parts.push("$pn: { stebeCid, stebeLbl, _$ign in\n$body$pad}")
+        }
+    }
+    out.push("${pad}stebeCollect_${child.name.text}(${std.text.join(parts, ", ")})\n")
 }
 
 pub fn emit_tap_candidates(pad: str, ctx: TapOpCtx, mut out: str) {
     let ip = "$pad    "
     let explicit_rec = strip_quotes(ctx.rs.step_value)
+    let comps = Map.new<str, ComponentDecl>()
+    for m in ctx.modules { for c in m.components { comps.insert(c.name.text.clone(), c.clone()) } }
+    let control_map = build_control_track_map(extract_wired_controls(ctx.modules), build_copy_text_map(ctx.modules))
     out.push("${pad}do {\n")
     if find_route_by_name(ctx.cur_ir, ctx.cur_scr) is .Some(rt) {
         if !rt.param_ty.is_empty() && !rt.param_name.is_empty() {
             out.push("${ip}guard case .${swift_ident(ctx.cur_scr)}(let ${rt.param_name}) = ${ctx.mvar}.path.last else { preconditionFailure(\"journey ${ctx.jname}: expected route ${ctx.cur_scr}\") }\n")
             out.push("${ip}_ = ${rt.param_name}\n")
         }
+    } else {
+        for p in ctx.cur_ir.phases {
+            if p.name == ctx.cur_scr && !p.param_ty.is_empty() && !p.param_name.is_empty() {
+                out.push("${ip}guard case .${swift_ident(ctx.cur_scr)}(let ${p.param_name}) = ${ctx.mvar}.phase else { preconditionFailure(\"journey ${ctx.jname}: expected phase ${ctx.cur_scr}\") }\n")
+                out.push("${ip}_ = ${p.param_name}\n"); break
+            }
+        }
     }
     if ctx.m_idx > 0 {
         for lv in ctx.cur_ir.locals {
-            if !lv.is_focus {
-                let ln = swift_ident(lv.name.text)
-                out.push("${ip}let $ln = ${ln}_${ctx.m_idx}; _ = $ln\n")
-            }
+            if !lv.is_focus { let ln = swift_ident(lv.name.text); out.push("${ip}let $ln = ${ln}_${ctx.m_idx}; _ = $ln\n") }
         }
     }
     out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
-    for cand in ctx.rs.candidates {
-        out.push("${ip}do {\n")
-        let opened = emit_scope_steps_open(cand.scope_steps, explicit_rec, "$ip    ", mut out)
-        let inner_p = opened.0
-        let cid_esc = escape_swift_str(cand.control_id)
-        let lbl_esc = escape_swift_str(cand.human_label)
-        if ctx.tr_opt is .Some(tr) {
-            let needs_param = !tr.param_ty.is_empty() && (tr.kind == "present_sheet" || !tr.target_arg.is_empty())
-            let needs_arg = needs_param || (!tr.emit_effect.is_empty() && !tr.param_name.is_empty())
-            let raw_arg = map_token_expr(cand.action_arg)
-            if needs_arg && raw_arg.is_empty() {
-                out.push("${inner_p}preconditionFailure(\"journey ${ctx.jname}: control '$cid_esc' invokes '${tr.name}' without a typed argument\")\n")
-            } else {
-                let has_arg = !raw_arg.is_empty() && needs_arg
-                let call_arg = ""
-                let key_expr = "\"\""
-                let has_for = has_later_for_step(cand.scope_steps, 0) || (!cand.scope_steps.is_empty() && cand.scope_steps[0].starts_with("FOR:"))
-                let filter_non_for_rec = !explicit_rec.is_empty() && !has_for && has_arg
-                if has_arg {
-                    out.push("${inner_p}let stebeArg = $raw_arg\n")
-                    key_expr = "String(describing: stebeArg)"
-                    if needs_param { call_arg = "stebeArg" }
-                }
-                if filter_non_for_rec {
-                    let esc_rec = escape_swift_str(explicit_rec)
-                    out.push("${inner_p}if ((stebeArg as? String) ?? stebeRecordID(stebeArg)) == \"$esc_rec\" {\n")
-                }
-                let ap = if filter_non_for_rec { "$inner_p    " } else { inner_p.clone() }
-                out.push("${ap}stebeMatched.append((\"$cid_esc\", \"$lbl_esc\", $key_expr, {\n")
-                out.push("${ap}    precondition(${ctx.mvar}.${swift_ident(tr.name)}($call_arg), \"journey ${ctx.jname}: ${tr.name} failed\")\n")
-                if ctx.check_guards {
-                    emit_post_push_binding_check("$ap    ", ctx.jname, ctx.mvar, tr, ctx.cur_ir, ctx.modules, mut out)
-                }
-                if !tr.set_var.is_empty() {
-                    let lvar = if ctx.m_idx == 0 { swift_ident(tr.set_var) } else { "${swift_ident(tr.set_var)}_${ctx.m_idx}" }
-                    out.push("${ap}    $lvar ${tr.set_op} ${tr.set_expr}\n")
-                }
-                if !tr.emit_effect.is_empty() {
-                    if tr.emit_arg.is_empty() { out.push("${ap}    ${tr.emit_effect}()\n") }
-                    else if !tr.param_name.is_empty() && has_arg {
-                        out.push("${ap}    do { let ${tr.param_name} = stebeArg; ${tr.emit_effect}(${tr.emit_arg}) }\n")
-                    } else if tr.param_name.is_empty() {
-                        out.push("${ap}    ${tr.emit_effect}(${tr.emit_arg})\n")
-                    }
-                }
-                out.push("${ap}}))\n")
-                if filter_non_for_rec { out.push("${inner_p}}\n") }
-            }
-        } else if ctx.rq_opt is .Some(rq) {
-            out.push("${inner_p}stebeMatched.append((\"$cid_esc\", \"$lbl_esc\", \"\", {\n")
-            out.push("${inner_p}    guard let t_val = ${ctx.mvar}.start_${rq.name}() else { preconditionFailure(\"journey ${ctx.jname}: start_${rq.name} failed\") }\n")
-            out.push("${inner_p}    ${ctx.hoisted_ticket} = t_val\n")
-            out.push("${inner_p}}))\n")
+    out.push("${ip}let stebeHits = StebeHitCounter()\n")
+    out.push("${ip}let stebeExplicitRec = \"${escape_swift_str(explicit_rec)}\"; _ = (stebeHits, stebeExplicitRec)\n")
+    if find_flow_view_body(ctx.modules, ctx.cur_ir.flow_qname, ctx.cur_scr) is .Some(vbody) {
+        let fw = FlowWalkState {
+            ctx: ctx.clone(), comps: move comps,
+            active_collectors: collect_active_collector_comps(ctx.modules), control_map: move control_map,
         }
-        emit_scope_steps_close(opened.1, mut out)
-        out.push("${ip}}\n")
+        let uid = 0u64
+        emit_flow_walk_node(vbody, fw, ip, mut uid, mut out)
     }
     let what = if explicit_rec.is_empty() { "'${ctx.rs.action_name}'" } else { "'${ctx.rs.action_name}' (record '$explicit_rec')" }
     emit_match_dispatch(ip, MatchDispatchInfo {
@@ -231,38 +281,44 @@ pub fn emit_tap_candidates(pad: str, ctx: TapOpCtx, mut out: str) {
     out.push("${pad}}\n")
 }
 
+priv fn build_sheet_collect_prefix_args(scomp: ComponentDecl, state_var: str, init_args: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    if !state_var.is_empty() {
+        for p in scomp.params {
+            if !p.is_effect { let pn = swift_ident(p.name.text); parts.push("$pn: $state_var.$pn") }
+        }
+        parts.push("stebeState: $state_var")
+    } else if !init_args.is_empty() {
+        parts.push(init_args.clone())
+    }
+    parts.push("stebeExplicitRec: \"\"")
+    parts.push("stebeHits: stebeHits")
+    move parts
+}
+
 pub fn emit_sheet_tap_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
     let ip = "$pad    "
     out.push("${pad}do {\n")
-    if !ctx.state_var.is_empty() {
-        emit_sheet_scope_bindings(ip, ctx.sheet_name, ctx.state_var, ctx.modules, mut out)
-    } else if !ctx.rs.sheet_draft_expr.is_empty() {
-        out.push("${ip}let draft = ${ctx.rs.sheet_draft_expr}; _ = draft\n")
-    }
     out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
-    for cand in ctx.rs.candidates {
-        out.push("${ip}do {\n")
-        let opened = emit_scope_steps_open(cand.scope_steps, "", "$ip    ", mut out)
-        let inner_p = opened.0
-        let cid_esc = escape_swift_str(cand.control_id)
-        let lbl_esc = escape_swift_str(cand.human_label)
-        let dtag = if cand.dismisses_sheet { "d:" } else { "k:" }
+    out.push("${ip}let stebeHits = StebeHitCounter(); _ = stebeHits\n")
+    if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
+        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args)
+        let n_in = 0u64
+        for p in scomp.params {
+            if p.is_effect && p.name.text == ctx.rs.action_name { n_in = count_type_args(p.effect_arg_ty); break }
+        }
+        let abind = if n_in > 0 { ", stebeArg" } else { "" }
         let has_eff = !ctx.rs.sheet_save_effect.is_empty()
-        let raw_arg = map_token_expr(cand.action_arg)
-        if has_eff && !raw_arg.is_empty() {
-            out.push("${inner_p}let stebeArg = $raw_arg\n")
-            out.push("${inner_p}stebeMatched.append((\"$cid_esc\", \"$lbl_esc\", \"$dtag\\(String(describing: stebeArg))\", {\n")
-            out.push("${inner_p}    ${ctx.rs.sheet_save_effect}(stebeArg)\n")
-        } else {
-            out.push("${inner_p}stebeMatched.append((\"$cid_esc\", \"$lbl_esc\", \"$dtag\", {\n")
-            if has_eff { out.push("${inner_p}    ${ctx.rs.sheet_save_effect}()\n") }
-        }
-        if cand.dismisses_sheet {
-            out.push("${inner_p}    precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: sheet ${ctx.rs.action_name} dismiss failed\")\n")
-        }
-        out.push("${inner_p}}))\n")
-        emit_scope_steps_close(opened.1, mut out)
-        out.push("${ip}}\n")
+        let key_s = if has_eff && n_in > 0 { "(stebeDis ? \"d:\" : \"k:\") + String(describing: stebeArg)" } else { "(stebeDis ? \"d:\" : \"k:\")" }
+        let eff_call = if has_eff && n_in > 0 { "${ctx.rs.sheet_save_effect}(stebeArg)" } else if has_eff { "${ctx.rs.sheet_save_effect}()" } else { "" }
+        let cb = "${swift_ident(ctx.rs.action_name)}: { stebeCid, stebeLbl, stebeDis$abind in\n"
+        cb.push("${ip}    stebeHits.count += 1\n")
+        cb.push("${ip}    stebeMatched.append((stebeCid, stebeLbl, $key_s, {\n")
+        if !eff_call.is_empty() { cb.push("${ip}        $eff_call\n") }
+        cb.push("${ip}        if stebeDis { precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: sheet ${ctx.rs.action_name} dismiss failed\") }\n")
+        cb.push("${ip}    }))\n${ip}}")
+        parts.push(move cb)
+        out.push("${ip}stebeCollect_${scomp.name.text}(${std.text.join(parts, ", ")})\n")
     }
     emit_match_dispatch(ip, MatchDispatchInfo {
         jname: ctx.jname.clone(), what: "'${ctx.rs.action_name}'", where_lbl: ctx.sheet_name.clone(),
@@ -272,68 +328,21 @@ pub fn emit_sheet_tap_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
 }
 
 pub fn emit_sheet_dismiss_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
-    if ctx.rs.candidates.is_empty() {
+    if ctx.sheet_name.is_empty() {
         out.push("${pad}precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: dismiss failed\")\n")
         return
     }
     let ip = "$pad    "
     out.push("${pad}do {\n")
-    if !ctx.state_var.is_empty() {
-        emit_sheet_scope_bindings(ip, ctx.sheet_name, ctx.state_var, ctx.modules, mut out)
-    } else if !ctx.rs.sheet_draft_expr.is_empty() {
-        out.push("${ip}let draft = ${ctx.rs.sheet_draft_expr}; _ = draft\n")
-    }
     out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
-    for cand in ctx.rs.candidates {
-        out.push("${ip}do {\n")
-        let opened = emit_scope_steps_open(cand.scope_steps, "", "$ip    ", mut out)
-        let inner_p = opened.0
-        let cid_esc = escape_swift_str(cand.control_id)
-        let lbl_esc = escape_swift_str(cand.human_label)
-        out.push("${inner_p}stebeMatched.append((\"$cid_esc\", \"$lbl_esc\", \"dismiss\", {\n")
-        out.push("${inner_p}    precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: dismiss failed\")\n")
-        out.push("${inner_p}}))\n")
-        emit_scope_steps_close(opened.1, mut out)
-        out.push("${ip}}\n")
+    out.push("${ip}let stebeHits = StebeHitCounter(); _ = stebeHits\n")
+    if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
+        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args)
+        parts.push("stebeDismiss: { stebeCid, stebeLbl in stebeHits.count += 1; stebeMatched.append((stebeCid, stebeLbl, \"dismiss\", { precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: dismiss failed\") })) }")
+        out.push("${ip}stebeCollect_${scomp.name.text}(${std.text.join(parts, ", ")})\n")
     }
     emit_match_dispatch(ip, MatchDispatchInfo {
         jname: ctx.jname.clone(), what: "'dismiss'", where_lbl: ctx.sheet_name.clone(),
-        record_controls: ctx.record_controls, resolved_step_idx: ctx.resolved_step_idx,
-    }, mut out)
-    out.push("${pad}}\n")
-}
-
-pub fn emit_edit_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
-    let ip = "$pad    "
-    let fallback_field = ctx.rs.action_name.clone()
-    out.push("${pad}do {\n")
-    if !ctx.state_var.is_empty() {
-        emit_sheet_scope_bindings(ip, ctx.sheet_name, ctx.state_var, ctx.modules, mut out)
-    }
-    out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
-    for cand in ctx.rs.candidates {
-        out.push("${ip}do {\n")
-        let opened = emit_scope_steps_open(cand.scope_steps, "", "$ip    ", mut out)
-        let inner_p = opened.0
-        let cid_esc = escape_swift_str(cand.control_id)
-        let bpath = if !cand.action_arg.is_empty() { cand.action_arg } else { fallback_field }
-        let bpath_esc = escape_swift_str(bpath)
-        out.push("${inner_p}stebeMatched.append((\"$cid_esc\", \"Edit $fallback_field\", \"$bpath_esc\", {\n")
-        if ctx.check_guards {
-            emit_cand_bounds_check("$inner_p    ", BoundsCheckInfo {
-                jname: ctx.jname.clone(), field_name: fallback_field.clone(), val_expr: ctx.rs.step_value.clone(),
-                range_ex: cand.field_range_expr.clone(), step_ex: cand.field_step_expr.clone(),
-            }, mut out)
-        }
-        if !ctx.state_var.is_empty() {
-            out.push("${inner_p}    ${ctx.state_var}.$bpath = ${ctx.rs.step_value}\n")
-        }
-        out.push("${inner_p}}))\n")
-        emit_scope_steps_close(opened.1, mut out)
-        out.push("${ip}}\n")
-    }
-    emit_match_dispatch(ip, MatchDispatchInfo {
-        jname: ctx.jname.clone(), what: "edit '$fallback_field'", where_lbl: ctx.sheet_name.clone(),
         record_controls: ctx.record_controls, resolved_step_idx: ctx.resolved_step_idx,
     }, mut out)
     out.push("${pad}}\n")

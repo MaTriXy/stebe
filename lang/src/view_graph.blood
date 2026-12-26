@@ -14,6 +14,7 @@ pub struct WiredControlEdge {
     target_kind: str, // push | sheet | alert | dialog | state | pop | popToRoot | request | effect
     target_name: str,
     line: u64,
+    col: u64,
     control_id: str,
     guard_expr: str,
     record_binding: str,
@@ -108,7 +109,7 @@ priv fn walk_wired_node(
             flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
             control_kind: "PeerChoices", label_expr: node.peer_collection.clone(),
             action_name: node.peer_action.text.clone(), action_arg: "choice", present_summary: "",
-            target_kind: move tgt.0, target_name: move tgt.1, line: node.peer_action.span.line,
+            target_kind: move tgt.0, target_name: move tgt.1, line: node.peer_action.span.line, col: node.peer_action.span.column,
             control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
             disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
             call_args: Map.new<str, str>(),
@@ -124,7 +125,7 @@ priv fn walk_wired_node(
                     flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
                     control_kind: "NavigationLink", label_expr: move lbl,
                     action_name: move act_name, action_arg: move act_arg, present_summary: "",
-                    target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line,
+                    target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
                     control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
                     disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
                     call_args: Map.new<str, str>(),
@@ -142,7 +143,7 @@ priv fn walk_wired_node(
                 flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
                 control_kind: kind.clone(), label_expr: lbl.clone(),
                 action_name: a.action_target.clone(), action_arg: a.action_arg.clone(), present_summary: move psum,
-                target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line,
+                target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
                 control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
                 disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
                 call_args: Map.new<str, str>(),
@@ -164,7 +165,7 @@ priv fn walk_wired_node(
                     flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
                     control_kind: "ChildCallback", label_expr: "${node.name.text}.${a.label}",
                     action_name: a.action_target.clone(), action_arg: a.action_arg.clone(), present_summary: move psum,
-                    target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line,
+                    target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
                     control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
                     disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
                     call_args: inv_args.clone(),
@@ -176,7 +177,7 @@ priv fn walk_wired_node(
                     flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
                     control_kind: "ChildCallback", label_expr: "${node.name.text}.${a.label}",
                     action_name: a.expr.clone(), action_arg: "", present_summary: move psum,
-                    target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line,
+                    target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
                     control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
                     disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
                     call_args: inv_args.clone(),
@@ -277,7 +278,7 @@ priv fn resolve_target_info(name: str, act_map: Map<str, ActionDecl>, req_map: M
     ("effect", name.clone())
 }
 
-priv fn extract_call_arg(expr: str) -> str {
+pub fn extract_call_arg(expr: str) -> str {
     let lp = 0u64
     let i = 0u64
     while i < expr.len() {

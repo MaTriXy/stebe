@@ -542,6 +542,67 @@ export component DetailEditAction(syncUp: SyncUp, onEdit: effect(SyncUp)) requir
 EOF
 sed -i '' 's/Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp));/DetailEditAction(syncUp: syncUp, onEdit: openEditSyncUp);/' "$WORK/mut_comp_edit_ok/SyncUpsFlow.stebe"
 "$WORK/stebe" build "$WORK/mut_comp_edit_ok" --out "$WORK/mut_comp_edit_ok_out" --no-render > "$WORK/mut_comp_edit_ok.txt" 2>&1
+python3 - "$WORK/mut_comp_edit_ok_out/application_screen_graph.json" <<'PY'
+import json, sys
+g = json.load(open(sys.argv[1]))
+by_id = {j["journeyId"]: j["steps"] for j in g.get("journeys", [])}
+e_step1 = by_id["editSecondSyncUpCancelAndSave"][1]
+assert e_step1["controlId"] == "SyncUpDetailScreen.DetailEditAction.component.Button.onEdit.1", f"Expected rendered leaf component button ID, got: {e_step1}"
+PY
+
+mkdir -p "$WORK/mut_comp_disabled_branch"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_comp_disabled_branch/"
+cat >> "$WORK/mut_comp_disabled_branch/SyncUpDetailScreen.stebe" <<'EOF'
+
+export component DetailEditAction(syncUp: SyncUp, onEdit: effect(SyncUp)) requires {
+    slot editTrigger;
+} {
+    slot editTrigger {
+        when(syncUp.attendees.count < 3) {
+            Button(SyncCopy.editLabel, action: onEdit(syncUp)).disabled(syncUp.attendees.count < 3);
+        } else {
+            Button(SyncCopy.editLabel, action: onEdit(syncUp));
+        }
+    }
+}
+EOF
+sed -i '' 's/Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp));/DetailEditAction(syncUp: syncUp, onEdit: openEditSyncUp);/' "$WORK/mut_comp_disabled_branch/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_comp_disabled_branch" --out "$WORK/mut_comp_disabled_branch_out" --no-render > "$WORK/mut_comp_disabled_branch.txt" 2>&1
+MUT18_RC=$?
+set -e
+if [ "$MUT18_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject disabled small-team Edit branch inside reusable component DetailEditAction" >&2
+    exit 1
+fi
+grep -Eq "E_CONTROL_DISABLED|Precondition failed" "$WORK/mut_comp_disabled_branch.txt"
+
+mkdir -p "$WORK/mut_comp_shadow_rec"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_comp_shadow_rec/"
+sed -i '' 's/public func syncUp(id:/public var firstSyncUp: SyncUp { syncUps[0] }\n    public func syncUp(id:/' "$WORK/mut_comp_shadow_rec/SyncUpsStore.swift"
+sed -i '' 's/query syncUps: \[SyncUp\];/query syncUps: [SyncUp];\n    query firstSyncUp: SyncUp;/' "$WORK/mut_comp_shadow_rec/SchemaAndWorld.stebe"
+cat >> "$WORK/mut_comp_shadow_rec/SyncUpDetailScreen.stebe" <<'EOF'
+
+export component DetailEditAction(syncUp: SyncUp, fallback: SyncUp, onEdit: effect(SyncUp)) requires {
+    slot editTrigger;
+} {
+    slot editTrigger {
+        when(let syncUp = Optional(fallback)) {
+            Button(SyncCopy.editLabel, action: onEdit(syncUp));
+        }
+    }
+}
+EOF
+sed -i '' 's/Button(SyncCopy.editLabel, action: openEditSyncUp(syncUp));/DetailEditAction(syncUp: syncUp, fallback: store.firstSyncUp, onEdit: openEditSyncUp);/' "$WORK/mut_comp_shadow_rec/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" build "$WORK/mut_comp_shadow_rec" --out "$WORK/mut_comp_shadow_rec_out" --no-render > "$WORK/mut_comp_shadow_rec.txt" 2>&1
+MUT19_RC=$?
+set -e
+if [ "$MUT19_RC" -eq 0 ]; then
+    echo "FAIL: expected build to reject shadowed record when(let syncUp = Optional(fallback)) inside reusable component DetailEditAction" >&2
+    exit 1
+fi
+grep -q "Precondition failed" "$WORK/mut_comp_shadow_rec.txt"
 
 mkdir -p "$WORK/mut_comp_edit_bad"
 cp -R "$WORK/mut_comp_edit_ok"/. "$WORK/mut_comp_edit_bad/"

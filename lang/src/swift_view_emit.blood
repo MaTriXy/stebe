@@ -21,8 +21,8 @@ pub struct ViewEmitCtx {
     copy_keys: Set<str>,
 }
 
-priv fn emit_ctrl_track(ctx: ViewEmitCtx, line: u64, act_name: str, pad: str, mut out: str) {
-    let key = "${ctx.flow_qname}::${ctx.state_name}::$line::$act_name"
+priv fn emit_ctrl_track(ctx: ViewEmitCtx, span: SourceSpan, act_name: str, pad: str, mut out: str) {
+    let key = "${ctx.flow_qname}::${ctx.state_name}::${span.line}:${span.column}::$act_name"
     if ctx.control_map.lookup(key) is .Some(pair) {
         out.push("\n${pad}    .stebeTrackControl(\"${escape_swift_lit(pair.0)}\", label: \"${escape_swift_lit(pair.1)}\")")
     }
@@ -91,7 +91,7 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         out.push("${pad}                .stebeTrackText(choice.title)\n")
         out.push("${pad}        }\n")
         out.push("${pad}        .buttonStyle(.plain)\n")
-        let pkey = "${ctx.flow_qname}::${ctx.state_name}::${node.peer_action.span.line}::${node.peer_action.text}"
+        let pkey = "${ctx.flow_qname}::${ctx.state_name}::${node.peer_action.span.line}:${node.peer_action.span.column}::${node.peer_action.text}"
         if ctx.control_map.lookup(pkey) is .Some(pair) {
             out.push("${pad}        .stebeTrackControl(\"${escape_swift_lit(pair.0)}\", label: choice.title)\n")
         }
@@ -120,7 +120,7 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
             for ch in node.children { emit_view_node(ch, lvl + 1, child_ctx, mut out) }
             out.push("${pad}}")
         }
-        emit_ctrl_track(ctx, a.span.line, a.root_ident, pad, mut out)
+        emit_ctrl_track(ctx, a.span, a.root_ident, pad, mut out)
         emit_mods_swift(node.mods, lvl, child_ctx, mut out)
         out.push("\n")
         return
@@ -154,11 +154,11 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
 
     if is_button_with_title_and_role {
         let title_expr = ""; let raw_title = ""; let act_stmt = ""; let role_name = ""
-        let act_line = 0u64; let act_name = ""
+        let act_line = 0u64; let act_col = 0u64; let act_name = ""
         let extra_btn_args = Vec.new<str>()
         for a in node.args {
             if a.is_action {
-                act_stmt = format_action_stmt(a, ctx.in_flow); act_line = a.span.line; act_name = a.action_target.clone()
+                act_stmt = format_action_stmt(a, ctx.in_flow); act_line = a.span.line; act_col = a.span.column; act_name = a.action_target.clone()
             } else if a.label.is_empty() {
                 raw_title = a.expr.clone(); title_expr = map_token_expr(a.expr)
             } else {
@@ -173,7 +173,7 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         out.push("${pad}Button(${std.text.join(extra_btn_args, ", ")}) {\n")
         out.push("${pad}    Text($title_expr).modifier(StebeRole_$role_name())$ttrack\n")
         out.push("${pad}}")
-        if act_line > 0 { emit_ctrl_track(ctx, act_line, act_name, pad, mut out) }
+        if act_line > 0 { emit_ctrl_track(ctx, span_of("", act_line, act_col), act_name, pad, mut out) }
         for md in node.mods {
             if md.name.text == "role" { continue }
             emit_single_mod_swift(md, lvl, child_ctx, mut out)
@@ -235,7 +235,7 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
     }
     if node.name.text == "Button" {
         for a in node.args {
-            if a.is_action { emit_ctrl_track(ctx, a.span.line, a.action_target, pad, mut out); break }
+            if a.is_action { emit_ctrl_track(ctx, a.span, a.action_target, pad, mut out); break }
         }
     }
     emit_mods_swift(node.mods, lvl, child_ctx, mut out)

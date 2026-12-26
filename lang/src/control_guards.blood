@@ -115,6 +115,7 @@ priv fn propagate_one_pass(
                     let sub_guards = Vec.new<str>()
                     let has_open_guard = false
                     let all_disabled = true
+                    let any_disabled = false
                     let picked_dis = ""
                     let distinct_args = Set.new<str>()
                     let distinct_labels = Set.new<str>()
@@ -130,7 +131,7 @@ priv fn propagate_one_pass(
                         let sg = subst_guard_params(inr.guard_expr, amap)
                         let sd = subst_guard_params(inr.disabled_expr, amap)
                         if sd.is_empty() || is_const_false(sd) { all_disabled = false }
-                        else if picked_dis.is_empty() { picked_dis = sd.clone() }
+                        else { any_disabled = true; if picked_dis.is_empty() { picked_dis = sd.clone() } }
                         if !is_const_true(sd) {
                             if sg.is_empty() || is_const_true(sg) { has_open_guard = true }
                             else { sub_guards.push(move sg) }
@@ -144,7 +145,7 @@ priv fn propagate_one_pass(
                             if has_open_guard { break }
                         }
                     }
-                    if distinct_args.len() > 1 || distinct_labels.len() > 1 || !has_open_guard {
+                    if distinct_args.len() > 1 || distinct_labels.len() > 1 || !has_open_guard || any_disabled {
                         let base_e = edges[i].clone()
                         let first_done = false
                         for inr in inner_list {
