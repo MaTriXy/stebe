@@ -66,15 +66,7 @@ priv fn check_single_flow(f: FlowDecl, m: StebeModule, idx: SymbolIndex) fails {
                     fail err(btn.span, "E_UNKNOWN_ACTION", "alert '${al.name.text}' emits unknown target '${btn.emit_effect}'")
                 }
             }
-            if !btn.target_state.is_empty() {
-                let .Some(want_payload) = state_payloads.lookup(btn.target_state) else {
-                    fail err(btn.span, "E_STATE", "alert '${al.name.text}' targets unknown state '${btn.target_state}'")
-                }
-                if !want_payload.is_empty() {
-                    fail err(btn.span, "E_STATE_PAYLOAD",
-                        "alert '${al.name.text}' cannot transition to parameterized state '${btn.target_state}($want_payload)' without a payload")
-                }
-            }
+            check_alert_button_target(al, btn, state_payloads, route_set, f.name.text)?
         }
     }
 

@@ -58,6 +58,8 @@ var allowedAdapterModules = map[string]bool{
 	"os":                     true,
 	"UniformTypeIdentifiers": true,
 	"Network":                true,
+	"Speech":                 true,
+	"AVFAudio":               true,
 	"_Concurrency":           true,
 	"_StringProcessing":      true,
 	"_RegexParser":           true,
@@ -698,7 +700,7 @@ func classifyDisallowedModule(mod string, isAdapter bool) (code string, message 
 	}
 	if isAdapter {
 		return "E_DISALLOWED_IMPORT", fmt.Sprintf(
-			"adapter Swift file imports disallowed module %s (allowed: Foundation, Observation, SwiftData, CoreData, SQLite3, CloudKit, CryptoKit, Security, OSLog, UniformTypeIdentifiers, Network, Darwin, Swift stdlib); UI frameworks must live in .stebe modules",
+			"adapter Swift file imports disallowed module %s (allowed: Foundation, Observation, SwiftData, CoreData, SQLite3, CloudKit, CryptoKit, Security, OSLog, UniformTypeIdentifiers, Network, Speech, AVFAudio, Darwin, Swift stdlib); UI frameworks must live in .stebe modules",
 			mod,
 		)
 	}

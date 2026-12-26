@@ -227,11 +227,9 @@ pub fn resolve_and_verify_journey(
                         }
                     }
                 } else { phase = tr.target_state.clone(); nav = Vec.new<str>() }
-                if !tr.set_var.is_empty() && tr.set_var == "speakerIndex" {
-                    let spk = (local_ints.lookup("speakerIndex") ?? 0i64) + 1
-                    if wsample.child_counts.lookup("$sel_id.attendees") is .Some(tot) { step_sum = "Speaker $spk of $tot" }
-                    else { step_sum = "Speaker $spk" }
-                } else if tr.kind == "present_sheet" {
+                if tr.kind == "present_sheet" {
+                    step_sum = humanize_ident(tr.name)
+                } else if tr.kind == "stay" {
                     step_sum = humanize_ident(tr.name)
                 } else {
                     step_sum = humanize_ident(if !nav.is_empty() { nav[nav.len() - 1] } else { phase })

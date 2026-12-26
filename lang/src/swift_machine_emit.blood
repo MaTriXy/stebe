@@ -252,13 +252,25 @@ priv fn emit_machine_alerts_and_requests(ir: FlowIR, has_routes: bool, has_modal
         if md.kind == "sheet" { continue }
         for btn in md.buttons {
             out.push("    @discardableResult public mutating func confirm_${md.name}_${btn.index}() -> Bool {\n")
-            out.push("        let matched: Bool\n")
-            out.push("        if case .${swift_ident(md.swift_case)} = activeModal { matched = true }\n")
-            out.push("        else if case .${swift_ident(md.swift_case)} = dismissingModal { matched = true }\n")
-            out.push("        else { matched = false }\n")
-            out.push("        guard matched else { return false }\n")
+            let bind_push_payload = btn.nav_op == "push" && has_routes && !md.param_ty.is_empty() && !btn.target_arg.is_empty()
+            if bind_push_payload {
+                out.push("        let ${md.param_name}: ${md.param_ty}\n")
+                out.push("        if case .${swift_ident(md.swift_case)}(let p) = activeModal { ${md.param_name} = p }\n")
+                out.push("        else if case .${swift_ident(md.swift_case)}(let p) = dismissingModal { ${md.param_name} = p }\n")
+                out.push("        else { return false }\n")
+            } else {
+                out.push("        let matched: Bool\n")
+                out.push("        if case .${swift_ident(md.swift_case)} = activeModal { matched = true }\n")
+                out.push("        else if case .${swift_ident(md.swift_case)} = dismissingModal { matched = true }\n")
+                out.push("        else { matched = false }\n")
+                out.push("        guard matched else { return false }\n")
+            }
             out.push("        activeModal = nil; dismissingModal = nil; activeTicket = nil\n")
-            if !btn.target_state.is_empty() {
+            if btn.nav_op == "push" && has_routes {
+                let pexpr = if btn.target_arg.is_empty() { ".${swift_ident(btn.target_state)}" }
+                    else { ".${swift_ident(btn.target_state)}(${btn.target_arg})" }
+                out.push("        path.append($pexpr)\n")
+            } else if !btn.target_state.is_empty() {
                 if has_routes { out.push("        path.removeAll()\n") }
                 out.push("        phase = .${swift_ident(btn.target_state)}\n")
             } else if btn.nav_op == "pop" && has_routes {

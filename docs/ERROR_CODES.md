@@ -1,8 +1,8 @@
 # Stebe Error Codes & Optical Redliner Reference
 
-Stebe enforces **124 diagnostic `E_*` codes** (**117** in the Blood compiler in `lang/src/`, **6** in the Go boundary and verification guards in `internal/stebelang/`, and **`E_OPTICAL_REDLINE`** in `lang/optical_redline.swift`, which hard-gates builds using **10** objective optical layout checks). Every compile-time diagnostic reports `file:line:col: error[E_CODE]: message` alongside a concrete `fix:` hint when applicable.
+Stebe enforces **142 distinct diagnostic `E_*` codes** (**131** in the Blood compiler in `lang/src/`, **9** in the Go boundary and verification guards in `internal/stebelang/`, and **2** additional optical audit codes in `lang/optical_redline.swift`, backed by **10** objective optical layout checks plus compiler-expected text and component attribution checks). Every compile-time diagnostic reports `file:line:col: error[E_CODE]: message` alongside a concrete `fix:` hint when applicable.
 
-## 1. UI / Backend Boundary & Adapter Isolation (6 codes)
+## 1. UI / Backend Boundary & Adapter Isolation (7 codes)
 
 | Code | Trigger | Fix |
 |---|---|---|
@@ -11,6 +11,7 @@ Stebe enforces **124 diagnostic `E_*` codes** (**117** in the Blood compiler in 
 | `E_DISALLOWED_IMPORT` | Compiler-backed `swiftc -emit-imported-modules` detects an unallowlisted module import in a pure domain store (outside `Swift`/`Foundation`/`Observation`/core runtime) or in `Adapters/` (outside the narrow non-UI OS/persistence/crypto/network allowlist) | Remove the disallowed import or move non-UI OS/persistence adapters into `Adapters/` |
 | `E_AMBIENT_SIDE_EFFECT` | Pure domain store reads ambient OS state (`Date()`, `Date.now`, `Date.init()`, `UUID()`, `UUID.init()`, `Calendar.current`, `TimeZone.current`, `Locale.current`, `UserDefaults`, `URLSession.shared`, `FileManager.default`, `ProcessInfo.processInfo`, or `Bundle.main`) | Inject the capability via a declared `service` protocol and place live OS calls in `Adapters/` |
 | `E_ADAPTER_EXTENSION` | File inside `Adapters/` declares an `extension` block | Keep adapters as standalone service types rather than extending pure domain stores or models |
+| `E_EMPTY_ADAPTER_BODY` | Method inside `Adapters/` has an empty or no-op body (`{}` / `{ return }`) | Implement real OS/service behaviour in `Adapters/` instead of a stub |
 | `E_NATIVE_VIEW_REMOVED` | Legacy `native view` or `native component` declaration used | Replace with first-class Stebe components, palettes, shapes, and controls (`Slider`, `Picker`, `Toggle`, `DatePicker`, `ProgressView`, `SegmentedRing`) |
 
 ## 2. Syntax, Lexing & Canonical Formatting (9 codes)
@@ -80,6 +81,8 @@ Stebe enforces **124 diagnostic `E_*` codes** (**117** in the Blood compiler in 
 
 | Code | Trigger | Fix |
 |---|---|---|
+| `E_UNKNOWN_BUTTON_ROLE` | `Button(role: ...)` uses a role case not defined in the installed iOS 27 SwiftUI SDK | Use a valid SDK `ButtonRole` (`.cancel`, `.close`, `.confirm`, or `.destructive`) |
+| `E_CANCEL_MUTATES` | `.cancellationAction` button invokes a mutating action instead of dismissing cleanly | Use `action: dismiss` on `.cancellationAction` controls so cancel never saves |
 | `E_SOFT_DEPRECATED` | Uses `NavigationView`, `.cornerRadius`, `.foregroundColor`, `.accentColor`, `.navigationBarTitle`, `.navigationBarItems`, `.navigationBarHidden`, `.tabItem`, `.statusBarHidden`, or `.toolbarBackground` | Replace with the iOS 27 equivalent printed in the diagnostic (`NavigationStack`, `.clipShape`, `.foregroundStyle`, `.tint`, `.navigationTitle`, `.toolbar`, `.toolbarVisibility`, `Tab(...)`, `.toolbarBackgroundVisibility`) |
 | `E_TOOLBAR_ROLE` | `.role(...)` attached inside `.toolbar` / `ToolbarItem` | Remove `.role(...)` so native iOS 27 Liquid Glass styles toolbar controls |
 | `E_DUPLICATE_SHEET_CTA` | Sheet pairs a `.confirmationAction` toolbar button with a prominent/filled full-width body CTA button | Keep a single native confirmation button in `.toolbar` |
@@ -89,11 +92,13 @@ Stebe enforces **124 diagnostic `E_*` codes** (**117** in the Blood compiler in 
 | `E_CONTENT_BUILDER_OVERLOAD` | `.overlay(View(...))` or `.background(View(...))` argument form (SDK 27 `@ContentBuilder` hazard) | Use trailing-closure `.overlay { ... }` / `.background { ... }` |
 | `E_MONOSPACE_PROSE` | Full `monospaced` font family on low-rank prose (`rank <= 2`) without `custom` | Use proportional SF Pro with `tabular: true` (`.monospacedDigit()`) or mark `custom` |
 
-## 6. Component Slot & Variant Contracts (5 codes)
+## 6. Component Slot, Effect & Variant Contracts (7 codes)
 
 | Code | Trigger | Fix |
 |---|---|---|
 | `E_MISSING_SLOT` | Component declares a `requires` slot that is omitted from its view body | Place every required `slot <name> { ... }` unconditionally |
+| `E_EMPTY_SLOT` | Required `slot` body is empty (contains no views) | Populate the slot with real view content |
+| `E_UNUSED_EFFECT` | Component or sheet declares an `effect(...)` parameter that no live control invokes | Wire the effect parameter to a reachable interactive control or remove it |
 | `E_DROPPED_SLOT` | Variant omits a required slot from its base component | Keep all required slots in the variant body |
 | `E_DEMOTED_SLOT` | Variant hides a required slot inside a `Menu` without explicit permission | Keep the slot visible or declare `demote <slot> to menu` |
 | `E_UNKNOWN_SLOT` | `slot <name>` not declared in `requires` | Declare the slot in `requires { slot <name>; }` |
@@ -117,6 +122,10 @@ Stebe enforces **124 diagnostic `E_*` codes** (**117** in the Blood compiler in 
 | `E_UNWIRED_ACTION` | Declared `action` is not triggered by any control in one of its `from` states | Wire a control to the action, remove the state from `from`, or declare it as `event` if external |
 | `E_UNWIRED_REQUEST` | Declared `request` is not triggered by any control in one of its `from` states | Wire a control to trigger the request or remove the state from `from` |
 | `E_DEAD_BUTTON` | `Button` or interactive control has no wired action/effect/dismiss | Wire the control to a declared action, effect, or `dismiss` |
+| `E_DEAD_GUARD` | Control is guarded by a statically false condition (`when(false)`, `unless(true)`, or always-false branch) | Fix the guard expression or remove the unreachable control |
+| `E_CONTROL_DISABLED` | Control is permanently disabled (`.disabled(true)` or statically true disabled guard) | Bind `.disabled(...)` to a real dynamic condition or remove the dead control |
+| `E_DUP_SESSION` | Duplicate `session <name>` declaration in a flow | Give each screen-scoped `session` a unique name |
+| `E_UNKNOWN_LOCAL` | Flow `action` mutates (`set`) an undeclared `local` variable | Declare `local <name>: <Type> = <init>;` on the flow |
 | `E_ALERT_REF` | Action presents an undeclared `alert` or `dialog` | Declare the `alert` / `dialog` in the flow |
 | `E_DUP_ALERT` | Duplicate `alert` or `dialog` name in a flow | Rename one declaration |
 | `E_SHEET_REF` | Action presents an undeclared `sheet` | Declare and import the target `sheet` |
@@ -147,6 +156,8 @@ Stebe enforces **124 diagnostic `E_*` codes** (**117** in the Blood compiler in 
 | `E_DUP_STORE_MEMBER` | Duplicate `query`, `command`, or `request` name inside a `store` declaration | Give every member inside the `store` a unique name |
 | `E_UNKNOWN_STORE_MEMBER` | Flow `action` or `alert` emits `store.<member>` that is not declared as a `command` on that `store` | Declare `command <member>(...);` inside the `store` declaration |
 | `E_STORE_REQUEST_MISMATCH` | `fails { ... }` set on a flow `request` disagrees with the matching `request` declared on its `store` | Align `fails { ... }` between the `store` and `flow` declarations |
+| `E_STORE_NEEDS_MISMATCH` | `app` repeats `model <Store> needs { ... }` with a service list that disagrees with `store <Store> needs { ... }` | Declare `needs { ... }` once on `store` (or keep both lists identical) |
+| `E_PREVIEW_ADAPTER_IN_LIVE` | `provide live` binds a preview/mock/in-memory/fixed/failing service implementation | Bind concrete production adapters in `provide live` (keep preview implementations in `provide preview` / `provide test`) |
 | `E_SERVICE` | Malformed `service` method declaration | Declare valid typed methods in `export service` |
 | `E_UNKNOWN_SERVICE` | `needs { ... }` or `provide` references an undeclared service | Declare and import `export service <Name>` |
 | `E_MISSING_PREVIEW_WORLD` | `app` omits `provide preview { ... }` | Add at least one `provide preview { ... }` world so storyboards and journeys can run deterministically |
@@ -163,15 +174,22 @@ Stebe enforces **124 diagnostic `E_*` codes** (**117** in the Blood compiler in 
 | `E_JOURNEY_ILLEGAL` | Journey taps or emits an action illegal in the current simulated state | Sequence journey steps through legal transitions |
 | `E_JOURNEY_TAP_EVENT` | Journey uses `tap` on a system `event` instead of `emit` | Use `emit <eventName>;` for external/system events |
 | `E_JOURNEY_EMIT_ACTION` | Journey uses `emit` on a user `action` instead of `tap` | Use `tap <actionName>;` for user-triggered actions |
+| `E_JOURNEY_NO_CONTROL` | Journey attempts to `tap` an action with no rendered control in the current state | Wire a visible control for the action in that state or remove the invalid step |
+| `E_JOURNEY_GUARD_FALSE` | Journey taps a control whose guard evaluates false in the current state | Reach the prerequisite state first (diagnostic reports current progress and available action) |
+| `E_UNKNOWN_RECORD_ID` | Journey selects a record ID that does not exist (or belongs to the wrong entity type) in the active world's `.textproto` sample | Pass a valid entity ID of the expected type from the active world sample |
+| `E_UNWIRED_EDIT` | Journey `edit <field> = <value>` targets a field with no rendered editable control (`TextField`, `Slider`, `Toggle`, `Picker`, `DatePicker`) in the active sheet | Render an editable control bound to that field or fix the journey step |
 | `E_MISSING_VERIFICATION` | `.stebe` app has zero compiled `journey` blocks and zero store contract tests in `Tests/` during `stebe build` | Add at least one `journey` in your `.stebe` app or a store contract test in `Tests/Exercise<Store>.swift` (or pass `--allow-unverified` explicitly) |
 
-## 9. Optical Layout Redliner Hard Gate (`E_OPTICAL_REDLINE` + 10 checks in `stebe build`)
+## 9. Optical Layout Redliner & Capture Honesty Hard Gate (`E_OPTICAL_REDLINE` + 10 checks in `stebe build`)
 
-Run automatically on every rendered native storyboard frame (`layout.txt` + annotated `layout.png`). Any optical **error** fails `stebe build` with exit code `1` and `error[E_OPTICAL_REDLINE]`, preserving `layout.txt` and `layout.png` for inspection:
+Run automatically on every rendered native storyboard frame (`layout.txt` + annotated `layout.png`). Any optical or capture-completeness **error** fails `stebe build` with exit code `1` and `error[E_OPTICAL_REDLINE]`, preserving `layout.txt` and `layout.png` for inspection:
 
 | Code | Severity | What it catches |
 |---|---|---|
-| `E_OPTICAL_REDLINE` | **build error** | Hard-gate diagnostic emitted when one or more frames report any optical error below |
+| `E_OPTICAL_REDLINE` | **build error** | Hard-gate diagnostic emitted when one or more frames report any optical or capture error below |
+| `E_CAPTURE_BLIND` | **build error** | Rendered frame dropped expected text boxes or component instance attribution (refuses a fake clean verdict on blind captures) |
+| `E_MISSING_CAPTURE` | **build error** | One or more declared screens, appearances, or journey steps failed to produce a native capture |
+| `E_MISSING_EXPECTED_TEXT` | **build error** | Rendered frame is missing compiler-expected runtime text for its resolved screen or journey state |
 | `TEXT_TRUNCATED` | **error** | Rendered label clips or ellipses text inside its frame |
 | `SMALL_HIT_TARGET` | **error** | Interactive control box renders below Apple's `44pt` touch-target minimum |
 | `WRAPPED_BADGE` | **error** | Compact pill/badge wraps onto multiple lines |

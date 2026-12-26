@@ -13,6 +13,10 @@ public struct FixedClock: Clock {
     public func nowIso() -> String {
         iso
     }
+
+    public func sleepOneSecond() async -> Bool {
+        false
+    }
 }
 
 public struct InMemoryPersistence: Persistence {
@@ -41,10 +45,112 @@ public struct PreviewSystemSettings: SystemSettings {
     public func openAppSettings() {}
 }
 
+public struct PreviewSpeechRecognizer: SpeechRecognizer {
+    public let status: SpeechAuthStatus
+    public let chunks: [String]
+    public let shouldFail: Bool
+
+    public init(
+        status: SpeechAuthStatus = .authorized,
+        chunks: [String] = [],
+        shouldFail: Bool = false
+    ) {
+        self.status = status
+        self.chunks = chunks
+        self.shouldFail = shouldFail
+    }
+
+    public func authorizationStatus() -> SpeechAuthStatus {
+        status
+    }
+
+    public func requestAuthorization() async -> SpeechAuthStatus {
+        status == .notDetermined ? .authorized : status
+    }
+
+    public func startTranscription() async -> AsyncThrowingStream<String, Error> {
+        let emitChunks = chunks
+        let failAtEnd = shouldFail
+        return AsyncThrowingStream { continuation in
+            for chunk in emitChunks {
+                continuation.yield(chunk)
+            }
+            if failAtEnd {
+                continuation.finish(throwing: CocoaError(.featureUnsupported))
+            } else {
+                continuation.finish()
+            }
+        }
+    }
+}
+
+public struct DeniedSpeechRecognizer: SpeechRecognizer {
+    public init() {}
+
+    public func authorizationStatus() -> SpeechAuthStatus { .denied }
+    public func requestAuthorization() async -> SpeechAuthStatus { .denied }
+    public func startTranscription() async -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
+public struct RestrictedSpeechRecognizer: SpeechRecognizer {
+    public init() {}
+
+    public func authorizationStatus() -> SpeechAuthStatus { .restricted }
+    public func requestAuthorization() async -> SpeechAuthStatus { .restricted }
+    public func startTranscription() async -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
+public final class PreviewSoundPlayer: SoundPlayer, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _loadedFiles: [String] = []
+    private var _playCount: Int = 0
+
+    public init() {}
+
+    public var loadedFiles: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _loadedFiles
+    }
+
+    public var playCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return _playCount
+    }
+
+    public func load(fileName: String) {
+        lock.lock()
+        _loadedFiles.append(fileName)
+        lock.unlock()
+    }
+
+    public func play() {
+        lock.lock()
+        _playCount += 1
+        lock.unlock()
+    }
+}
+
+public enum SyncUpFormFocus: Hashable, Sendable {
+    case title
+    case attendee(String)
+}
+
 // App-specific domain projections and pure-Foundation draft mutations on Protobuf types.
 public extension SyncUp {
     var duration: Duration {
         Duration.seconds(Int(max(durationMinutes, 1)) * 60)
+    }
+
+    var totalSeconds: Int {
+        Int(max(durationMinutes, 1)) * 60
+    }
+
+    var secondsPerAttendee: Int {
+        max(1, totalSeconds / max(attendees.count, 1))
     }
 
     var attendeeCount: Int {
@@ -57,6 +163,10 @@ public extension SyncUp {
 
     func sheetTitle(isNew: Bool, newTitle: LocalizedStringResource) -> LocalizedStringResource {
         isNew ? newTitle : LocalizedStringResource(stringLiteral: displayTitle)
+    }
+
+    func ref(_ meeting: Meeting) -> SyncUpMeetingRef {
+        SyncUpMeetingRef(syncUpId: id, meetingId: meeting.id)
     }
 
     private func nextAttendeeId() -> String {
@@ -96,23 +206,31 @@ public final class SyncUpsStore {
     public var loadErrorMessage: String = "The data couldn't be read because it isn't in the correct format."
     public var persistenceErrorMessage: String? = nil
     public var speakerIndexBySyncUpId: [String: Int] = [:]
+    public var secondsElapsedBySyncUpId: [String: Int] = [:]
+    public var liveTranscriptBySyncUpId: [String: String] = [:]
     public var settingsOpenCount: Int = 0
     private let fallbackCatalog: SyncUpsCatalog
     private let clock: any Clock
     private let persistence: any Persistence
     private let systemSettings: any SystemSettings
+    private let speechRecognizer: any SpeechRecognizer
+    private let soundPlayer: any SoundPlayer
 
     public init(
         catalog: SyncUpsCatalog? = nil,
         clock: any Clock,
         persistence: any Persistence,
-        systemSettings: any SystemSettings = PreviewSystemSettings()
+        systemSettings: any SystemSettings = PreviewSystemSettings(),
+        speechRecognizer: any SpeechRecognizer = PreviewSpeechRecognizer(),
+        soundPlayer: any SoundPlayer = PreviewSoundPlayer()
     ) {
         let seed = catalog ?? SyncUpsCatalog(syncUps: [])
         self.fallbackCatalog = seed
         self.clock = clock
         self.persistence = persistence
         self.systemSettings = systemSettings
+        self.speechRecognizer = speechRecognizer
+        self.soundPlayer = soundPlayer
         do {
             if let loaded = try persistence.loadSyncUps() {
                 self.syncUps = loaded
@@ -125,6 +243,14 @@ public final class SyncUpsStore {
             self.hasLoadError = true
             self.loadErrorMessage = "Saved sync-ups could not be read: \(error.localizedDescription)"
         }
+    }
+
+    public var isSpeechDenied: Bool {
+        speechRecognizer.authorizationStatus() == .denied
+    }
+
+    public var isSpeechRestricted: Bool {
+        speechRecognizer.authorizationStatus() == .restricted
     }
 
     @discardableResult
@@ -162,6 +288,10 @@ public final class SyncUpsStore {
 
     public func meeting(for ref: SyncUpMeetingRef) -> Meeting? {
         syncUp(id: ref.syncUpId)?.meetings.first(where: { $0.id == ref.meetingId })
+    }
+
+    public func meetingDate(for ref: SyncUpMeetingRef) -> Date {
+        meeting(for: ref)?.date ?? Date(timeIntervalSince1970: 0)
     }
 
     private var nextGeneratedId: Int = 1
@@ -240,14 +370,40 @@ public final class SyncUpsStore {
     public func deleteSyncUp(id: String) {
         syncUps.removeAll { $0.id == id }
         speakerIndexBySyncUpId.removeValue(forKey: id)
+        secondsElapsedBySyncUpId.removeValue(forKey: id)
+        liveTranscriptBySyncUpId.removeValue(forKey: id)
+        persistIfConfigured()
+    }
+
+    public func deleteMeetingsHandler(for syncUpId: String) -> (IndexSet) -> Void {
+        { [weak self] offsets in
+            self?.deleteMeetings(for: syncUpId, offsets: offsets)
+        }
+    }
+
+    public func deleteMeetings(for syncUpId: String, offsets: IndexSet) {
+        guard let idx = syncUps.firstIndex(where: { $0.id == syncUpId }) else { return }
+        for offset in offsets.sorted(by: >) {
+            if syncUps[idx].meetings.indices.contains(offset) {
+                syncUps[idx].meetings.remove(at: offset)
+            }
+        }
         persistIfConfigured()
     }
 
     public func loadSampleData() {
         syncUps = fallbackCatalog.syncUps
         speakerIndexBySyncUpId = [:]
+        secondsElapsedBySyncUpId = [:]
+        liveTranscriptBySyncUpId = [:]
         hasLoadError = false
         _ = persistIfConfigured()
+    }
+
+    public func beginRecording(_ syncUpId: String) {
+        speakerIndexBySyncUpId[syncUpId] = 0
+        secondsElapsedBySyncUpId[syncUpId] = 0
+        liveTranscriptBySyncUpId[syncUpId] = ""
     }
 
     public func saveMeeting(for syncUpId: String) {
@@ -255,10 +411,12 @@ public final class SyncUpsStore {
         let m = Meeting(
             id: nextId("meeting"),
             dateIso: clock.nowIso(),
-            transcript: "Recorded sync-up for \(syncUps[idx].displayTitle)."
+            transcript: liveTranscriptBySyncUpId[syncUpId] ?? ""
         )
         syncUps[idx].meetings.insert(m, at: 0)
         speakerIndexBySyncUpId[syncUpId] = 0
+        secondsElapsedBySyncUpId[syncUpId] = 0
+        liveTranscriptBySyncUpId[syncUpId] = ""
         persistIfConfigured()
     }
 
@@ -267,7 +425,88 @@ public final class SyncUpsStore {
         let total = max(target.attendees.count, 1)
         let cur = speakerIndexBySyncUpId[syncUpId] ?? 0
         if cur + 1 < total {
-            speakerIndexBySyncUpId[syncUpId] = cur + 1
+            let nextIdx = cur + 1
+            speakerIndexBySyncUpId[syncUpId] = nextIdx
+            secondsElapsedBySyncUpId[syncUpId] = nextIdx * target.secondsPerAttendee
+            soundPlayer.play()
+        }
+    }
+
+    public func runRecordingSession(
+        syncUpId: String,
+        isModalPresented: @escaping @MainActor () -> Bool,
+        onAdvanceSpeaker: @escaping @MainActor (String) -> Void,
+        onAutoFinish: @escaping @MainActor () -> Void,
+        onSpeechFailure: @escaping @MainActor () -> Void
+    ) async {
+        beginRecording(syncUpId)
+        soundPlayer.load(fileName: "ding.wav")
+        let initialStatus = speechRecognizer.authorizationStatus()
+        let authorization = initialStatus == .notDetermined
+            ? await speechRecognizer.requestAuthorization()
+            : initialStatus
+
+        await withTaskGroup(of: Void.self) { group in
+            if authorization == .authorized {
+                group.addTask {
+                    await self.runSpeechTask(syncUpId: syncUpId, onSpeechFailure: onSpeechFailure)
+                }
+            }
+            group.addTask {
+                await self.runTimerTask(
+                    syncUpId: syncUpId,
+                    isModalPresented: isModalPresented,
+                    onAdvanceSpeaker: onAdvanceSpeaker,
+                    onAutoFinish: onAutoFinish
+                )
+            }
+        }
+    }
+
+    private func runSpeechTask(
+        syncUpId: String,
+        onSpeechFailure: @escaping @MainActor () -> Void
+    ) async {
+        let stream = await speechRecognizer.startTranscription()
+        do {
+            for try await text in stream {
+                guard !Task.isCancelled else { break }
+                liveTranscriptBySyncUpId[syncUpId] = text
+            }
+        } catch {
+            if !Task.isCancelled {
+                let existing = liveTranscriptBySyncUpId[syncUpId] ?? ""
+                if !existing.isEmpty {
+                    liveTranscriptBySyncUpId[syncUpId] = existing + " ❌"
+                }
+                onSpeechFailure()
+            }
+        }
+    }
+
+    private func runTimerTask(
+        syncUpId: String,
+        isModalPresented: @escaping @MainActor () -> Bool,
+        onAdvanceSpeaker: @escaping @MainActor (String) -> Void,
+        onAutoFinish: @escaping @MainActor () -> Void
+    ) async {
+        while await clock.sleepOneSecond() {
+            guard !Task.isCancelled else { break }
+            if isModalPresented() { continue }
+            guard let target = syncUp(id: syncUpId) else { break }
+            let elapsed = (secondsElapsedBySyncUpId[syncUpId] ?? 0) + 1
+            secondsElapsedBySyncUpId[syncUpId] = elapsed
+            let perSpeaker = target.secondsPerAttendee
+            if elapsed.isMultiple(of: perSpeaker) {
+                let curIdx = speakerIndexBySyncUpId[syncUpId] ?? 0
+                let lastIdx = max(target.attendees.count, 1) - 1
+                if curIdx >= lastIdx {
+                    saveMeeting(for: syncUpId)
+                    onAutoFinish()
+                    break
+                }
+                onAdvanceSpeaker(syncUpId)
+            }
         }
     }
 
@@ -296,19 +535,18 @@ public final class SyncUpsStore {
     }
 
     public func recordingProgress(for syncUp: SyncUp) -> Double {
-        Double(completedSpeakers(for: syncUp)) / Double(totalSpeakers(for: syncUp))
+        let total = max(syncUp.totalSeconds, 1)
+        let elapsed = min(secondsElapsedBySyncUpId[syncUp.id] ?? 0, total)
+        return Double(elapsed) / Double(total)
     }
 
     public func elapsedDuration(for syncUp: SyncUp) -> Duration {
-        let totalSeconds = Int(max(syncUp.durationMinutes, 1)) * 60
-        let elapsed = Int(Double(totalSeconds) * recordingProgress(for: syncUp))
-        return Duration.seconds(elapsed)
+        Duration.seconds(secondsElapsedBySyncUpId[syncUp.id] ?? 0)
     }
 
     public func remainingDuration(for syncUp: SyncUp) -> Duration {
-        let totalSeconds = Int(max(syncUp.durationMinutes, 1)) * 60
-        let elapsed = Int(Double(totalSeconds) * recordingProgress(for: syncUp))
-        return Duration.seconds(max(totalSeconds - elapsed, 0))
+        let elapsed = secondsElapsedBySyncUpId[syncUp.id] ?? 0
+        return Duration.seconds(max(syncUp.totalSeconds - elapsed, 0))
     }
 
     public func openSettings() {

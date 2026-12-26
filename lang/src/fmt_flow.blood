@@ -18,8 +18,10 @@ pub fn fmt_component(mut w: FmtWriter, c: ComponentDecl) {
     }
     for lv in c.locals {
         w.flush_comments_to(lv.name.span.line, 1)
-        if lv.is_focus { w.out.push("    focus ${lv.name.text}: ${lv.ty};\n") }
-        else { w.out.push("    local ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n") }
+        if lv.is_focus {
+            if lv.init_expr.is_empty() { w.out.push("    focus ${lv.name.text}: ${lv.ty};\n") }
+            else { w.out.push("    focus ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n") }
+        } else { w.out.push("    local ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n") }
     }
     if !c.locals.is_empty() { w.out.push("\n") }
     fmt_view_node(mut w, c.body, 1)
@@ -58,8 +60,10 @@ pub fn fmt_flow(mut w: FmtWriter, f: FlowDecl) {
     if !f.locals.is_empty() {
         for lv in f.locals {
             w.flush_comments_to(lv.name.span.line, 1)
-            if lv.is_focus { w.out.push("    focus ${lv.name.text}: ${lv.ty};\n") }
-            else { w.out.push("    local ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n") }
+            if lv.is_focus {
+                if lv.init_expr.is_empty() { w.out.push("    focus ${lv.name.text}: ${lv.ty};\n") }
+                else { w.out.push("    focus ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n") }
+            } else { w.out.push("    local ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n") }
         }
         wrote = true
     }
@@ -93,7 +97,10 @@ pub fn fmt_flow(mut w: FmtWriter, f: FlowDecl) {
                 let em_p = if b.emit_effect.is_empty() { "" }
                     else if b.emit_arg.is_empty() { "emit ${b.emit_effect}, " }
                     else { "emit ${b.emit_effect}(${b.emit_arg}), " }
-                let dest = if !b.target_state.is_empty() { "become ${b.target_state}" }
+                let dest = if b.nav_op == "push" {
+                        if b.target_arg.is_empty() { "push ${b.target_state}" } else { "push ${b.target_state}(${b.target_arg})" }
+                    }
+                    else if !b.target_state.is_empty() { "become ${b.target_state}" }
                     else if !b.nav_op.is_empty() { b.nav_op.clone() }
                     else { "dismiss" }
                 w.out.push("        button ${b.label_expr}$role_p -> $em_p$dest;\n")

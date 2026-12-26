@@ -52,8 +52,7 @@ priv fn Parser.parse_alert(mut p: Parser, is_dialog: bool) -> AlertDecl fails { 
             p.expect("->")?
             let emit_eff = ""
             let emit_arg = ""
-            let target_st = ""
-            let nav_op = ""
+            let target_st = ""; let target_arg = ""; let nav_op = ""
             if p.eat("emit") {
                 emit_eff = p.parse_dotted_path()?.0
                 if p.eat("(") && !p.eat(")") {
@@ -63,19 +62,18 @@ priv fn Parser.parse_alert(mut p: Parser, is_dialog: bool) -> AlertDecl fails { 
                 }
                 let _ = p.eat(",")
             }
-            if p.eat("become") {
-                target_st = p.expect_ident()?.text
-            } else if p.eat("pop") {
-                nav_op = "pop"
-            } else if p.eat("popToRoot") {
-                nav_op = "popToRoot"
-            } else {
-                p.expect("dismiss")?
+            if p.eat("become") { target_st = p.expect_ident()?.text }
+            else if p.eat("push") {
+                nav_op = "push"; target_st = p.expect_ident()?.text
+                if p.eat("(") && !p.eat(")") { target_arg = p.parse_view_arg()?.expr; p.expect(")")? }
             }
+            else if p.eat("pop") { nav_op = "pop" }
+            else if p.eat("popToRoot") { nav_op = "popToRoot" }
+            else { p.expect("dismiss")? }
             p.expect_semi()?
             buttons.push(AlertButtonDecl {
                 label_expr: move lbl, role_kind: move role_kind, nav_op: move nav_op,
-                target_state: move target_st, emit_effect: move emit_eff, emit_arg: move emit_arg, span: kw.span,
+                target_state: move target_st, target_arg: move target_arg, emit_effect: move emit_eff, emit_arg: move emit_arg, span: kw.span,
             })
         } else {
             fail err(kw.span, "E_PARSE", "unexpected alert field '${kw.text}'")

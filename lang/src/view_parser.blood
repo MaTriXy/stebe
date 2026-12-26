@@ -114,6 +114,14 @@ pub fn Parser.parse_type_name(mut p: Parser) -> str fails { Problem } {
     } else {
         p.parse_dotted_path()?.0
     }
+    if p.eat("<") {
+        let gargs = Vec.new<str>()
+        while !p.eat(">") {
+            gargs.push(p.parse_type_name()?)
+            if !p.eat(",") { p.expect(">")?; break }
+        }
+        base = "$base<${std.text.join(gargs, ", ")}>"
+    }
     if p.eat("?") { "$base?" } else { move base }
 }
 

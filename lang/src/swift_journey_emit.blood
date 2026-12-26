@@ -160,7 +160,9 @@ priv fn emit_bisimulation_for_flow(app: AppDecl, ir: FlowIR, modules: Vec<StebeM
             out.push("                let gotOk = machine.confirm_${md.name}_${btn.index}()\n")
             out.push("                precondition(gotOk == wantOk, \"$fname step \\(step) confirm_${md.name}_${btn.index} mismatch\")\n")
             out.push("                if wantOk {\n                    refModal = nil; refPending = nil; refTicket = nil\n")
-            if !btn.target_state.is_empty() {
+            if btn.nav_op == "push" && has_routes {
+                out.push("                    refNav.append(\"${btn.target_state}\")\n")
+            } else if !btn.target_state.is_empty() {
                 out.push("                    refNav.removeAll(); refPhase = \"${btn.target_state}\"\n")
             } else if btn.nav_op == "pop" && has_routes {
                 out.push("                    if !refNav.isEmpty { refNav.removeLast() }\n")

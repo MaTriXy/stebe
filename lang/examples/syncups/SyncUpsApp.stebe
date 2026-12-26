@@ -15,6 +15,8 @@ app SyncUps {
         Clock.Live;
         Persistence.File;
         SystemSettings.Live;
+        SpeechRecognizer.Live;
+        SoundPlayer.Live;
     }
 
     provide preview {
@@ -22,6 +24,8 @@ app SyncUps {
         Clock.Fixed("2026-12-25T09:41:00Z");
         Persistence.InMemory;
         SystemSettings.Preview;
+        SpeechRecognizer.Preview;
+        SoundPlayer.Preview;
     }
 
     provide test "loadError" {
@@ -29,6 +33,26 @@ app SyncUps {
         Clock.Fixed("2026-12-25T09:41:00Z");
         Persistence.Failing;
         SystemSettings.Preview;
+        SpeechRecognizer.Preview;
+        SoundPlayer.Preview;
+    }
+
+    provide test "speechDenied" {
+        seed: defaultSyncUps;
+        Clock.Fixed("2026-12-25T09:41:00Z");
+        Persistence.InMemory;
+        SystemSettings.Preview;
+        SpeechRecognizer.Denied;
+        SoundPlayer.Preview;
+    }
+
+    provide test "speechRestricted" {
+        seed: defaultSyncUps;
+        Clock.Fixed("2026-12-25T09:41:00Z");
+        Persistence.InMemory;
+        SystemSettings.Preview;
+        SpeechRecognizer.Restricted;
+        SoundPlayer.Preview;
     }
 
     journey editFromListAndDetail using preview {
@@ -98,12 +122,16 @@ app SyncUps {
         dismiss;
     }
 
-    journey speechPermissionAlerts using preview {
+    journey speechDeniedAlert using speechDenied {
         tap openDetail;
-        emit showSpeechDenied;
+        tap showSpeechDenied;
         capture speechDeniedAlert;
         dismiss;
-        emit showSpeechRestricted;
+    }
+
+    journey speechRestrictedAlert using speechRestricted {
+        tap openDetail;
+        tap showSpeechRestricted;
         capture speechRestrictedAlert;
         dismiss;
     }

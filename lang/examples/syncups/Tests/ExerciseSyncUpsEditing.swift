@@ -169,6 +169,76 @@ struct ExerciseSyncUpsEditing {
         _ = badSaveStore.commitExistingSyncUp(failDraft)
         precondition(badSaveStore.persistenceErrorMessage != nil, "failed save must surface persistenceErrorMessage")
 
-        print("PASS: SyncUpsStore model checks passed (injected Clock/Persistence, create vs update, vanished-record guard, Int32 duration, recording, delete, reloadSyncUps, local persistence, error handling).")
+        // 13. Live recording session: 1s ticks advance elapsed/remaining, auto-advance speaker with chime,
+        // stream real speech transcription into saved meeting, pause during modal, and auto-finish on last speaker.
+        actor SteppingClock: Clock {
+            private var remainingTicks: Int
+            nonisolated let iso: String
+            init(iso: String, ticks: Int) { self.iso = iso; self.remainingTicks = ticks }
+            nonisolated func nowIso() -> String { iso }
+            func sleepOneSecond() async -> Bool {
+                guard remainingTicks > 0 else { return false }
+                remainingTicks -= 1
+                return true
+            }
+        }
+        let sound = PreviewSoundPlayer()
+        // Design has 1 min (60s) and 6 attendees -> 10s per speaker; 60 ticks finishes all 6 speakers.
+        let sessionStore = SyncUpsStore(
+            catalog: StebeSample_defaultSyncUps.value,
+            clock: SteppingClock(iso: fixedIso, ticks: 65),
+            persistence: InMemoryPersistence(),
+            speechRecognizer: PreviewSpeechRecognizer(status: .authorized, chunks: ["Ship Gate 2", "Ship Gate 2 cleanly"]),
+            soundPlayer: sound
+        )
+        var advancedCount = 0
+        var autoFinished = false
+        var speechFailed = false
+        sessionStore.beginRecording("design")
+        await sessionStore.runRecordingSession(
+            syncUpId: "design",
+            isModalPresented: { false },
+            onAdvanceSpeaker: { id in
+                advancedCount += 1
+                sessionStore.nextSpeaker(id)
+            },
+            onAutoFinish: { autoFinished = true },
+            onSpeechFailure: { speechFailed = true }
+        )
+        precondition(sound.loadedFiles == ["ding.wav"], "session must load ding.wav")
+        precondition(advancedCount == 5, "6-attendee meeting must auto-advance 5 times, got \(advancedCount)")
+        precondition(sound.playCount == 5, "chime must play once per speaker transition, got \(sound.playCount)")
+        precondition(autoFinished, "final speaker timeout must auto-finish meeting")
+        precondition(!speechFailed, "successful speech stream must not trigger failure")
+        precondition(sessionStore.syncUp(id: "design")?.meetings.first?.transcript == "Ship Gate 2 cleanly",
+                     "saved meeting must store real live transcript")
+
+        // 14. Failing speech recognizer appends failure marker to partial transcript and invokes onSpeechFailure.
+        let failSpeechStore = SyncUpsStore(
+            catalog: StebeSample_defaultSyncUps.value,
+            clock: FixedClock(fixedIso),
+            persistence: InMemoryPersistence(),
+            speechRecognizer: PreviewSpeechRecognizer(status: .authorized, chunks: ["Partial words"], shouldFail: true),
+            soundPlayer: PreviewSoundPlayer()
+        )
+        var failNotified = false
+        failSpeechStore.beginRecording("eng")
+        await failSpeechStore.runRecordingSession(
+            syncUpId: "eng",
+            isModalPresented: { false },
+            onAdvanceSpeaker: { _ in },
+            onAutoFinish: {},
+            onSpeechFailure: { failNotified = true }
+        )
+        precondition(failNotified, "speech failure must invoke onSpeechFailure callback")
+        precondition(failSpeechStore.liveTranscriptBySyncUpId["eng"] == "Partial words ❌",
+                     "speech failure must append failure marker to non-empty transcript")
+
+        // 15. Past meeting swipe-to-delete removes the selected meeting and persists.
+        let meetingsBefore = sessionStore.syncUp(id: "design")!.meetings.count
+        sessionStore.deleteMeetings(for: "design", offsets: IndexSet(integer: 0))
+        precondition(sessionStore.syncUp(id: "design")!.meetings.count == meetingsBefore - 1)
+
+        print("PASS: SyncUpsStore model checks passed (injected Clock/Persistence/Speech/Sound, recording session, timer auto-advance, chime, live transcript, failure recovery, relaunch persistence).")
     }
 }

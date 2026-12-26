@@ -25,17 +25,17 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
         button SyncCopy.yesLabel(destructive) -> emit store.deleteSyncUp(id: syncUpId), pop;
         button SyncCopy.nevermindLabel(cancel) -> dismiss;
     }
-    alert speechDenied {
+    alert speechDenied(syncUpId: String) sample: store.sampleSyncUpId {
         title: SyncCopy.speechDeniedTitle;
         message: SyncCopy.speechDeniedMessage;
-        button SyncCopy.continueNoRecord -> dismiss;
+        button SyncCopy.continueNoRecord -> emit store.beginRecording(syncUpId), push recording(syncUpId);
         button SyncCopy.openSettings -> emit store.openSettings, dismiss;
         button SyncCopy.cancelLabel(cancel) -> dismiss;
     }
-    alert speechRestricted {
+    alert speechRestricted(syncUpId: String) sample: store.sampleSyncUpId {
         title: SyncCopy.speechRestrictedTitle;
         message: SyncCopy.speechRestrictedMsg;
-        button SyncCopy.continueNoRecord -> dismiss;
+        button SyncCopy.continueNoRecord -> emit store.beginRecording(syncUpId), push recording(syncUpId);
         button SyncCopy.cancelLabel(cancel) -> dismiss;
     }
     alert endMeeting(syncUpId: String) sample: store.sampleSyncUpId {
@@ -58,6 +58,8 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
         button SyncCopy.discardMeeting(destructive) -> pop;
     }
 
+    session recordingSession on recording -> store.runRecordingSession(syncUpId: syncUpId, isModalPresented: isModalPresented, onAdvanceSpeaker: nextSpeaker, onAutoFinish: completeRecording, onSpeechFailure: reportSpeechFailure);
+
     request reloadSyncUps from list, listLoadError -> loadingSyncUps fails { failed } {
         on .loaded -> become list;
         on fail .failed -> become listLoadError;
@@ -73,19 +75,20 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     action openMeeting(meetingRef: SyncUpMeetingRef) from detail { push transcript(meetingRef); }
     action requestDelete(syncUpId: String) from detail { present alert deleteConfirm(syncUpId); }
     action startMeeting(syncUpId: String) from detail { set speakerIndex = 0, push recording(syncUpId); }
-    event showSpeechDenied from detail whenIdle { present alert speechDenied; }
-    event showSpeechRestricted from detail whenIdle { present alert speechRestricted; }
+    action showSpeechDenied(syncUpId: String) from detail { present alert speechDenied(syncUpId); }
+    action showSpeechRestricted(syncUpId: String) from detail { present alert speechRestricted(syncUpId); }
     action nextSpeaker(syncUpId: String) from recording {
         set speakerIndex += 1, emit store.nextSpeaker(syncUpId), stay;
     }
     action finishLastSpeaker(syncUpId: String) from recording { present alert endMeetingSaveOnly(syncUpId); }
     action requestEndMeeting(syncUpId: String) from recording { present alert endMeeting(syncUpId); }
+    event completeRecording from recording whenIdle { pop; }
     event reportSpeechFailure from recording whenIdle { present alert speechFailed; }
 
     view list {
         when(store.hasLoadError) {
             SyncUpsLoadErrorView(
-                errorMessage: store.loadErrorMessage,
+                store: store,
                 onRetry: reloadSyncUps,
                 onLoadSampleData: loadSampleData,
                 onAddSyncUp: openNewSyncUp,
@@ -122,7 +125,7 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
 
     view listLoadError {
         SyncUpsLoadErrorView(
-            errorMessage: store.loadErrorMessage,
+            store: store,
             onRetry: reloadSyncUps,
             onLoadSampleData: loadSampleData,
             onAddSyncUp: openNewSyncUp,
@@ -132,21 +135,22 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     view detail {
         when(let syncUp = store.syncUp(id: syncUpId)) {
             List {
-                SyncUpInfoRows(syncUp: syncUp, onStartMeeting: startMeeting);
+                SyncUpInfoRows(
+                    syncUp: syncUp,
+                    store: store,
+                    onStartMeeting: startMeeting,
+                    onSpeechDenied: showSpeechDenied,
+                    onSpeechRestricted: showSpeechRestricted,
+                );
                 unless(syncUp.meetings.isEmpty) {
                     Section(SyncCopy.sectionPast) {
                         ForEach(syncUp.meetings) { meeting in
-                            NavigationLink(to: openMeeting(store.meetingRef(syncUpId: syncUp.id, meetingId: meeting.id))) {
-                                SyncUpMeetingRow(meeting: meeting);
-                            }
+                            NavigationLink(to: openMeeting(syncUp.ref(meeting))) { SyncUpMeetingRow(meeting: meeting); }
                         }
+                        .onDelete(perform: store.deleteMeetingsHandler(for: syncUp.id));
                     }
                 }
-                SyncUpAttendeesSection(attendees: syncUp.attendees);
-                Section {
-                    Button(SyncCopy.deleteLabel, role: .destructive, action: requestDelete(syncUp.id))
-                        .frame(maxWidth: .infinity);
-                }
+                SyncUpAttendeesSection(syncUp: syncUp, onRequestDelete: requestDelete);
             }
             .navigationTitle(syncUp.displayTitle)
             .toolbar {
@@ -158,11 +162,7 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     }
 
     view transcript {
-        when(let syncUp = store.syncUp(id: meetingRef.syncUpId)) {
-            when(let meeting = store.meeting(for: meetingRef)) {
-                MeetingTranscriptView(meeting: meeting, syncUp: syncUp);
-            }
-        }
+        MeetingTranscriptView(store: store, meetingRef: meetingRef);
     }
 
     view recording {

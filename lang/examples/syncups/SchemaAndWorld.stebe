@@ -5,6 +5,7 @@ export sample defaultSyncUps: SyncUpsCatalog from "default_syncups.textproto";
 
 export service Clock {
     nowIso() -> String;
+    sleepOneSecond() async -> Bool;
 }
 
 export service Persistence {
@@ -16,11 +17,24 @@ export service SystemSettings {
     openAppSettings() -> Void;
 }
 
-export store SyncUpsStore needs { Clock, Persistence, SystemSettings } {
+export service SpeechRecognizer {
+    authorizationStatus() -> SpeechAuthStatus;
+    requestAuthorization() async -> SpeechAuthStatus;
+    startTranscription() async -> AsyncThrowingStream<String, Error>;
+}
+
+export service SoundPlayer {
+    load(fileName: String) -> Void;
+    play() -> Void;
+}
+
+export store SyncUpsStore needs { Clock, Persistence, SystemSettings, SpeechRecognizer, SoundPlayer } {
     query syncUps: [SyncUp];
     query hasLoadError: Bool;
     query loadErrorMessage: String;
     query persistenceErrorMessage: String?;
+    query isSpeechDenied: Bool;
+    query isSpeechRestricted: Bool;
     query syncUp(id: String) -> SyncUp?;
     query meetingRef(syncUpId: String, meetingId: String) -> SyncUpMeetingRef;
     query meeting(for: SyncUpMeetingRef) -> Meeting?;
@@ -28,6 +42,7 @@ export store SyncUpsStore needs { Clock, Persistence, SystemSettings } {
     command updateSyncUp(_ edited: SyncUp);
     command deleteSyncUp(id: String);
     command loadSampleData();
+    command beginRecording(_ syncUpId: String);
     command saveMeeting(for: String);
     command nextSpeaker(_ syncUpId: String);
     command openSettings();

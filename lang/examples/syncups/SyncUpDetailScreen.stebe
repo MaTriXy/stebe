@@ -3,15 +3,33 @@ import DesignSystem;
 import CopyDeck;
 import SchemaAndWorld;
 
-export component SyncUpInfoRows(syncUp: SyncUp, onStartMeeting: effect(String)) requires {
+export component SyncUpInfoRows(
+    syncUp: SyncUp,
+    store: SyncUpsStore,
+    onStartMeeting: effect(String),
+    onSpeechDenied: effect(String),
+    onSpeechRestricted: effect(String),
+) requires {
     slot startAction;
     slot lengthRow;
     slot themeRow;
 } {
     Section(SyncCopy.sectionInfo) {
         slot startAction {
-            Button(action: onStartMeeting(syncUp.id)) {
-                Label(SyncCopy.startMeeting, icon: icon.timer).role(primaryLink);
+            when(store.isSpeechDenied) {
+                Button(action: onSpeechDenied(syncUp.id)) {
+                    Label(SyncCopy.startMeeting, icon: icon.timer).role(primaryLink);
+                }
+            } else {
+                when(store.isSpeechRestricted) {
+                    Button(action: onSpeechRestricted(syncUp.id)) {
+                        Label(SyncCopy.startMeeting, icon: icon.timer).role(primaryLink);
+                    }
+                } else {
+                    Button(action: onStartMeeting(syncUp.id)) {
+                        Label(SyncCopy.startMeeting, icon: icon.timer).role(primaryLink);
+                    }
+                }
             }
         }
         slot lengthRow {
@@ -49,13 +67,22 @@ export component SyncUpMeetingRow(meeting: Meeting) requires {
     }
 }
 
-export component SyncUpAttendeesSection(attendees: [Attendee]) requires {
+export component SyncUpAttendeesSection(syncUp: SyncUp, onRequestDelete: effect(String)) requires {
     slot attendeeList;
+    slot deleteAction;
 } {
-    Section(SyncCopy.sectionPeople) {
-        slot attendeeList {
-            ForEach(attendees) { person in
-                Label(person.name, icon: icon.person).role(rowLabel);
+    Group {
+        Section(SyncCopy.sectionPeople) {
+            slot attendeeList {
+                ForEach(syncUp.attendees) { person in
+                    Label(person.name, icon: icon.person).role(rowLabel);
+                }
+            }
+        }
+        Section {
+            slot deleteAction {
+                Button(SyncCopy.deleteLabel, role: .destructive, action: onRequestDelete(syncUp.id))
+                    .frame(maxWidth: .infinity);
             }
         }
     }

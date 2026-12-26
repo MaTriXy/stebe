@@ -85,6 +85,8 @@ public final class PureDomainStore {
 	liveAdapter := `import Foundation
 import SwiftData
 import SQLite3
+import Speech
+import AVFAudio
 
 public protocol ClockService {
     func nowIso() -> String

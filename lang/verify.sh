@@ -371,7 +371,7 @@ fi
 
 mkdir -p "$WORK/mut_cond_title"
 cp -R "$ROOT/examples/syncups"/. "$WORK/mut_cond_title/"
-sed -i '' 's/TextField(SyncCopy.titlePlaceholder, text: \$edited.title);/when(let _ = edited.meetings.first) { TextField(SyncCopy.titlePlaceholder, text: \$edited.title); }/' "$WORK/mut_cond_title/SyncUpFormSheet.stebe"
+sed -i '' 's/TextField(SyncCopy.titlePlaceholder, text: \$edited.title)\.focused(\$focusedField, equals: \.title);/when(let _ = edited.meetings.first) { TextField(SyncCopy.titlePlaceholder, text: \$edited.title); }/' "$WORK/mut_cond_title/SyncUpFormSheet.stebe"
 set +e
 "$WORK/stebe" build "$WORK/mut_cond_title" --out "$WORK/mut_cond_title_out" --no-render > "$WORK/mut_cond_title.txt" 2>&1
 MUT6_RC=$?
@@ -436,7 +436,7 @@ fi
 
 mkdir -p "$WORK/mut_hidden_title"
 cp -R "$ROOT/examples/syncups"/. "$WORK/mut_hidden_title/"
-sed -i '' 's/TextField(SyncCopy.titlePlaceholder, text: \$edited.title);/TextField(SyncCopy.titlePlaceholder, text: \$edited.title).hidden();/' "$WORK/mut_hidden_title/SyncUpFormSheet.stebe"
+sed -i '' 's/TextField(SyncCopy.titlePlaceholder, text: \$edited.title)\.focused(\$focusedField, equals: \.title);/TextField(SyncCopy.titlePlaceholder, text: \$edited.title).hidden();/' "$WORK/mut_hidden_title/SyncUpFormSheet.stebe"
 set +e
 "$WORK/stebe" check "$WORK/mut_hidden_title" > "$WORK/mut_hidden_title.txt" 2>&1
 MUT11_RC=$?
@@ -677,7 +677,7 @@ export component GuardedTitleField(title: binding(String), placeholder: Localize
     }
 }
 EOF
-sed -i '' 's/TextField(SyncCopy.titlePlaceholder, text: \$edited.title);/GuardedTitleField(title: $edited.title, placeholder: SyncCopy.titlePlaceholder);/' "$WORK/mut_bound_field_local/SyncUpFormSheet.stebe"
+sed -i '' 's/TextField(SyncCopy.titlePlaceholder, text: \$edited.title)\.focused(\$focusedField, equals: \.title);/GuardedTitleField(title: $edited.title, placeholder: SyncCopy.titlePlaceholder);/' "$WORK/mut_bound_field_local/SyncUpFormSheet.stebe"
 set +e
 "$WORK/stebe" build "$WORK/mut_bound_field_local" --out "$WORK/mut_bound_field_local_out" --no-render > "$WORK/mut_bound_field_local.txt" 2>&1
 MUT20_RC=$?
@@ -701,7 +701,7 @@ grep -q "start_screen_site_id:" "$WORK/syncups_graph.txt"
 grep -q "display_title:" "$WORK/syncups_graph.txt"
 grep -q "expected_text_count:" "$WORK/syncups_graph.txt"
 grep -q "expected_components:" "$WORK/syncups_graph.txt"
-grep -q 'state_summary: "Speaker 6 of 6"' "$WORK/syncups_graph.txt"
+grep -q 'state_summary: "Next Speaker"' "$WORK/syncups_graph.txt"
 python3 - "$WORK/gen_syncups/application_screen_graph.json" <<'PY'
 import json, sys
 g = json.load(open(sys.argv[1]))

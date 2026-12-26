@@ -790,7 +790,7 @@ func ApplyResolvedJourneyControls(
 					st.HumanLabel = rc.HumanLabel
 				}
 			}
-			if !strings.HasPrefix(st.StateSummary, "Edit ") && !strings.HasPrefix(st.StateSummary, "Speaker ") {
+			if !strings.HasPrefix(st.StateSummary, "Edit ") {
 				siteKey := fmt.Sprintf("journey.%s.step_%d|%s", j.JourneyId, idx, j.WorldName)
 				if nt := navByKey[siteKey]; nt != "" {
 					st.StateSummary = nt
