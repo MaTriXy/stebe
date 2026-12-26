@@ -300,6 +300,8 @@ const CompiledJourneyStepRecord = {
   5: ['controlId', 'string'],
   6: ['targetScreenSiteId', 'string'],
   7: ['targetStateId', 'string'],
+  8: ['renderedPngPath', 'string'],
+  9: ['stateSummary', 'string'],
 }
 
 const CompiledJourneyRecord = {
@@ -308,6 +310,7 @@ const CompiledJourneyRecord = {
   3: ['worldName', 'string'],
   4: ['startScreenSiteId', 'string'],
   5: ['steps', CompiledJourneyStepRecord, true],
+  6: ['startRenderedPngPath', 'string'],
 }
 
 const AlignmentRail = {

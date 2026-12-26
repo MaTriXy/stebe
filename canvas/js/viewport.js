@@ -52,8 +52,8 @@ export function trace(tree, screen) {
 
 const nodes = new WeakMap()
 
-function phone(s, current, entry, redline) {
-  let node = nodes.get(s)
+function phone(s, current, entry, redline, frame = s) {
+  let node = nodes.get(frame)
   if (!node) {
     node = document.createElement('article')
     node.dataset.screen = s.index
@@ -61,8 +61,8 @@ function phone(s, current, entry, redline) {
     node.setAttribute('aria-label',s.title)
     node.innerHTML = `${entry ? '<span class="origin">→ Start</span>' : ''}
       <div class="caption"><span>${escape(s.title)}</span><i class="partial" title="Unverified measurements"></i></div>
-      ${device(s,true)}<div class="callouts"></div>`
-    nodes.set(s,node)
+      ${device(frame,frame === s)}<div class="callouts"></div>`
+    nodes.set(frame,node)
   }
   const style = `left:${s.x}px;top:${s.y}px;width:${s.width+20}px;height:${s.height+20}px;--size:${s.size}`
   node.style.cssText = style
@@ -96,7 +96,7 @@ export function drawCanvas(model, state) {
   if (!subset && !mode && !journey) overview = {tree,w,h,position:[tx,ty,scale]}
   routes(tree)
   const visible = subset ? group : screens
-  phones.replaceChildren(...visible.map(s => phone(s,single,s === tree.entry,redline)))
+  phones.replaceChildren(...visible.map(s => phone(s,single,s === tree.entry,redline,journey?.stops[state.step].frame)))
   for (const child of phones.children) {
     const screen = screens[child.dataset.screen]
     inspect(child, screen, {redline, component, current:single, selected:selected?.screen === screen ? selected : null})
