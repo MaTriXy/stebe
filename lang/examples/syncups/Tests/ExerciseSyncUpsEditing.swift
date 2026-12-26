@@ -31,10 +31,12 @@ struct ExerciseSyncUpsEditing {
         listDraft.title = "Platform Engineering"
         listDraft.durationMinutes = Int32(15)
         listDraft.theme = .sky
-        listDraft.appendEmptyAttendee()
+        let addedId = listDraft.appendEmptyAttendee()
+        precondition(addedId == listDraft.attendees.last?.id, "appendEmptyAttendee must return new attendee ID for focus")
         listDraft.attendees[listDraft.attendees.count - 1].name = "Blob IV"
-        listDraft.deleteAttendees(IndexSet(integer: 0))
+        let focusAfterDelete = listDraft.deleteAttendees(IndexSet(integer: 0))
         precondition(listDraft.attendees.count == 2)
+        precondition(focusAfterDelete == listDraft.attendees[0].id, "deleteAttendees must return nearest remaining attendee ID for focus")
         listDraft.attendees.insert(Attendee(id: "e1", name: "Blob"), at: 0)
         precondition(store.commitExistingSyncUp(listDraft), "updating existing Engineering must succeed")
 
@@ -63,9 +65,9 @@ struct ExerciseSyncUpsEditing {
 
         // 6. Recording Engineering uses injected Clock and appends a meeting with exact fixed timestamp.
         let engBeforeRec = store.syncUp(id: "eng")!
-        precondition(store.currentSpeaker(for: engBeforeRec) == "Blob")
+        precondition(store.currentSpeaker(for: engBeforeRec, speakerIndex: 0) == "Blob")
         store.nextSpeaker("eng")
-        precondition(store.currentSpeaker(for: engBeforeRec) == "Blob Jr")
+        precondition(store.currentSpeaker(for: engBeforeRec, speakerIndex: 1) == "Blob Jr")
         store.saveMeeting(for: "eng")
         precondition(store.syncUp(id: "eng")?.meetings.count == 1)
         precondition(store.syncUp(id: "eng")?.meetings.first?.dateIso == fixedIso, "saveMeeting must use injected Clock")
@@ -171,22 +173,11 @@ struct ExerciseSyncUpsEditing {
 
         // 13. Live recording session: 1s ticks advance elapsed/remaining, auto-advance speaker with chime,
         // stream real speech transcription into saved meeting, pause during modal, and auto-finish on last speaker.
-        actor SteppingClock: Clock {
-            private var remainingTicks: Int
-            nonisolated let iso: String
-            init(iso: String, ticks: Int) { self.iso = iso; self.remainingTicks = ticks }
-            nonisolated func nowIso() -> String { iso }
-            func sleepOneSecond() async -> Bool {
-                guard remainingTicks > 0 else { return false }
-                remainingTicks -= 1
-                return true
-            }
-        }
         let sound = PreviewSoundPlayer()
         // Design has 1 min (60s) and 6 attendees -> 10s per speaker; 60 ticks finishes all 6 speakers.
         let sessionStore = SyncUpsStore(
             catalog: StebeSample_defaultSyncUps.value,
-            clock: SteppingClock(iso: fixedIso, ticks: 65),
+            clock: SteppingClock(fixedIso, ticks: 65),
             persistence: InMemoryPersistence(),
             speechRecognizer: PreviewSpeechRecognizer(status: .authorized, chunks: ["Ship Gate 2", "Ship Gate 2 cleanly"]),
             soundPlayer: sound

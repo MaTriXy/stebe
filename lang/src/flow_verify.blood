@@ -133,7 +133,14 @@ pub fn verify_flow_ir(ir: FlowIR) fails { Problem } {
                         let nphase = cur.phase.clone()
                         let nnav = cur.nav.clone()
                         if btn.nav_op == "push" && !btn.target_state.is_empty() {
-                            if !contains_str(nnav, btn.target_state) { nnav.push(btn.target_state.clone()) }
+                            if contains_str(nnav, btn.target_state) {
+                                if !is_route_recursive(ir, btn.target_state) {
+                                    let trace = format_trace(nodes, qi, "alert(${md.name}[${btn.index}]) -> push ${btn.target_state}")
+                                    fail err_fix(flow_span(ir, btn.line), "E_NAV_CYCLE",
+                                        "navigation push cycle in '${ir.name}': alert '${md.name}' can push '${btn.target_state}' recursively (trace: $trace)",
+                                        "break the push cycle or declare `recursive route ${btn.target_state}` if unbounded drill-down is intended")
+                                }
+                            } else { nnav.push(btn.target_state.clone()) }
                         } else if !btn.target_state.is_empty() {
                             nphase = btn.target_state.clone()
                             nnav = Vec.new<str>()

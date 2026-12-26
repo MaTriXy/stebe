@@ -258,12 +258,39 @@ func hashSwiftInputs(tag string, files []string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil))[:20], nil
 }
 
+func deriveCapabilityPlistEntries(files []string) string {
+	hasSpeech := false
+	hasAudio := false
+	for _, path := range files {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		for _, imp := range scanSwiftImports(lexSwift(string(raw))) {
+			switch imp.module {
+			case "Speech":
+				hasSpeech = true
+			case "AVFAudio":
+				hasAudio = true
+			}
+		}
+	}
+	var b strings.Builder
+	if hasSpeech {
+		b.WriteString("<key>NSSpeechRecognitionUsageDescription</key><string>Used to transcribe live meetings.</string>\n")
+	}
+	if hasSpeech || hasAudio {
+		b.WriteString("<key>NSMicrophoneUsageDescription</key><string>Used to capture audio during meetings.</string>\n")
+	}
+	return b.String()
+}
+
 func buildSimulatorProduct(name, source, bundle string) error {
 	files, err := collectAppBuildSwiftFiles(source)
 	if err != nil {
 		return err
 	}
-	cacheKey, err := hashSwiftInputs("stebe-simapp-v1:"+name+":", files)
+	cacheKey, err := hashSwiftInputs("stebe-simapp-v2:"+name+":", files)
 	if err != nil {
 		return err
 	}
@@ -279,6 +306,7 @@ func buildSimulatorProduct(name, source, bundle string) error {
 	if err := os.MkdirAll(bundle, 0755); err != nil {
 		return err
 	}
+	capEntries := deriveCapabilityPlistEntries(files)
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>%[1]s</string>
@@ -293,8 +321,8 @@ func buildSimulatorProduct(name, source, bundle string) error {
 <key>UIApplicationSceneManifest</key><dict>
 <key>UIApplicationSupportsMultipleScenes</key><false/>
 </dict>
-</dict></plist>
-`, name, strings.ReplaceAll(name, "_", "-"))
+%[3]s</dict></plist>
+`, name, strings.ReplaceAll(name, "_", "-"), capEntries)
 	if err := os.WriteFile(filepath.Join(bundle, "Info.plist"), []byte(plist), 0644); err != nil {
 		return err
 	}

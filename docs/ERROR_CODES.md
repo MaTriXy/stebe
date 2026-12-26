@@ -1,6 +1,6 @@
 # Stebe Error Codes & Optical Redliner Reference
 
-Stebe enforces **142 distinct diagnostic `E_*` codes** (**131** in the Blood compiler in `lang/src/`, **9** in the Go boundary and verification guards in `internal/stebelang/`, and **2** additional optical audit codes in `lang/optical_redline.swift`, backed by **10** objective optical layout checks plus compiler-expected text and component attribution checks). Every compile-time diagnostic reports `file:line:col: error[E_CODE]: message` alongside a concrete `fix:` hint when applicable.
+Stebe enforces **143 distinct diagnostic `E_*` codes** (**132** in the Blood compiler in `lang/src/`, **9** in the Go boundary and verification guards in `internal/stebelang/`, and **2** additional optical audit codes in `lang/optical_redline.swift`, backed by **10** objective optical layout checks plus compiler-expected text and component attribution checks). Every compile-time diagnostic reports `file:line:col: error[E_CODE]: message` alongside a concrete `fix:` hint when applicable.
 
 ## 1. UI / Backend Boundary & Adapter Isolation (7 codes)
 
@@ -175,6 +175,7 @@ Stebe enforces **142 distinct diagnostic `E_*` codes** (**131** in the Blood com
 | `E_JOURNEY_TAP_EVENT` | Journey uses `tap` on a system `event` instead of `emit` | Use `emit <eventName>;` for external/system events |
 | `E_JOURNEY_EMIT_ACTION` | Journey uses `emit` on a user `action` instead of `tap` | Use `tap <actionName>;` for user-triggered actions |
 | `E_JOURNEY_NO_CONTROL` | Journey attempts to `tap` an action with no rendered control in the current state | Wire a visible control for the action in that state or remove the invalid step |
+| `E_JOURNEY_SESSION` | Journey runs (`run <session>`) a screen-scoped `session` that is not declared on the current flow | Declare `session <name> on <state> -> ...;` on the flow or fix the journey step |
 | `E_JOURNEY_GUARD_FALSE` | Journey taps a control whose guard evaluates false in the current state | Reach the prerequisite state first (diagnostic reports current progress and available action) |
 | `E_UNKNOWN_RECORD_ID` | Journey selects a record ID that does not exist (or belongs to the wrong entity type) in the active world's `.textproto` sample | Pass a valid entity ID of the expected type from the active world sample |
 | `E_UNWIRED_EDIT` | Journey `edit <field> = <value>` targets a field with no rendered editable control (`TextField`, `Slider`, `Toggle`, `Picker`, `DatePicker`) in the active sheet | Render an editable control bound to that field or fix the journey step |

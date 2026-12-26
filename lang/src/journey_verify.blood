@@ -269,6 +269,27 @@ pub fn resolve_and_verify_journey(
             if phase != st.target { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' calls 'timeout ${st.target}' while in state '$phase'") }
             phase = move mt; nav = Vec.new<str>(); pending_req = ""
             out_steps.push(mk_step(StepBase { kind: "timeout", before: before_site, after: "${cur_ir.name}.$phase", world: wname.clone(), act: "timeout_${st.target}", lbl: "Timeout", exp_scr: phase.clone(), rec_id: sel_id.clone(), summary: humanize_ident(phase) }))
+        } else if st.kind.text == "confirm" || st.kind.text == "run" {
+            let sim = JourneySimMut {
+                phase: phase.clone(), nav: nav.clone(), active_modal: active_modal.clone(),
+                modal_kind: modal_kind.clone(), modal_name: modal_name.clone(), modal_sheet_q: modal_sheet_q.clone(),
+                modal_is_new: modal_is_new.clone(), pending_req: pending_req.clone(),
+                local_ints: local_ints.clone(), local_bools: local_bools.clone(),
+            }
+            let sctx = JourneyStepCtx {
+                jname: j.name.text.clone(), cur_scr: cur_scr.clone(),
+                before_site: move before_site, wname: wname.clone(), sel_id: sel_id.clone(),
+            }
+            let rs = if st.kind.text == "confirm" {
+                verify_confirm_step(sctx, st, cur_ir, copy_map, mut sim)?
+            } else {
+                verify_run_session_step(sctx, st, cur_ir, modules, mut sim)?
+            }
+            phase = move sim.phase; nav = move sim.nav; active_modal = move sim.active_modal
+            modal_kind = move sim.modal_kind; modal_name = move sim.modal_name; modal_sheet_q = move sim.modal_sheet_q
+            modal_is_new = move sim.modal_is_new; pending_req = move sim.pending_req
+            local_ints = move sim.local_ints; local_bools = move sim.local_bools
+            out_steps.push(move rs)
         } else if st.kind.text == "capture" {
             if st.target.is_empty() { fail err(st.kind.span, "E_JOURNEY_STEP", "capture step requires a name") }
             let rs = mk_step(StepBase { kind: "capture", before: before_site.clone(), after: before_site, world: wname.clone(), act: st.target.clone(), lbl: humanize_ident(st.target), exp_scr: cur_scr, rec_id: sel_id.clone(), summary: "" })

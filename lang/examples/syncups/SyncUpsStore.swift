@@ -19,6 +19,26 @@ public struct FixedClock: Clock {
     }
 }
 
+public actor SteppingClock: Clock {
+    private var remainingTicks: Int
+    public nonisolated let iso: String
+
+    public init(_ iso: String, ticks: Int) {
+        self.iso = iso
+        self.remainingTicks = ticks
+    }
+
+    public nonisolated func nowIso() -> String {
+        iso
+    }
+
+    public func sleepOneSecond() async -> Bool {
+        guard remainingTicks > 0 else { return false }
+        remainingTicks -= 1
+        return true
+    }
+}
+
 public struct InMemoryPersistence: Persistence {
     public init() {}
 
@@ -80,6 +100,24 @@ public struct PreviewSpeechRecognizer: SpeechRecognizer {
             } else {
                 continuation.finish()
             }
+        }
+    }
+}
+
+public struct ScriptedSpeechRecognizer: SpeechRecognizer {
+    public let transcript: String
+
+    public init(_ transcript: String) {
+        self.transcript = transcript
+    }
+
+    public func authorizationStatus() -> SpeechAuthStatus { .authorized }
+    public func requestAuthorization() async -> SpeechAuthStatus { .authorized }
+    public func startTranscription() async -> AsyncThrowingStream<String, Error> {
+        let text = transcript
+        return AsyncThrowingStream { continuation in
+            continuation.yield(text)
+            continuation.finish()
         }
     }
 }
@@ -176,7 +214,8 @@ public extension SyncUp {
         return "\(id)-att-\(n)"
     }
 
-    mutating func deleteAttendees(_ offsets: IndexSet) {
+    @discardableResult
+    mutating func deleteAttendees(_ offsets: IndexSet) -> String? {
         for index in offsets.sorted(by: >) {
             if attendees.indices.contains(index) {
                 attendees.remove(at: index)
@@ -185,10 +224,16 @@ public extension SyncUp {
         if attendees.isEmpty {
             attendees.append(Attendee(id: nextAttendeeId(), name: ""))
         }
+        guard let firstIndex = offsets.first else { return nil }
+        let focusIndex = min(firstIndex, attendees.count - 1)
+        return attendees[focusIndex].id
     }
 
-    mutating func appendEmptyAttendee() {
-        attendees.append(Attendee(id: nextAttendeeId(), name: ""))
+    @discardableResult
+    mutating func appendEmptyAttendee() -> String {
+        let newId = nextAttendeeId()
+        attendees.append(Attendee(id: newId, name: ""))
+        return newId
     }
 }
 
@@ -205,7 +250,6 @@ public final class SyncUpsStore {
     public var hasLoadError: Bool = false
     public var loadErrorMessage: String = "The data couldn't be read because it isn't in the correct format."
     public var persistenceErrorMessage: String? = nil
-    public var speakerIndexBySyncUpId: [String: Int] = [:]
     public var secondsElapsedBySyncUpId: [String: Int] = [:]
     public var liveTranscriptBySyncUpId: [String: String] = [:]
     public var settingsOpenCount: Int = 0
@@ -369,7 +413,6 @@ public final class SyncUpsStore {
 
     public func deleteSyncUp(id: String) {
         syncUps.removeAll { $0.id == id }
-        speakerIndexBySyncUpId.removeValue(forKey: id)
         secondsElapsedBySyncUpId.removeValue(forKey: id)
         liveTranscriptBySyncUpId.removeValue(forKey: id)
         persistIfConfigured()
@@ -393,7 +436,6 @@ public final class SyncUpsStore {
 
     public func loadSampleData() {
         syncUps = fallbackCatalog.syncUps
-        speakerIndexBySyncUpId = [:]
         secondsElapsedBySyncUpId = [:]
         liveTranscriptBySyncUpId = [:]
         hasLoadError = false
@@ -401,7 +443,6 @@ public final class SyncUpsStore {
     }
 
     public func beginRecording(_ syncUpId: String) {
-        speakerIndexBySyncUpId[syncUpId] = 0
         secondsElapsedBySyncUpId[syncUpId] = 0
         liveTranscriptBySyncUpId[syncUpId] = ""
     }
@@ -414,7 +455,6 @@ public final class SyncUpsStore {
             transcript: liveTranscriptBySyncUpId[syncUpId] ?? ""
         )
         syncUps[idx].meetings.insert(m, at: 0)
-        speakerIndexBySyncUpId[syncUpId] = 0
         secondsElapsedBySyncUpId[syncUpId] = 0
         liveTranscriptBySyncUpId[syncUpId] = ""
         persistIfConfigured()
@@ -422,14 +462,11 @@ public final class SyncUpsStore {
 
     public func nextSpeaker(_ syncUpId: String) {
         guard let target = syncUp(id: syncUpId) else { return }
-        let total = max(target.attendees.count, 1)
-        let cur = speakerIndexBySyncUpId[syncUpId] ?? 0
-        if cur + 1 < total {
-            let nextIdx = cur + 1
-            speakerIndexBySyncUpId[syncUpId] = nextIdx
-            secondsElapsedBySyncUpId[syncUpId] = nextIdx * target.secondsPerAttendee
-            soundPlayer.play()
-        }
+        let perSpeaker = target.secondsPerAttendee
+        let cur = secondsElapsedBySyncUpId[syncUpId] ?? 0
+        let nextBoundary = ((cur / perSpeaker) + 1) * perSpeaker
+        secondsElapsedBySyncUpId[syncUpId] = min(nextBoundary, target.totalSeconds)
+        soundPlayer.play()
     }
 
     public func runRecordingSession(
@@ -498,40 +535,37 @@ public final class SyncUpsStore {
             secondsElapsedBySyncUpId[syncUpId] = elapsed
             let perSpeaker = target.secondsPerAttendee
             if elapsed.isMultiple(of: perSpeaker) {
-                let curIdx = speakerIndexBySyncUpId[syncUpId] ?? 0
-                let lastIdx = max(target.attendees.count, 1) - 1
-                if curIdx >= lastIdx {
+                let completedCount = elapsed / perSpeaker
+                let totalSpeakers = max(target.attendees.count, 1)
+                if completedCount >= totalSpeakers {
                     saveMeeting(for: syncUpId)
                     onAutoFinish()
                     break
                 }
+                // Advance flow speaker index + chime without double-jumping elapsed seconds.
+                secondsElapsedBySyncUpId[syncUpId] = (completedCount - 1) * perSpeaker
                 onAdvanceSpeaker(syncUpId)
             }
         }
     }
 
-    public func completedSpeakers(for syncUp: SyncUp) -> Int {
-        min((speakerIndexBySyncUpId[syncUp.id] ?? 0) + 1, max(syncUp.attendees.count, 1))
+    public func completedSpeakers(for syncUp: SyncUp, speakerIndex: Int) -> Int {
+        min(max(speakerIndex, 0) + 1, max(syncUp.attendees.count, 1))
     }
 
     public func totalSpeakers(for syncUp: SyncUp) -> Int {
         max(syncUp.attendees.count, 1)
     }
 
-    public func currentSpeaker(for syncUp: SyncUp) -> String {
+    public func currentSpeaker(for syncUp: SyncUp, speakerIndex: Int) -> String {
         guard !syncUp.attendees.isEmpty else { return "Someone" }
-        let idx = min(speakerIndexBySyncUpId[syncUp.id] ?? 0, syncUp.attendees.count - 1)
+        let idx = min(max(speakerIndex, 0), syncUp.attendees.count - 1)
         let name = syncUp.attendees[idx].name
         return name.isEmpty ? "Someone" : name
     }
 
-    public func isLastSpeaker(for syncUp: SyncUp) -> Bool {
-        let total = max(syncUp.attendees.count, 1)
-        return (speakerIndexBySyncUpId[syncUp.id] ?? 0) >= total - 1
-    }
-
-    public func speakerProgressText(for syncUp: SyncUp) -> String {
-        "Speaker \(completedSpeakers(for: syncUp)) of \(totalSpeakers(for: syncUp))"
+    public func speakerProgressText(for syncUp: SyncUp, speakerIndex: Int) -> String {
+        "Speaker \(completedSpeakers(for: syncUp, speakerIndex: speakerIndex)) of \(totalSpeakers(for: syncUp))"
     }
 
     public func recordingProgress(for syncUp: SyncUp) -> Double {

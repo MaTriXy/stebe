@@ -100,19 +100,93 @@ pub fn check_flow_sessions_and_sets(f: FlowDecl, state_payloads: Map<str, str>) 
                 "action '${act.name.text}' sets undeclared local '${act.set_var}' in flow '${f.name.text}'")
         }
     }
+    for al in f.alerts {
+        for btn in al.buttons {
+            if !btn.set_var.is_empty() && !local_names.contains(btn.set_var) {
+                fail err(btn.span, "E_UNKNOWN_LOCAL",
+                    "alert '${al.name.text}' sets undeclared local '${btn.set_var}' in flow '${f.name.text}'")
+            }
+        }
+    }
+}
+
+pub fn format_session_call(ses: SessionDecl) -> str {
+    let parts = Vec.new<str>()
+    for a in ses.args {
+        if a.label.is_empty() { parts.push(a.expr.clone()) }
+        else { parts.push("${a.label}: ${a.expr}") }
+    }
+    "${ses.callee}(${std.text.join(parts, ", ")})"
 }
 
 pub fn fmt_flow_sessions(mut w: FmtWriter, sessions: Vec<SessionDecl>) {
     for ses in sessions {
         w.flush_comments_to(ses.name.span.line, 1)
-        let parts = Vec.new<str>()
-        for a in ses.args {
-            if a.label.is_empty() { parts.push(a.expr.clone()) }
-            else { parts.push("${a.label}: ${a.expr}") }
-        }
-        let call = "${ses.callee}(${std.text.join(parts, ", ")})"
-        w.out.push("    session ${ses.name.text} on ${ses.state_name.text} -> $call;\n")
+        w.out.push("    session ${ses.name.text} on ${ses.state_name.text} -> ${format_session_call(ses)};\n")
     }
+}
+
+pub fn compare_flow_sessions(before_mods: Vec<StebeModule>, after_mods: Vec<StebeModule>, mut report: str) -> bool {
+    let after_ses = Set.new<str>()
+    for m in after_mods {
+        for f in m.flows {
+            for ses in f.sessions {
+                let _ = after_ses.insert("${m.name.text}.${f.name.text}|${ses.name.text}|${ses.state_name.text}|${format_session_call(ses)}")
+            }
+        }
+    }
+    let regressed = false
+    for m in before_mods {
+        for f in m.flows {
+            for ses in f.sessions {
+                let key = "${m.name.text}.${f.name.text}|${ses.name.text}|${ses.state_name.text}|${format_session_call(ses)}"
+                if !after_ses.contains(key) {
+                    report.push("- changed/removed session ${m.name.text}.${f.name.text}.${ses.name.text} on ${ses.state_name.text} -> ${format_session_call(ses)}\n")
+                    regressed = true
+                }
+            }
+        }
+    }
+    regressed
+}
+
+pub fn encode_alert_button_transitions_pb(f: FlowDecl, copy_map: Map<str, str>, mut fb: std.bytes.Bytes) {
+    for al in f.alerts {
+        for btn in al.buttons {
+            let tb = std.bytes.Bytes.new()
+            let lbl = resolve_label(btn.label_expr, "button", copy_map)
+            pb_string(mut tb, 1, lbl)
+            if btn.nav_op == "push" {
+                pb_string(mut tb, 2, "alert_push")
+                pb_string(mut tb, 3, "alert.${al.name.text}")
+                pb_string(mut tb, 4, btn.target_state)
+            } else if btn.nav_op == "pop" || btn.nav_op == "popToRoot" {
+                pb_string(mut tb, 2, "alert_${btn.nav_op}")
+                pb_string(mut tb, 3, "alert.${al.name.text}")
+            } else if !btn.target_state.is_empty() {
+                pb_string(mut tb, 2, "alert_become")
+                pb_string(mut tb, 3, "alert.${al.name.text}")
+                pb_string(mut tb, 4, btn.target_state)
+            } else {
+                pb_string(mut tb, 2, "alert_dismiss")
+                pb_string(mut tb, 3, "alert.${al.name.text}")
+            }
+            pb_uint64(mut tb, 6, btn.span.line)
+            pb_msg(mut fb, 6, tb)
+        }
+    }
+}
+
+pub fn find_flow_session(modules: Vec<StebeModule>, flow_qname: str, session_name: str) -> Option<SessionDecl> {
+    for m in modules {
+        for f in m.flows {
+            if "${m.name.text}.${f.name.text}" != flow_qname { continue }
+            for ses in f.sessions {
+                if ses.name.text == session_name { return .Some(ses.clone()) }
+            }
+        }
+    }
+    .None
 }
 
 pub fn emit_focus_init_task(locals: Vec<LocalVarDecl>, mut out: str) {

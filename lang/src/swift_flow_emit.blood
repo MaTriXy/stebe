@@ -293,7 +293,8 @@ pub fn emit_flow_alerts_ir_swift(modals: Vec<IRModal>, mut out: str) {
 priv fn emit_alert_buttons_ir_swift(md: IRModal, mut out: str) {
     for btn in md.buttons {
         let rarg = if btn.role_kind.is_empty() { "" } else { ", role: .${btn.role_kind}" }
+        let set_stmt = if btn.set_var.is_empty() { "" } else { " ${swift_ident(btn.set_var)} ${btn.set_op} ${btn.set_expr};" }
         let eff = if btn.emit_effect.is_empty() { "" } else { " ${btn.emit_effect}(${btn.emit_arg})" }
-        out.push("            Button(${btn.label_expr}$rarg) { guard machine.confirm_${md.name}_${btn.index}() else { return };$eff }\n")
+        out.push("            Button(${btn.label_expr}$rarg) { guard machine.confirm_${md.name}_${btn.index}() else { return };$set_stmt$eff }\n")
     }
 }

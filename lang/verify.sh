@@ -259,7 +259,7 @@ echo "PASS: Attendee ID 'a1' rejected for SyncUp route (E_UNKNOWN_RECORD_ID)"
 
 mkdir -p "$WORK/cheat_syncups"
 cp "$ROOT/examples/syncups"/*.stebe "$ROOT/examples/syncups"/*.proto "$ROOT/examples/syncups"/*.textproto "$WORK/cheat_syncups/"
-sed -i '' '/tap nextSpeaker;/d' "$WORK/cheat_syncups/SyncUpsApp.stebe"
+sed -i '' '/journey lastSpeakerSaveOnlyAlert/,/}/ {/tap nextSpeaker;/d;}' "$WORK/cheat_syncups/SyncUpsApp.stebe"
 set +e
 "$WORK/stebe" check "$WORK/cheat_syncups" > "$WORK/cheat_check.txt" 2>&1
 CHEAT_RC=$?
@@ -274,7 +274,7 @@ grep -q "Next Speaker" "$WORK/cheat_check.txt"
 
 mkdir -p "$WORK/cheat_noid_syncups"
 cp "$ROOT/examples/syncups"/*.stebe "$ROOT/examples/syncups"/*.proto "$ROOT/examples/syncups"/*.textproto "$WORK/cheat_noid_syncups/"
-sed -i '' '/tap nextSpeaker;/d; s/tap openDetail("design");/tap openDetail;/' "$WORK/cheat_noid_syncups/SyncUpsApp.stebe"
+sed -i '' '/journey lastSpeakerSaveOnlyAlert/,/}/ {/tap nextSpeaker;/d; s/tap openDetail("design");/tap openDetail;/;}' "$WORK/cheat_noid_syncups/SyncUpsApp.stebe"
 set +e
 "$WORK/stebe" check "$WORK/cheat_noid_syncups" > "$WORK/cheat_noid_check.txt" 2>&1
 CHEAT_NOID_RC=$?
@@ -687,7 +687,57 @@ if [ "$MUT20_RC" -eq 0 ]; then
     exit 1
 fi
 grep -q "Precondition failed" "$WORK/mut_bound_field_local.txt"
-echo "PASS: Astra executable-binding, reusable-component, honest-caption & local-bound-field checks verified (24/24)"
+
+# Astra Gate 2 checks: capability-derived Info.plist, session deletion rejected by check & compare,
+# alert push cycle rejected by E_NAV_CYCLE, accurate pop/alert graph transitions
+grep -q "NSSpeechRecognitionUsageDescription" "$WORK/gen_syncups/SyncUps.app/Info.plist"
+grep -q "NSMicrophoneUsageDescription" "$WORK/gen_syncups/SyncUps.app/Info.plist"
+
+mkdir -p "$WORK/mut_drop_session"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_drop_session/"
+sed -i '' '/session recordingSession/d' "$WORK/mut_drop_session/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" check "$WORK/mut_drop_session" > "$WORK/mut_drop_session_check.txt" 2>&1
+MUT_SES_CHK=$?
+set -e
+if [ "$MUT_SES_CHK" -eq 0 ] || ! grep -q "E_JOURNEY_SESSION" "$WORK/mut_drop_session_check.txt"; then
+    echo "FAIL: expected check to reject deleted recordingSession (E_JOURNEY_SESSION)" >&2
+    exit 1
+fi
+sed -i '' '/journey autoFinishRecording/,/}/d' "$WORK/mut_drop_session/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" compare "$ROOT/examples/syncups" "$WORK/mut_drop_session" > "$WORK/mut_drop_session_cmp.txt" 2>&1
+MUT_SES_CMP=$?
+set -e
+if [ "$MUT_SES_CMP" -ne 3 ] || ! grep -q "changed/removed session" "$WORK/mut_drop_session_cmp.txt"; then
+    echo "FAIL: expected compare to exit 3 on deleted recordingSession (got $MUT_SES_CMP)" >&2
+    exit 1
+fi
+
+mkdir -p "$WORK/mut_alert_cycle"
+cp -R "$ROOT/examples/syncups"/. "$WORK/mut_alert_cycle/"
+sed -i '' '/alert speechRestricted/,/}/ s/push recording(syncUpId);/push detail(syncUpId);/' "$WORK/mut_alert_cycle/SyncUpsFlow.stebe"
+set +e
+"$WORK/stebe" check "$WORK/mut_alert_cycle" > "$WORK/mut_alert_cycle.txt" 2>&1
+MUT_CYC_RC=$?
+set -e
+if [ "$MUT_CYC_RC" -eq 0 ] || ! grep -q "E_NAV_CYCLE" "$WORK/mut_alert_cycle.txt"; then
+    echo "FAIL: expected check to reject alert push cycle onto detail (E_NAV_CYCLE)" >&2
+    exit 1
+fi
+
+python3 - "$WORK/gen_syncups/application_screen_graph.json" <<'PY'
+import json, sys
+g = json.load(open(sys.argv[1]))
+edges = g.get("transitionEdges", [])
+comp = [e for e in edges if e.get("actionName") == "completeRecording"]
+assert comp and all(e.get("targetScreenSiteId") == "SyncUpsMainFlow.detail" for e in comp), f"completeRecording must target detail: {comp}"
+alert_push = [e for e in edges if e.get("sourceScreenSiteId") == "SyncUpsMainFlow.alert.speechDenied" and e.get("targetScreenSiteId") == "SyncUpsMainFlow.recording"]
+assert alert_push, "missing alert speechDenied -> recording edge"
+alert_pop = [e for e in edges if e.get("sourceScreenSiteId") == "SyncUpsMainFlow.alert.endMeeting" and e.get("targetScreenSiteId") == "SyncUpsMainFlow.detail"]
+assert alert_pop, "missing alert endMeeting -> detail pop edge"
+PY
+echo "PASS: Astra executable-binding, reusable-component, honest-caption, local-bound-field & Gate 2 checks verified"
 
 echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"

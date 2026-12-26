@@ -116,6 +116,15 @@ public struct ProductionClock: ClockService {
 	if err := ValidateHandWrittenSwift(dir); err != nil {
 		t.Fatalf("expected pure domain store + Adapters/ + comments/strings + Tests/ to pass, got:\n%v", err)
 	}
+
+	plistEntries := deriveCapabilityPlistEntries([]string{filepath.Join(adaptersDir, "ProductionServices.swift")})
+	if !strings.Contains(plistEntries, "NSSpeechRecognitionUsageDescription") || !strings.Contains(plistEntries, "NSMicrophoneUsageDescription") {
+		t.Fatalf("expected capability-derived Info.plist keys for Speech+AVFAudio adapter, got:\n%s", plistEntries)
+	}
+	pureEntries := deriveCapabilityPlistEntries([]string{filepath.Join(dir, "PureDomainStore.swift")})
+	if pureEntries != "" {
+		t.Fatalf("expected no audio/speech Info.plist keys for pure Foundation store, got:\n%s", pureEntries)
+	}
 }
 
 func TestValidateHandWrittenSwiftRejectsDisallowedImportsAndEscapes(t *testing.T) {

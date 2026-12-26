@@ -20,7 +20,7 @@ priv fn emit_single_journey_fn(
     let .Some(start_q) = tab_flows.lookup(rj.start_tab) else { return }
     let .Some(start_ir) = find_flow_ir(all_irs, start_q) else { return }
 
-    out.push("    @MainActor private static func journey_${swift_ident(rj.name)}() {\n")
+    out.push("    @MainActor private static func journey_${swift_ident(rj.name)}() async {\n")
     if !app.model_type.text.is_empty() && !wexpr.is_empty() {
         out.push("        let store = $wexpr\n")
         out.push("        _ = store\n")
@@ -222,10 +222,10 @@ pub fn emit_journey_runner_swift(app: AppDecl, app_mod: StebeModule, modules: Ve
     for ir in all_irs {
         emit_bisimulation_for_flow(app, ir, modules, mut out)
     }
-    out.push("    @MainActor static func main() {\n")
+    out.push("    @MainActor static func main() async {\n")
     out.push("        collectDeclaredScreenExpectations()\n")
     for j in app.journeys {
-        out.push("        journey_${swift_ident(j.name.text)}()\n")
+        out.push("        await journey_${swift_ident(j.name.text)}()\n")
     }
     for ir in all_irs {
         out.push("        bisimulate_${ir.name}()\n")

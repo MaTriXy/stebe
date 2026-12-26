@@ -50,9 +50,10 @@ priv fn Parser.parse_alert(mut p: Parser, is_dialog: bool) -> AlertDecl fails { 
                 p.expect(")")?
             }
             p.expect("->")?
-            let emit_eff = ""
-            let emit_arg = ""
+            let set_var = ""; let set_op = ""; let set_expr = ""
+            let emit_eff = ""; let emit_arg = ""
             let target_st = ""; let target_arg = ""; let nav_op = ""
+            if p.eat("set") { let sc = p.parse_set_clause()?; set_var = sc.0; set_op = sc.1; set_expr = sc.2 }
             if p.eat("emit") {
                 emit_eff = p.parse_dotted_path()?.0
                 if p.eat("(") && !p.eat(")") {
@@ -73,7 +74,9 @@ priv fn Parser.parse_alert(mut p: Parser, is_dialog: bool) -> AlertDecl fails { 
             p.expect_semi()?
             buttons.push(AlertButtonDecl {
                 label_expr: move lbl, role_kind: move role_kind, nav_op: move nav_op,
-                target_state: move target_st, target_arg: move target_arg, emit_effect: move emit_eff, emit_arg: move emit_arg, span: kw.span,
+                target_state: move target_st, target_arg: move target_arg,
+                set_var: move set_var, set_op: move set_op, set_expr: move set_expr,
+                emit_effect: move emit_eff, emit_arg: move emit_arg, span: kw.span,
             })
         } else {
             fail err(kw.span, "E_PARSE", "unexpected alert field '${kw.text}'")

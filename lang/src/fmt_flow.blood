@@ -94,6 +94,7 @@ pub fn fmt_flow(mut w: FmtWriter, f: FlowDecl) {
             if !al.message_expr.is_empty() { w.out.push("        message: ${al.message_expr};\n") }
             for b in al.buttons {
                 let role_p = if b.role_kind.is_empty() { "" } else { "(${b.role_kind})" }
+                let set_p = if b.set_var.is_empty() { "" } else { "set ${b.set_var} ${b.set_op} ${b.set_expr}, " }
                 let em_p = if b.emit_effect.is_empty() { "" }
                     else if b.emit_arg.is_empty() { "emit ${b.emit_effect}, " }
                     else { "emit ${b.emit_effect}(${b.emit_arg}), " }
@@ -103,7 +104,7 @@ pub fn fmt_flow(mut w: FmtWriter, f: FlowDecl) {
                     else if !b.target_state.is_empty() { "become ${b.target_state}" }
                     else if !b.nav_op.is_empty() { b.nav_op.clone() }
                     else { "dismiss" }
-                w.out.push("        button ${b.label_expr}$role_p -> $em_p$dest;\n")
+                w.out.push("        button ${b.label_expr}$role_p -> $set_p$em_p$dest;\n")
             }
             w.out.push("    }\n")
         }

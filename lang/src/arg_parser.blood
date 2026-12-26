@@ -36,6 +36,11 @@ priv fn Parser.parse_view_arg_primary(mut p: Parser, move label: str) -> ViewArg
     let start = p.at()
     if label == "action" {
         let target_path = p.parse_dotted_path()?
+        let assign_lhs = ""
+        if p.eat("=") {
+            assign_lhs = target_path.0.clone()
+            target_path = p.parse_dotted_path()?
+        }
         let arg_expr = ""
         if p.eat("(") {
             if !p.eat(")") {
@@ -49,11 +54,13 @@ priv fn Parser.parse_view_arg_primary(mut p: Parser, move label: str) -> ViewArg
             p.pos += 2
             action_dismiss = true
         }
-        let full = if arg_expr.is_empty() { target_path.0.clone() } else { "${target_path.0}($arg_expr)" }
+        let rhs_full = if arg_expr.is_empty() { target_path.0.clone() } else { "${target_path.0}($arg_expr)" }
+        let full = if assign_lhs.is_empty() { move rhs_full } else { "$assign_lhs = $rhs_full" }
+        let act_tgt = if assign_lhs.is_empty() { target_path.0 } else { "$assign_lhs = ${target_path.0}" }
         return ViewArg {
             label: move label, expr: move full, root_ident: target_path.1,
             span: target_path.2, is_string_lit: false, is_hex_lit: false, is_number_lit: false,
-            is_raw: false, is_action: true, action_target: target_path.0, action_arg: move arg_expr,
+            is_raw: false, is_action: true, action_target: move act_tgt, action_arg: move arg_expr,
             action_dismiss,
         }
     }

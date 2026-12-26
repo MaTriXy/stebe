@@ -7,6 +7,7 @@ import MeetingComponents;
 export component RecordMeetingView(
     syncUp: SyncUp,
     store: SyncUpsStore,
+    speakerIndex: Int,
     isLastSpeaker: Bool,
     onEndMeeting: effect(String),
     onNextSpeaker: effect(String),
@@ -55,8 +56,8 @@ export component RecordMeetingView(
             Spacer();
             slot speakerRing {
                 SpeakerRingView(
-                    speakerName: store.currentSpeaker(for: syncUp),
-                    completedSegments: store.completedSpeakers(for: syncUp),
+                    speakerName: store.currentSpeaker(for: syncUp, speakerIndex: speakerIndex),
+                    completedSegments: store.completedSpeakers(for: syncUp, speakerIndex: speakerIndex),
                     totalSegments: store.totalSpeakers(for: syncUp),
                     theme: syncUp.theme,
                 );
@@ -67,7 +68,7 @@ export component RecordMeetingView(
                     when(isLastSpeaker) {
                         Text(SyncCopy.noMoreSpeakers).role(cardMeta);
                     } else {
-                        Text(store.speakerProgressText(for: syncUp)).role(cardMeta);
+                        Text(store.speakerProgressText(for: syncUp, speakerIndex: speakerIndex)).role(cardMeta);
                     }
                     Spacer();
                     when(isLastSpeaker) {

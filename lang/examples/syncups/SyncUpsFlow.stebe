@@ -28,34 +28,34 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     alert speechDenied(syncUpId: String) sample: store.sampleSyncUpId {
         title: SyncCopy.speechDeniedTitle;
         message: SyncCopy.speechDeniedMessage;
-        button SyncCopy.continueNoRecord -> emit store.beginRecording(syncUpId), push recording(syncUpId);
+        button SyncCopy.continueNoRecord -> set speakerIndex = 0, emit store.beginRecording(syncUpId), push recording(syncUpId);
         button SyncCopy.openSettings -> emit store.openSettings, dismiss;
         button SyncCopy.cancelLabel(cancel) -> dismiss;
     }
     alert speechRestricted(syncUpId: String) sample: store.sampleSyncUpId {
         title: SyncCopy.speechRestrictedTitle;
         message: SyncCopy.speechRestrictedMsg;
-        button SyncCopy.continueNoRecord -> emit store.beginRecording(syncUpId), push recording(syncUpId);
+        button SyncCopy.continueNoRecord -> set speakerIndex = 0, emit store.beginRecording(syncUpId), push recording(syncUpId);
         button SyncCopy.cancelLabel(cancel) -> dismiss;
     }
     alert endMeeting(syncUpId: String) sample: store.sampleSyncUpId {
         title: SyncCopy.endAlertTitle;
         message: SyncCopy.endAlertMessage;
-        button SyncCopy.saveAndEnd -> emit store.saveMeeting(for: syncUpId), pop;
-        button SyncCopy.discardLabel(destructive) -> pop;
+        button SyncCopy.saveAndEnd -> set speakerIndex = 0, emit store.saveMeeting(for: syncUpId), pop;
+        button SyncCopy.discardLabel(destructive) -> set speakerIndex = 0, pop;
         button SyncCopy.resumeLabel(cancel) -> dismiss;
     }
     alert endMeetingSaveOnly(syncUpId: String) sample: store.sampleSyncUpId {
         title: SyncCopy.endAlertTitle;
         message: SyncCopy.endAlertMessage;
-        button SyncCopy.saveAndEnd -> emit store.saveMeeting(for: syncUpId), pop;
+        button SyncCopy.saveAndEnd -> set speakerIndex = 0, emit store.saveMeeting(for: syncUpId), pop;
         button SyncCopy.resumeLabel(cancel) -> dismiss;
     }
     alert speechFailed {
         title: SyncCopy.speechFailTitle;
         message: SyncCopy.speechFailMessage;
         button SyncCopy.continueMeeting(cancel) -> dismiss;
-        button SyncCopy.discardMeeting(destructive) -> pop;
+        button SyncCopy.discardMeeting(destructive) -> set speakerIndex = 0, pop;
     }
 
     session recordingSession on recording -> store.runRecordingSession(syncUpId: syncUpId, isModalPresented: isModalPresented, onAdvanceSpeaker: nextSpeaker, onAutoFinish: completeRecording, onSpeechFailure: reportSpeechFailure);
@@ -66,7 +66,7 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     }
     action loadSampleData from list, listLoadError { emit store.loadSampleData, become list; }
     action openDetail(syncUpId: String) from list { push detail(syncUpId); }
-    action openNewSyncUp from list, listLoadError {
+    action openNewSyncUp from list {
         present SyncUpFormSheet(draft: store.beginNewSyncUp(), isNew: true, onSave: store.createSyncUp);
     }
     action openEditSyncUp(syncUp: SyncUp) from list, detail sample: store.sampleSyncUp {
@@ -74,7 +74,9 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     }
     action openMeeting(meetingRef: SyncUpMeetingRef) from detail { push transcript(meetingRef); }
     action requestDelete(syncUpId: String) from detail { present alert deleteConfirm(syncUpId); }
-    action startMeeting(syncUpId: String) from detail { set speakerIndex = 0, push recording(syncUpId); }
+    action startMeeting(syncUpId: String) from detail {
+        set speakerIndex = 0, emit store.beginRecording(syncUpId), push recording(syncUpId);
+    }
     action showSpeechDenied(syncUpId: String) from detail { present alert speechDenied(syncUpId); }
     action showSpeechRestricted(syncUpId: String) from detail { present alert speechRestricted(syncUpId); }
     action nextSpeaker(syncUpId: String) from recording {
@@ -82,17 +84,12 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     }
     action finishLastSpeaker(syncUpId: String) from recording { present alert endMeetingSaveOnly(syncUpId); }
     action requestEndMeeting(syncUpId: String) from recording { present alert endMeeting(syncUpId); }
-    event completeRecording from recording whenIdle { pop; }
+    event completeRecording from recording whenIdle { set speakerIndex = 0, pop; }
     event reportSpeechFailure from recording whenIdle { present alert speechFailed; }
 
     view list {
         when(store.hasLoadError) {
-            SyncUpsLoadErrorView(
-                store: store,
-                onRetry: reloadSyncUps,
-                onLoadSampleData: loadSampleData,
-                onAddSyncUp: openNewSyncUp,
-            );
+            SyncUpsLoadErrorView(store: store, onRetry: reloadSyncUps, onLoadSampleData: loadSampleData);
         } else {
             List {
                 when(let saveErr = store.persistenceErrorMessage) {
@@ -124,12 +121,7 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
     }
 
     view listLoadError {
-        SyncUpsLoadErrorView(
-            store: store,
-            onRetry: reloadSyncUps,
-            onLoadSampleData: loadSampleData,
-            onAddSyncUp: openNewSyncUp,
-        );
+        SyncUpsLoadErrorView(store: store, onRetry: reloadSyncUps, onLoadSampleData: loadSampleData);
     }
 
     view detail {
@@ -170,6 +162,7 @@ export flow SyncUpsMainFlow(store: SyncUpsStore) navigation: stack {
             RecordMeetingView(
                 syncUp: syncUp,
                 store: store,
+                speakerIndex: speakerIndex,
                 isLastSpeaker: speakerIndex + 1 >= syncUp.attendees.count,
                 onEndMeeting: requestEndMeeting,
                 onNextSpeaker: nextSpeaker,

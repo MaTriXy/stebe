@@ -81,11 +81,14 @@ public struct LiveSpeechRecognizer: SpeechRecognizer {
     }
 
     public func requestAuthorization() async -> SpeechAuthStatus {
-        await withCheckedContinuation { continuation in
+        let speechStatus: SpeechAuthStatus = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: Self.mapStatus(status))
             }
         }
+        guard speechStatus == .authorized else { return speechStatus }
+        let micGranted = await AVAudioApplication.requestRecordPermission()
+        return micGranted ? .authorized : .denied
     }
 
     private final class ActiveCapture: @unchecked Sendable {
@@ -108,6 +111,9 @@ public struct LiveSpeechRecognizer: SpeechRecognizer {
             engine.inputNode.removeTap(onBus: 0)
             request.endAudio()
             task.cancel()
+            #if os(iOS)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            #endif
         }
     }
 
@@ -118,6 +124,16 @@ public struct LiveSpeechRecognizer: SpeechRecognizer {
                 continuation.finish(throwing: CocoaError(.featureUnsupported))
                 return
             }
+            #if os(iOS)
+            do {
+                let audioSession = AVAudioSession.sharedInstance()
+                try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
+                try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+            } catch {
+                continuation.finish(throwing: error)
+                return
+            }
+            #endif
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             let task = recognizer.recognitionTask(with: request) { result, error in

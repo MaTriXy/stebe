@@ -1,0 +1,176 @@
+namespace stebe
+
+// Journey verification and Swift replay emission for `confirm <alertButton>;`
+// and `run <sessionName>(<outcome>);` steps, shared by `StebeJourneyRunner` and `app_graph.pb`.
+
+pub struct JourneySimMut {
+    phase: str,
+    nav: Vec<str>,
+    active_modal: str,
+    modal_kind: str,
+    modal_name: str,
+    modal_sheet_q: str,
+    modal_is_new: str,
+    pending_req: str,
+    local_ints: Map<str, i64>,
+    local_bools: Map<str, bool>,
+}
+
+pub struct JourneyStepCtx {
+    jname: str,
+    cur_scr: str,
+    before_site: str,
+    wname: str,
+    sel_id: str,
+}
+
+pub fn verify_confirm_step(
+    ctx: JourneyStepCtx,
+    st: JourneyStep,
+    cur_ir: FlowIR,
+    copy_map: Map<str, str>,
+    mut sim: JourneySimMut,
+) -> ResolvedJourneyStep fails { Problem } {
+    if sim.active_modal.is_empty() || sim.modal_kind != "alert" {
+        fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${ctx.jname}' calls 'confirm ${st.target}' when no alert is active")
+    }
+    let .Some(md) = cur_ir.find_modal_by_case(sim.active_modal) else {
+        fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${ctx.jname}' cannot resolve active alert '${sim.active_modal}'")
+    }
+    let picked_btn: Option<IRModalButton> = .None
+    for btn in md.buttons {
+        if btn.label_expr == st.target || btn.label_expr.ends_with(".${st.target}") {
+            picked_btn = .Some(btn.clone()); break
+        }
+    }
+    let .Some(btn) = picked_btn else {
+        fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${ctx.jname}' cannot confirm unknown button '${st.target}' on alert '${md.name}'")
+    }
+    if !btn.set_var.is_empty() && btn.set_op == "=" {
+        if btn.set_expr == "true" { sim.local_bools.insert(btn.set_var.clone(), true) }
+        else if btn.set_expr == "false" { sim.local_bools.insert(btn.set_var.clone(), false) }
+        else {
+            let v = try { std.num.parse_i64(btn.set_expr)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            sim.local_ints.insert(btn.set_var.clone(), v)
+        }
+    }
+    sim.active_modal = ""; sim.modal_kind = ""; sim.modal_name = ""; sim.modal_sheet_q = ""; sim.modal_is_new = ""; sim.pending_req = ""
+    if btn.nav_op == "push" && !btn.target_state.is_empty() { sim.nav.push(btn.target_state.clone()) }
+    else if btn.nav_op == "pop" && !sim.nav.is_empty() { sim.nav = drop_last_str(sim.nav) }
+    else if btn.nav_op == "popToRoot" { sim.nav = Vec.new<str>() }
+    else if !btn.target_state.is_empty() { sim.phase = btn.target_state.clone(); sim.nav = Vec.new<str>() }
+    let nxt_scr = if !sim.nav.is_empty() { sim.nav[sim.nav.len() - 1].clone() } else { sim.phase.clone() }
+    let hlbl = resolve_label(btn.label_expr, st.target, copy_map)
+    mk_step(StepBase {
+        kind: "alert_confirm", before: ctx.before_site.clone(), after: "${cur_ir.name}.$nxt_scr",
+        world: ctx.wname.clone(), act: "${md.name}.${btn.index}", lbl: hlbl,
+        exp_scr: nxt_scr.clone(), rec_id: ctx.sel_id.clone(), summary: humanize_ident(nxt_scr),
+    })
+}
+
+pub fn verify_run_session_step(
+    ctx: JourneyStepCtx,
+    st: JourneyStep,
+    cur_ir: FlowIR,
+    modules: Vec<StebeModule>,
+    mut sim: JourneySimMut,
+) -> ResolvedJourneyStep fails { Problem } {
+    if !sim.active_modal.is_empty() {
+        fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${ctx.jname}' cannot run session '${st.target}' while modal '${sim.active_modal}' is active")
+    }
+    let .Some(ses) = find_flow_session(modules, cur_ir.flow_qname, st.target) else {
+        fail err(st.kind.span, "E_JOURNEY_SESSION", "journey '${ctx.jname}' runs unknown session '${st.target}' on flow '${cur_ir.name}'")
+    }
+    if ses.state_name.text != ctx.cur_scr {
+        fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${ctx.jname}' runs session '${st.target}' in state '${ctx.cur_scr}', but it is bound to '${ses.state_name.text}'")
+    }
+    if !st.value.is_empty() {
+        let .Some(tr) = cur_ir.find_transition(st.value) else {
+            fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${ctx.jname}' session '${st.target}' expects unknown outcome '${st.value}'")
+        }
+        apply_set_clause(tr, mut sim.local_ints, mut sim.local_bools)
+        if tr.kind == "pop" && !sim.nav.is_empty() { sim.nav = drop_last_str(sim.nav) }
+        else if tr.kind == "popToRoot" { sim.nav = Vec.new<str>() }
+        else if tr.kind == "push" { sim.nav.push(tr.target_state.clone()) }
+        else if tr.kind == "become" { sim.phase = tr.target_state.clone(); sim.nav = Vec.new<str>() }
+    }
+    let nxt_scr = if !sim.nav.is_empty() { sim.nav[sim.nav.len() - 1].clone() } else { sim.phase.clone() }
+    let rs = mk_step(StepBase {
+        kind: "run_session", before: ctx.before_site.clone(), after: "${cur_ir.name}.$nxt_scr",
+        world: ctx.wname.clone(), act: st.target.clone(), lbl: humanize_ident(st.target),
+        exp_scr: nxt_scr.clone(), rec_id: ctx.sel_id.clone(), summary: humanize_ident(nxt_scr),
+    })
+    rs.step_value = st.value.clone()
+    move rs
+}
+
+pub fn emit_journey_alert_confirm(pad: str, jname: str, mvar: str, m_idx: u64, cur_ir: FlowIR, rs: ResolvedJourneyStep, mut out: str) {
+    let dot = 0u64
+    let i = 0u64
+    while i < rs.action_name.len() { if rs.action_name.byte(i) == 46 { dot = i; break }; i += 1 }
+    if dot == 0 || dot + 1 >= rs.action_name.len() { return }
+    let aname = rs.action_name[0..dot].clone()
+    let bidx_str = rs.action_name[dot + 1..rs.action_name.len()].clone()
+    for md in cur_ir.modals {
+        if md.kind == "sheet" || md.name != aname { continue }
+        for btn in md.buttons {
+            if "${btn.index}" != bidx_str { continue }
+            let has_pay = !md.param_ty.is_empty() && !md.param_name.is_empty()
+            out.push("${pad}do {\n")
+            if has_pay {
+                out.push("${pad}    guard case .${swift_ident(md.swift_case)}(let ${md.param_name}) = $mvar.activeModal else { preconditionFailure(\"journey $jname: expected alert ${md.name}\") }\n")
+                out.push("${pad}    _ = ${md.param_name}\n")
+            }
+            out.push("${pad}    precondition($mvar.confirm_${md.name}_${btn.index}(), \"journey $jname: confirm ${md.name}[${btn.index}] failed\")\n")
+            if !btn.set_var.is_empty() {
+                let lvar = if m_idx == 0 { swift_ident(btn.set_var) } else { "${swift_ident(btn.set_var)}_$m_idx" }
+                out.push("${pad}    $lvar ${btn.set_op} ${btn.set_expr}\n")
+            }
+            if !btn.emit_effect.is_empty() {
+                out.push("${pad}    ${btn.emit_effect}(${btn.emit_arg})\n")
+            }
+            out.push("${pad}}\n")
+            return
+        }
+    }
+}
+
+pub fn emit_journey_run_session(pad: str, jname: str, mvar: str, m_idx: u64, cur_ir: FlowIR, modules: Vec<StebeModule>, rs: ResolvedJourneyStep, mut out: str) {
+    let .Some(ses) = find_flow_session(modules, cur_ir.flow_qname, rs.action_name) else { return }
+    let st = ses.state_name.text
+    let is_rt = cur_ir.is_route_name(st)
+    let pname = ""
+    if is_rt { for r in cur_ir.routes { if r.name == st { pname = r.param_name.clone() } } }
+    else { for p in cur_ir.phases { if p.name == st { pname = p.param_name.clone() } } }
+    out.push("${pad}do {\n")
+    if is_rt && !pname.is_empty() {
+        out.push("${pad}    guard case .${swift_ident(st)}(let $pname) = $mvar.path.last else { preconditionFailure(\"journey $jname: expected route $st for session ${ses.name.text}\") }\n")
+    } else if !is_rt && !pname.is_empty() {
+        out.push("${pad}    guard case .${swift_ident(st)}(let $pname) = $mvar.phase else { preconditionFailure(\"journey $jname: expected phase $st for session ${ses.name.text}\") }\n")
+    }
+    let parts = Vec.new<str>()
+    for a in ses.args {
+        let ev = if a.expr == "isModalPresented" {
+            "{ $mvar.activeModal != nil }"
+        } else if cur_ir.find_transition(a.expr) is .Some(tr) {
+            let p_nm = if tr.param_name.is_empty() { "arg" } else { tr.param_name.clone() }
+            let needs_p = !tr.param_ty.is_empty() && (tr.kind == "present_sheet" || !tr.target_arg.is_empty())
+            let trig_needs = needs_p || (!tr.param_ty.is_empty() && !tr.emit_arg.is_empty())
+            let hdr = if trig_needs { "{ $p_nm in " } else { "{ " }
+            let carg = if needs_p { if tr.kind == "present_sheet" { p_nm.clone() } else { tr.target_arg.clone() } } else { "" }
+            let s_st = if tr.set_var.is_empty() { "" } else {
+                let lv = if m_idx == 0 { swift_ident(tr.set_var) } else { "${swift_ident(tr.set_var)}_$m_idx" }
+                " $lv ${tr.set_op} ${tr.set_expr};"
+            }
+            let e_st = if tr.emit_effect.is_empty() { "" } else { " ${tr.emit_effect}(${tr.emit_arg});" }
+            "${hdr}guard $mvar.${swift_ident(tr.name)}($carg) else { return };$s_st$e_st }"
+        } else {
+            map_token_expr(a.expr)
+        }
+        if a.label.is_empty() { parts.push(move ev) }
+        else { parts.push("${a.label}: $ev") }
+    }
+    out.push("${pad}    await ${ses.callee}(${std.text.join(parts, ", ")})\n")
+    out.push("${pad}    precondition($mvar.currentScreenName == \"${rs.expected_screen_name}\", \"journey $jname: after session ${ses.name.text}, expected screen ${rs.expected_screen_name}, got \\($mvar.currentScreenName)\")\n")
+    out.push("${pad}}\n")
+}

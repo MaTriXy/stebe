@@ -299,6 +299,13 @@ priv fn emit_single_mod_swift(md: ModifierCall, lvl: u64, ctx: ViewEmitCtx, mut 
         out.push("\n${pad}    .overlay { RoundedRectangle(cornerRadius: max(0, $outer - $inset), style: .continuous).strokeBorder($col, lineWidth: 2).padding($inset) }")
         return
     }
+    if md.name.text == "onDelete" && md.children.is_empty() && md.args.len() == 2 && md.args[1].label == "focus" {
+        let target = map_token_expr(md.args[0].expr)
+        let fraw = md.args[1].expr
+        let fvar = if fraw.starts_with("$") { fraw[1..fraw.len()].clone() } else { fraw.clone() }
+        out.push("\n${pad}    .onDelete { $fvar = $target($$0) }")
+        return
+    }
     if md.name.text == "onDelete" && md.children.is_empty() && md.args.len() == 1 {
         let target = map_token_expr(md.args[0].expr)
         out.push("\n${pad}    .onDelete { $target($$0) }")

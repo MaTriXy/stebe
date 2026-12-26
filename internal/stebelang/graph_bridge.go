@@ -532,48 +532,59 @@ func BuildScreenGraphFromCompiled(
 		seenUnverified := map[string]bool{}
 		for _, tr := range flow.Transitions {
 			isExternalEvent := strings.HasPrefix(tr.Kind, "event_")
-			var targetSiteID string
+			var fixedTargetSiteID string
 			var navKind stebev1.NavigationTransitionKind
+			isPop := false
+			isAlertPop := false
+			isAlertPopToRoot := false
+			isAlertDismiss := false
 			switch tr.Kind {
 			case "sheet", "event_sheet":
-				targetSiteID = flowName + ".sheet." + tr.ActionName
+				fixedTargetSiteID = flowName + ".sheet." + tr.ActionName
 				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_SHEET
 			case "alert", "event_alert":
 				alertName := tr.TargetState
 				if alertName == "" {
 					alertName = tr.ActionName
 				}
-				targetSiteID = flowName + ".alert." + alertName
+				fixedTargetSiteID = flowName + ".alert." + alertName
 				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_POPOVER
-			case "push", "event_push":
+			case "push", "event_push", "alert_push":
 				if tr.TargetState == "" {
 					continue
 				}
-				targetSiteID = flowName + "." + tr.TargetState
+				fixedTargetSiteID = flowName + "." + tr.TargetState
 				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_PUSH
 			case "pop", "event_pop":
-				target := tr.TargetState
-				if target == "" {
-					target = initialState
-				}
-				targetSiteID = flowName + "." + target
+				isPop = true
 				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_DISMISS
+			case "alert_pop":
+				isAlertPop = true
+				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_DISMISS
+			case "alert_popToRoot":
+				isAlertPopToRoot = true
+				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_DISMISS
+			case "alert_dismiss":
+				isAlertDismiss = true
+				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_DISMISS
+			case "alert_become":
+				if tr.TargetState == "" {
+					continue
+				}
+				fixedTargetSiteID = flowName + "." + tr.TargetState
+				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_REPLACE
 			case "tab":
 				if tr.TargetState == "" {
 					continue
 				}
-				targetSiteID = flowName + "." + tr.TargetState
+				fixedTargetSiteID = flowName + "." + tr.TargetState
 				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_TAB_SWITCH
 			default:
 				if tr.TargetState == "" {
 					continue
 				}
-				targetSiteID = flowName + "." + tr.TargetState
+				fixedTargetSiteID = flowName + "." + tr.TargetState
 				navKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_REPLACE
-			}
-
-			if _, ok := siteByID[targetSiteID]; !ok {
-				continue
 			}
 
 			for _, fs := range tr.FromStates {
@@ -582,65 +593,111 @@ func BuildScreenGraphFromCompiled(
 				if !ok {
 					continue
 				}
-				edgeKind := navKind
-				if sourceSiteID == targetSiteID && edgeKind == stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_REPLACE {
-					edgeKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE
-				}
-
-				label := wiredLabelByKey[fs+"|"+tr.ActionName]
-				if label == "" {
-					label = humanizeGraphSymbol(tr.ActionName)
-				}
-				if tr.OutcomeCase != "" {
-					label = fmt.Sprintf("%s (%s)", label, tr.OutcomeCase)
-				}
-
-				cov := stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED
-				vsrc := "verified_compiled_graph"
-				if isExternalEvent {
-					cov = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_UNVERIFIED
-					vsrc = "unverified_external_event"
-					uvKey := sourceSiteID + "|" + tr.ActionName
-					if !seenUnverified[uvKey] {
-						seenUnverified[uvKey] = true
-						uv := &stebev1.UnverifiedInteractionSite{
-							UnverifiedId:   fmt.Sprintf("uv-%s-%s", slugifyGraphID(sourceSiteID), slugifyGraphID(tr.ActionName)),
-							ScreenSiteId:   sourceSiteID,
-							StateId:        defaultScenarioID,
-							ControlLabel:   tr.ActionName,
-							UnverifiedKind: "external_event",
-							Reason:         "external event; not triggered by a UI control",
-							SourceLocation: &stebev1.SourceCodeLocation{RelativeFilePath: flowFile, StartLine: uint32(tr.Line)},
-						}
-						graph.UnverifiedSites = append(graph.UnverifiedSites, uv)
-						sourceSite.UnverifiedSites = append(sourceSite.UnverifiedSites, uv)
+				var targets []string
+				if isPop {
+					if tr.TargetState != "" {
+						targets = []string{flowName + "." + tr.TargetState}
+					} else if len(callersByState[fs]) > 0 {
+						targets = callersByState[fs]
+					} else {
+						targets = []string{initialSiteID}
 					}
+				} else if isAlertPopToRoot {
+					targets = []string{initialSiteID}
+				} else if isAlertDismiss {
+					if len(sourceSite.CallerScreenSiteIds) > 0 {
+						targets = sourceSite.CallerScreenSiteIds
+					} else {
+						targets = []string{initialSiteID}
+					}
+				} else if isAlertPop {
+					for _, callerID := range sourceSite.CallerScreenSiteIds {
+						callerState := strings.TrimPrefix(callerID, flowName+".")
+						if len(callersByState[callerState]) > 0 {
+							for _, parentID := range callersByState[callerState] {
+								if !containsString(targets, parentID) {
+									targets = append(targets, parentID)
+								}
+							}
+						} else if !containsString(targets, initialSiteID) {
+							targets = append(targets, initialSiteID)
+						}
+					}
+					if len(targets) == 0 {
+						targets = []string{initialSiteID}
+					}
+				} else {
+					targets = []string{fixedTargetSiteID}
 				}
 
-				for _, w := range worlds {
-					dedupKey := sourceSiteID + "|" + w.Name + "|" + tr.ActionName + "|" + tr.OutcomeCase + "|" + targetSiteID
-					if seenEdges[dedupKey] {
+				for _, targetSiteID := range targets {
+					if _, ok := siteByID[targetSiteID]; !ok {
 						continue
 					}
-					seenEdges[dedupKey] = true
-					edgeCounter++
-					edgeID := fmt.Sprintf("e-%03d-%s", edgeCounter, slugifyGraphID(tr.ActionName))
-					graph.TransitionEdges = append(graph.TransitionEdges, &stebev1.NavigationTransitionEdge{
-						EdgeId:             edgeID,
-						SourceScreenSiteId: sourceSiteID,
-						SourceStateId:      w.Name,
-						TriggerNodeId:      wiredControlIDByKey[fs+"|"+tr.ActionName],
-						TargetScreenSiteId: targetSiteID,
-						TargetStateId:      w.Name,
-						ActionName:         tr.ActionName,
-						HumanLabel:         label,
-						TransitionKind:     edgeKind,
-						FlowIds:            []string{flowName},
-						CoverageStatus:     cov,
-						VerificationSource: vsrc,
-						ScenarioId:         w.Name,
-					})
-					flowEdgeIDs = append(flowEdgeIDs, edgeID)
+					edgeKind := navKind
+					if sourceSiteID == targetSiteID && edgeKind == stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_REPLACE {
+						edgeKind = stebev1.NavigationTransitionKind_NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE
+					}
+
+					label := wiredLabelByKey[fs+"|"+tr.ActionName]
+					if label == "" {
+						if strings.HasPrefix(tr.Kind, "alert_") {
+							label = tr.ActionName
+						} else {
+							label = humanizeGraphSymbol(tr.ActionName)
+						}
+					}
+					if tr.OutcomeCase != "" {
+						label = fmt.Sprintf("%s (%s)", label, tr.OutcomeCase)
+					}
+
+					cov := stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED
+					vsrc := "verified_compiled_graph"
+					if isExternalEvent {
+						cov = stebev1.GraphCoverageStatus_GRAPH_COVERAGE_STATUS_UNVERIFIED
+						vsrc = "unverified_external_event"
+						uvKey := sourceSiteID + "|" + tr.ActionName
+						if !seenUnverified[uvKey] {
+							seenUnverified[uvKey] = true
+							uv := &stebev1.UnverifiedInteractionSite{
+								UnverifiedId:   fmt.Sprintf("uv-%s-%s", slugifyGraphID(sourceSiteID), slugifyGraphID(tr.ActionName)),
+								ScreenSiteId:   sourceSiteID,
+								StateId:        defaultScenarioID,
+								ControlLabel:   tr.ActionName,
+								UnverifiedKind: "external_event",
+								Reason:         "external event; not triggered by a UI control",
+								SourceLocation: &stebev1.SourceCodeLocation{RelativeFilePath: flowFile, StartLine: uint32(tr.Line)},
+							}
+							graph.UnverifiedSites = append(graph.UnverifiedSites, uv)
+							sourceSite.UnverifiedSites = append(sourceSite.UnverifiedSites, uv)
+						}
+					}
+
+					for _, w := range worlds {
+						dedupKey := sourceSiteID + "|" + w.Name + "|" + tr.ActionName + "|" + tr.OutcomeCase + "|" + targetSiteID
+						if seenEdges[dedupKey] {
+							continue
+						}
+						seenEdges[dedupKey] = true
+						edgeCounter++
+						edgeID := fmt.Sprintf("e-%03d-%s", edgeCounter, slugifyGraphID(tr.ActionName))
+						graph.TransitionEdges = append(graph.TransitionEdges, &stebev1.NavigationTransitionEdge{
+							EdgeId:             edgeID,
+							SourceScreenSiteId: sourceSiteID,
+							SourceStateId:      w.Name,
+							TriggerNodeId:      wiredControlIDByKey[fs+"|"+tr.ActionName],
+							TargetScreenSiteId: targetSiteID,
+							TargetStateId:      w.Name,
+							ActionName:         tr.ActionName,
+							HumanLabel:         label,
+							TransitionKind:     edgeKind,
+							FlowIds:            []string{flowName},
+							CoverageStatus:     cov,
+							VerificationSource: vsrc,
+							ScenarioId:         w.Name,
+						})
+						flowEdgeIDs = append(flowEdgeIDs, edgeID)
+					}
 				}
 			}
 		}

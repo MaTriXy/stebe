@@ -55,6 +55,15 @@ app SyncUps {
         SoundPlayer.Preview;
     }
 
+    provide test "autoFinish" {
+        seed: defaultSyncUps;
+        Clock.Stepping("2026-12-25T09:41:00Z", ticks: 65);
+        Persistence.InMemory;
+        SystemSettings.Preview;
+        SpeechRecognizer.Scripted("Ship Gate 2 cleanly");
+        SoundPlayer.Preview;
+    }
+
     journey editFromListAndDetail using preview {
         tap openEditSyncUp;
         capture editFromListSheet;
@@ -89,11 +98,12 @@ app SyncUps {
 
     journey happyPathRecord using preview {
         tap openDetail;
-        capture detailScreen;
         tap startMeeting;
-        capture recordScreen;
         tap requestEndMeeting;
         capture endMeetingAlert;
+        dismiss;
+        emit reportSpeechFailure;
+        capture speechFailureAlert;
         dismiss;
     }
 
@@ -107,26 +117,30 @@ app SyncUps {
         capture listRecovered;
     }
 
-    journey pastMeetingTranscript using preview {
+    journey detailTranscriptAndDelete using preview {
         tap openDetail;
         tap openMeeting;
         capture transcriptScreen;
         pop;
-        capture detailAfterTranscript;
-    }
-
-    journey deleteSyncUpAlert using preview {
-        tap openDetail;
         tap requestDelete;
         capture deleteConfirmAlert;
         dismiss;
     }
 
     journey speechDeniedAlert using speechDenied {
-        tap openDetail;
+        tap openDetail("eng");
         tap showSpeechDenied;
         capture speechDeniedAlert;
-        dismiss;
+        confirm continueNoRecord;
+        tap nextSpeaker;
+        tap requestEndMeeting;
+        confirm discardLabel;
+        tap showSpeechDenied;
+        confirm continueNoRecord;
+        tap nextSpeaker;
+        tap finishLastSpeaker;
+        confirm saveAndEnd;
+        assert store.syncUp(id: "eng")?.meetings.count == 1;
     }
 
     journey speechRestrictedAlert using speechRestricted {
@@ -136,12 +150,12 @@ app SyncUps {
         dismiss;
     }
 
-    journey speechFailureAlert using preview {
-        tap openDetail;
+    journey autoFinishRecording using autoFinish {
+        tap openDetail("design");
         tap startMeeting;
-        emit reportSpeechFailure;
-        capture speechFailureAlert;
-        dismiss;
+        run recordingSession(completeRecording);
+        assert store.syncUp(id: "design")?.meetings.count == 2;
+        assert store.syncUp(id: "design")?.meetings.first?.transcript == "Ship Gate 2 cleanly";
     }
 
     journey newSyncUpSheet using preview {
