@@ -32,6 +32,10 @@ func writeAuditTestPNG(t *testing.T, path string) {
 }
 
 func runSingleScreenAuditFixture(t *testing.T, boxesPayload map[string]any) (*stebev1.LayoutAuditReport, error) {
+	return runSingleScreenAuditFixtureWithExpected(t, boxesPayload, nil)
+}
+
+func runSingleScreenAuditFixtureWithExpected(t *testing.T, boxesPayload map[string]any, expected []ExpectedScreenAudit) (*stebev1.LayoutAuditReport, error) {
 	t.Helper()
 	root := t.TempDir()
 	rendersDir := filepath.Join(root, "renders")
@@ -74,7 +78,7 @@ func runSingleScreenAuditFixture(t *testing.T, boxesPayload map[string]any) (*st
 		t.Fatal(err)
 	}
 
-	report, runErr := InspectLayoutWithReport(rendersDir, outDir, "b-audit-test")
+	report, runErr := InspectLayoutWithExpected(rendersDir, outDir, "b-audit-test", expected)
 
 	pbBytes, readErr := os.ReadFile(filepath.Join(outDir, "layout_audit.pb"))
 	if readErr != nil {
@@ -372,6 +376,210 @@ func TestLayoutAuditTruncationClippingAndNativeChromeExemptions(t *testing.T) {
 		}
 		if len(sc.Rails) != 1 || sc.Rails[0].XPt != 36 || sc.Rails[0].MemberCount != 3 || len(sc.Rails[0].MemberNodeIds) != 3 {
 			t.Fatalf("unexpected rails: %+v", sc.Rails)
+		}
+	})
+}
+
+func TestLayoutAuditIndependentExpectationsAndAntiSpoofing(t *testing.T) {
+	t.Run("removing 1 expected screen from render_manifest fails E_MISSING_CAPTURE", func(t *testing.T) {
+		expected := []ExpectedScreenAudit{
+			{ScreenSiteID: "DemoFlow.screen", ExpectedTextCount: 1},
+			{ScreenSiteID: "DemoFlow.detail", ExpectedTextCount: 3},
+		}
+		report, err := runSingleScreenAuditFixtureWithExpected(t, map[string]any{
+			"screen_site_id":       "DemoFlow.screen",
+			"state_id":             "defaultWorld",
+			"device_profile_id":    "iphone-17-pro",
+			"appearance":           "light",
+			"dynamic_type_size":    "default",
+			"scenario_id":          "defaultWorld",
+			"logical_width_pt":     402,
+			"logical_height_pt":    874,
+			"text_layout_captured": true,
+			"expected_text_count":  1,
+			"observed_text_count":  1,
+			"elements": []any{
+				map[string]any{
+					"node_id":       "t1",
+					"frame_pt":      map[string]any{"x": 20, "y": 100, "width": 120, "height": 22},
+					"rendered_text": "Home",
+					"font_size_pt":  17,
+				},
+			},
+		}, expected)
+		if err == nil {
+			t.Fatalf("expected missing screen DemoFlow.detail to fail optical audit")
+		}
+		var missingScreen *stebev1.ScreenLayoutAudit
+		for _, sc := range report.Screens {
+			if sc.ScreenSiteId == "DemoFlow.detail" {
+				missingScreen = sc
+			}
+		}
+		if missingScreen == nil {
+			t.Fatalf("expected synthetic BLIND audit entry for missing screen DemoFlow.detail, got %+v", report.Screens)
+		}
+		if missingScreen.CoverageStatus != stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_BLIND {
+			t.Fatalf("missingScreen.CoverageStatus = %v, want BLIND", missingScreen.CoverageStatus)
+		}
+		if !hasFindingCode(missingScreen, "E_MISSING_CAPTURE", stebev1.AuditSeverity_AUDIT_SEVERITY_ERROR) {
+			t.Fatalf("expected E_MISSING_CAPTURE error on DemoFlow.detail, got %+v", missingScreen.Findings)
+		}
+	})
+
+	t.Run("zero-byte reference PNG in render_manifest fails E_MISSING_CAPTURE", func(t *testing.T) {
+		root := t.TempDir()
+		rendersDir := filepath.Join(root, "renders")
+		outDir := filepath.Join(root, "out")
+		if err := os.MkdirAll(rendersDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stem := "DemoFlow.screen__defaultWorld__iphone-17-pro__light__default__defaultWorld"
+		if err := os.WriteFile(filepath.Join(rendersDir, stem+".reference.png"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rendersDir, stem+".element_boxes.json"), []byte(`{"screen_site_id":"DemoFlow.screen","logical_width_pt":402,"logical_height_pt":874,"elements":[{"node_id":"t1","frame_pt":{"x":20,"y":100,"width":100,"height":20},"rendered_text":"Home"}]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifest := `[{"screen_site_id":"DemoFlow.screen","state_id":"defaultWorld","device_profile_id":"iphone-17-pro","appearance":"light","dynamic_type_size":"default","scenario_id":"defaultWorld","element_boxes_json_path":"` + stem + `.element_boxes.json","reference_png_path":"` + stem + `.reference.png"}]`
+		if err := os.WriteFile(filepath.Join(rendersDir, "render_manifest.json"), []byte(manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		report, err := InspectLayoutWithExpected(rendersDir, outDir, "b-empty-png", []ExpectedScreenAudit{
+			{ScreenSiteID: "DemoFlow.screen", ExpectedTextCount: 1},
+		})
+		if err == nil {
+			t.Fatalf("expected 0-byte PNG to fail audit with E_MISSING_CAPTURE")
+		}
+		if report == nil || len(report.Screens) != 1 || !hasFindingCode(report.Screens[0], "E_MISSING_CAPTURE", stebev1.AuditSeverity_AUDIT_SEVERITY_ERROR) {
+			t.Fatalf("expected E_MISSING_CAPTURE error for 0-byte PNG, got %+v", report)
+		}
+	})
+
+	t.Run("deleting all elements while spoofing observed_text_count=17 fails E_CAPTURE_BLIND", func(t *testing.T) {
+		expected := []ExpectedScreenAudit{
+			{ScreenSiteID: "DemoFlow.screen", ExpectedTextCount: 4},
+		}
+		report, err := runSingleScreenAuditFixtureWithExpected(t, map[string]any{
+			"screen_site_id":       "DemoFlow.screen",
+			"state_id":             "defaultWorld",
+			"device_profile_id":    "iphone-17-pro",
+			"appearance":           "light",
+			"dynamic_type_size":    "default",
+			"scenario_id":          "defaultWorld",
+			"logical_width_pt":     402,
+			"logical_height_pt":    874,
+			"text_layout_captured": true,
+			"expected_text_count":  17,
+			"observed_text_count":  17,
+			"elements":             []any{},
+		}, expected)
+		if err == nil {
+			t.Fatalf("expected spoofed observed_text_count=17 with empty elements[] to fail audit")
+		}
+		sc := report.Screens[0]
+		if sc.CoverageStatus != stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_BLIND {
+			t.Fatalf("CoverageStatus = %v, want BLIND", sc.CoverageStatus)
+		}
+		if !hasFindingCode(sc, "E_CAPTURE_BLIND", stebev1.AuditSeverity_AUDIT_SEVERITY_ERROR) {
+			t.Fatalf("expected E_CAPTURE_BLIND error finding, got %+v", sc.Findings)
+		}
+	})
+
+	t.Run("placeholder SwiftUI.Text entries mark coverage INCOMPLETE never COMPLETE", func(t *testing.T) {
+		expected := []ExpectedScreenAudit{
+			{ScreenSiteID: "DemoFlow.screen", ExpectedTextCount: 1},
+		}
+		report, err := runSingleScreenAuditFixtureWithExpected(t, map[string]any{
+			"screen_site_id":       "DemoFlow.screen",
+			"state_id":             "defaultWorld",
+			"device_profile_id":    "iphone-17-pro",
+			"appearance":           "light",
+			"dynamic_type_size":    "default",
+			"scenario_id":          "defaultWorld",
+			"logical_width_pt":     402,
+			"logical_height_pt":    874,
+			"text_layout_captured": true,
+			"expected_text_count":  1,
+			"observed_text_count":  3,
+			"elements": []any{
+				map[string]any{
+					"node_id":       "t-real",
+					"frame_pt":      map[string]any{"x": 20, "y": 100, "width": 120, "height": 22},
+					"rendered_text": "Design",
+					"font_size_pt":  17,
+				},
+				map[string]any{
+					"node_id":       "t-placeholder-1",
+					"frame_pt":      map[string]any{"x": 20, "y": 140, "width": 90, "height": 20},
+					"rendered_text": "SwiftUI.Text",
+					"font_size_pt":  15,
+				},
+				map[string]any{
+					"node_id":       "t-placeholder-2",
+					"frame_pt":      map[string]any{"x": 20, "y": 180, "width": 90, "height": 20},
+					"rendered_text": "SwiftUI.Text",
+					"font_size_pt":  15,
+				},
+			},
+		}, expected)
+		if err != nil {
+			t.Fatalf("expected placeholder warning only when real text meets expected count, got err: %v", err)
+		}
+		if report.IncompleteCount != 1 {
+			t.Fatalf("IncompleteCount = %d, want 1", report.IncompleteCount)
+		}
+		sc := report.Screens[0]
+		if sc.CoverageStatus != stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_INCOMPLETE {
+			t.Fatalf("CoverageStatus = %v, want INCOMPLETE (never COMPLETE on SwiftUI.Text placeholders)", sc.CoverageStatus)
+		}
+		if !hasFindingCode(sc, "UNATTRIBUTED_TEXT_PLACEHOLDER", stebev1.AuditSeverity_AUDIT_SEVERITY_WARNING) {
+			t.Fatalf("expected UNATTRIBUTED_TEXT_PLACEHOLDER warning, got %+v", sc.Findings)
+		}
+	})
+
+	t.Run("missing compiler expected_components marks coverage INCOMPLETE", func(t *testing.T) {
+		expected := []ExpectedScreenAudit{
+			{
+				ScreenSiteID:       "DemoFlow.screen",
+				ExpectedTextCount:  1,
+				ExpectedComponents: []string{"SyncUpFormSheet"},
+			},
+		}
+		report, err := runSingleScreenAuditFixtureWithExpected(t, map[string]any{
+			"screen_site_id":       "DemoFlow.screen",
+			"state_id":             "defaultWorld",
+			"device_profile_id":    "iphone-17-pro",
+			"appearance":           "light",
+			"dynamic_type_size":    "default",
+			"scenario_id":          "defaultWorld",
+			"logical_width_pt":     402,
+			"logical_height_pt":    874,
+			"text_layout_captured": true,
+			"expected_text_count":  1,
+			"observed_text_count":  1,
+			"component_instances":  []any{},
+			"elements": []any{
+				map[string]any{
+					"node_id":       "t-real",
+					"frame_pt":      map[string]any{"x": 20, "y": 100, "width": 120, "height": 22},
+					"rendered_text": "Edit Sync-Up",
+					"font_size_pt":  17,
+				},
+			},
+		}, expected)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		sc := report.Screens[0]
+		if sc.CoverageStatus != stebev1.MeasurementCoverageStatus_MEASUREMENT_COVERAGE_STATUS_INCOMPLETE {
+			t.Fatalf("CoverageStatus = %v, want INCOMPLETE when expected component is missing", sc.CoverageStatus)
+		}
+		if !hasFindingCode(sc, "MISSING_COMPONENT_ATTRIBUTION", stebev1.AuditSeverity_AUDIT_SEVERITY_WARNING) {
+			t.Fatalf("expected MISSING_COMPONENT_ATTRIBUTION warning, got %+v", sc.Findings)
 		}
 	})
 }

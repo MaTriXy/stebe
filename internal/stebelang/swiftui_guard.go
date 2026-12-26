@@ -395,9 +395,7 @@ func validateHandWrittenSwiftFile(fullPath, displayName, content string, isAdapt
 	violations = append(violations, scanSwiftUIAttributes(displayName, tokens)...)
 	if isAdapter {
 		violations = append(violations, scanAdapterExtensions(displayName, tokens)...)
-		if isLiveAdapterFile(displayName) {
-			violations = append(violations, scanEmptyLiveAdapterBodies(displayName, tokens)...)
-		}
+		violations = append(violations, scanEmptyLiveAdapterBodies(displayName, tokens)...)
 	} else {
 		violations = append(violations, scanAmbientSideEffects(displayName, tokens)...)
 	}
@@ -461,10 +459,6 @@ func scanAdapterExtensions(fileName string, tokens []swiftToken) []swiftBoundary
 	return violations
 }
 
-func isLiveAdapterFile(fileName string) bool {
-	return strings.HasSuffix(filepath.Base(fileName), "Live.swift")
-}
-
 var swiftFuncSignatureStopKeywords = map[string]bool{
 	"func":           true,
 	"struct":         true,
@@ -484,8 +478,9 @@ var swiftFuncSignatureStopKeywords = map[string]bool{
 }
 
 // scanEmptyLiveAdapterBodies rejects empty `{}` (or comment-only) method/function bodies inside
-// `Adapters/*Live.swift` using structured Swift tokenization (zero regexes) so stubbed live adapters
-// such as `func openSettings() {}` fail `stebe check` at compile time.
+// ANY `.swift` file under `Adapters/` using structured Swift tokenization (zero regexes, zero
+// filename dependence) so stubbed live adapters such as `func openSettings() {}` fail `stebe check`
+// at compile time regardless of filename (e.g. `LiveAdapters.swift`, `ProductionServices.swift`).
 func scanEmptyLiveAdapterBodies(fileName string, tokens []swiftToken) []swiftBoundaryViolation {
 	var violations []swiftBoundaryViolation
 	n := len(tokens)
@@ -594,7 +589,7 @@ func scanEmptyLiveAdapterBodies(fileName string, tokens []swiftToken) []swiftBou
 				file:    fileName,
 				line:    tok.line,
 				code:    "E_EMPTY_ADAPTER_BODY",
-				message: fmt.Sprintf("live adapter method '%s' has an empty '{}' body; implement real OS/service behavior in Adapters/*Live.swift instead of a no-op stub", funcName),
+				message: fmt.Sprintf("live adapter method '%s' has an empty '{}' body; implement real OS/service behavior in Adapters/ instead of a no-op stub", funcName),
 			})
 		}
 	}

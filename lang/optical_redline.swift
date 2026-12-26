@@ -11,7 +11,7 @@
 //   - Visual redline overlay PNG (layout.png)
 //   - Structured Protobuf-compatible JSON report (--report-json -> layout_audit.pb via stebe.v1.LayoutAuditReport)
 //
-// Usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>]
+// Usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>] [--expected-screens <path>]
 
 import AppKit
 import Foundation
@@ -103,6 +103,12 @@ struct ManifestEntry: Decodable {
     let scenario_id: String?
     let element_boxes_json_path: String
     let reference_png_path: String?
+}
+
+struct ExpectedScreenSpec: Decodable {
+    let screen_site_id: String
+    let expected_text_count: UInt32?
+    let expected_components: [String]?
 }
 
 // MARK: - Protobuf JSON Report Schema (stebe.v1.LayoutAuditReport)
@@ -396,7 +402,7 @@ func canScrollClearAboveBar(_ rect: RectPt, bar: RectPt, scrollRegions: [ScrollR
     return false
 }
 
-func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
+func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScreenSpec? = nil) throws -> ScreenAudit {
     let boxData = try Data(contentsOf: baseDir.appendingPathComponent(entry.element_boxes_json_path))
     let screen = try JSONDecoder().decode(ScreenBoxes.self, from: boxData)
     let W = screen.logical_width_pt
@@ -475,18 +481,29 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
         return true
     }
 
-    // 0. Measurement coverage honesty — NEVER award a clean verdict on blind or incomplete captures!
-    let allNonEmptyTextElementsCount = UInt32(
-        screen.elements.filter { !($0.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
-    )
-    let observedTextCount = screen.observed_text_count ?? allNonEmptyTextElementsCount
-    let expectedTextCount = screen.expected_text_count ?? 0
+    // 0. Measurement coverage honesty — recompute observed elements directly from `elements[]`,
+    //    NEVER trust JSON counters or unattributed placeholder strings!
+    let trimmedElementTexts = screen.elements.map {
+        ($0.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let actualRealTextCount = UInt32(trimmedElementTexts.filter {
+        !$0.isEmpty && $0 != "SwiftUI.Text" && $0 != "[clipped text]"
+    }.count)
+    let placeholderTextCount = UInt32(trimmedElementTexts.filter {
+        $0 == "SwiftUI.Text"
+    }.count)
+    let clippedPlaceholderCount = UInt32(trimmedElementTexts.filter {
+        $0 == "[clipped text]"
+    }.count)
+    let compilerExpectedTextCount = expectedSpec?.expected_text_count ?? 0
+    let jsonExpectedTextCount = screen.expected_text_count ?? 0
+    let expectedTextCount = max(compilerExpectedTextCount, jsonExpectedTextCount)
 
-    let coverageStatus: CoverageStatus
-    let coverageNote: String
+    var coverageStatus: CoverageStatus
+    var coverageNote: String
     if screen.text_layout_captured == false {
         coverageStatus = .blind
-        coverageNote = "Text.LayoutKey capture inactive (text_layout_captured=false, observed=\(observedTextCount), expected=\(expectedTextCount))"
+        coverageNote = "Text.LayoutKey capture inactive (text_layout_captured=false, real_text=\(actualRealTextCount), expected=\(expectedTextCount))"
         findings.append(OpticalFinding(
             severity: .error,
             code: "E_CAPTURE_BLIND",
@@ -494,14 +511,19 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
             affectedNodeId: "",
             affectedComponentName: "",
             detail: "blind capture: \(coverageNote)",
-            measuredValue: "text_layout_captured=false, observed=\(observedTextCount)",
-            expectedValue: "text_layout_captured=true, observed>=\(max(1, expectedTextCount))",
+            measuredValue: "text_layout_captured=false, real_text=\(actualRealTextCount)",
+            expectedValue: "text_layout_captured=true, real_text>=\(max(1, expectedTextCount))",
             fix: "ensure StebeExporterHarnessMain attaches Text.LayoutKey and CoreText interposer dylib is loaded",
             scrollStepIndex: 0
         ))
-    } else if observedTextCount == 0 {
+    } else if screen.elements.isEmpty
+        || (compilerExpectedTextCount > 0 && actualRealTextCount == 0)
+        || (actualRealTextCount == 0 && placeholderTextCount == 0 && clippedPlaceholderCount == 0)
+    {
         coverageStatus = .blind
-        coverageNote = "zero text elements observed (expected=\(expectedTextCount)); refusing clean verdict"
+        let reportedCounter = screen.observed_text_count ?? 0
+        let spoofSuffix = reportedCounter > 0 ? " (ignored spoofed JSON observed_text_count=\(reportedCounter))" : ""
+        coverageNote = "zero real text elements in elements[] (elements=\(screen.elements.count), placeholders=\(placeholderTextCount), expected=\(expectedTextCount))\(spoofSuffix); refusing clean verdict"
         findings.append(OpticalFinding(
             severity: .error,
             code: "E_CAPTURE_BLIND",
@@ -509,14 +531,15 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
             affectedNodeId: "",
             affectedComponentName: "",
             detail: "blind capture: \(coverageNote)",
-            measuredValue: "observed_text_count=0",
-            expectedValue: "observed_text_count>=\(max(1, expectedTextCount))",
-            fix: "verify CoreText interposer redraws CGDrawingLayer via layer.draw(in:) and Text.LayoutKey collects mounted Text views",
+            measuredValue: "actual_real_text_count=0, elements=\(screen.elements.count)",
+            expectedValue: "actual_real_text_count>=\(max(1, expectedTextCount))",
+            fix: "verify StebeTextBoundsKey / CoreText interposer / Text.LayoutKey emit real UTF-8 text elements",
             scrollStepIndex: 0
         ))
-    } else if expectedTextCount > 0 && observedTextCount < expectedTextCount {
+    } else if expectedTextCount > 0 && actualRealTextCount < expectedTextCount {
         coverageStatus = .incomplete
-        coverageNote = "incomplete text capture: observed \(observedTextCount) of \(expectedTextCount) expected text layouts"
+        let placeholderSuffix = placeholderTextCount > 0 ? " (\(placeholderTextCount) unattributed SwiftUI.Text placeholder(s))" : ""
+        coverageNote = "incomplete text capture: observed \(actualRealTextCount) real text element(s) of \(expectedTextCount) expected\(placeholderSuffix)"
         findings.append(OpticalFinding(
             severity: .error,
             code: "E_CAPTURE_BLIND",
@@ -524,14 +547,67 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL) throws -> ScreenAudit {
             affectedNodeId: "",
             affectedComponentName: "",
             detail: coverageNote,
-            measuredValue: "observed_text_count=\(observedTextCount)",
-            expectedValue: "observed_text_count>=\(expectedTextCount)",
-            fix: "ensure all mounted SwiftUI CGDrawingLayers and UILabels emit text boxes during capture",
+            measuredValue: "actual_real_text_count=\(actualRealTextCount), placeholders=\(placeholderTextCount)",
+            expectedValue: "actual_real_text_count>=\(expectedTextCount), placeholders=0",
+            fix: "ensure all mounted SwiftUI Text views, CGDrawingLayers, and UILabels emit real UTF-8 text boxes",
+            scrollStepIndex: 0
+        ))
+    } else if placeholderTextCount > 0 {
+        coverageStatus = .incomplete
+        coverageNote = "incomplete text attribution: \(placeholderTextCount) unattributed SwiftUI.Text placeholder(s) alongside \(actualRealTextCount) real text element(s)"
+        findings.append(OpticalFinding(
+            severity: .warn,
+            code: "UNATTRIBUTED_TEXT_PLACEHOLDER",
+            rect: RectPt(x: 0, y: 0, width: W, height: H),
+            affectedNodeId: "",
+            affectedComponentName: "",
+            detail: coverageNote,
+            measuredValue: "placeholders=\(placeholderTextCount), real_text=\(actualRealTextCount)",
+            expectedValue: "placeholders=0",
+            fix: "wire StebeTextBoundsKey anchorPreference attribution so every Text.LayoutKey entry resolves to real UTF-8 text",
             scrollStepIndex: 0
         ))
     } else {
         coverageStatus = .complete
-        coverageNote = "complete: observed \(observedTextCount) text element(s)"
+        coverageNote = "complete: observed \(actualRealTextCount) real text element(s)"
+    }
+
+    let expectedComponents = (expectedSpec?.expected_components ?? [])
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    if !expectedComponents.isEmpty {
+        var observedCompNames = Set<String>()
+        for inst in componentInstances {
+            if let cname = inst.component_name?.trimmingCharacters(in: .whitespacesAndNewlines), !cname.isEmpty {
+                observedCompNames.insert(cname)
+                if let last = cname.split(separator: ".").last {
+                    observedCompNames.insert(String(last))
+                }
+            }
+        }
+        let missingComps = expectedComponents.filter { exp in
+            let shortExp = exp.split(separator: ".").last.map(String.init) ?? exp
+            return !observedCompNames.contains(exp) && !observedCompNames.contains(shortExp)
+        }
+        if !missingComps.isEmpty {
+            if coverageStatus == .complete {
+                coverageStatus = .incomplete
+            }
+            let compNote = "missing expected component(s): \(missingComps.joined(separator: ", "))"
+            coverageNote = coverageNote.isEmpty ? compNote : "\(coverageNote); \(compNote)"
+            findings.append(OpticalFinding(
+                severity: .warn,
+                code: "MISSING_COMPONENT_ATTRIBUTION",
+                rect: RectPt(x: 0, y: 0, width: W, height: H),
+                affectedNodeId: "",
+                affectedComponentName: missingComps.first ?? "",
+                detail: "compiler expected component(s) [\(missingComps.joined(separator: ", "))] missing from component_instances",
+                measuredValue: "observed=[\(observedCompNames.sorted().joined(separator: ", "))]",
+                expectedValue: "expected=[\(expectedComponents.joined(separator: ", "))]",
+                fix: "ensure StebeComponentBoundsKey and StebeExportModalHook.wrapSheet capture component bounds on primary screens and sheets",
+                scrollStepIndex: 0
+            ))
+        }
     }
 
     // SwiftUI synthesizes a combined interactive AccessibilityNode for multi-text Buttons.
@@ -1211,6 +1287,7 @@ func renderRedlineSheet(_ audits: [ScreenAudit], cols: Int, destPath: String) th
 // Parse positional and optional flag arguments.
 var positionalArgs: [String] = []
 var reportJsonPath: String? = nil
+var expectedScreensPath: String? = nil
 var buildId: String = ""
 
 var argIdx = 1
@@ -1223,6 +1300,9 @@ while argIdx < allArgs.count {
     } else if arg == "--build-id" && argIdx + 1 < allArgs.count {
         buildId = allArgs[argIdx + 1]
         argIdx += 2
+    } else if arg == "--expected-screens" && argIdx + 1 < allArgs.count {
+        expectedScreensPath = allArgs[argIdx + 1]
+        argIdx += 2
     } else {
         positionalArgs.append(arg)
         argIdx += 1
@@ -1230,32 +1310,89 @@ while argIdx < allArgs.count {
 }
 
 guard positionalArgs.count >= 2 else {
-    fputs("usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>]\n", stderr)
+    fputs("usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>] [--expected-screens <path>]\n", stderr)
     exit(2)
 }
 let exportDir = URL(fileURLWithPath: positionalArgs[0])
 let outPng = positionalArgs[1]
 let cols = positionalArgs.count >= 3 ? (Int(positionalArgs[2]) ?? 4) : 4
 
+var expectedScreens: [ExpectedScreenSpec] = []
+var expectedBySite: [String: ExpectedScreenSpec] = [:]
+if let expectedScreensPath {
+    let expData = try Data(contentsOf: URL(fileURLWithPath: expectedScreensPath))
+    expectedScreens = try JSONDecoder().decode([ExpectedScreenSpec].self, from: expData)
+    for spec in expectedScreens {
+        expectedBySite[spec.screen_site_id] = spec
+    }
+}
+
 let manifestData = try Data(contentsOf: exportDir.appendingPathComponent("render_manifest.json"))
 let manifest = try JSONDecoder().decode([ManifestEntry].self, from: manifestData)
+
+func isNonEmptyFile(_ url: URL, fm: FileManager) -> Bool {
+    guard fm.fileExists(atPath: url.path),
+          let attrs = try? fm.attributesOfItem(atPath: url.path),
+          let size = attrs[.size] as? NSNumber
+    else {
+        return false
+    }
+    return size.int64Value > 0
+}
+
+func makeMissingCaptureAudit(
+    screenSiteId: String,
+    stateId: String = "",
+    deviceProfileId: String = "iphone-17-pro",
+    appearance: String = "light",
+    dynamicTypeSize: String = "default",
+    scenarioId: String = "",
+    reason: String
+) -> ScreenAudit {
+    let W = 402.0
+    let H = 874.0
+    let finding = OpticalFinding(
+        severity: .error,
+        code: "E_MISSING_CAPTURE",
+        rect: RectPt(x: 0, y: 0, width: W, height: H),
+        affectedNodeId: "",
+        affectedComponentName: "",
+        detail: reason,
+        measuredValue: "missing_or_empty_capture",
+        expectedValue: "non-empty reference PNG and element_boxes.json in render_manifest.json",
+        fix: "ensure StebeStoryboardHost renders and exports every compiler-declared screen_site_id",
+        scrollStepIndex: 0
+    )
+    return ScreenAudit(
+        screenId: screenSiteId,
+        screenSiteId: screenSiteId,
+        stateId: stateId,
+        deviceProfileId: deviceProfileId,
+        appearance: appearance,
+        dynamicTypeSize: dynamicTypeSize,
+        scenarioId: scenarioId,
+        titleLine: screenSiteId,
+        subtitleLine: "MISSING CAPTURE",
+        widthPt: W,
+        heightPt: H,
+        pngPath: URL(fileURLWithPath: "/nonexistent"),
+        coverageStatus: .blind,
+        coverageNote: reason,
+        scrollableClearedCount: 0,
+        rails: [],
+        findings: [finding]
+    )
+}
 
 var audits: [ScreenAudit] = []
 var totalErrors = 0
 var totalWarns = 0
 var skippedNoPng = 0
+var validCapturedSites = Set<String>()
+var reportedMissingSites = Set<String>()
 let fm = FileManager.default
-for entry in manifest {
-    guard let refPng = entry.reference_png_path, !refPng.isEmpty else {
-        skippedNoPng += 1
-        continue
-    }
-    let pngUrl = exportDir.appendingPathComponent(refPng)
-    guard fm.fileExists(atPath: pngUrl.path) else {
-        skippedNoPng += 1
-        continue
-    }
-    let a = try auditScreen(entry, baseDir: exportDir)
+
+func emitScreenAudit(_ a: ScreenAudit) {
     audits.append(a)
     let railList = a.rails.map { "\(Int($0.x))pt(\($0.count))" }.joined(separator: ", ")
     let clearedSuffix = a.scrollableClearedCount > 0 ? " scrollable_cleared=\(a.scrollableClearedCount)" : ""
@@ -1264,6 +1401,56 @@ for entry in manifest {
         if f.severity == .error { totalErrors += 1 } else { totalWarns += 1 }
         print("  [\(f.severity.rawValue)] \(f.code): \(f.detail) -> \(f.fix)")
     }
+}
+
+for entry in manifest {
+    let refPng = (entry.reference_png_path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let isExpected = expectedBySite[entry.screen_site_id] != nil
+    let pngUrl = refPng.isEmpty ? nil : exportDir.appendingPathComponent(refPng)
+    let pngValid = pngUrl.map { isNonEmptyFile($0, fm: fm) } ?? false
+    let boxesUrl = exportDir.appendingPathComponent(entry.element_boxes_json_path)
+    let boxesValid = isNonEmptyFile(boxesUrl, fm: fm)
+
+    if !pngValid || !boxesValid {
+        if isExpected || !refPng.isEmpty {
+            let reason: String
+            if refPng.isEmpty {
+                reason = "expected screen \"\(entry.screen_site_id)\" has empty reference_png_path in render_manifest.json"
+            } else if !pngValid {
+                reason = "screen \"\(entry.screen_site_id)\" reference PNG \"\(refPng)\" is missing or 0 bytes"
+            } else {
+                reason = "screen \"\(entry.screen_site_id)\" element_boxes file \"\(entry.element_boxes_json_path)\" is missing or 0 bytes"
+            }
+            reportedMissingSites.insert(entry.screen_site_id)
+            emitScreenAudit(makeMissingCaptureAudit(
+                screenSiteId: entry.screen_site_id,
+                stateId: entry.state_id ?? "",
+                deviceProfileId: entry.device_profile_id ?? "iphone-17-pro",
+                appearance: entry.appearance ?? "light",
+                dynamicTypeSize: entry.dynamic_type_size ?? "default",
+                scenarioId: entry.scenario_id ?? "",
+                reason: reason
+            ))
+        } else {
+            skippedNoPng += 1
+        }
+        continue
+    }
+
+    let a = try auditScreen(entry, baseDir: exportDir, expectedSpec: expectedBySite[entry.screen_site_id])
+    validCapturedSites.insert(entry.screen_site_id)
+    emitScreenAudit(a)
+}
+
+for spec in expectedScreens {
+    if validCapturedSites.contains(spec.screen_site_id) || reportedMissingSites.contains(spec.screen_site_id) {
+        continue
+    }
+    reportedMissingSites.insert(spec.screen_site_id)
+    emitScreenAudit(makeMissingCaptureAudit(
+        screenSiteId: spec.screen_site_id,
+        reason: "compiler-expected screen \"\(spec.screen_site_id)\" is missing from render_manifest.json"
+    ))
 }
 
 if let reportJsonPath {

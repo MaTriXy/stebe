@@ -30,7 +30,7 @@ fi
 mkdir -p "$OUT_DIR/renders"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CACHE_ROOT="${TMPDIR:-/tmp}/stebe-storyboard-cache-v2"
+CACHE_ROOT="${TMPDIR:-/tmp}/stebe-storyboard-cache-v3"
 mkdir -p "$CACHE_ROOT/hosts" "$CACHE_ROOT/dylib" "$CACHE_ROOT/core"
 
 SDK_ENV_FILE="$CACHE_ROOT/sdk.env"
@@ -64,6 +64,9 @@ host_has_main = file_has_at_main(host_text)
 
 app_swift_files = []
 has_component_bounds_key = False
+has_text_bounds_key = False
+has_control_bounds_key = False
+has_export_modal_hook = False
 for p in sorted(swift_dir.glob("*.swift")):
     rp = p.resolve()
     if rp == storyboard_host or p.name == storyboard_host.name:
@@ -73,9 +76,21 @@ for p in sorted(swift_dir.glob("*.swift")):
         continue
     if "struct StebeComponentBoundsKey" in txt:
         has_component_bounds_key = True
+    if "struct StebeTextBoundsKey" in txt:
+        has_text_bounds_key = True
+    if "struct StebeControlBoundsKey" in txt:
+        has_control_bounds_key = True
+    if "StebeExportModalHook" in txt:
+        has_export_modal_hook = True
     app_swift_files.append(str(rp))
 if "struct StebeComponentBoundsKey" in host_text:
     has_component_bounds_key = True
+if "struct StebeTextBoundsKey" in host_text:
+    has_text_bounds_key = True
+if "struct StebeControlBoundsKey" in host_text:
+    has_control_bounds_key = True
+if "StebeExportModalHook" in host_text:
+    has_export_modal_hook = True
 
 exp_files = [
     str(exp_dir / "InvisibleCatalystHost.swift"),
@@ -96,12 +111,13 @@ def hash_files(tag, paths):
     return h.hexdigest()[:20]
 
 dylib_src = str(exp_dir / "IosCoreTextDynamicTypeInterposer.c")
-dylib_hash = hash_files(f"storyboard-dylib-v2:{sdk_ver}:", [dylib_src])
-core_hash = hash_files(f"storyboard-core-v2:{sdk_ver}:", exp_files)
+dylib_hash = hash_files(f"storyboard-dylib-v3:{sdk_ver}:", [dylib_src])
+core_hash = hash_files(f"storyboard-core-v3:{sdk_ver}:", exp_files)
 
 app_inputs = app_swift_files + [str(storyboard_host)]
+bridge_flags = f"{int(has_component_bounds_key)}:{int(has_text_bounds_key)}:{int(has_control_bounds_key)}:{int(has_export_modal_hook)}"
 host_hash = hash_files(
-    f"storyboard-host-v2:{sdk_ver}:{dylib_hash}:{core_hash}:{int(has_component_bounds_key)}:",
+    f"storyboard-host-v3:{sdk_ver}:{dylib_hash}:{core_hash}:{bridge_flags}:",
     app_inputs + [str(exp_dir / "Info.plist")],
 )
 
@@ -109,6 +125,9 @@ print(f"DYLIB_HASH={shlex.quote(dylib_hash)}")
 print(f"CORE_HASH={shlex.quote(core_hash)}")
 print(f"HOST_HASH={shlex.quote(host_hash)}")
 print(f"HAS_COMPONENT_BOUNDS_KEY={1 if has_component_bounds_key else 0}")
+print(f"HAS_TEXT_BOUNDS_KEY={1 if has_text_bounds_key else 0}")
+print(f"HAS_CONTROL_BOUNDS_KEY={1 if has_control_bounds_key else 0}")
+print(f"HAS_EXPORT_MODAL_HOOK={1 if has_export_modal_hook else 0}")
 print("EXP_INPUTS=(" + " ".join(shlex.quote(p) for p in exp_files) + ")")
 print("APP_INPUTS=(" + " ".join(shlex.quote(p) for p in app_inputs) + ")")
 PY
@@ -176,42 +195,112 @@ if [[ ! -x "$HOST_BIN" ]]; then
     cp "$SCRIPT_DIR/Info.plist" "$BUILD_TMP/StebeStoryboardHost.app/Contents/Info.plist"
 
     EXTRA_HOST_INPUTS=()
-    if [[ "$HAS_COMPONENT_BOUNDS_KEY" -eq 1 ]]; then
+    if [[ "$HAS_COMPONENT_BOUNDS_KEY" -eq 1 || "$HAS_TEXT_BOUNDS_KEY" -eq 1 || "$HAS_CONTROL_BOUNDS_KEY" -eq 1 || "$HAS_EXPORT_MODAL_HOOK" -eq 1 ]]; then
         BRIDGE_SWIFT="$BUILD_TMP/StebeComponentBoundsBridge.swift"
-        cat > "$BRIDGE_SWIFT" <<'SWIFT_EOF'
-#if STEBE_EXPORT_HOST
-import Foundation
-import SwiftUI
-import StebeLayerExporterCore
+        python3 - "$BRIDGE_SWIFT" "$HAS_COMPONENT_BOUNDS_KEY" "$HAS_TEXT_BOUNDS_KEY" "$HAS_CONTROL_BOUNDS_KEY" "$HAS_EXPORT_MODAL_HOOK" <<'PY'
+import pathlib, sys
 
-@MainActor
-@objc(StebeComponentBoundsBridge)
-final class StebeComponentBoundsBridge: NSObject {
-    @objc static func install() {
-        StebeExporterJobRegistry.componentBoundsRootWrapper = { content, onUpdate in
-            AnyView(
-                content.backgroundPreferenceValue(StebeComponentBoundsKey.self) { entries in
-                    GeometryReader { proxy in
-                        let rootOrigin = proxy.frame(in: .global).origin
-                        let resolved = entries.map { entry in
-                            let rect = proxy[entry.anchor].offsetBy(dx: rootOrigin.x, dy: rootOrigin.y)
-                            return ResolvedComponentInstanceBounds(
-                                instanceId: entry.instanceID,
-                                componentName: entry.componentName,
-                                recordId: entry.recordID,
-                                framePt: rect
-                            )
-                        }
-                        let _ = onUpdate(resolved)
-                        Color.clear
-                    }
-                }
-            )
-        }
-    }
-}
-#endif
-SWIFT_EOF
+out_path = pathlib.Path(sys.argv[1])
+has_comp = sys.argv[2] == "1"
+has_text = sys.argv[3] == "1"
+has_ctrl = sys.argv[4] == "1"
+has_modal = sys.argv[5] == "1"
+
+lines = [
+    "#if STEBE_EXPORT_HOST",
+    "import Foundation",
+    "import SwiftUI",
+    "import StebeLayerExporterCore",
+    "",
+    "@MainActor",
+    "@objc(StebeComponentBoundsBridge)",
+    "final class StebeComponentBoundsBridge: NSObject {",
+    "    @objc static func install() {",
+    "        StebeExporterJobRegistry.preferenceCollectorWrapper = { content, collector in",
+    "            var wrapped = content",
+]
+if has_comp:
+    lines += [
+        "            wrapped = AnyView(",
+        "                wrapped.backgroundPreferenceValue(StebeComponentBoundsKey.self) { entries in",
+        "                    GeometryReader { proxy in",
+        "                        let rootOrigin = proxy.frame(in: .global).origin",
+        "                        let resolved = entries.map { entry in",
+        "                            let rect = proxy[entry.anchor].offsetBy(dx: rootOrigin.x, dy: rootOrigin.y)",
+        "                            return ResolvedComponentInstanceBounds(",
+        "                                instanceId: entry.instanceID,",
+        "                                componentName: entry.componentName,",
+        "                                recordId: entry.recordID,",
+        "                                framePt: rect",
+        "                            )",
+        "                        }",
+        "                        let _ = collector.updateRootOrigin(rootOrigin)",
+        "                        let _ = collector.updateComponentBounds(resolved)",
+        "                        Color.clear",
+        "                    }",
+        "                }",
+        "            )",
+    ]
+if has_text:
+    lines += [
+        "            wrapped = AnyView(",
+        "                wrapped.backgroundPreferenceValue(StebeTextBoundsKey.self) { entries in",
+        "                    GeometryReader { proxy in",
+        "                        let rootOrigin = proxy.frame(in: .global).origin",
+        "                        let resolved = entries.map { entry in",
+        "                            let rect = proxy[entry.anchor].offsetBy(dx: rootOrigin.x, dy: rootOrigin.y)",
+        "                            return ResolvedTextBounds(",
+        "                                text: entry.text,",
+        "                                copyKey: entry.copyKey,",
+        "                                framePt: rect",
+        "                            )",
+        "                        }",
+        "                        let _ = collector.updateRootOrigin(rootOrigin)",
+        "                        let _ = collector.updateTrackedTexts(resolved)",
+        "                        Color.clear",
+        "                    }",
+        "                }",
+        "            )",
+    ]
+if has_ctrl:
+    lines += [
+        "            wrapped = AnyView(",
+        "                wrapped.backgroundPreferenceValue(StebeControlBoundsKey.self) { entries in",
+        "                    GeometryReader { proxy in",
+        "                        let rootOrigin = proxy.frame(in: .global).origin",
+        "                        let resolved = entries.map { entry in",
+        "                            let rect = proxy[entry.anchor].offsetBy(dx: rootOrigin.x, dy: rootOrigin.y)",
+        "                            return ResolvedControlBounds(",
+        "                                controlId: entry.controlID,",
+        "                                label: entry.label,",
+        "                                framePt: rect",
+        "                            )",
+        "                        }",
+        "                        let _ = collector.updateRootOrigin(rootOrigin)",
+        "                        let _ = collector.updateTrackedControls(resolved)",
+        "                        Color.clear",
+        "                    }",
+        "                }",
+        "            )",
+    ]
+lines += [
+    "            return wrapped",
+    "        }",
+]
+if has_modal:
+    lines += [
+        "        StebeExportModalHook.wrapSheet = { sheetContent in",
+        "            StebeExporterJobRegistry.wrapModalSheetContent(sheetContent)",
+        "        }",
+    ]
+lines += [
+    "    }",
+    "}",
+    "#endif",
+    "",
+]
+out_path.write_text("\n".join(lines), encoding="utf-8")
+PY
         EXTRA_HOST_INPUTS+=("$BRIDGE_SWIFT")
     fi
 

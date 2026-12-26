@@ -123,6 +123,8 @@ type CompiledStoryboardScreen struct {
 	CallerScreenSiteIDs []string
 	Line                uint64
 	HasStoryboardJob    bool
+	ExpectedTextCount   uint32
+	ExpectedComponents  []string
 }
 
 type CompiledWiredControl struct {
@@ -137,6 +139,7 @@ type CompiledWiredControl struct {
 	ControlID     string
 	GuardExpr     string
 	RecordBinding string
+	DisabledExpr  string
 }
 
 type CompiledTransition struct {
@@ -171,16 +174,19 @@ type CompiledJourneyStep struct {
 	ControlID          string
 	TargetScreenSiteID string
 	TargetStateID      string
+	RenderedPngPath    string
+	StateSummary       string
 }
 
 type CompiledJourney struct {
-	Name              string
-	StartTab          string
-	WorldName         string
-	Steps             []string
-	ResolvedSteps     []CompiledJourneyStep
-	DisplayTitle      string
-	StartScreenSiteID string
+	Name                 string
+	StartTab             string
+	WorldName            string
+	Steps                []string
+	ResolvedSteps        []CompiledJourneyStep
+	DisplayTitle         string
+	StartScreenSiteID    string
+	StartRenderedPngPath string
 }
 
 type CompiledProtoMessage struct {
@@ -244,6 +250,15 @@ func appendString(b []byte, dst *[]string) (int, error) {
 		return 0, protowire.ParseError(n)
 	}
 	*dst = append(*dst, v)
+	return n, nil
+}
+
+func takeUint32(b []byte, dst *uint32) (int, error) {
+	v, n := protowire.ConsumeVarint(b)
+	if n < 0 {
+		return 0, protowire.ParseError(n)
+	}
+	*dst = uint32(v)
 	return n, nil
 }
 
@@ -681,6 +696,10 @@ func decodeCompiledStoryboardScreen(raw []byte) (CompiledStoryboardScreen, error
 			return takeUint64(b, &out.Line)
 		case num == 10 && typ == protowire.VarintType:
 			return takeBool(b, &out.HasStoryboardJob)
+		case num == 11 && typ == protowire.VarintType:
+			return takeUint32(b, &out.ExpectedTextCount)
+		case num == 12 && typ == protowire.BytesType:
+			return appendString(b, &out.ExpectedComponents)
 		}
 		return 0, nil
 	})
@@ -713,6 +732,8 @@ func decodeCompiledWiredControl(raw []byte) (CompiledWiredControl, error) {
 			return takeString(b, &out.GuardExpr)
 		case num == 11 && typ == protowire.BytesType:
 			return takeString(b, &out.RecordBinding)
+		case num == 12 && typ == protowire.BytesType:
+			return takeString(b, &out.DisabledExpr)
 		}
 		return 0, nil
 	})
@@ -827,6 +848,10 @@ func decodeCompiledJourneyStep(raw []byte) (CompiledJourneyStep, error) {
 			return takeString(b, &out.TargetScreenSiteID)
 		case num == 7 && typ == protowire.BytesType:
 			return takeString(b, &out.TargetStateID)
+		case num == 8 && typ == protowire.BytesType:
+			return takeString(b, &out.RenderedPngPath)
+		case num == 9 && typ == protowire.BytesType:
+			return takeString(b, &out.StateSummary)
 		}
 		return 0, nil
 	})
@@ -860,6 +885,8 @@ func decodeCompiledJourney(raw []byte) (CompiledJourney, error) {
 			return takeString(b, &out.DisplayTitle)
 		case num == 7 && typ == protowire.BytesType:
 			return takeString(b, &out.StartScreenSiteID)
+		case num == 8 && typ == protowire.BytesType:
+			return takeString(b, &out.StartRenderedPngPath)
 		}
 		return 0, nil
 	})
