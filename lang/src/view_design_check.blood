@@ -76,45 +76,17 @@ priv fn find_dot(s: str) -> u64 {
 }
 
 pub fn is_imperative_modifier(name: str) -> bool {
-    name == "onAppear" || name == "onDisappear" || name == "onChange" || name == "task"
-        || name == "gesture" || name == "simultaneousGesture" || name == "highPriorityGesture"
-        || name == "onTapGesture" || name == "onLongPressGesture" || name == "onReceive"
-        || name == "onSubmit" || name == "onOpenURL" || name == "onContinueUserActivity"
-        || name == "onHover" || name == "onKeyPress" || name == "onPreferenceChange"
+    sdk_is_imperative_modifier(name)
 }
 
 pub fn is_allowed_declarative_modifier(name: str) -> bool {
-    name == "padding" || name == "frame" || name == "fixedSize" || name == "layoutPriority"
-        || name == "ignoresSafeArea" || name == "safeAreaInset" || name == "offset"
-        || name == "scaleEffect" || name == "rotationEffect" || name == "rotation" || name == "zIndex"
-        || name == "aspectRatio" || name == "containerRelativeFrame"
-        || name == "role" || name == "font" || name == "foregroundStyle" || name == "background"
-        || name == "overlay" || name == "clipShape" || name == "clipped" || name == "cornerRadius"
-        || name == "concentricBorder" || name == "fill" || name == "stroke" || name == "strokeBorder"
-        || name == "tint" || name == "opacity" || name == "shadow" || name == "glassEffect"
-        || name == "contentShape" || name == "compositingGroup" || name == "symbolRenderingMode"
-        || name == "blendMode" || name == "mask"
-        || name == "lineLimit" || name == "multilineTextAlignment" || name == "truncationMode"
-        || name == "textCase" || name == "monospacedDigit" || name == "bold" || name == "italic"
-        || name == "underline" || name == "strikethrough" || name == "kerning" || name == "tracking"
-        || name == "minimumScaleFactor" || name == "allowsTightening" || name == "textSelection"
-        || name == "buttonStyle" || name == "buttonBorderShape" || name == "controlSize"
-        || name == "pickerStyle" || name == "toggleStyle" || name == "progressViewStyle"
-        || name == "textFieldStyle" || name == "textInputAutocapitalization" || name == "autocorrectionDisabled"
-        || name == "keyboardType" || name == "disabled" || name == "labelsHidden" || name == "tag"
-        || name == "badge" || name == "redacted"
-        || name == "listStyle" || name == "listRowBackground" || name == "listRowInsets"
-        || name == "listRowSeparator" || name == "listSectionSpacing" || name == "scrollContentBackground"
-        || name == "scrollIndicators" || name == "headerProminence" || name == "navigationTitle"
-        || name == "navigationSubtitle" || name == "navigationBarTitleDisplayMode"
-        || name == "navigationBarBackButtonHidden" || name == "toolbar" || name == "toolbarTitleDisplayMode"
-        || name == "toolbarBackground" || name == "searchable" || name == "swipeActions"
-        || name == "contextMenu" || name == "onDelete" || name == "presentationDetents"
-        || name == "presentationDragIndicator" || name == "interactiveDismissDisabled"
-        || name == "accessibilityLabel" || name == "accessibilityHint" || name == "accessibilityValue"
-        || name == "accessibilityHidden" || name == "accessibilityIdentifier"
-        || name == "accessibilityAddTraits" || name == "accessibilityRemoveTraits"
-        || name == "accessibilityElement"
+    sdk_is_declarative_modifier(name)
+}
+
+priv fn extract_button_role_case(expr: str) -> str {
+    if expr.starts_with(".") { return expr[1..expr.len()].clone() }
+    if expr.starts_with("ButtonRole.") { return expr[11..expr.len()].clone() }
+    ""
 }
 
 pub fn check_view_design(node: ViewNode, m: StebeModule, idx: SymbolIndex, env: TokenCheckEnv) fails { Problem } {
@@ -147,6 +119,14 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
         if a.is_number_lit && (a.label == "spacing" || a.label == "cornerRadius") {
             fail err(a.span, "E_RAW_SPACING",
                 "magic number ${a.expr} for '${a.label}'; use a named space/radius token")
+        }
+        if node.name.text == "Button" && a.label == "role" {
+            let rcase = extract_button_role_case(a.expr)
+            if !rcase.is_empty() && !sdk_is_valid_button_role(rcase) {
+                fail err_fix(a.span, "E_UNKNOWN_BUTTON_ROLE",
+                    "unknown SwiftUI ButtonRole '${a.expr}'",
+                    "use a valid iOS 27 ButtonRole (.cancel, .close, .confirm, or .destructive)")
+            }
         }
         if !a.is_action {
             check_token_ref(a.expr, a.span, env)?
@@ -183,10 +163,10 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
                 "imperative SwiftUI modifier '.${md.name.text}' is forbidden in Stebe views",
                 "express lifecycle, async work, and mutations via checked flow actions, requests, or events")
         }
-        if !is_allowed_declarative_modifier(md.name.text) {
+        if !is_allowed_declarative_modifier(md.name.text) && sdk_deprecated_replacement(md.name.text).is_empty() {
             fail err_fix(md.name.span, "E_UNKNOWN_MODIFIER",
-                "unallowlisted SwiftUI modifier '.${md.name.text}' is not permitted in Stebe views",
-                "use a declarative allowlisted SwiftUI modifier or a visual .role(...)")
+                "unknown SwiftUI modifier '.${md.name.text}' is not in the iOS 27 SwiftUI SDK",
+                "use a valid declarative SwiftUI modifier or a visual .role(...)")
         }
         if md.name.text == "font" {
             if has_role {

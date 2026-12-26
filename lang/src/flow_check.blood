@@ -56,6 +56,7 @@ priv fn check_single_flow(f: FlowDecl, m: StebeModule, idx: SymbolIndex) fails {
     let adj = Map.new<str, Vec<str>>()
     for s in f.states { adj.insert(s.name.text.clone(), Vec.new<str>()) }
     check_flow_after_timers(f, state_payloads, route_set, mut adj)?
+    check_flow_sessions_and_sets(f, state_payloads)?
 
     for al in f.alerts {
         for btn in al.buttons {
@@ -90,9 +91,7 @@ priv fn check_single_flow(f: FlowDecl, m: StebeModule, idx: SymbolIndex) fails {
         }
         check_action_motion(act, m, idx)?
         if act.present_alert is .Some(al_tok) {
-            if !alert_set.contains(al_tok.text) {
-                fail err(al_tok.span, "E_ALERT_REF", "action '${act.name.text}' presents unknown alert '${al_tok.text}'")
-            }
+            if !alert_set.contains(al_tok.text) { fail err(al_tok.span, "E_ALERT_REF", "action '${act.name.text}' presents unknown alert '${al_tok.text}'") }
         } else if act.present_sheet is .Some(sh_tok) {
             let rs = resolve_visible_symbol(idx, m, sh_tok.text, "sheet", sh_tok.span)?
             let rf = resolve_visible_symbol(idx, m, sh_tok.text, "flow", sh_tok.span)?
@@ -101,7 +100,7 @@ priv fn check_single_flow(f: FlowDecl, m: StebeModule, idx: SymbolIndex) fails {
                     "action '${act.name.text}' presents unknown sheet or flow '${sh_tok.text}'")
             }
         } else if act.nav_op == "stay" {
-            if act.emit_effect.is_empty() && !act.param_ty.is_empty() {
+            if act.emit_effect.is_empty() && act.set_var.is_empty() && !act.param_ty.is_empty() {
                 fail err(act.name.span, "E_ACTION_ARG", "action '${act.name.text}' declares unused parameter '${act.param_name}: ${act.param_ty}'")
             }
         } else if act.nav_op == "pop" || act.nav_op == "popToRoot" {

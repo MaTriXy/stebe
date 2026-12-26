@@ -34,12 +34,14 @@ pub fn view_uses_dismiss(node: ViewNode) -> bool {
 pub struct ViewEmitCtx {
     in_flow: bool,
     in_toolbar: bool,
+    owner_id: str,
+    loop_item: str,
+    comp_names: Set<str>,
     flow_acts: Set<str>,
     push_routes: Map<str, str>,
 }
 
-pub fn emit_view_swift(node: ViewNode, lvl: u64, in_flow: bool, flow_acts: Set<str>, push_routes: Map<str, str>, mut out: str) {
-    let ctx = ViewEmitCtx { in_flow, in_toolbar: false, flow_acts: flow_acts.clone(), push_routes: push_routes.clone() }
+pub fn emit_view_swift(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str) {
     emit_view_node(node, lvl, ctx, mut out)
 }
 
@@ -48,8 +50,8 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
     let child_ctx = ViewEmitCtx {
         in_flow: ctx.in_flow,
         in_toolbar: ctx.in_toolbar || node.name.text == "ToolbarItem" || node.name.text == "ToolbarItemGroup",
-        flow_acts: ctx.flow_acts.clone(),
-        push_routes: ctx.push_routes.clone(),
+        owner_id: ctx.owner_id.clone(), loop_item: ctx.loop_item.clone(),
+        comp_names: ctx.comp_names.clone(), flow_acts: ctx.flow_acts.clone(), push_routes: ctx.push_routes.clone(),
     }
     if node.kind == "slot" {
         out.push("${pad}// slot: ${node.slot_name}\n")
@@ -74,7 +76,13 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
     }
     if node.kind == "foreach" {
         out.push("${pad}ForEach(${node.loop_source}) { ${node.loop_item} in\n")
-        for ch in node.children { emit_view_node(ch, lvl + 1, child_ctx, mut out) }
+        let clean_item = if node.loop_item.starts_with("$") { node.loop_item[1..node.loop_item.len()].clone() } else { node.loop_item.clone() }
+        let loop_ctx = ViewEmitCtx {
+            in_flow: child_ctx.in_flow, in_toolbar: child_ctx.in_toolbar,
+            owner_id: child_ctx.owner_id.clone(), loop_item: move clean_item,
+            comp_names: child_ctx.comp_names.clone(), flow_acts: child_ctx.flow_acts.clone(), push_routes: child_ctx.push_routes.clone(),
+        }
+        for ch in node.children { emit_view_node(ch, lvl + 1, loop_ctx, mut out) }
         out.push("${pad}}")
         emit_mods_swift(node.mods, lvl, child_ctx, mut out)
         out.push("\n")
@@ -208,6 +216,14 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
             out.push("${pad}}")
         }
     }
+    if ctx.comp_names.contains(node.name.text) {
+        let base_id = "${ctx.owner_id}.${node.name.text}@L${node.name.span.line}"
+        if ctx.loop_item.is_empty() {
+            out.push("\n${pad}    .stebeTrackComponent(\"${node.name.text}\", instanceID: \"$base_id\")")
+        } else {
+            out.push("\n${pad}    .stebeTrackComponent(\"${node.name.text}\", instanceID: \"$base_id#\\(stebeRecordID(${ctx.loop_item}))\", recordID: stebeRecordID(${ctx.loop_item}))")
+        }
+    }
     emit_mods_swift(node.mods, lvl, child_ctx, mut out)
     out.push("\n")
 }
@@ -277,8 +293,8 @@ priv fn emit_single_mod_swift(md: ModifierCall, lvl: u64, ctx: ViewEmitCtx, mut 
     let mod_ctx = ViewEmitCtx {
         in_flow: ctx.in_flow,
         in_toolbar: ctx.in_toolbar || md.name.text == "toolbar",
-        flow_acts: ctx.flow_acts.clone(),
-        push_routes: ctx.push_routes.clone(),
+        owner_id: ctx.owner_id.clone(), loop_item: ctx.loop_item.clone(),
+        comp_names: ctx.comp_names.clone(), flow_acts: ctx.flow_acts.clone(), push_routes: ctx.push_routes.clone(),
     }
     if md.children.is_empty() {
         out.push("\n${pad}    .${md.name.text}(${std.text.join(margs, ", ")})")

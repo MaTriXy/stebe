@@ -194,7 +194,9 @@ priv fn emit_single_flow_init(
     m_args.push("phase: initialPhase")
     if has_routes { m_args.push("path: initialPath") }
     out.push("        self._machine = State(initialValue: ${fname}Machine(${std.text.join(m_args, ", ")}))\n")
-    for lv in f.locals { out.push("        self._${swift_ident(lv.name.text)} = State(initialValue: ${lv.init_expr})\n") }
+    for lv in f.locals {
+        if !lv.is_focus { out.push("        self._${swift_ident(lv.name.text)} = State(initialValue: ${lv.init_expr})\n") }
+    }
     if with_modals {
         out.push("        self.stebeInitialModal = initialModal\n")
     }

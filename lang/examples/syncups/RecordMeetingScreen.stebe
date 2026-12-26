@@ -7,6 +7,7 @@ import MeetingComponents;
 export component RecordMeetingView(
     syncUp: SyncUp,
     store: SyncUpsStore,
+    isLastSpeaker: Bool,
     onEndMeeting: effect(String),
     onNextSpeaker: effect(String),
     onFinishLastSpeaker: effect(String),
@@ -63,16 +64,18 @@ export component RecordMeetingView(
             Spacer();
             slot speakerFooter {
                 HStack(spacing: space.tight) {
-                    when(store.isLastSpeaker(for: syncUp)) {
+                    when(isLastSpeaker) {
                         Text(SyncCopy.noMoreSpeakers).role(cardMeta);
                     } else {
                         Text(store.speakerProgressText(for: syncUp)).role(cardMeta);
                     }
                     Spacer();
-                    when(store.isLastSpeaker(for: syncUp)) {
+                    when(isLastSpeaker) {
                         Button(action: onFinishLastSpeaker(syncUp.id)) { Icon(icon.forward).role(cardIconButton); }
+                        .accessibilityLabel(SyncCopy.finishLastSpeaker);
                     } else {
                         Button(action: onNextSpeaker(syncUp.id)) { Icon(icon.forward).role(cardIconButton); }
+                        .accessibilityLabel(SyncCopy.nextSpeaker);
                     }
                 }
                 .padding(.bottom, space.standard)

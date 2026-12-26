@@ -1,6 +1,6 @@
 namespace stebe
 
-priv fn emit_component_swift(c: ComponentDecl, file_path: str, body: ViewNode, mut out: str) {
+priv fn emit_component_swift(c: ComponentDecl, file_path: str, body: ViewNode, comp_names: Set<str>, mut out: str) {
     let vis = if c.exported { "public " } else { "internal " }
     let uses_dismiss = view_uses_dismiss(body)
     out.push("#sourceLocation(file: \"$file_path\", line: ${c.name.span.line})\n")
@@ -10,7 +10,8 @@ priv fn emit_component_swift(c: ComponentDecl, file_path: str, body: ViewNode, m
         else { out.push("    public let ${swift_ident(p.name.text)}: ${p.ty}\n") }
     }
     for lv in c.locals {
-        out.push("    @State private var ${swift_ident(lv.name.text)}: ${lv.ty}\n")
+        if lv.is_focus { out.push("    @FocusState private var ${swift_ident(lv.name.text)}: ${lv.ty}?\n") }
+        else { out.push("    @State private var ${swift_ident(lv.name.text)}: ${lv.ty}\n") }
     }
     if uses_dismiss { out.push("    @Environment(\\.dismiss) private var dismiss\n") }
     let init_params = Vec.new<str>()
@@ -28,11 +29,17 @@ priv fn emit_component_swift(c: ComponentDecl, file_path: str, body: ViewNode, m
         if p.is_binding { out.push("        self._$pn = $pn\n") } else { out.push("        self.$pn = $pn\n") }
     }
     for lv in c.locals {
-        out.push("        self._${swift_ident(lv.name.text)} = State(initialValue: ${lv.init_expr})\n")
+        if !lv.is_focus {
+            out.push("        self._${swift_ident(lv.name.text)} = State(initialValue: ${lv.init_expr})\n")
+        }
     }
     out.push("    }\n")
     out.push("    public var body: some View {\n")
-    emit_view_swift(body, 2, false, Set.new<str>(), Map.new<str, str>(), mut out)
+    let vctx = ViewEmitCtx {
+        in_flow: false, in_toolbar: false, owner_id: c.name.text.clone(), loop_item: "",
+        comp_names: comp_names.clone(), flow_acts: Set.new<str>(), push_routes: Map.new<str, str>(),
+    }
+    emit_view_swift(body, 2, vctx, mut out)
     out.push("    }\n}\n#sourceLocation()\n\n")
 }
 
@@ -50,6 +57,7 @@ pub fn emit_module_swift(m: StebeModule, all_modules: Vec<StebeModule>, active_v
     for cp in m.copies { emit_copy_swift(cp, mut out) }
     for svc in m.services { emit_service_swift(svc, mut out) }
     emit_module_primitive_helpers(m, mut out)
+    let comp_names = collect_component_names(all_modules)
     for c in m.components {
         let chosen_body = c.body.clone()
         if active_variant != "base" {
@@ -61,7 +69,7 @@ pub fn emit_module_swift(m: StebeModule, all_modules: Vec<StebeModule>, active_v
                 }
             }
         }
-        emit_component_swift(c, m.file_path, chosen_body, mut out)
+        emit_component_swift(c, m.file_path, chosen_body, comp_names, mut out)
     }
     let all_wired = extract_wired_controls(all_modules)
     for f in m.flows {
@@ -76,7 +84,7 @@ pub fn emit_module_swift(m: StebeModule, all_modules: Vec<StebeModule>, active_v
             }
         }
         let ir = lower_flow_ir(f, m, all_modules, all_wired)
-        emit_flow_swift(f, ir, chosen_views, mut out)
+        emit_flow_swift(f, ir, chosen_views, comp_names, mut out)
     }
     for a in m.apps {
         out.push("public struct ${a.name.text}RootView: View {\n")

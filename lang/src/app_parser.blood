@@ -112,7 +112,13 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
                 let target = if sk.text == "dismiss" || sk.text == "pop" { "" } else { p.parse_dotted_path()?.0 }
                 let val = ""
                 if p.eat("(") && !p.eat(")") {
-                    val = p.parse_dotted_path()?.0
+                    if p.at().kind == TokenKind.StringLit {
+                        let st = p.at()
+                        p.pos += 1
+                        val = "\"${st.text}\""
+                    } else {
+                        val = p.parse_dotted_path()?.0
+                    }
                     p.expect(")")?
                 }
                 p.expect_semi()?

@@ -151,6 +151,9 @@ pub fn encode_graph_protobuf(
                 pb_string(mut wcb, 6, wc.target_kind)
                 pb_string(mut wcb, 7, wc.target_name)
                 pb_uint64(mut wcb, 8, wc.line)
+                pb_string(mut wcb, 9, wc.control_id)
+                pb_string(mut wcb, 10, wc.guard_expr)
+                pb_string(mut wcb, 11, wc.record_binding)
                 pb_msg(mut cb, 9, wcb)
             }
             pb_msg(mut root, 4, cb)
@@ -239,6 +242,9 @@ pub fn encode_graph_protobuf(
                 pb_string(mut wcb, 6, wc.target_kind)
                 pb_string(mut wcb, 7, wc.target_name)
                 pb_uint64(mut wcb, 8, wc.line)
+                pb_string(mut wcb, 9, wc.control_id)
+                pb_string(mut wcb, 10, wc.guard_expr)
+                pb_string(mut wcb, 11, wc.record_binding)
                 pb_msg(mut fb, 10, wcb)
             }
             encode_flow_storyboard_decls_pb(f, m, idx, mut fb)
@@ -260,33 +266,8 @@ pub fn encode_graph_protobuf(
         pb_msg(mut root, 6, rb)
     }
 
-    // Fields 7 & 8: preview/storyboard providers and journeys
-    for m in modules {
-        for a in m.apps {
-            for pb in a.provides {
-                let wname = pb.world_name()
-                if wname == "live" { continue }
-                if build_provided_model_expr(a, wname) is .Some(pexpr) {
-                    let wb = std.bytes.Bytes.new()
-                    pb_string(mut wb, 1, wname)
-                    pb_string(mut wb, 2, pexpr)
-                    pb_msg(mut root, 7, wb)
-                }
-            }
-            for j in a.journeys {
-                let jb = std.bytes.Bytes.new()
-                pb_string(mut jb, 1, j.name.text)
-                pb_string(mut jb, 2, j.start_tab.text)
-                pb_string(mut jb, 3, j.world_name.text)
-                for st in j.steps {
-                    let s = if st.value.is_empty() { "${st.kind.text} ${st.target}" }
-                        else { "${st.kind.text} ${st.target} ${st.value}" }
-                    pb_string(mut jb, 4, s)
-                }
-                pb_msg(mut root, 8, jb)
-            }
-        }
-    }
+    // Fields 7 & 8: preview/storyboard providers and control-bound journeys
+    encode_app_worlds_and_journeys_pb(modules, all_wired, mut root)
 
     // Fields 9 & 10: Protobuf data contracts and validated textproto samples
     for m in modules {
