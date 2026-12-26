@@ -1,0 +1,327 @@
+namespace stebe
+
+// Shared executable Swift journey replay emitter used by BOTH `StebeJourneyRunner.swift`
+// (live runtime verification with guard, disabled, draft, and assertion checks) and
+// `StebeStoryboardHost.swift` (per-step storyboard captures of the exact state reached).
+
+pub fn emit_journey_replay_steps(
+    rj: ResolvedJourney,
+    start_ir: FlowIR,
+    tab_flows: Map<str, str>,
+    all_irs: Vec<FlowIR>,
+    modules: Vec<StebeModule>,
+    pad: str,
+    check_guards: bool,
+    stop_after_resolved_idx: i64,
+    mut out: str,
+) -> ReplayResult {
+    let cur_ir = start_ir.clone()
+    let active_tab = rj.start_tab.clone()
+    let m_idx = 0u64
+    let step_idx = 0u64
+    let draft_idx = 0u64
+    let cur_draft_var = ""
+    let cur_draft_local_name = "edited"
+    let cur_sheet_is_new = ""
+    let cur_modal_case = ""
+    let cur_modal_has_payload = false
+    let cur_modal_payload_ty = ""
+    let cur_draft_ty = ""
+    let modal_override_expr = ""
+    let last_ticket = ""
+    let mvar = "m_0"
+    let inner_pad = "$pad    "
+
+    let has_any_edit = journey_has_edit(rj)
+    out.push("${pad}var $mvar = ${cur_ir.name}Machine()\n")
+    for lv in cur_ir.locals {
+        if !lv.is_focus {
+            let kw = if journey_mutates_local(rj, cur_ir, lv.name.text) { "var" } else { "let" }
+            out.push("${pad}$kw ${swift_ident(lv.name.text)}: ${lv.ty} = ${lv.init_expr}\n")
+            out.push("${pad}_ = ${swift_ident(lv.name.text)}\n")
+        }
+    }
+
+    let resolved_seen = 0i64
+    for rs in rj.steps {
+        let is_resolved_step = rs.kind != "capture" && rs.kind != "assert"
+        if stop_after_resolved_idx >= 0 && is_resolved_step && resolved_seen > stop_after_resolved_idx {
+            break
+        }
+        step_idx += 1
+
+        if rs.kind == "tab" {
+            let .Some(nq) = tab_flows.lookup(rs.action_name) else { continue }
+            let .Some(nir) = find_flow_ir(all_irs, nq) else { continue }
+            out.push("${pad}$mvar.invalidateActiveRequest()\n")
+            cur_ir = move nir
+            active_tab = rs.action_name.clone()
+            m_idx += 1
+            mvar = "m_$m_idx"
+            out.push("${pad}var $mvar = ${cur_ir.name}Machine()\n")
+            for lv in cur_ir.locals {
+                if !lv.is_focus {
+                    let kw = if journey_mutates_local(rj, cur_ir, lv.name.text) { "var" } else { "let" }
+                    out.push("${pad}$kw ${swift_ident(lv.name.text)}_$m_idx: ${lv.ty} = ${lv.init_expr}\n")
+                    out.push("${pad}_ = ${swift_ident(lv.name.text)}_$m_idx\n")
+                }
+            }
+            last_ticket = ""; cur_draft_var = ""; cur_modal_case = ""; cur_modal_has_payload = false; modal_override_expr = ""
+        } else if rs.kind == "pop" {
+            out.push("${pad}precondition($mvar.popRoute(), \"journey ${rj.name}: pop failed\")\n")
+            modal_override_expr = ""
+        } else if rs.kind == "edit" {
+            if !cur_draft_var.is_empty() {
+                out.push("${pad}$cur_draft_var.${rs.action_name} = ${rs.step_value}\n")
+                if cur_modal_has_payload && !cur_modal_case.is_empty() && cur_modal_payload_ty == cur_draft_ty {
+                    modal_override_expr = ".${swift_ident(cur_modal_case)}($cur_draft_var)"
+                }
+            }
+        } else if rs.kind == "assert" {
+            if check_guards {
+                let esc = escape_swift_str(rs.step_value)
+                out.push("${pad}precondition(${rs.step_value}, \"journey ${rj.name}: assertion failed: $esc\")\n")
+            }
+        } else if rs.kind == "dismiss" {
+            if check_guards {
+                emit_sheet_guard_check(pad, rj.name, rs, cur_draft_var, cur_draft_local_name, cur_sheet_is_new, mut out)
+            }
+            out.push("${pad}precondition($mvar.dismissModal(), \"journey ${rj.name}: dismiss failed\")\n")
+            cur_draft_var = ""; cur_modal_case = ""; cur_modal_has_payload = false; cur_sheet_is_new = ""; modal_override_expr = ""
+        } else if rs.kind == "sheet_tap" {
+            if check_guards {
+                emit_sheet_guard_check(pad, rj.name, rs, cur_draft_var, cur_draft_local_name, cur_sheet_is_new, mut out)
+            }
+            if !rs.sheet_save_effect.is_empty() {
+                if !cur_draft_var.is_empty() {
+                    out.push("${pad}${rs.sheet_save_effect}($cur_draft_var)\n")
+                } else if !rs.sheet_draft_expr.is_empty() {
+                    out.push("${pad}do { let stebeDraftTmp = ${rs.sheet_draft_expr}; ${rs.sheet_save_effect}(stebeDraftTmp) }\n")
+                }
+            }
+            if rs.expected_modal_case.is_empty() {
+                out.push("${pad}precondition($mvar.dismissModal(), \"journey ${rj.name}: sheet ${rs.action_name} dismiss failed\")\n")
+                cur_draft_var = ""; cur_modal_case = ""; cur_modal_has_payload = false; cur_sheet_is_new = ""; modal_override_expr = ""
+            }
+        } else if rs.kind == "tap" || rs.kind == "emit" {
+            let cur_scr = extract_screen_from_site(rs.screen_site_id)
+            let rb_parts = split_record_bindings(rs.control_record_binding)
+            let has_eq_rb = false
+            let last_eq_var = ""
+            let matched_in_var = ""
+            for rp in rb_parts {
+                let eqp = split_record_binding_eq(rp)
+                if !eqp.0.is_empty() { has_eq_rb = true; last_eq_var = eqp.0.clone() }
+                let inp = split_record_binding_in(rp)
+                if !inp.0.is_empty() && rs.control_action_arg == inp.0 { matched_in_var = inp.0.clone() }
+            }
+            let has_route_param = false
+            let r_param = ""
+            if find_route_by_name(cur_ir, cur_scr) is .Some(rt) {
+                if !rt.param_ty.is_empty() && !rt.param_name.is_empty() {
+                    has_route_param = true
+                    r_param = rt.param_name.clone()
+                }
+            }
+
+            // Prepare live scope for guard/disabled checks and real selected record argument!
+            let need_scope = (check_guards && (!rs.control_guard_expr.is_empty() || !rs.control_disabled_expr.is_empty()))
+                || (has_eq_rb && has_route_param)
+                || !matched_in_var.is_empty()
+            let tr_opt = cur_ir.find_transition(rs.action_name)
+            let rq_opt = cur_ir.find_request(rs.action_name)
+            let is_sheet_open = if tr_opt is .Some(t0) { t0.kind == "present_sheet" } else { false }
+
+            // Hoist draft var or request ticket outside `do { ... }` if needed!
+            let next_draft_var = ""
+            let next_draft_expr = ""
+            let next_sheet_local = "edited"
+            let next_sheet_is_new = ""
+            let next_modal_case = ""
+            let next_modal_has_payload = false
+            let next_modal_payload_ty = ""
+            let next_draft_ty = ""
+            if tr_opt is .Some(t1) {
+                if t1.kind == "present_sheet" {
+                    next_modal_case = t1.target_modal_case.clone()
+                    next_modal_has_payload = !t1.param_ty.is_empty()
+                    next_modal_payload_ty = t1.param_ty.clone()
+                    next_draft_ty = find_sheet_draft_type(modules, t1.target_modal_name)
+                    next_sheet_local = find_sheet_local_draft_var(modules, t1.target_modal_name)
+                    if cur_ir.find_modal_by_case(t1.target_modal_case) is .Some(md) {
+                        for pa in md.present_args {
+                            if pa.label == "draft" { next_draft_expr = pa.expr.clone() }
+                            if pa.label == "isNew" { next_sheet_is_new = pa.expr.clone() }
+                        }
+                    }
+                    if !next_draft_expr.is_empty() && !next_draft_ty.is_empty() {
+                        draft_idx += 1
+                        next_draft_var = "stebeDraft_$draft_idx"
+                    }
+                }
+            }
+
+            if !next_draft_var.is_empty() {
+                out.push("${pad}var ${next_draft_var}_opt: $next_draft_ty? = nil\n")
+            }
+            let hoisted_ticket = ""
+            if tr_opt.is_none() && rq_opt is .Some(rq0) && need_scope {
+                hoisted_ticket = "ticket_${step_idx}_${rq0.name}"
+                out.push("${pad}var $hoisted_ticket: UInt64 = 0\n")
+            }
+
+            if need_scope { out.push("${pad}do {\n") }
+            let ip = if need_scope { inner_pad } else { pad }
+            if need_scope && has_route_param {
+                out.push("${ip}guard case .${swift_ident(cur_scr)}(let $r_param) = $mvar.path.last else { preconditionFailure(\"journey ${rj.name}: expected route $cur_scr\") }\n")
+                out.push("${ip}_ = $r_param\n")
+            }
+            if need_scope {
+                for rp in rb_parts {
+                    let eqp = split_record_binding_eq(rp)
+                    if !eqp.0.is_empty() {
+                        out.push("${ip}guard let ${eqp.0} = ${eqp.1} else { preconditionFailure(\"journey ${rj.name}: record binding '${escape_swift_str(rp)}' was nil\") }\n")
+                        out.push("${ip}_ = ${eqp.0}\n")
+                        continue
+                    }
+                    let inp = split_record_binding_in(rp)
+                    if !inp.0.is_empty() && rs.control_action_arg == inp.0 {
+                        if !rs.record_id.is_empty() {
+                            out.push("${ip}guard let ${inp.0} = (${inp.1}).first(where: { stebeRecordID($$0) == \"${rs.record_id}\" }) ?? (${inp.1}).first else { preconditionFailure(\"journey ${rj.name}: empty collection ${inp.1}\") }\n")
+                        } else {
+                            out.push("${ip}guard let ${inp.0} = (${inp.1}).first else { preconditionFailure(\"journey ${rj.name}: empty collection ${inp.1}\") }\n")
+                        }
+                        out.push("${ip}_ = ${inp.0}\n")
+                    }
+                }
+            }
+            if check_guards && !rs.control_guard_expr.is_empty() {
+                let eg = escape_swift_str(rs.control_guard_expr)
+                out.push("${ip}precondition(${rs.control_guard_expr}, \"journey ${rj.name}: guard '$eg' is false for '${escape_swift_str(rs.human_label)}' in '$cur_scr'\")\n")
+            }
+            if check_guards && !rs.control_disabled_expr.is_empty() {
+                let ed = escape_swift_str(rs.control_disabled_expr)
+                out.push("${ip}precondition(!(${rs.control_disabled_expr}), \"Control '${escape_swift_str(rs.human_label)}' is disabled in state '$cur_scr' ($ed)\")\n")
+            }
+
+            if tr_opt is .Some(tr) {
+                let bound_var = if need_scope && !matched_in_var.is_empty() { matched_in_var.clone() }
+                    else if need_scope && !last_eq_var.is_empty() { last_eq_var.clone() }
+                    else { "" }
+                let arg = if !bound_var.is_empty() && rs.control_action_arg == bound_var {
+                    bound_var.clone()
+                } else if !bound_var.is_empty() && rs.control_action_arg == "$bound_var.id" && tr.param_ty == "String" {
+                    "$bound_var.id"
+                } else if tr.param_ty == "String" && !rs.record_id.is_empty() {
+                    "\"${rs.record_id}\""
+                } else {
+                    sample_arg_for_transition(cur_ir, tr)
+                }
+                let needs_param = !tr.param_ty.is_empty() && (tr.kind == "present_sheet" || !tr.target_arg.is_empty())
+                let call_arg = if needs_param { arg.clone() } else { "" }
+                out.push("${ip}precondition($mvar.${swift_ident(tr.name)}($call_arg), \"journey ${rj.name}: ${tr.name} failed\")\n")
+                if !tr.set_var.is_empty() {
+                    let lvar = if m_idx == 0 { swift_ident(tr.set_var) } else { "${swift_ident(tr.set_var)}_$m_idx" }
+                    out.push("${ip}$lvar ${tr.set_op} ${tr.set_expr}\n")
+                }
+                if !tr.emit_effect.is_empty() {
+                    if tr.emit_arg.is_empty() { out.push("${ip}${tr.emit_effect}()\n") }
+                    else if !tr.param_name.is_empty() && !arg.is_empty() {
+                        out.push("${ip}do { let ${tr.param_name} = $arg; ${tr.emit_effect}(${tr.emit_arg}) }\n")
+                    } else if tr.param_name.is_empty() {
+                        out.push("${ip}${tr.emit_effect}(${tr.emit_arg})\n")
+                    }
+                }
+                if is_sheet_open && !next_draft_var.is_empty() {
+                    if !tr.param_name.is_empty() && !arg.is_empty() && tr.param_name != bound_var {
+                        out.push("${ip}do { let ${tr.param_name} = $arg; ${next_draft_var}_opt = $next_draft_expr }\n")
+                    } else {
+                        out.push("${ip}${next_draft_var}_opt = $next_draft_expr\n")
+                    }
+                }
+            } else if rq_opt is .Some(rq) {
+                let tvar = "ticket_${step_idx}_${rq.name}"
+                if !hoisted_ticket.is_empty() {
+                    out.push("${ip}guard let t_val = $mvar.start_${rq.name}() else { preconditionFailure(\"journey ${rj.name}: start_${rq.name} failed\") }\n")
+                    out.push("${ip}$hoisted_ticket = t_val\n")
+                } else {
+                    out.push("${ip}guard let $tvar = $mvar.start_${rq.name}() else { preconditionFailure(\"journey ${rj.name}: start_${rq.name} failed\") }\n")
+                    out.push("${ip}_ = $tvar\n")
+                }
+                last_ticket = move tvar
+            }
+            if need_scope { out.push("${pad}}\n") }
+
+            if is_sheet_open {
+                cur_modal_case = move next_modal_case
+                cur_modal_has_payload = next_modal_has_payload
+                cur_modal_payload_ty = move next_modal_payload_ty
+                cur_draft_ty = move next_draft_ty
+                cur_draft_local_name = move next_sheet_local
+                cur_sheet_is_new = move next_sheet_is_new
+                if !next_draft_var.is_empty() {
+                    let dkw = if has_any_edit { "var" } else { "let" }
+                    out.push("${pad}$dkw $next_draft_var = ${next_draft_var}_opt!\n")
+                    out.push("${pad}_ = $next_draft_var\n")
+                    cur_draft_var = move next_draft_var
+                    if cur_modal_has_payload && cur_modal_payload_ty == cur_draft_ty {
+                        modal_override_expr = ".${swift_ident(cur_modal_case)}($cur_draft_var)"
+                    } else {
+                        modal_override_expr = ""
+                    }
+                } else {
+                    cur_draft_var = ""
+                    modal_override_expr = ""
+                }
+            } else if tr_opt is .Some(t2) {
+                if t2.kind == "present_alert" || t2.kind == "present_dialog" { modal_override_expr = "" }
+            }
+        } else if rs.kind == "reply" {
+            let req_name = rs.action_name
+            let lp = 0u64
+            while lp < req_name.len() && req_name.byte(lp) != 40 { lp += 1 }
+            let rbase = if lp < req_name.len() { req_name[0..lp].clone() } else { req_name.clone() }
+            if cur_ir.find_request(rbase) is .Some(rq) {
+                let stale_case = swift_ident(rs.step_value)
+                let arm_arg = ""
+                for arm in rq.arms {
+                    if arm.case_name == rs.step_value && !arm.param_ty.is_empty() {
+                        for p in cur_ir.phases {
+                            if p.name == arm.target_state && !p.sample_expr.is_empty() {
+                                arm_arg = "(${map_token_expr(p.sample_expr)})"; break
+                            }
+                        }
+                    }
+                }
+                if check_guards {
+                    out.push("${pad}precondition(!$mvar.finish_${rq.name}(ticket: $last_ticket &+ 999, outcome: .$stale_case$arm_arg), \"stale ticket must be rejected\")\n")
+                }
+                out.push("${pad}precondition($mvar.finish_${rq.name}(ticket: $last_ticket, outcome: .$stale_case$arm_arg), \"journey ${rj.name}: reply ${rq.name}(${rs.step_value}) failed\")\n")
+            }
+        } else if rs.kind == "timeout" {
+            let tstate = if rs.action_name.starts_with("timeout_") { rs.action_name[8..rs.action_name.len()].clone() } else { rs.action_name.clone() }
+            out.push("${pad}precondition($mvar.${rs.action_name}(), \"journey ${rj.name}: timeout $tstate failed\")\n")
+        } else if rs.kind == "capture" {
+            if check_guards {
+                out.push("${pad}precondition($mvar.currentScreenName == \"${rs.expected_screen_name}\", \"journey ${rj.name} capture ${rs.action_name}: expected screen ${rs.expected_screen_name}, got \\($mvar.currentScreenName)\")\n")
+                if cur_ir.has_modals() {
+                    if rs.expected_modal_case.is_empty() {
+                        out.push("${pad}precondition($mvar.activeModal == nil, \"journey ${rj.name} capture ${rs.action_name}: expected no active modal\")\n")
+                    } else {
+                        out.push("${pad}if case .${swift_ident(rs.expected_modal_case)} = $mvar.activeModal {} else { preconditionFailure(\"journey ${rj.name} capture ${rs.action_name}: expected modal ${rs.expected_modal_case}\") }\n")
+                    }
+                }
+            }
+        }
+
+        if is_resolved_step {
+            if stop_after_resolved_idx >= 0 && resolved_seen == stop_after_resolved_idx { break }
+            resolved_seen += 1
+        }
+    }
+
+    ReplayResult {
+        final_ir: move cur_ir, machine_var: move mvar,
+        modal_override_expr: move modal_override_expr, active_tab: move active_tab,
+    }
+}

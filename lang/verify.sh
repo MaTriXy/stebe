@@ -185,7 +185,7 @@ fi
 grep -q "SyncUpFormSheet.SyncUpFormSheet.sheet" "$WORK/sheet_compare.txt"
 echo "PASS: dropped Done onSave inside shared SyncUpFormSheet caught by both check (E_JOURNEY_ILLEGAL) and compare (exit 3)"
 
-echo "=== 8. Gate 1 compile-time regression checks (catalogue slot bug & speaker-1 cheat) ==="
+echo "=== 8. Gate 1 compile-time & Astra mutation regression checks ==="
 mkdir -p "$WORK/empty_delete_reminders"
 cp "$ROOT/examples/apple_reminders"/*.stebe "$ROOT/examples/apple_reminders"/*.proto "$ROOT/examples/apple_reminders"/*.textproto "$WORK/empty_delete_reminders/"
 sed -i '' '/Button(RemindersCopy.deleteReminder/,/\.frame(maxWidth: \.infinity);/d' "$WORK/empty_delete_reminders/ReminderInspectorSheet.stebe"
@@ -212,7 +212,50 @@ if [ "$TEXT_DEL_RC" -eq 0 ]; then
     exit 1
 fi
 grep -q "E_UNUSED_EFFECT" "$WORK/text_delete_check.txt"
-echo "PASS: catalogue bug caught at compile time (E_EMPTY_SLOT + E_UNUSED_EFFECT)"
+
+mkdir -p "$WORK/dead_guard_reminders"
+cp "$ROOT/examples/apple_reminders"/*.stebe "$ROOT/examples/apple_reminders"/*.proto "$ROOT/examples/apple_reminders"/*.textproto "$WORK/dead_guard_reminders/"
+sed -i '' 's/slot deleteAction {/slot deleteAction { when(false) {/' "$WORK/dead_guard_reminders/ReminderInspectorSheet.stebe"
+sed -i '' 's/\.frame(maxWidth: \.infinity);/.frame(maxWidth: .infinity); }/' "$WORK/dead_guard_reminders/ReminderInspectorSheet.stebe"
+set +e
+"$WORK/stebe" check "$WORK/dead_guard_reminders" > "$WORK/dead_guard_check.txt" 2>&1
+DEAD_GUARD_RC=$?
+set -e
+if [ "$DEAD_GUARD_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject Delete inside when(false) in ReminderInspectorSheet" >&2
+    exit 1
+fi
+grep -q "E_DEAD_GUARD" "$WORK/dead_guard_check.txt"
+grep -q "E_UNUSED_EFFECT" "$WORK/dead_guard_check.txt"
+echo "PASS: catalogue & dead-guard mutations caught at compile time (E_EMPTY_SLOT, E_DEAD_GUARD, E_UNUSED_EFFECT)"
+
+mkdir -p "$WORK/disabled_done_syncups"
+cp "$ROOT/examples/syncups"/*.stebe "$ROOT/examples/syncups"/*.proto "$ROOT/examples/syncups"/*.textproto "$WORK/disabled_done_syncups/"
+sed -i '' 's/Button(SyncCopy.doneLabel, action: onSave(edited), dismiss);/Button(SyncCopy.doneLabel, action: onSave(edited), dismiss).disabled(true);/' "$WORK/disabled_done_syncups/SyncUpFormSheet.stebe"
+set +e
+"$WORK/stebe" check "$WORK/disabled_done_syncups" > "$WORK/disabled_done_check.txt" 2>&1
+DIS_DONE_RC=$?
+set -e
+if [ "$DIS_DONE_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject .disabled(true) on Done in SyncUpFormSheet" >&2
+    exit 1
+fi
+grep -q "E_CONTROL_DISABLED" "$WORK/disabled_done_check.txt"
+echo "PASS: permanently disabled Done rejected at compile time (E_CONTROL_DISABLED)"
+
+mkdir -p "$WORK/wrong_entity_syncups"
+cp "$ROOT/examples/syncups"/*.stebe "$ROOT/examples/syncups"/*.proto "$ROOT/examples/syncups"/*.textproto "$WORK/wrong_entity_syncups/"
+sed -i '' 's/tap openDetail("eng");/tap openDetail("a1");/' "$WORK/wrong_entity_syncups/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" check "$WORK/wrong_entity_syncups" > "$WORK/wrong_entity_check.txt" 2>&1
+WRONG_ENT_RC=$?
+set -e
+if [ "$WRONG_ENT_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject Attendee ID 'a1' in tap openDetail(\"a1\")" >&2
+    exit 1
+fi
+grep -q "E_UNKNOWN_RECORD_ID" "$WORK/wrong_entity_check.txt"
+echo "PASS: Attendee ID 'a1' rejected for SyncUp route (E_UNKNOWN_RECORD_ID)"
 
 mkdir -p "$WORK/cheat_syncups"
 cp "$ROOT/examples/syncups"/*.stebe "$ROOT/examples/syncups"/*.proto "$ROOT/examples/syncups"/*.textproto "$WORK/cheat_syncups/"
@@ -228,7 +271,40 @@ fi
 grep -q "E_JOURNEY_GUARD_FALSE" "$WORK/cheat_check.txt"
 grep -q "1 of 6" "$WORK/cheat_check.txt"
 grep -q "Next Speaker" "$WORK/cheat_check.txt"
-echo "PASS: SyncUps speaker-1 finishLastSpeaker cheat rejected at compile time (1 of 6, Next Speaker)"
+
+mkdir -p "$WORK/cheat_noid_syncups"
+cp "$ROOT/examples/syncups"/*.stebe "$ROOT/examples/syncups"/*.proto "$ROOT/examples/syncups"/*.textproto "$WORK/cheat_noid_syncups/"
+sed -i '' '/tap nextSpeaker;/d; s/tap openDetail("design");/tap openDetail;/' "$WORK/cheat_noid_syncups/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" check "$WORK/cheat_noid_syncups" > "$WORK/cheat_noid_check.txt" 2>&1
+CHEAT_NOID_RC=$?
+set -e
+if [ "$CHEAT_NOID_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject unparameterized openDetail + finishLastSpeaker cheat" >&2
+    exit 1
+fi
+grep -q "E_JOURNEY_GUARD_FALSE" "$WORK/cheat_noid_check.txt"
+grep -q "1 of 6" "$WORK/cheat_noid_check.txt"
+echo "PASS: SyncUps speaker-1 finishLastSpeaker cheat rejected both with and without record ID (1 of 6)"
+
+mkdir -p "$WORK/needs_mismatch_syncups"
+cp "$ROOT/examples/syncups"/*.stebe "$ROOT/examples/syncups"/*.proto "$ROOT/examples/syncups"/*.textproto "$WORK/needs_mismatch_syncups/"
+sed -i '' 's/model SyncUpsStore;/model SyncUpsStore needs { Clock, Persistence };/' "$WORK/needs_mismatch_syncups/SyncUpsApp.stebe"
+set +e
+"$WORK/stebe" check "$WORK/needs_mismatch_syncups" > "$WORK/needs_mismatch_check.txt" 2>&1
+NEEDS_MM_RC=$?
+set -e
+if [ "$NEEDS_MM_RC" -eq 0 ]; then
+    echo "FAIL: expected check to reject incomplete app model needs { Clock, Persistence }" >&2
+    exit 1
+fi
+grep -q "E_STORE_NEEDS_MISMATCH" "$WORK/needs_mismatch_check.txt"
+grep -q "LiveSystemSettings()" "$WORK/gen_syncups/Application.swift"
+if grep -q "PreviewSystemSettings" "$WORK/gen_syncups/Application.swift"; then
+    echo "FAIL: production Application.swift must never use PreviewSystemSettings" >&2
+    exit 1
+fi
+echo "PASS: single store.needs enforced (E_STORE_NEEDS_MISMATCH + live Application.swift injects LiveSystemSettings)"
 
 echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"
@@ -240,6 +316,14 @@ grep -q "guard_expr:" "$WORK/syncups_graph.txt"
 grep -q "record_binding:" "$WORK/syncups_graph.txt"
 grep -q "start_screen_site_id:" "$WORK/syncups_graph.txt"
 grep -q "display_title:" "$WORK/syncups_graph.txt"
+grep -q "expected_text_count:" "$WORK/syncups_graph.txt"
+grep -q "expected_components:" "$WORK/syncups_graph.txt"
+grep -q 'state_summary: "Engineering"' "$WORK/syncups_graph.txt"
+grep -q 'state_summary: "Platform (saved)"' "$WORK/syncups_graph.txt"
+grep -q 'state_summary: "Speaker 6 of 6"' "$WORK/syncups_graph.txt"
+grep -q "journey.editSecondSyncUpCancelAndSave.step_0" "$WORK/gen_syncups/StebeStoryboardHost.swift"
+grep -q "journey.editSecondSyncUpCancelAndSave.step_7" "$WORK/gen_syncups/StebeStoryboardHost.swift"
+grep -q "journey.lastSpeakerSaveOnlyAlert.step_6" "$WORK/gen_syncups/StebeStoryboardHost.swift"
 test -s "$WORK/gen_reminders/app_graph.pb"
 "${PROTOC:-protoc}" -I "$ROOT/proto" --decode=stebe.lang.v1.CompiledApplicationGraph \
     stebe_lang_graph.proto < "$WORK/gen_reminders/app_graph.pb" > /dev/null

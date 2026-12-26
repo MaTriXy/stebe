@@ -1,0 +1,221 @@
+namespace stebe
+
+// Emits real per-step `ScreenRenderJob`s into `StebeStoryboardHost.swift` for journeys
+// that select records, mutate draft/store state, advance flow locals, or run in custom worlds.
+// Shares `emit_journey_replay_steps` with `StebeJourneyRunner.swift` (one executable model).
+
+priv fn is_preview_world(app: AppDecl, world_name: str) -> bool {
+    for pb in app.provides {
+        if pb.world_name() == world_name { return pb.env_name.text != "live" && pb.env_name.text != "test" }
+    }
+    false
+}
+
+pub fn journey_needs_step_captures(app: AppDecl, rj: ResolvedJourney, all_irs: Vec<FlowIR>) -> bool {
+    if !is_preview_world(app, rj.world_name) { return true }
+    for rs in rj.steps {
+        if rs.kind == "edit" || rs.kind == "sheet_tap" { return true }
+        if rs.kind == "tap" && !rs.step_value.is_empty() { return true }
+        if rs.kind == "tap" {
+            for ir in all_irs {
+                if ir.find_transition(rs.action_name) is .Some(tr) {
+                    if !tr.set_var.is_empty() { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn find_binding_for_flow(bindings: Vec<AppFlowBinding>, flow_qname: str) -> Option<(i64, AppFlowBinding)> {
+    let i = 0i64
+    for b in bindings {
+        if b.flow_qname == flow_qname { return .Some((i, b.clone())) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_val_flow_param(f: FlowDecl, label: str) -> bool {
+    if label.is_empty() || label == "model" { return false }
+    for p in f.params {
+        if p.name.text == label && !p.is_effect && !p.is_binding { return true }
+    }
+    false
+}
+
+priv fn emit_replayed_mount(
+    app: AppDecl,
+    bindings: Vec<AppFlowBinding>,
+    res: ReplayResult,
+    mut out: str,
+) {
+    let .Some(pair) = find_binding_for_flow(bindings, res.final_ir.flow_qname) else {
+        out.push("                        return AnyView(EmptyView())\n")
+        return
+    }
+    let active_tab_idx = if app.tabs.is_empty() { -1i64 } else { pair.0 }
+    let binding = pair.1
+    let call_args = Vec.new<str>()
+    for a in binding.args {
+        let ev = map_token_expr(a.expr)
+        if is_val_flow_param(binding.flow, a.label) {
+            let vname = swift_ident(a.label)
+            if vname != "store" {
+                out.push("                        let $vname = $ev\n")
+            }
+            call_args.push("$vname: $vname")
+        } else if a.label.is_empty() {
+            call_args.push(move ev)
+        } else {
+            call_args.push("${a.label}: $ev")
+        }
+    }
+    call_args.push("initialPhase: ${res.machine_var}.phase")
+    if res.final_ir.has_routes() {
+        call_args.push("initialPath: ${res.machine_var}.path")
+    }
+    if res.final_ir.has_modals() {
+        if !res.modal_override_expr.is_empty() {
+            call_args.push("initialModal: ${res.modal_override_expr}")
+        } else {
+            call_args.push("initialModal: ${res.machine_var}.activeModal")
+        }
+    }
+    let m_suffix = if res.machine_var == "m_0" { "" } else { "_${res.machine_var[2..res.machine_var.len()]}" }
+    for lv in res.final_ir.locals {
+        if !lv.is_focus {
+            let ln = swift_ident(lv.name.text)
+            call_args.push("initial_$ln: $ln$m_suffix")
+        }
+    }
+    let flow_expr = "${binding.flow.name.text}(${std.text.join(call_args, ", ")})"
+    if !app.tabs.is_empty() && active_tab_idx >= 0 {
+        out.push("                        return AnyView(\n")
+        out.push("                            TabView(selection: .constant($active_tab_idx)) {\n")
+        let ti = 0i64
+        for t in app.tabs {
+            let icon_mapped = map_token_expr(t.icon_expr)
+            out.push("                                Tab(${t.title_expr}, systemImage: $icon_mapped, value: $ti) {\n")
+            if ti == active_tab_idx { out.push("                                    $flow_expr\n") }
+            else { out.push("                                    Color.clear\n") }
+            out.push("                                }\n")
+            ti += 1
+        }
+        out.push("                            }\n")
+        out.push("                        )\n")
+    } else {
+        out.push("                        return AnyView(\n")
+        out.push("                            $flow_expr\n")
+        out.push("                        )\n")
+    }
+}
+
+pub fn emit_journey_storyboard_jobs(
+    app: AppDecl,
+    app_mod: StebeModule,
+    modules: Vec<StebeModule>,
+    bindings: Vec<AppFlowBinding>,
+    mut out: str,
+) {
+    let all_wired = extract_wired_controls(modules)
+    let all_irs = lower_project_flow_irs(modules, all_wired)
+    let tab_flows = Map.new<str, str>()
+    if app.root_flow is .Some(rf) {
+        if resolve_app_flow(app_mod, modules, rf.text) is .Some(pair) { tab_flows.insert("root", pair.0) }
+    }
+    for t in app.tabs {
+        if resolve_app_flow(app_mod, modules, t.flow_ref.text) is .Some(pair) { tab_flows.insert(t.name.text.clone(), pair.0) }
+    }
+    let resolved_js = resolve_app_journeys(app, app_mod, modules, all_irs, all_wired)
+    let has_model = !app.model_type.text.is_empty()
+
+    for rj in resolved_js {
+        if !journey_needs_step_captures(app, rj, all_irs) { continue }
+        let wexpr = build_provided_model_expr(app, rj.world_name, modules) ?? ""
+        let .Some(start_q) = tab_flows.lookup(rj.start_tab) else { continue }
+        let .Some(start_ir) = find_flow_ir(all_irs, start_q) else { continue }
+
+        // If this journey runs in a non-preview world (e.g. `loadError`), also capture its start frame.
+        if !is_preview_world(app, rj.world_name) {
+            out.push("        for appearance in appearances {\n")
+            out.push("            jobs.append(\n")
+            out.push("                ScreenRenderJob(\n")
+            out.push("                    screenSiteId: \"journey.${rj.name}.start\",\n")
+            out.push("                    stateId: \"${rj.world_name}\",\n")
+            out.push("                    scenarioId: \"${rj.world_name}\",\n")
+            out.push("                    deviceProfile: .iphone17Pro,\n")
+            out.push("                    appearance: appearance,\n")
+            out.push("                    dynamicTypePreset: .default,\n")
+            out.push("                    settleDelaySeconds: 0.04,\n")
+            out.push("                    captureReferencePng: true,\n")
+            out.push("                    nativeOnly: true,\n")
+            out.push("                    viewBuilder: {\n")
+            if has_model && !wexpr.is_empty() {
+                out.push("                        let model = $wexpr\n")
+                out.push("                        let store = model; _ = store\n")
+            }
+            out.push("                        let m_0 = ${start_ir.name}Machine()\n")
+            let init_res = ReplayResult {
+                final_ir: start_ir.clone(), machine_var: "m_0", modal_override_expr: "", active_tab: rj.start_tab.clone(),
+            }
+            for lv in start_ir.locals {
+                if !lv.is_focus { out.push("                        let ${swift_ident(lv.name.text)}: ${lv.ty} = ${lv.init_expr}\n") }
+            }
+            emit_replayed_mount(app, bindings, init_res, mut out)
+            out.push("                    }\n")
+            out.push("                )\n")
+            out.push("            )\n")
+            out.push("        }\n")
+        }
+
+        let step_idx = 0i64
+        for rs in rj.steps {
+            if rs.kind == "capture" || rs.kind == "assert" { continue }
+            let is_modal = !rs.expected_modal_case.is_empty()
+            let settle = if is_modal { "0.25" } else { "0.04" }
+            out.push("        for appearance in appearances {\n")
+            out.push("            jobs.append(\n")
+            out.push("                ScreenRenderJob(\n")
+            out.push("                    screenSiteId: \"journey.${rj.name}.step_$step_idx\",\n")
+            out.push("                    stateId: \"${rj.world_name}\",\n")
+            out.push("                    scenarioId: \"${rj.world_name}\",\n")
+            out.push("                    deviceProfile: .iphone17Pro,\n")
+            out.push("                    appearance: appearance,\n")
+            out.push("                    dynamicTypePreset: .default,\n")
+            out.push("                    settleDelaySeconds: $settle,\n")
+            out.push("                    captureReferencePng: true,\n")
+            out.push("                    nativeOnly: true,\n")
+            out.push("                    viewBuilder: {\n")
+            if has_model && !wexpr.is_empty() {
+                out.push("                        let model = $wexpr\n")
+                out.push("                        let store = model; _ = store\n")
+            }
+            let res = emit_journey_replay_steps(rj, start_ir, tab_flows, all_irs, modules, "                        ", false, step_idx, mut out)
+            emit_replayed_mount(app, bindings, res, mut out)
+            out.push("                    }")
+            if is_modal {
+                out.push(",\n                    afterMountHook: { window in\n")
+                out.push("                        let deadline = Date(timeIntervalSinceNow: 0.35)\n")
+                out.push("                        while Date() < deadline {\n")
+                out.push("                            if window.rootViewController?.presentedViewController != nil { break }\n")
+                out.push("                            let hasOther = (window.windowScene?.windows ?? []).contains { w in\n")
+                out.push("                                guard w !== window, !w.isHidden, w.alpha > 0.01, w.rootViewController != nil else { return false }\n")
+                out.push("                                let cls = String(describing: type(of: w))\n")
+                out.push("                                return !cls.contains(\"RemoteKeyboard\") && !cls.contains(\"TextEffects\")\n")
+                out.push("                            }\n")
+                out.push("                            if hasOther { break }\n")
+                out.push("                            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))\n")
+                out.push("                        }\n")
+                out.push("                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))\n")
+                out.push("                    }\n")
+            } else {
+                out.push("\n")
+            }
+            out.push("                )\n")
+            out.push("            )\n")
+            out.push("        }\n")
+            step_idx += 1
+        }
+    }
+}

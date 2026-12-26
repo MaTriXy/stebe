@@ -6,7 +6,7 @@ import AddListSheet;
 import RemindersFlow;
 
 app AppleReminders {
-    model RemindersStore needs { Clock, Persistence };
+    model RemindersStore;
 
     root -> RemindersMainFlow(store: model, run_reloadReminders: model.reloadReminders);
 
@@ -29,6 +29,12 @@ app AppleReminders {
     provide preview "empty" {
         Clock.Fixed("2026-12-25T09:41:00Z");
         Persistence.InMemory;
+    }
+
+    provide test "loadError" {
+        seed: defaultReminders;
+        Clock.Fixed("2026-12-25T09:41:00Z");
+        Persistence.Failing;
     }
 
     journey browseSmartLists using preview {
@@ -76,11 +82,12 @@ app AppleReminders {
         dismiss;
     }
 
-    journey loadErrorRecovery using preview {
+    journey loadErrorRecovery using loadError {
         tap reloadReminders;
         reply reloadReminders(failed);
         capture loadErrorScreen;
         tap loadSampleData;
+        assert !store.hasLoadError;
         capture overviewRecovered;
     }
 

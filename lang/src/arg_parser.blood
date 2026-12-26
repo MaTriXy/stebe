@@ -57,6 +57,23 @@ priv fn Parser.parse_view_arg_primary(mut p: Parser, move label: str) -> ViewArg
             action_dismiss,
         }
     }
+    if p.eat("!") {
+        let inner = p.parse_view_arg_primary("")?
+        return ViewArg {
+            label: move label, expr: "!${inner.expr}", root_ident: inner.root_ident, span: start.span,
+            is_string_lit: false, is_hex_lit: false, is_number_lit: false, is_raw: inner.is_raw,
+            is_action: false, action_target: "", action_arg: "", action_dismiss: false,
+        }
+    }
+    if p.eat("(") {
+        let inner = p.parse_view_arg()?
+        p.expect(")")?
+        return ViewArg {
+            label: move label, expr: "(${inner.expr})", root_ident: inner.root_ident, span: start.span,
+            is_string_lit: false, is_hex_lit: false, is_number_lit: false, is_raw: inner.is_raw,
+            is_action: false, action_target: "", action_arg: "", action_dismiss: false,
+        }
+    }
     if p.eat("raw") {
         p.expect("(")?
         let inner = p.parse_view_arg()?

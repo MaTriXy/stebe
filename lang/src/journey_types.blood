@@ -1,0 +1,133 @@
+namespace stebe
+
+// Resolved journey IR types and helper functions shared by `journey_verify.blood`,
+// `swift_journey_emit.blood`, `journey_storyboard_emit.blood`, and `swift_storyboard_emit.blood`.
+
+pub struct ResolvedJourneyStep {
+    kind: str,
+    screen_site_id: str,
+    state_id: str,
+    action_name: str,
+    human_label: str,
+    control_id: str,
+    target_screen_site_id: str,
+    target_state_id: str,
+    expected_screen_name: str,
+    expected_modal_case: str,
+    record_id: str,
+    step_value: str,
+    sheet_save_effect: str,
+    sheet_draft_expr: str,
+    control_guard_expr: str,
+    control_disabled_expr: str,
+    control_record_binding: str,
+    control_action_arg: str,
+    state_summary: str,
+    sheet_is_new: str,
+}
+
+pub struct ResolvedJourney {
+    name: str,
+    display_title: str,
+    start_tab: str,
+    world_name: str,
+    start_screen_site_id: str,
+    steps: Vec<ResolvedJourneyStep>,
+}
+
+pub fn strip_quotes(val: str) -> str {
+    if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") { return val[1..val.len() - 1].clone() }
+    ""
+}
+
+pub fn vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for x in items { if x == target { return true } }
+    false
+}
+
+pub struct ActiveSiteInfo {
+    ir_name: str,
+    cur_scr: str,
+    active_modal: str,
+    modal_kind: str,
+    modal_name: str,
+}
+
+pub fn active_site_id(st: ActiveSiteInfo) -> str {
+    if st.active_modal.is_empty() { return "${st.ir_name}.${st.cur_scr}" }
+    if st.modal_kind == "sheet" { return "${st.ir_name}.sheet.${st.modal_name}" }
+    "${st.ir_name}.alert.${st.modal_name}"
+}
+
+pub fn raw_action_arg(formatted: str) -> str {
+    let i = 0u64
+    while i < formatted.len() {
+        if formatted.byte(i) == 91 { break }
+        i += 1
+    }
+    let hi = i
+    while hi > 0 && formatted.byte(hi - 1) == 32 { hi -= 1 }
+    formatted[0..hi].clone()
+}
+
+pub struct StepBase {
+    kind: str,
+    before: str,
+    after: str,
+    world: str,
+    act: str,
+    lbl: str,
+    exp_scr: str,
+    rec_id: str,
+    summary: str,
+}
+
+pub fn mk_step(b: StepBase) -> ResolvedJourneyStep {
+    ResolvedJourneyStep {
+        kind: b.kind.clone(), screen_site_id: b.before.clone(), state_id: b.world.clone(),
+        action_name: b.act.clone(), human_label: b.lbl.clone(), control_id: "",
+        target_screen_site_id: b.after.clone(), target_state_id: b.world.clone(),
+        expected_screen_name: b.exp_scr.clone(), expected_modal_case: "", record_id: b.rec_id.clone(),
+        step_value: "", sheet_save_effect: "", sheet_draft_expr: "",
+        control_guard_expr: "", control_disabled_expr: "", control_record_binding: "",
+        control_action_arg: "", state_summary: b.summary.clone(), sheet_is_new: "",
+    }
+}
+
+pub fn rec_title_for(rec_id: str, live_titles: Map<str, str>, wsample: WorldSampleData) -> str {
+    if rec_id.is_empty() { return "" }
+    if live_titles.lookup(rec_id) is .Some(t) { return t.clone() }
+    if wsample.entity_titles.lookup(rec_id) is .Some(t) { return t.clone() }
+    rec_id.clone()
+}
+
+pub fn pick_sheet_control(
+    all_controls: Vec<WiredControlEdge>,
+    modal_sheet_q: str,
+    action_name: str,
+    local_ints: Map<str, i64>,
+    modal_bools: Map<str, bool>,
+    sel_id: str,
+    wsample: WorldSampleData,
+    span: SourceSpan,
+    jname: str,
+) -> Option<WiredControlEdge> fails { Problem } {
+    let disabled_hit = ""
+    let matched: Option<WiredControlEdge> = .None
+    for wc in all_controls {
+        if wc.flow_qname != modal_sheet_q || wc.action_name != action_name { continue }
+        let gev = eval_guard(wc.guard_expr, local_ints, modal_bools, sel_id, wsample.child_counts)
+        if gev == .Some(false) { continue }
+        if !wc.disabled_expr.is_empty() {
+            let dev = eval_guard(wc.disabled_expr, local_ints, modal_bools, sel_id, wsample.child_counts)
+            if dev == .Some(true) { disabled_hit = wc.disabled_expr.clone(); continue }
+        }
+        matched = .Some(wc.clone())
+        break
+    }
+    if matched.is_none() && !disabled_hit.is_empty() {
+        fail err(span, "E_CONTROL_DISABLED",
+            "journey '$jname' cannot tap '$action_name' in sheet '$modal_sheet_q': control is disabled by '.disabled($disabled_hit)'")
+    }
+    move matched
+}

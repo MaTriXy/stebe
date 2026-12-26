@@ -65,6 +65,26 @@ priv fn check_app_store_needs_sync(app: AppDecl, modules: Vec<StebeModule>) fail
     for om in modules {
         for st in om.stores {
             if st.name.text != app.model_type.text { continue }
+            if !app.model_needs.is_empty() {
+                let app_set = Set.new<str>()
+                for an in app.model_needs { let _ = app_set.insert(an.text.clone()) }
+                let st_set = Set.new<str>()
+                for sn in st.needs { let _ = st_set.insert(sn.text.clone()) }
+                for sn in st.needs {
+                    if !app_set.contains(sn.text) {
+                        fail err_fix(app.model_type.span, "E_STORE_NEEDS_MISMATCH",
+                            "app '${app.name.text}' declares `model ${st.name.text} needs { ... }` missing required service '${sn.text}' declared on store '${st.name.text}'",
+                            "omit `needs { ... }` on `model ${st.name.text};` (derived automatically from `store ${st.name.text}`) or include '${sn.text}'")
+                    }
+                }
+                for an in app.model_needs {
+                    if !st_set.contains(an.text) {
+                        fail err_fix(an.span, "E_STORE_NEEDS_MISMATCH",
+                            "app '${app.name.text}' lists service '${an.text}' in `model ${st.name.text} needs { ... }` which store '${st.name.text}' does not declare",
+                            "omit `needs { ... }` on `model ${st.name.text};` or add '${an.text}' to `store ${st.name.text} needs { ... }`")
+                    }
+                }
+            }
             if st.needs.is_empty() { continue }
             let has_live = for pb in app.provides {
                 if pb.env_name.text == "live" { break true }
@@ -82,7 +102,7 @@ priv fn check_app_store_needs_sync(app: AppDecl, modules: Vec<StebeModule>) fail
                     if !found {
                         fail err_fix(need.span, "E_MISSING_PROVIDER",
                             "store '${st.name.text}' needs service '${need.text}', which is not bound in `provide ${pb.world_name()}` of app '${app.name.text}'",
-                            "bind `${need.text}` in `provide ${pb.world_name()}` (and keep `model ${st.name.text} needs { ... }` in sync)")
+                            "bind `${need.text}` in `provide ${pb.world_name()}`")
                     }
                 }
             }

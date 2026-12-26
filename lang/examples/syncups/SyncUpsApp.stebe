@@ -4,7 +4,7 @@ import SyncUpFormSheet;
 import SyncUpsFlow;
 
 app SyncUps {
-    model SyncUpsStore needs { Clock, Persistence, SystemSettings };
+    model SyncUpsStore;
 
     root -> SyncUpsMainFlow(store: model, run_reloadSyncUps: model.reloadSyncUps);
 
@@ -21,6 +21,13 @@ app SyncUps {
         seed: defaultSyncUps;
         Clock.Fixed("2026-12-25T09:41:00Z");
         Persistence.InMemory;
+        SystemSettings.Preview;
+    }
+
+    provide test "loadError" {
+        seed: defaultSyncUps;
+        Clock.Fixed("2026-12-25T09:41:00Z");
+        Persistence.Failing;
         SystemSettings.Preview;
     }
 
@@ -41,11 +48,19 @@ app SyncUps {
         capture secondDetailScreen;
         tap openEditSyncUp;
         capture secondEditCancelSheet;
+        edit title = "Platform";
         dismiss;
+        assert store.syncUp(id: "eng")?.title == "Engineering";
+        assert store.syncUp(id: "design")?.title == "Design";
         tap openEditSyncUp;
         capture secondEditSaveSheet;
+        edit title = "Platform";
         tap onSave;
+        assert store.syncUp(id: "eng")?.title == "Platform";
+        assert store.syncUp(id: "design")?.title == "Design";
         capture secondDetailAfterSave;
+        pop;
+        capture listAfterSave;
     }
 
     journey happyPathRecord using preview {
@@ -58,11 +73,13 @@ app SyncUps {
         dismiss;
     }
 
-    journey loadErrorRecovery using preview {
+    journey loadErrorRecovery using loadError {
         tap reloadSyncUps;
         reply reloadSyncUps(failed);
         capture loadErrorScreen;
         tap loadSampleData;
+        assert !store.hasLoadError;
+        assert store.syncUps.count == 3;
         capture listRecovered;
     }
 

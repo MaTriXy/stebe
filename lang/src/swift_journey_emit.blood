@@ -7,39 +7,15 @@ namespace stebe
 // 2. Embeds a deterministic 500-step/flow differential bisimulation check comparing the
 //    FlowIR transition table directly against the compiled Swift `<Flow>Machine`!
 
-priv fn sample_arg_for_transition(ir: FlowIR, tr: IRTransition) -> str {
-    let needs_param = !tr.param_ty.is_empty() && (
-        tr.kind == "present_sheet"
-        || ((tr.kind == "present_alert" || tr.kind == "present_dialog") && !tr.target_arg.is_empty())
-        || ((tr.kind == "push" || tr.kind == "become") && !tr.target_arg.is_empty())
-    )
-    if !needs_param { return "" }
-    if !tr.sample_expr.is_empty() { return map_token_expr(tr.sample_expr) }
-    if tr.kind == "push" {
-        for r in ir.routes {
-            if r.name == tr.target_state && !r.sample_expr.is_empty() { return map_token_expr(r.sample_expr) }
-        }
-    } else if tr.kind == "become" {
-        for p in ir.phases {
-            if p.name == tr.target_state && !p.sample_expr.is_empty() { return map_token_expr(p.sample_expr) }
-        }
-    } else if tr.kind == "present_alert" || tr.kind == "present_dialog" {
-        for md in ir.modals {
-            if md.swift_case == tr.target_modal_case && !md.sample_expr.is_empty() { return map_token_expr(md.sample_expr) }
-        }
-    }
-    if tr.param_ty == "String" { return "\"stebe-sample\"" }
-    ""
-}
-
 priv fn emit_single_journey_fn(
     app: AppDecl,
     rj: ResolvedJourney,
     tab_flows: Map<str, str>,
     all_irs: Vec<FlowIR>,
+    modules: Vec<StebeModule>,
     mut out: str,
 ) {
-    let wexpr = build_provided_model_expr(app, rj.world_name) ?? ""
+    let wexpr = build_provided_model_expr(app, rj.world_name, modules) ?? ""
     let .Some(start_q) = tab_flows.lookup(rj.start_tab) else { return }
     let .Some(start_ir) = find_flow_ir(all_irs, start_q) else { return }
 
@@ -48,109 +24,17 @@ priv fn emit_single_journey_fn(
         out.push("        let store = $wexpr\n")
         out.push("        _ = store\n")
     }
-    let cur_ir = start_ir.clone()
-    let m_idx = 0u64
-    let step_idx = 0u64
-    let mvar = "m_$m_idx"
-    out.push("        var $mvar = ${cur_ir.name}Machine()\n")
-    let last_ticket = ""
-    let cur_modal_case = ""
-    let cur_modal_param = ""
-    let cur_modal_has_payload = false
-
-    for rs in rj.steps {
-        step_idx += 1
-        if rs.kind == "tab" {
-            let .Some(nq) = tab_flows.lookup(rs.action_name) else { continue }
-            let .Some(nir) = find_flow_ir(all_irs, nq) else { continue }
-            out.push("        $mvar.invalidateActiveRequest()\n")
-            cur_ir = move nir
-            m_idx += 1
-            mvar = "m_$m_idx"
-            out.push("        var $mvar = ${cur_ir.name}Machine()\n")
-            last_ticket = ""
-            cur_modal_case = ""; cur_modal_param = ""; cur_modal_has_payload = false
-        } else if rs.kind == "pop" {
-            out.push("        precondition($mvar.popRoute(), \"journey ${rj.name}: pop failed\")\n")
-        } else if rs.kind == "dismiss" {
-            out.push("        precondition($mvar.dismissModal(), \"journey ${rj.name}: dismiss failed\")\n")
-            cur_modal_case = ""; cur_modal_param = ""; cur_modal_has_payload = false
-        } else if rs.kind == "sheet_tap" {
-            if !rs.sheet_save_effect.is_empty() && !rs.sheet_draft_expr.is_empty() {
-                if cur_modal_has_payload && !cur_modal_param.is_empty() {
-                    out.push("        if case .${swift_ident(cur_modal_case)}(let $cur_modal_param) = $mvar.activeModal { let stebeDraft = ${rs.sheet_draft_expr}; ${rs.sheet_save_effect}(stebeDraft) }\n")
-                } else {
-                    out.push("        do { let stebeDraft = ${rs.sheet_draft_expr}; ${rs.sheet_save_effect}(stebeDraft) }\n")
-                }
-            }
-            if rs.expected_modal_case.is_empty() {
-                out.push("        precondition($mvar.dismissModal(), \"journey ${rj.name}: sheet ${rs.action_name} dismiss failed\")\n")
-                cur_modal_case = ""; cur_modal_param = ""; cur_modal_has_payload = false
-            }
-        } else if rs.kind == "tap" || rs.kind == "emit" {
-            if cur_ir.find_transition(rs.action_name) is .Some(tr) {
-                let arg = if tr.param_ty == "String" && !rs.record_id.is_empty() { "\"${rs.record_id}\"" } else { sample_arg_for_transition(cur_ir, tr) }
-                let needs_param = !tr.param_ty.is_empty() && (tr.kind == "present_sheet" || !tr.target_arg.is_empty())
-                let call_arg = if needs_param { arg.clone() } else { "" }
-                out.push("        precondition($mvar.${swift_ident(tr.name)}($call_arg), \"journey ${rj.name}: ${tr.name} failed\")\n")
-                if !tr.emit_effect.is_empty() {
-                    if tr.emit_arg.is_empty() { out.push("        ${tr.emit_effect}()\n") }
-                    else if !tr.param_name.is_empty() && !arg.is_empty() { out.push("        do { let ${tr.param_name} = $arg; ${tr.emit_effect}(${tr.emit_arg}) }\n") }
-                    else if tr.param_name.is_empty() { out.push("        ${tr.emit_effect}(${tr.emit_arg})\n") }
-                }
-                if tr.kind == "present_sheet" {
-                    cur_modal_case = tr.target_modal_case.clone(); cur_modal_param = tr.param_name.clone(); cur_modal_has_payload = !tr.param_ty.is_empty()
-                }
-            } else if cur_ir.find_request(rs.action_name) is .Some(rq) {
-                let tvar = "ticket_${step_idx}_${rq.name}"
-                out.push("        guard let $tvar = $mvar.start_${rq.name}() else { preconditionFailure(\"journey ${rj.name}: start_${rq.name} failed\") }\n")
-                out.push("        _ = $tvar\n")
-                last_ticket = move tvar
-            }
-        } else if rs.kind == "reply" {
-            let req_name = rs.action_name
-            let lp = 0u64
-            while lp < req_name.len() && req_name.byte(lp) != 40 { lp += 1 }
-            let rbase = if lp < req_name.len() { req_name[0..lp].clone() } else { req_name.clone() }
-            if cur_ir.find_request(rbase) is .Some(rq) {
-                let stale_case = swift_ident(rs.step_value)
-                let arm_arg = ""
-                for arm in rq.arms {
-                    if arm.case_name == rs.step_value && !arm.param_ty.is_empty() {
-                        for p in cur_ir.phases {
-                            if p.name == arm.target_state && !p.sample_expr.is_empty() {
-                                arm_arg = "(${map_token_expr(p.sample_expr)})"; break
-                            }
-                        }
-                    }
-                }
-                out.push("        precondition(!$mvar.finish_${rq.name}(ticket: $last_ticket &+ 999, outcome: .$stale_case$arm_arg), \"stale ticket must be rejected\")\n")
-                out.push("        precondition($mvar.finish_${rq.name}(ticket: $last_ticket, outcome: .$stale_case$arm_arg), \"journey ${rj.name}: reply ${rq.name}(${rs.step_value}) failed\")\n")
-            }
-        } else if rs.kind == "timeout" {
-            let tstate = if rs.action_name.starts_with("timeout_") { rs.action_name[8..rs.action_name.len()].clone() } else { rs.action_name.clone() }
-            out.push("        precondition($mvar.${rs.action_name}(), \"journey ${rj.name}: timeout $tstate failed\")\n")
-        } else if rs.kind == "capture" {
-            out.push("        precondition($mvar.currentScreenName == \"${rs.expected_screen_name}\", \"journey ${rj.name} capture ${rs.action_name}: expected screen ${rs.expected_screen_name}, got \\($mvar.currentScreenName)\")\n")
-            if cur_ir.has_modals() {
-                if rs.expected_modal_case.is_empty() {
-                    out.push("        precondition($mvar.activeModal == nil, \"journey ${rj.name} capture ${rs.action_name}: expected no active modal\")\n")
-                } else {
-                    out.push("        if case .${swift_ident(rs.expected_modal_case)} = $mvar.activeModal {} else { preconditionFailure(\"journey ${rj.name} capture ${rs.action_name}: expected modal ${rs.expected_modal_case}\") }\n")
-                }
-            }
-        }
-    }
+    let _ = emit_journey_replay_steps(rj, start_ir, tab_flows, all_irs, modules, "        ", true, -1i64, mut out)
     out.push("    }\n\n")
 }
 
-priv fn emit_bisimulation_for_flow(app: AppDecl, ir: FlowIR, mut out: str) {
+priv fn emit_bisimulation_for_flow(app: AppDecl, ir: FlowIR, modules: Vec<StebeModule>, mut out: str) {
     let fname = ir.name
     let has_routes = ir.has_routes()
     let has_modals = ir.has_modals()
     out.push("    @MainActor private static func bisimulate_$fname() {\n")
     let has_sample_store = !app.model_type.text.is_empty()
-    let preview_expr = build_provided_model_expr(app, "preview") ?? ""
+    let preview_expr = build_provided_model_expr(app, "preview", modules) ?? ""
     if has_sample_store && !preview_expr.is_empty() {
         out.push("        let store = $preview_expr\n        _ = store\n")
     }
@@ -325,10 +209,10 @@ pub fn emit_journey_runner_swift(app: AppDecl, app_mod: StebeModule, modules: Ve
     let resolved_js = resolve_app_journeys(app, app_mod, modules, all_irs, all_wired)
     out.push("@main\nstruct StebeJourneyRunner {\n")
     for rj in resolved_js {
-        emit_single_journey_fn(app, rj, tab_flows, all_irs, mut out)
+        emit_single_journey_fn(app, rj, tab_flows, all_irs, modules, mut out)
     }
     for ir in all_irs {
-        emit_bisimulation_for_flow(app, ir, mut out)
+        emit_bisimulation_for_flow(app, ir, modules, mut out)
     }
     out.push("    @MainActor static func main() {\n")
     for j in app.journeys {

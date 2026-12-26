@@ -202,7 +202,19 @@ priv fn Parser.parse_provider_args(mut p: Parser) -> str fails { Problem } {
     "(${std.text.join(parts, ", ")})"
 }
 
+pub fn effective_app_needs(app: AppDecl, modules: Vec<StebeModule>) -> Vec<Token> {
+    if !app.model_type.text.is_empty() {
+        for om in modules {
+            for st in om.stores {
+                if st.name.text == app.model_type.text { return st.needs.clone() }
+            }
+        }
+    }
+    app.model_needs.clone()
+}
+
 pub fn check_app_services(app: AppDecl, m: StebeModule, modules: Vec<StebeModule>, idx: SymbolIndex) fails { Problem } {
+    let req_needs = effective_app_needs(app, modules)
     for need in app.model_needs {
         let resolved = resolve_visible_symbol(idx, m, need.text, "service", need.span)?
         if resolved.is_none() {
@@ -252,16 +264,16 @@ pub fn check_app_services(app: AppDecl, m: StebeModule, modules: Vec<StebeModule
             "app '${app.name.text}' must declare at least one `provide preview { ... }` world",
             "add `provide preview { ... }` so storyboards and journeys can run deterministically")
     }
-    if !app.model_needs.is_empty() {
+    if !req_needs.is_empty() {
         if !provided_by_world.contains("live") {
             fail err_fix(app.model_type.span, "E_MISSING_PROVIDER",
-                "app '${app.name.text}' model needs services but omits `provide live { ... }`",
-                "add `provide live { ... }` binding every service in `needs { ... }`")
+                "app '${app.name.text}' store needs services but omits `provide live { ... }`",
+                "add `provide live { ... }` binding every service required by the store")
         }
         for pb in app.provides {
             let wname = pb.world_name()
             let .Some(bound) = provided_by_world.lookup(wname) else { continue }
-            for need in app.model_needs {
+            for need in req_needs {
                 if !bound.contains(need.text) {
                     fail err_fix(need.span, "E_MISSING_PROVIDER",
                         "`provide $wname` in app '${app.name.text}' does not provide required service '${need.text}'",
@@ -304,7 +316,7 @@ pub fn resolve_provider_swift_expr(service_name: str, expr: str) -> str {
     expr.clone()
 }
 
-pub fn build_provided_model_expr(app: AppDecl, world_name: str) -> Option<str> {
+pub fn build_provided_model_expr(app: AppDecl, world_name: str, modules: Vec<StebeModule>) -> Option<str> {
     let found: Option<ProvideBlock> = .None
     for pb in app.provides {
         if pb.world_name() == world_name { found = .Some(pb.clone()); break }
@@ -318,8 +330,9 @@ pub fn build_provided_model_expr(app: AppDecl, world_name: str) -> Option<str> {
     if !pb.seed_sample.is_empty() {
         args.push("catalog: StebeSample_${pb.seed_sample}.value")
     }
-    if !app.model_needs.is_empty() {
-        for need in app.model_needs {
+    let req_needs = effective_app_needs(app, modules)
+    if !req_needs.is_empty() {
+        for need in req_needs {
             if by_svc.lookup(need.text) is .Some(val) {
                 args.push("${lower_first_ascii(need.text)}: $val")
             }

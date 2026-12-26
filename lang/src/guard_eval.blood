@@ -85,6 +85,14 @@ priv fn eval_int_expr(expr: str, locals: Map<str, i64>, rec_id: str, counts: Map
 pub fn eval_guard(guard: str, ints: Map<str, i64>, bools: Map<str, bool>, rec_id: str, counts: Map<str, u64>) -> Option<bool> {
     let s = trim_str(guard)
     if s.is_empty() { return .Some(true) }
+    if eval_const_bool(s) is .Some(cv) { return .Some(cv) }
+    if find_substr(s, " || ") is .Some(p) {
+        let a = eval_guard(s[0..p], ints, bools, rec_id, counts)
+        let b = eval_guard(s[p + 4..s.len()], ints, bools, rec_id, counts)
+        if a == .Some(true) || b == .Some(true) { return .Some(true) }
+        if a == .Some(false) && b == .Some(false) { return .Some(false) }
+        return .None
+    }
     if find_substr(s, " && ") is .Some(p) {
         let a = eval_guard(s[0..p], ints, bools, rec_id, counts)
         let b = eval_guard(s[p + 4..s.len()], ints, bools, rec_id, counts)
@@ -94,6 +102,11 @@ pub fn eval_guard(guard: str, ints: Map<str, i64>, bools: Map<str, bool>, rec_id
     }
     if s.starts_with("!(") && s.ends_with(")") {
         let inner = eval_guard(s[2..s.len() - 1], ints, bools, rec_id, counts)
+        if inner is .Some(v) { return .Some(!v) }
+        return .None
+    }
+    if s.starts_with("!") && s.len() > 1 {
+        let inner = eval_guard(s[1..s.len()], ints, bools, rec_id, counts)
         if inner is .Some(v) { return .Some(!v) }
         return .None
     }
@@ -137,12 +150,6 @@ pub fn describe_guard_state(guard: str, ints: Map<str, i64>, rec_id: str, counts
     ""
 }
 
-pub struct WorldSampleData {
-    default_id: str,
-    all_ids: Set<str>,
-    child_counts: Map<str, u64>,
-}
-
 pub fn build_copy_text_map(modules: Vec<StebeModule>) -> Map<str, str> {
     let out = Map.new<str, str>()
     for m in modules {
@@ -161,33 +168,6 @@ pub fn resolve_label(label_expr: str, fallback: str, copy_map: Map<str, str>) ->
         return label_expr[1..label_expr.len() - 1].clone()
     }
     humanize_ident(fallback)
-}
-
-pub fn build_world_sample(app: AppDecl, world_name: str, modules: Vec<StebeModule>) -> WorldSampleData {
-    let seed_name = ""
-    for pb in app.provides {
-        if pb.world_name() == world_name { seed_name = pb.seed_sample.clone(); break }
-    }
-    let default_id = ""
-    let all_ids = Set.new<str>()
-    let counts = Map.new<str, u64>()
-    if !seed_name.is_empty() {
-        for m in modules {
-            for sf in m.sample_files {
-                if sf.name != seed_name { continue }
-                for sum in sf.summaries {
-                    for eid in sum.entity_ids {
-                        if default_id.is_empty() { default_id = eid.clone() }
-                        let _ = all_ids.insert(eid.clone())
-                    }
-                }
-                for cc in sf.child_counts {
-                    counts.insert("${cc.entity_id}.${cc.field_name}", cc.count)
-                }
-            }
-        }
-    }
-    WorldSampleData { default_id: move default_id, all_ids: move all_ids, child_counts: move counts }
 }
 
 pub fn parse_opt_i64(raw: str) -> Option<i64> {
