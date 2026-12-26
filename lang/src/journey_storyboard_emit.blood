@@ -113,21 +113,14 @@ priv fn emit_replayed_mount(
 
 pub fn emit_journey_storyboard_jobs(
     app: AppDecl,
-    app_mod: StebeModule,
-    modules: Vec<StebeModule>,
-    bindings: Vec<AppFlowBinding>,
+    project: CompiledProject,
     mut out: str,
 ) {
-    let all_wired = extract_wired_controls(modules)
-    let all_irs = lower_project_flow_irs(modules, all_wired)
-    let tab_flows = Map.new<str, str>()
-    if app.root_flow is .Some(rf) {
-        if resolve_app_flow(app_mod, modules, rf.text) is .Some(pair) { tab_flows.insert("root", pair.0) }
-    }
-    for t in app.tabs {
-        if resolve_app_flow(app_mod, modules, t.flow_ref.text) is .Some(pair) { tab_flows.insert(t.name.text.clone(), pair.0) }
-    }
-    let resolved_js = resolve_app_journeys(app, app_mod, modules, all_irs, all_wired)
+    let modules = project.modules
+    let all_irs = project.flow_irs
+    let bindings = project.app.bindings
+    let tab_flows = project.app.tab_flows
+    let resolved_js = project.app.journeys
     let has_model = !app.model_type.text.is_empty()
 
     for rj in resolved_js {
@@ -184,7 +177,7 @@ pub fn emit_journey_storyboard_jobs(
                     out.push("            let model = $wexpr\n")
                     out.push("            let store = model; _ = store\n")
                 }
-                let res = emit_journey_replay_steps(app, bindings, rj, start_ir, tab_flows, all_irs, modules, "            ", ReplayEmitOpts { check_guards: false, record_expectations: false, stop_after_resolved_idx: step_idx }, mut out)
+                let res = emit_journey_replay_steps(app, bindings, rj, start_ir, tab_flows, project, "            ", ReplayEmitOpts { check_guards: false, record_expectations: false, stop_after_resolved_idx: step_idx }, mut out)
                 out.push("            jobs.append(\n")
                 out.push("                ScreenRenderJob(\n")
                 out.push("                    screenSiteId: \"journey.${rj.name}.step_$step_idx\",\n")
@@ -216,7 +209,7 @@ pub fn emit_journey_storyboard_jobs(
                     out.push("                        let model = $wexpr\n")
                     out.push("                        let store = model; _ = store\n")
                 }
-                let res = emit_journey_replay_steps(app, bindings, rj, start_ir, tab_flows, all_irs, modules, "                        ", ReplayEmitOpts { check_guards: false, record_expectations: false, stop_after_resolved_idx: step_idx }, mut out)
+                let res = emit_journey_replay_steps(app, bindings, rj, start_ir, tab_flows, project, "                        ", ReplayEmitOpts { check_guards: false, record_expectations: false, stop_after_resolved_idx: step_idx }, mut out)
                 emit_replayed_mount(app, bindings, res, mut out)
                 out.push("                    }")
             }
@@ -248,14 +241,13 @@ pub fn emit_journey_storyboard_jobs(
 
 pub fn encode_journey_capture_expectations_pb(
     app: AppDecl,
-    app_mod: StebeModule,
-    modules: Vec<StebeModule>,
+    project: CompiledProject,
     screen_plans: Vec<StoryboardScreenPlan>,
     mut root: std.bytes.Bytes,
 ) {
-    let all_wired = extract_wired_controls(modules)
-    let all_irs = lower_project_flow_irs(modules, all_wired)
-    let resolved_js = resolve_app_journeys(app, app_mod, modules, all_irs, all_wired)
+    let modules = project.modules
+    let all_irs = project.flow_irs
+    let resolved_js = project.app.journeys
     let exp_by_site = Map.new<str, (u64, Vec<str>)>()
     for sp in screen_plans {
         exp_by_site.insert(sp.screen_site_id.clone(), compute_screen_expectations(sp, modules))

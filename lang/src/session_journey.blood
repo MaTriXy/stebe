@@ -95,28 +95,15 @@ pub fn verify_run_session_step(
         else if tr.kind == "popToRoot" { sim.nav = Vec.new<str>() }
         else if tr.kind == "push" { sim.nav.push(tr.target_state.clone()) }
         else if tr.kind == "become" { sim.phase = tr.target_state.clone(); sim.nav = Vec.new<str>() }
-        else if tr.kind == "present_alert" {
-            for md in cur_ir.modals {
-                if md.kind != "sheet" && md.name == tr.target_state {
-                    sim.active_modal = md.swift_case.clone()
-                    sim.modal_kind = "alert"
-                    sim.modal_name = md.name.clone()
-                    after_site = "${cur_ir.name}.alert.${md.name}"
-                    summary_lbl = humanize_ident(md.name)
-                    break
-                }
+        else if !tr.target_modal_case.is_empty() {
+            let .Some(md) = cur_ir.find_modal_by_case(tr.target_modal_case) else {
+                fail err(st.kind.span, "E_JOURNEY_SESSION", "cannot resolve session modal '${tr.target_modal_case}'")
             }
-        } else if tr.kind == "present_sheet" {
-            for md in cur_ir.modals {
-                if md.kind == "sheet" && md.name == tr.name {
-                    sim.active_modal = md.swift_case.clone()
-                    sim.modal_kind = "sheet"
-                    sim.modal_name = md.name.clone()
-                    after_site = "${cur_ir.name}.sheet.${md.name}"
-                    summary_lbl = humanize_ident(md.name)
-                    break
-                }
-            }
+            sim.active_modal = md.swift_case.clone()
+            sim.modal_kind = if md.kind == "sheet" { "sheet" } else { "alert" }
+            sim.modal_name = md.name.clone()
+            after_site = md.site_id(cur_ir.name)
+            summary_lbl = humanize_ident(md.name)
         }
     }
     let nxt_scr = if !sim.nav.is_empty() { sim.nav[sim.nav.len() - 1].clone() } else { sim.phase.clone() }

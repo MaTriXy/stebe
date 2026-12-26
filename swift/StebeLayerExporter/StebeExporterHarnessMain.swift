@@ -485,7 +485,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         let exportDurationMs = result.exportDurationMs
         let screenSiteId = job.screenSiteId
         let stateId = job.stateId
-        let deviceProfileId = job.deviceProfile.profileId
+        let deviceProfile = job.deviceProfile
         let appearanceRaw = job.appearance.rawValue
         let dynamicTypeRaw = job.dynamicTypePreset.rawValue
         let scenarioId = job.scenarioId
@@ -536,7 +536,8 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                 let summary = ExportedScreenArtifactSummary(
                     screen_site_id: screenSiteId,
                     state_id: stateId,
-                    device_profile_id: deviceProfileId,
+                    device_profile_id: deviceProfile.profileId,
+                    device_profile: deviceProfile,
                     appearance: appearanceRaw,
                     dynamic_type_size: dynamicTypeRaw,
                     scenario_id: scenarioId,

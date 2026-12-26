@@ -271,11 +271,11 @@ pub fn emit_expect_flow_call_expr(
 
 pub fn emit_expectation_runtime_helpers(
     app: AppDecl,
-    app_mod: StebeModule,
-    modules: Vec<StebeModule>,
-    all_irs: Vec<FlowIR>,
+    project: CompiledProject,
     mut out: str,
 ) {
+    let modules = project.modules
+    let all_irs = project.flow_irs
     let comps = Map.new<str, ComponentDecl>()
     for m in modules { for c in m.components { comps.insert(c.name.text.clone(), c.clone()) } }
     out.push("    struct StebeExpectAcc {\n        var texts: UInt32 = 0\n        var comps: [String] = []\n        var compRecords: [String] = []\n        var expTexts: [String] = []\n        var navTitle: String = \"\"\n        mutating func addText(_ s: String) {\n            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)\n            if !t.isEmpty && !expTexts.contains(t) { expTexts.append(t) }\n        }\n        mutating func setNavTitle(_ s: String) {\n            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)\n            if !t.isEmpty { navTitle = t }\n        }\n    }\n\n")
@@ -304,15 +304,9 @@ pub fn emit_expectation_runtime_helpers(
         }
     }
 
-    let bindings = collect_app_flow_bindings(app, app_mod, modules)
+    let bindings = project.app.bindings
     let has_model = !app.model_type.text.is_empty()
-    let worlds = Vec.new<(str, str)>()
-    for pb in app.provides {
-        if pb.env_name.text == "live" || pb.env_name.text == "test" { continue }
-        let wn = pb.world_name()
-        if build_provided_model_expr(app, wn, modules) is .Some(pe) { worlds.push((move wn, move pe)) }
-    }
-    if worlds.is_empty() { worlds.push(("default", "")) }
+    let worlds = storyboard_worlds(app, modules)
 
     out.push("    @MainActor private static func collectDeclaredScreenExpectations() {\n")
     for w in worlds {

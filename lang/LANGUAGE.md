@@ -52,7 +52,7 @@ Legacy `native view`, `native component`, and silent `raw(...)` escape hatches a
 
 ## 5. Flows, `FlowIR` Model Checking, Navigation & Typed Failures
 
-Every `flow` lowers into typed `FlowIR` and runs Stebe's `< 5 ms` exhaustive product-state model checker over `(phase, nav_stack, active_modal, pending_request)`:
+Every `flow` lowers into typed `FlowIR` and runs Stebe's bounded structural product-state model checker over `(phase, nav_stack, active_modal, pending_request)`:
 - **Navigation, states & annotations:** `navigation: stack` emits `NavigationStack(path:)`. Declare root `state` phases (or `terminal state <name>;` when a state is intentionally terminal) and pushed `route` destinations (or `recursive route <name>;` when unbounded drill-down is intended), with `sample: <expr>` on parameterised states, routes, alerts, and actions for deterministic storyboard rendering.
 - **Actions, events & presentations:** `action` (UI-triggered, checked by `E_UNWIRED_ACTION`) and `event` (external/system-triggered, supporting `whenIdle` to suppress modal presentation while another modal is active) transition via `become`, `push`, `pop`, `popToRoot`, `present Sheet(...)`, `present alert <name>`, or `present dialog <name>`, optionally prefixing `emit <effect>,`.
 - **Async requests & exhaustive `fails`:**
@@ -95,7 +95,7 @@ Every `flow` lowers into typed `FlowIR` and runs Stebe's `< 5 ms` exhaustive pro
   provide preview { seed: defaultReminders; Clock.Fixed("2026-12-25T09:41:00Z"); Persistence.InMemory; }
   provide preview "empty" { Clock.Fixed("2026-12-25T09:41:00Z"); Persistence.InMemory; }
   ```
-- **Compiled journeys & bisimulation:** Declare `journey <name> [from <tab>] using <world> { ... }` blocks inside `app`. `stebe build` compiles them into `StebeJourneyRunner.swift` alongside 500-step `FlowIR` differential bisimulation per flow and requires at least one compiled journey or `Tests/` store contract test (`E_MISSING_VERIFICATION`).
+- **Compiled journeys & trace check:** Declare `journey <name> [from <tab>] using <world> { ... }` blocks inside `app`. `stebe build` compiles them into `StebeJourneyRunner.swift` alongside 500-step `FlowIR` differential tests per flow and requires at least one compiled journey or `Tests/` store contract test (`E_MISSING_VERIFICATION`).
 - **Isolated `Adapters/`:** Pure domain stores (`*Store.swift`) may only import `Foundation`/`Observation` and cannot call ambient OS APIs (`E_DISALLOWED_IMPORT`, `E_AMBIENT_SIDE_EFFECT`). Live service implementations (`LiveClock`, `FilePersistence`, etc.) live in `Adapters/*.swift` without `extension` blocks (`E_ADAPTER_EXTENSION`) or UI imports (`E_SWIFTUI_ESCAPE`, `E_UIKIT_ESCAPE`).
 
 ## 7. Shift-Left Apple HIG Guardrails (`stebe check`)
@@ -112,9 +112,9 @@ Every `flow` lowers into typed `FlowIR` and runs Stebe's `< 5 ms` exhaustive pro
 ## 8. CLI Commands
 
 - `stebe fmt <dir> [--check]`: format `.stebe` files canonically (or verify formatting in CI).
-- `stebe check <dir>`: run the strict fast prefix of `stebe build` (compiler-backed Swift boundary allowlist, all 117 Blood static & `< 5 ms` `FlowIR` checks, and `swiftc -typecheck` with `#sourceLocation` mapping back to `.stebe`).
+- `stebe check <dir>`: run the strict fast prefix of `stebe build` (compiler-backed Swift boundary allowlist, all 117 Blood static & `FlowIR` checks, and `swiftc -typecheck` with `#sourceLocation` mapping back to `.stebe`).
 - `stebe sig <dir>`: print the flat greppable symbol signature index (`app.sig`).
 - `stebe map <dir>` / `stebe impact <dir> <symbol>`: print the compiled screen/control map or symbol blast radius.
 - `stebe compare <baseDir> <candidateDir>`: structural regression gate (exits 3 on weakened roles or broken/removed wired controls).
-- `stebe build <dir> [--out <outDir>] [--no-render] [--allow-unverified]`: compile SwiftUI modules, run compiled journeys + 500-step `FlowIR` bisimulation + store contract tests (`E_MISSING_VERIFICATION`), build clean `<Product>.app`, render multi-world native iOS 27 storyboard PNGs, run hard-gating optical layout audit (`E_OPTICAL_REDLINE`, `layout.txt` + `layout.png`), and emit `app_graph.pb`, `map.txt`, and `app.sig`.
+- `stebe build <dir> [--out <outDir>] [--no-render]`: compile SwiftUI modules, run compiled journeys + 500-step `FlowIR` trace check + store contract tests (`E_MISSING_VERIFICATION`), build clean `<Product>.app`, render multi-world native iOS 27 storyboard PNGs, run hard-gating optical layout audit (`E_OPTICAL_REDLINE`, `layout.txt` + `layout.png`), and emit `app_graph.pb`, `map.txt`, and `app.sig`.
 - `stebe serve <dir>`: serve the live spatial storyboard viewer from `app_graph.pb`.

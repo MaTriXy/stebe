@@ -1,0 +1,28 @@
+namespace stebe
+
+test "live preview serves the viewer and current captures without exposing the build directory" {
+    provide {
+        std.sys.MemFs, http.SseHub.None, PreviewStatus("first"), PreviewRoutes("/canvas", "/out")
+    } {
+        std.sys.Fs.make_dir_all("/canvas")?
+        std.sys.Fs.make_dir_all("/out/renders")?
+        std.sys.write_text("/canvas/index.html", "Stebe")?
+        let build = BuildStatus { status: "ok", build_id: "first", source_tree_hash: "src", updated_at_unix_ms: 1 }
+        std.sys.write_text("/out/build_status.json", std.json.encode(build))?
+        std.sys.write_text("/out/application_screen_graph.pb", "graph")?
+        std.sys.write_text("/out/renders/list.reference.png", "current")?
+        std.sys.write_text("/out/Product.swift", "source")?
+        std.sys.write_text("/out/private.png", "private")?
+        std.sys.Fs.symlink("/out/private.png", "/out/renders/link.png")?
+        let server = http.TestServer.new()?
+        assert server.get("/").body_text()? == "Stebe"
+        assert server.get("/application_screen_graph.pb").status == 404
+        assert server.get("/artifacts/application_screen_graph.pb").body_text()? == "graph"
+        assert server.get("/artifacts/renders/list.reference.png?b=first").body_text()? == "current"
+        assert server.get("/artifacts/renders/list.reference.png?b=old").status == 409
+        assert server.get("/artifacts/Product.swift").status == 404
+        assert server.get("/artifacts/renders/link.png").status == 404
+        assert server.get("/artifacts/renders/%2e%2e/private.png").status == 404
+        assert server.call(http.TestReq.post("/api/rebuild")).status == 405
+    }
+}

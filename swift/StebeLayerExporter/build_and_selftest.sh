@@ -158,52 +158,6 @@ if "sessionTitle" in default_font_sizes and "sessionTitle" in xxl_font_sizes:
     print(f"  OK Dynamic Type scaling verified: Default={default_font_sizes['sessionTitle']}pt -> XXL={xxl_font_sizes['sessionTitle']}pt")
 PY
 
-if [[ -f "$REPO_ROOT/go.sum" ]]; then
-    echo "==> Verifying Protobuf JSON compatibility with Go protojson.Unmarshal (stebev1.RenderedScreenElementBoxes)"
-    cat > "$WORK_DIR/verify_protojson.go" <<'GOEOF'
-package main
-
-import (
-	"fmt"
-	"os"
-	"path/filepath"
-
-	stebev1 "github.com/joshp123/stebe/gen/go/stebev1"
-	"google.golang.org/protobuf/encoding/protojson"
-)
-
-func main() {
-	outDir := os.Args[1]
-	matches, err := filepath.Glob(filepath.Join(outDir, "*.element_boxes.json"))
-	if err != nil || len(matches) == 0 {
-		fmt.Fprintf(os.Stderr, "no element_boxes.json files found in %s\n", outDir)
-		os.Exit(1)
-	}
-	unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: false}
-	for _, p := range matches {
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "read %s: %v\n", p, err)
-			os.Exit(1)
-		}
-		var msg stebev1.RenderedScreenElementBoxes
-		if err := unmarshaler.Unmarshal(raw, &msg); err != nil {
-			fmt.Fprintf(os.Stderr, "protojson unmarshal %s failed: %v\n", p, err)
-			os.Exit(1)
-		}
-		if len(msg.Elements) == 0 {
-			fmt.Fprintf(os.Stderr, "protojson %s had 0 elements\n", p)
-			os.Exit(1)
-		}
-		fmt.Printf("  OK protojson %s (%d elements, %gx%gpt)\n", filepath.Base(p), len(msg.Elements), msg.LogicalWidthPt, msg.LogicalHeightPt)
-	}
-}
-GOEOF
-    (cd "$REPO_ROOT" && go run "$WORK_DIR/verify_protojson.go" "$OUT_DIR")
-else
-    echo "==> Skipping live Go protojson check (go.sum not present yet; schema validated strictly in Python)"
-fi
-
 if [[ "$KEEP_ARTIFACTS" -eq 1 ]]; then
     echo "==> Artifacts kept at: $WORK_DIR"
 elif [[ -d "$WORK_DIR" ]]; then

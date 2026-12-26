@@ -92,11 +92,9 @@ pub fn build_world_sample(app: AppDecl, world_name: str, modules: Vec<StebeModul
     let titles = Map.new<str, str>()
     if !seed_name.is_empty() {
         for m in modules {
-            for tk in m.sample_titles.keys_view() {
-                if m.sample_titles.lookup(tk) is .Some(tv) { titles.insert(tk.clone(), tv.clone()) }
-            }
             for sf in m.sample_files {
                 if sf.name != seed_name { continue }
+                titles = sf.titles.clone()
                 for sum in sf.summaries {
                     if !ids_by_type.contains(sum.entity_type) { type_order.push(sum.entity_type.clone()) }
                     let list = ids_by_type.lookup(sum.entity_type) ?? Vec.new<str>()
@@ -185,109 +183,4 @@ pub fn guard_requires_static_eval(guard: str, locals: Vec<LocalVarDecl>) -> bool
         }
     }
     false
-}
-
-priv fn tp_is_ident(c: u8) -> bool {
-    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
-}
-
-priv fn tp_read_quoted(src: str, start: u64) -> (str, u64) {
-    let i = start + 1
-    let n = src.len()
-    let b = std.bytes.Bytes.new()
-    while i < n && src.byte(i) != 34 {
-        if src.byte(i) == 92 && i + 1 < n { b.push_byte(src.byte(i + 1)); i += 2 }
-        else { b.push_byte(src.byte(i)); i += 1 }
-    }
-    let out = try { b.to_str()? } catch { std.Malformed { .. } => "<invalid>" }
-    (move out, if i < n { i + 1 } else { i })
-}
-
-pub fn parse_textproto_titles(src: str) -> Map<str, str> {
-    let out = Map.new<str, str>()
-    let i = 0u64
-    let n = src.len()
-    while i < n {
-        let c = src.byte(i)
-        if c == 35 { while i < n && src.byte(i) != 10 { i += 1 }; continue }
-        if !tp_is_ident(c) { i += 1; continue }
-        while i < n && tp_is_ident(src.byte(i)) { i += 1 }
-        while i < n && (src.byte(i) == 32 || src.byte(i) == 9 || src.byte(i) == 10 || src.byte(i) == 13 || src.byte(i) == 58) { i += 1 }
-        if i >= n || src.byte(i) != 123 { continue }
-        i += 1
-        let depth = 1u64
-        let cur_id = ""
-        let cur_title = ""
-        while i < n && depth > 0 {
-            let bc = src.byte(i)
-            if bc == 35 { while i < n && src.byte(i) != 10 { i += 1 }; continue }
-            if bc == 123 { depth += 1; i += 1; continue }
-            if bc == 125 { depth -= 1; i += 1; continue }
-            if bc == 34 { i = tp_read_quoted(src, i).1; continue }
-            if depth == 1 && tp_is_ident(bc) {
-                let fs = i
-                while i < n && tp_is_ident(src.byte(i)) { i += 1 }
-                let fname = src[fs..i].clone()
-                while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
-                if i < n && src.byte(i) == 58 {
-                    i += 1
-                    while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
-                    if i < n && src.byte(i) == 34 {
-                        let q = tp_read_quoted(src, i); i = q.1
-                        if fname == "id" { cur_id = q.0 }
-                        else if fname == "title" || (fname == "name" && cur_title.is_empty()) { cur_title = q.0 }
-                    }
-                }
-                continue
-            }
-            i += 1
-        }
-        if !cur_id.is_empty() && !cur_title.is_empty() {
-            out.insert(move cur_id, move cur_title)
-        }
-    }
-    move out
-}
-
-pub fn parse_swift_sample_titles(src: str) -> Map<str, str> {
-    let out = Map.new<str, str>()
-    let i = 0u64
-    let n = src.len()
-    let id_stack = Vec.new<str>()
-    while i < n {
-        let c = src.byte(i)
-        if c == 34 { i = tp_read_quoted(src, i).1; continue }
-        if c == 40 { id_stack.push(""); i += 1; continue }
-        if c == 41 {
-            if !id_stack.is_empty() {
-                let _ = try { id_stack.pop()? } catch { std.NotFound { .. } => "root" }
-            }
-            i += 1; continue
-        }
-        if tp_is_ident(c) {
-            let s = i
-            while i < n && tp_is_ident(src.byte(i)) { i += 1 }
-            let word = src[s..i].clone()
-            while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
-            if i < n && src.byte(i) == 58 {
-                i += 1
-                while i < n && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1 }
-                if i < n && src.byte(i) == 34 {
-                    let q = tp_read_quoted(src, i); i = q.1
-                    if word == "id" && !id_stack.is_empty() {
-                        id_stack[id_stack.len() - 1] = q.0
-                    } else if (word == "title" || word == "name") && !id_stack.is_empty() {
-                        let cid = id_stack[id_stack.len() - 1].clone()
-                        if !cid.is_empty() && (!out.contains(cid) || word == "title") {
-                            out.insert(move cid, q.0)
-                        }
-                    }
-                    continue
-                }
-            }
-            continue
-        }
-        i += 1
-    }
-    move out
 }

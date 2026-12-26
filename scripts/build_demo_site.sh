@@ -18,14 +18,12 @@ FLT_DIR="${3:-}"
 SYN_DIR="${4:-}"
 
 STEBE_BIN="${STEBE_BIN:-}"
-if [[ -z "$STEBE_BIN" ]]; then
-    STEBE_BIN="$(mktemp -d "${TMPDIR:-/tmp}/stebe-demo-bin.XXXXXX")/stebe"
-    (cd "$REPO_ROOT" && go build -o "$STEBE_BIN" ./cmd/stebe)
-fi
-
-WORK_TMP=""
 if [[ -z "$REM_DIR" || -z "$FLT_DIR" || -z "$SYN_DIR" ]]; then
     WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stebe-demo-builds.XXXXXX")"
+    if [[ -z "$STEBE_BIN" ]]; then
+        "$REPO_ROOT/scripts/build.sh" "$WORK_TMP/package"
+        STEBE_BIN="$WORK_TMP/package/stebe"
+    fi
     trap '[[ -n "$WORK_TMP" && -d "$WORK_TMP" ]] && rm -r "$WORK_TMP"' EXIT
 fi
 
@@ -50,7 +48,7 @@ copy_app_artifacts() {
     local src="$1"
     local dst="$2"
     mkdir -p "$dst/renders"
-    for f in application_screen_graph.pb application_screen_graph.json sample_data_scenarios.pb sample_data_scenarios.json layout.png layout.txt app.sig map.txt; do
+    for f in application_screen_graph.pb application_screen_graph.json sample_data_scenarios.pb sample_data_scenarios.json layout.png layout.txt layout_audit.pb app.sig map.txt; do
         if [[ -f "$src/$f" ]]; then
             cp "$src/$f" "$dst/$f"
         fi

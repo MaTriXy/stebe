@@ -177,9 +177,11 @@ export flow TypedMainFlow(store: DemoStore) navigation: stack {
 "#
     let patched = std.text.replace(rec_mod, "__EXTRA__", extra_done_mod)
     let app_src = "module TypedApp;\nimport TypedSyncMod;\napp TypedDemoApp {\n    model DemoStore;\n    root -> TypedMainFlow(store: model);\n    provide preview { seed: demoCatalog; }\n    journey j1 using preview {\n$journey_body\n    }\n}\n"
-    let sample_txt = "sync_ups { id: \"design\" title: \"Design\" attendees { id: \"a1\" } attendees { id: \"a2\" } attendees { id: \"a3\" } attendees { id: \"a4\" } attendees { id: \"a5\" } attendees { id: \"a6\" } }\nsync_ups { id: \"eng\" title: \"Engineering\" attendees { id: \"e1\" } attendees { id: \"e2\" } }\n"
     let rec_m = parse_module("TypedSyncMod.stebe", patched)?
     // Put Attendee BEFORE SyncUp in summaries to prove type-safe selection never picks "a1"!
+    let titles = Map.new<str, str>()
+    titles.insert("design", "Design")
+    titles.insert("eng", "Engineering")
     rec_m.sample_files.push(ParsedSampleFile {
         name: "demoCatalog", message: "DemoCatalog", path: "demo.textproto",
         summaries: [
@@ -187,9 +189,12 @@ export flow TypedMainFlow(store: DemoStore) navigation: stack {
             SampleEntitySummary { entity_type: "SyncUp", entity_ids: ["design", "eng"] },
         ],
         refs: Vec.new<SampleEntityRef>(),
-        child_counts: parse_textproto_child_counts(sample_txt),
+        titles: move titles,
+        child_counts: [
+            SampleChildCount { entity_id: "design", field_name: "attendees", count: 6 },
+            SampleChildCount { entity_id: "eng", field_name: "attendees", count: 2 },
+        ],
     })
-    rec_m.sample_titles = parse_textproto_titles(sample_txt)
     let mods = Vec.new<StebeModule>()
     mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     mods.push(move rec_m)
@@ -215,7 +220,7 @@ test "remediation: Attendee ID rejected for SyncUp route and unparameterized fin
     let edit_body = "        tap openDetail(\"eng\");\n        tap openEdit;\n        edit title = \"Platform\";\n        dismiss;\n        assert store.syncUp(id: \"eng\")?.title == \"Engineering\";\n        tap openEdit;\n        edit title = \"Platform\";\n        tap onSave;\n        assert store.syncUp(id: \"eng\")?.title == \"Platform\";\n        pop;\n"
     let ok_mods = typed_entity_modules(edit_body, ".disabled(edited.title.isEmpty)")?
     let proj = compile_modules(move ok_mods)?
-    let jrun = emit_journey_runner_swift(proj.modules[2].apps[0], proj.modules[2], proj.modules, proj.flow_irs)
+    let jrun = emit_journey_runner_swift(proj.modules[2].apps[0], proj)
     assert jrun.contains("stebeSheet_1.edited.title = \"Platform\"")
     assert jrun.contains("if !(edited.title.isEmpty)")
     assert jrun.contains("precondition(store.syncUp(id: \"eng\")?.title == \"Engineering\"")
@@ -226,7 +231,7 @@ test "remediation: Attendee ID rejected for SyncUp route and unparameterized fin
     assert jrun.contains("m_0.openDetail(stebeArg)")
     assert jrun.contains("stebeCollect_EditSyncSheet(")
     assert jrun.contains("store.updateSyncUp(stebeArg)")
-    let host = emit_storyboard_host(proj.modules[2].apps[0], proj.modules[2], proj.modules)
+    let host = emit_storyboard_host(proj.modules[2].apps[0], proj)
     assert host.contains("screenSiteId: \"journey.j1.step_0\"")
     assert host.contains("screenSiteId: \"journey.j1.step_2\"")
     assert host.contains("stebeSheet_1.edited.title = \"Platform\"")

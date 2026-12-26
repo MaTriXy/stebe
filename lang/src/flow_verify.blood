@@ -1,98 +1,21 @@
 namespace stebe
 
-// <5 ms explicit-state BFS + Tarjan SCC formal model checker over typed FlowIR.
-// Proves automatically on every check/build with shortest plain-English counterexamples:
-//   - E_MODAL_COLLISION: no reachable state presents a second modal while one is active
-//   - E_MODAL_TRAP: every presented sheet/alert/dialog has a reachable dismissal path
-//   - E_DEADLOCK_STATE: every non-terminal state (including loading/error) reaches a live root
-//   - E_NAV_CYCLE: no accidental push cycles unless route is declared `recursive`
-//   - E_REQUEST_REENTRANT: stale-reply non-interference & no self-reentrant pending requests
+// Explore control states and check reachability of exits. This abstraction
+// omits payloads and store data. A path need not be under the user's control.
+pub fn verify_flow_ir(ir: FlowIR) -> Vec<CheckedScreenEdge> fails { Problem } {
+    let checked = Vec.new<CheckedScreenEdge>()
+    let visible = Set.new<CheckedScreenEdge>()
+    if ir.initial_phase.is_empty() { return move checked }
 
-priv struct ProdState {
-    phase: str,
-    nav: Vec<str>,
-    modal: str, // "" | ActiveModal swift_case
-    pending: str, // "" | request name
-}
-
-priv struct StateNode {
-    state: ProdState,
-    parent: i64,
-    via_label: str,
-}
-
-priv fn state_key(s: ProdState) -> str {
-    let nav_s = std.text.join(s.nav, "/")
-    "${s.phase}|$nav_s|${s.modal}|${s.pending}"
-}
-
-priv fn current_screen(s: ProdState) -> str {
-    if !s.nav.is_empty() { return s.nav[s.nav.len() - 1].clone() }
-    s.phase.clone()
-}
-
-priv fn format_trace(nodes: Vec<StateNode>, target_idx: u64, final_step: str) -> str {
-    let steps = Vec.new<str>()
-    let cur: i64 = target_idx.to_i64()
-    while cur > 0 {
-        let n = nodes[cur.to_u64()]
-        steps.push(n.via_label.clone())
-        cur = n.parent
-    }
-    let out = nodes[0].state.phase.clone()
-    let i = steps.len()
-    while i > 0 {
-        i -= 1
-        out.push(" -> ${steps[i]}")
-    }
-    if !final_step.is_empty() { out.push(" -> $final_step") }
-    move out
-}
-
-priv fn contains_str(items: Vec<str>, target: str) -> bool {
-    for x in items {
-        if x == target { return true }
-    }
-    false
-}
-
-priv fn is_phase_terminal(ir: FlowIR, phase: str) -> bool {
-    for p in ir.phases {
-        if p.name == phase { return p.is_terminal }
-    }
-    false
-}
-
-priv fn is_route_recursive(ir: FlowIR, rname: str) -> bool {
-    for r in ir.routes {
-        if r.name == rname { return r.is_recursive }
-    }
-    false
-}
-
-priv fn flow_span(ir: FlowIR, line: u64) -> SourceSpan {
-    span_of(ir.file_path, if line == 0 { ir.line } else { line }, 1)
-}
-
-pub fn verify_flow_ir(ir: FlowIR) fails { Problem } {
-    if ir.initial_phase.is_empty() { return }
-
-    // 1. Structural stale-reply non-interference & reentrancy check on FlowIR.
-    for tr in ir.transitions {
-        if !tr.invalidates_tickets {
-            fail err(flow_span(ir, tr.line), "E_INTERNAL",
-                "FlowIR transition '${tr.name}' in '${ir.name}' fails to invalidate active async tickets")
-        }
-    }
     for rq in ir.requests {
-        if contains_str(rq.from_states, rq.pending_state) {
+        if vec_contains_str(rq.from_states, rq.pending_state) {
             fail err_fix(flow_span(ir, rq.line), "E_REQUEST_REENTRANT",
                 "request '${rq.name}' in flow '${ir.name}' can re-enter its own pending state '${rq.pending_state}'",
                 "remove '${rq.pending_state}' from `from` states of request '${rq.name}'")
         }
     }
 
-    // 2. Exhaustive BFS over product state (phase, nav_stack, modal, pending_req).
+    // BFS over product state (phase, nav_stack, modal, pending_req).
     let nodes = Vec.new<StateNode>()
     let key_to_id = Map.new<str, u64>()
     let adj = Vec.new<Vec<u64>>()
@@ -106,34 +29,35 @@ pub fn verify_flow_ir(ir: FlowIR) fails { Problem } {
     while qi < nodes.len() && nodes.len() < max_states {
         let cur = nodes[qi].state.clone()
         let cur_scr = current_screen(cur)
-        let out_edges = Vec.new<u64>()
+        let successors = Vec.new<Successor>()
 
-        // Helper closure-style edge push via local function.
         if !cur.modal.is_empty() {
             // Check external modal-presenting events for modal collisions (E_MODAL_COLLISION).
             for tr in ir.transitions {
                 if !tr.is_event || tr.when_idle { continue }
                 if tr.kind != "present_sheet" && tr.kind != "present_alert" && tr.kind != "present_dialog" { continue }
-                if !contains_str(tr.from_states, cur_scr) { continue }
+                if !vec_contains_str(tr.from_states, cur_scr) { continue }
                 let trace = format_trace(nodes, qi, "event ${tr.name} presents ${tr.target_modal_name}")
                 fail err_fix(flow_span(ir, tr.line), "E_MODAL_COLLISION",
                     "modal collision in '${ir.name}': event '${tr.name}' can present '${tr.target_modal_name}' while '${cur.modal}' is active (trace: $trace)",
                     "mark the event `whenIdle` (to suppress while a modal is active) or move it to a state without competing modals")
             }
 
-            if ir.find_modal_by_case(cur.modal) is .Some(md) {
+            for mi in 0..ir.modals.len() {
+                let md = ir.modals[mi]
+                if md.swift_case != cur.modal { continue }
                 if md.kind == "sheet" {
                     if md.has_dismiss_control {
                         let nxt = ProdState { phase: cur.phase.clone(), nav: cur.nav.clone(), modal: "", pending: "" }
                         let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "dismiss(${md.name})")
-                        out_edges.push(tid)
+                        successors.push(Successor { target: tid, trigger: .Dismiss })
                     }
                 } else {
                     for btn in md.buttons {
                         let nphase = cur.phase.clone()
                         let nnav = cur.nav.clone()
                         if btn.nav_op == "push" && !btn.target_state.is_empty() {
-                            if contains_str(nnav, btn.target_state) {
+                            if vec_contains_str(nnav, btn.target_state) {
                                 if !is_route_recursive(ir, btn.target_state) {
                                     let trace = format_trace(nodes, qi, "alert(${md.name}[${btn.index}]) -> push ${btn.target_state}")
                                     fail err_fix(flow_span(ir, btn.line), "E_NAV_CYCLE",
@@ -151,7 +75,7 @@ pub fn verify_flow_ir(ir: FlowIR) fails { Problem } {
                         }
                         let nxt = ProdState { phase: move nphase, nav: move nnav, modal: "", pending: "" }
                         let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "alert(${md.name}[${btn.index}])")
-                        out_edges.push(tid)
+                        successors.push(Successor { target: tid, trigger: .Confirm { modal: mi, button: btn.index } })
                     }
                 }
             }
@@ -161,85 +85,100 @@ pub fn verify_flow_ir(ir: FlowIR) fails { Problem } {
                 let pnav = drop_last_str(cur.nav)
                 let nxt = ProdState { phase: cur.phase.clone(), nav: move pnav, modal: "", pending: "" }
                 let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "pop")
-                out_edges.push(tid)
+                successors.push(Successor { target: tid, trigger: .Back })
             }
 
             // Declared transitions (actions & events).
-    for tr in ir.transitions {
-        if !contains_str(tr.from_states, cur_scr) { continue }
-        let lbl = if tr.is_event { "emit ${tr.name}" } else { "tap ${tr.name}" }
-        if tr.kind == "present_sheet" || tr.kind == "present_alert" || tr.kind == "present_dialog" {
-            let nxt = ProdState { phase: cur.phase.clone(), nav: cur.nav.clone(), modal: tr.target_modal_case.clone(), pending: "" }
-            let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, lbl)
-            out_edges.push(tid)
-        } else if tr.kind == "push" {
-            if contains_str(cur.nav, tr.target_state) {
-                if !is_route_recursive(ir, tr.target_state) {
-                    let trace = format_trace(nodes, qi, "$lbl -> push ${tr.target_state}")
-                    fail err_fix(flow_span(ir, tr.line), "E_NAV_CYCLE",
-                        "navigation push cycle in '${ir.name}': route '${tr.target_state}' can be pushed recursively (trace: $trace)",
-                        "break the push cycle or declare `recursive route ${tr.target_state}` if unbounded drill-down is intended")
+            for ti in 0..ir.transitions.len() {
+                let tr = ir.transitions[ti]
+                if !vec_contains_str(tr.from_states, cur_scr) { continue }
+                let lbl = if tr.is_event { "emit ${tr.name}" } else { "tap ${tr.name}" }
+                if tr.kind == "present_sheet" || tr.kind == "present_alert" || tr.kind == "present_dialog" {
+                    let nxt = ProdState { phase: cur.phase.clone(), nav: cur.nav.clone(), modal: tr.target_modal_case.clone(), pending: "" }
+                    let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, lbl)
+                    successors.push(Successor { target: tid, trigger: .Action(ti) })
+                } else if tr.kind == "push" {
+                    if vec_contains_str(cur.nav, tr.target_state) {
+                        if !is_route_recursive(ir, tr.target_state) {
+                            let trace = format_trace(nodes, qi, "$lbl -> push ${tr.target_state}")
+                            fail err_fix(flow_span(ir, tr.line), "E_NAV_CYCLE",
+                                "navigation push cycle in '${ir.name}': route '${tr.target_state}' can be pushed recursively (trace: $trace)",
+                                "break the push cycle or declare `recursive route ${tr.target_state}` if unbounded drill-down is intended")
+                        }
+                        // Recursive route bounded: stay at same depth in finite abstraction.
+                        successors.push(Successor { target: qi, trigger: .Action(ti) })
+                    } else {
+                        let nnav = cur.nav.clone()
+                        nnav.push(tr.target_state.clone())
+                        let nxt = ProdState { phase: cur.phase.clone(), nav: move nnav, modal: "", pending: "" }
+                        let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "$lbl(${tr.target_state})")
+                        successors.push(Successor { target: tid, trigger: .Action(ti) })
+                    }
+                } else if tr.kind == "pop" {
+                    if !cur.nav.is_empty() {
+                        let nnav = drop_last_str(cur.nav)
+                        let nxt = ProdState { phase: cur.phase.clone(), nav: move nnav, modal: "", pending: "" }
+                        let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, lbl)
+                        successors.push(Successor { target: tid, trigger: .Action(ti) })
+                    }
+                } else if tr.kind == "popToRoot" {
+                    let nxt = ProdState { phase: cur.phase.clone(), nav: Vec.new<str>(), modal: "", pending: "" }
+                    let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, lbl)
+                    successors.push(Successor { target: tid, trigger: .Action(ti) })
+                } else if tr.kind == "stay" {
+                    let nxt = ProdState { phase: cur.phase.clone(), nav: cur.nav.clone(), modal: "", pending: "" }
+                    let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, lbl)
+                    successors.push(Successor { target: tid, trigger: .Action(ti) })
+                } else {
+                    // become root phase (clears nav stack & invalidates activeTicket)
+                    let nxt = ProdState { phase: tr.target_state.clone(), nav: Vec.new<str>(), modal: "", pending: "" }
+                    let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "$lbl(${tr.target_state})")
+                    successors.push(Successor { target: tid, trigger: .Action(ti) })
                 }
-                // Recursive route bounded: stay at same depth in finite abstraction.
-                out_edges.push(qi)
-            } else {
-                let nnav = cur.nav.clone()
-                nnav.push(tr.target_state.clone())
-                let nxt = ProdState { phase: cur.phase.clone(), nav: move nnav, modal: "", pending: "" }
-                let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "$lbl(${tr.target_state})")
-                out_edges.push(tid)
             }
-        } else if tr.kind == "pop" {
-            if !cur.nav.is_empty() {
-                let nnav = drop_last_str(cur.nav)
-                let nxt = ProdState { phase: cur.phase.clone(), nav: move nnav, modal: "", pending: "" }
-                let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, lbl)
-                out_edges.push(tid)
-            }
-        } else if tr.kind == "popToRoot" {
-            let nxt = ProdState { phase: cur.phase.clone(), nav: Vec.new<str>(), modal: "", pending: "" }
-            let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, lbl)
-            out_edges.push(tid)
-        } else if tr.kind == "stay" {
-            let nxt = ProdState { phase: cur.phase.clone(), nav: cur.nav.clone(), modal: "", pending: "" }
-            let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, lbl)
-            out_edges.push(tid)
-        } else {
-            // become root phase (clears nav stack & invalidates activeTicket)
-            let nxt = ProdState { phase: tr.target_state.clone(), nav: Vec.new<str>(), modal: "", pending: "" }
-            let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "$lbl(${tr.target_state})")
-            out_edges.push(tid)
-        }
-    }
 
             // State-owned auto-cancelling `after <ms>ms -> become <target>;` timers.
             if cur.nav.is_empty() {
-                for p in ir.phases {
+                for pi in 0..ir.phases.len() {
+                    let p = ir.phases[pi]
                     if p.after_ms > 0 && p.name == cur.phase {
                         let nxt = ProdState { phase: p.after_target.clone(), nav: Vec.new<str>(), modal: "", pending: "" }
                         let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "timeout_${p.name}")
-                        out_edges.push(tid)
+                        successors.push(Successor { target: tid, trigger: .Timeout(pi) })
                     }
                 }
             }
 
             // Declared requests: start from allowed states, and finish ONLY when pending == rq.name.
-            for rq in ir.requests {
-                if contains_str(rq.from_states, cur_scr) {
+            for ri in 0..ir.requests.len() {
+                let rq = ir.requests[ri]
+                if vec_contains_str(rq.from_states, cur_scr) {
                     let nxt = ProdState { phase: rq.pending_state.clone(), nav: Vec.new<str>(), modal: "", pending: rq.name.clone() }
                     let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "start ${rq.name}")
-                    out_edges.push(tid)
+                    successors.push(Successor { target: tid, trigger: .Request(ri) })
                 }
                 if cur.pending == rq.name && cur.phase == rq.pending_state {
-                    for arm in rq.arms {
+                    for ai in 0..rq.arms.len() {
+                        let arm = rq.arms[ai]
                         let nxt = ProdState { phase: arm.target_state.clone(), nav: Vec.new<str>(), modal: "", pending: "" }
                         let tid = register_state(mut nodes, mut key_to_id, mut adj, move nxt, qi, "reply ${rq.name}(.${arm.case_name})")
-                        out_edges.push(tid)
+                        successors.push(Successor { target: tid, trigger: .Reply { request: ri, arm: ai } })
                     }
                 }
             }
         }
-        adj[qi] = move out_edges
+        // Preserve the actual endpoints before discarding the stack. The
+        // viewer must never infer a pop target from a screen's callers.
+        let source = checked_site_id(ir, cur)
+        for step in successors {
+            adj[qi].push(step.target)
+            let edge = CheckedScreenEdge {
+                source_site_id: source.clone(),
+                target_site_id: checked_site_id(ir, nodes[step.target].state),
+                trigger: step.trigger,
+            }
+            if visible.insert(edge.clone()) { checked.push(move edge) }
+        }
         qi += 1
     }
     if qi < nodes.len() {
@@ -248,7 +187,7 @@ pub fn verify_flow_ir(ir: FlowIR) fails { Problem } {
             "split '${ir.name}' into smaller flows or mark unbounded drill-down routes as `recursive route`")
     }
 
-    // 3. Build reverse adjacency for exact modal-dismissibility (E_MODAL_TRAP) and liveness (E_DEADLOCK_STATE).
+    // Reverse reachability in the abstract graph, independent of concrete values.
     let n_states = nodes.len()
     let rev = Vec.new<Vec<u64>>()
     let i = 0u64
@@ -328,21 +267,5 @@ pub fn verify_flow_ir(ir: FlowIR) fails { Problem } {
         }
         i += 1
     }
-}
-
-priv fn register_state(
-    mut nodes: Vec<StateNode>,
-    mut key_to_id: Map<str, u64>,
-    mut adj: Vec<Vec<u64>>,
-    move s: ProdState,
-    parent: u64,
-    via_label: str,
-) -> u64 {
-    let k = state_key(s)
-    if key_to_id.lookup(k) is .Some(existing) { return existing }
-    let nid = nodes.len()
-    key_to_id.insert(move k, nid)
-    nodes.push(StateNode { state: move s, parent: parent.to_i64(), via_label: via_label.clone() })
-    adj.push(Vec.new<u64>())
-    nid
+    move checked
 }

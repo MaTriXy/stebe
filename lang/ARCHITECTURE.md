@@ -1,6 +1,6 @@
 # Stebe Architecture
 
-Stebe is a compiled UI language and deterministic storyboard compiler for native iOS SwiftUI applications. Its compiler, written in [Anomaly's Blood](https://github.com/anomalyco/blood) (`lang/src/`), produces the runnable native app, pure-Foundation state machines and store protocols, compiled journey and bisimulation runners, agent-readable maps, and rendered multi-world native storyboards from one single source of truth.
+Stebe is a compiled UI language and deterministic storyboard compiler for native iOS SwiftUI applications. Its compiler, written in [Anomaly's Blood](https://github.com/anomalyco/blood) (`lang/src/`), produces the runnable native app, pure-Foundation state machines and store protocols, compiled journey and trace check runners, agent-readable maps, and rendered multi-world native storyboards from one single source of truth.
 
 ## Scope and Explicit Non-Goals
 
@@ -15,8 +15,8 @@ Stebe is a compiled UI language and deterministic storyboard compiler for native
 
 - All views live in `.stebe` modules using Stebe's allowlisted declarative SwiftUI modifiers. Imperative modifiers (`.onAppear`, `.onDisappear`, `.onChange`, `.task`, `.gesture`, `.onReceive`, etc.) and silent `raw(...)` escape hatches fail compilation (`E_IMPERATIVE_MODIFIER`, `E_UNKNOWN_MODIFIER`, `E_RAW_ESCAPE_REMOVED`).
 - Every `flow` lowers once into a single typed **`FlowIR`** (`lang/src/flow_ir.blood`). Six subsystems consume that exact `FlowIR` so static verification and emitted Swift cannot drift:
-  1. `< 5 ms` exhaustive product-state model checker (`lang/src/flow_verify.blood`)
-  2. Journey verifier & executable `StebeJourneyRunner.swift` + 500-step differential bisimulation emitter (`lang/src/swift_journey_emit.blood`)
+  1. bounded structural product-state model checker (`lang/src/flow_verify.blood`)
+  2. Journey verifier & executable `StebeJourneyRunner.swift` + 500-step differential test emitter (`lang/src/swift_journey_emit.blood`)
   3. Storyboard screen planner (`lang/src/storyboard_plan.blood`)
   4. Wired-control graph extractor (`lang/src/view_graph.blood`)
   5. Protobuf `CompiledApplicationGraph` emitter (`lang/src/proto_emit.blood`)
@@ -33,7 +33,7 @@ Stebe is a compiled UI language and deterministic storyboard compiler for native
 
 ### 3. Pure Foundation Stores and Isolated `Adapters/`
 
-A compiler-backed boundary guard (`internal/stebelang/swiftui_guard.go`, using `swiftc -emit-imported-modules` plus a token scanner with zero regexes) enforces two strict zones in hand-written Swift:
+A compiler-backed boundary guard (`lang/src/swift_boundary.blood`, using `swiftc -emit-imported-modules` plus a token scanner with zero regexes) enforces two strict zones in hand-written Swift:
 
 - **Pure domain stores (`*Store.swift`):** Allowed to import only `Swift`, `Foundation`, `Observation`, `Darwin`, `CoreFoundation`, and core Swift concurrency/runtime overlays (`E_DISALLOWED_IMPORT`). Rejects `SwiftUI` (`E_SWIFTUI_ESCAPE`), `UIKit`/`AppKit`/`WatchKit` (`E_UIKIT_ESCAPE`), and ambient OS calls (`Date()`, `Date.now`, `Date.init()`, `UUID()`, `UUID.init()`, `Calendar.current`, `TimeZone.current`, `Locale.current`, `UserDefaults`, `URLSession.shared`, `FileManager.default`, `ProcessInfo.processInfo`, and `Bundle.main`, all flagged with `E_AMBIENT_SIDE_EFFECT`).
 - **Live OS & persistence adapters (`Adapters/*.swift`):** Permitted to import a narrow non-UI allowlist (`Foundation`, `Dispatch`, `SwiftData`, `CoreData`, `SQLite3`, `CloudKit`, `CryptoKit`, `Security`, `OSLog`, `UniformTypeIdentifiers`, `Network`, etc.) and call live OS APIs (`Date.now`, `FileManager.default`, etc.). UI frameworks remain banned (`E_SWIFTUI_ESCAPE`, `E_UIKIT_ESCAPE`, `E_DISALLOWED_IMPORT`) and `extension` blocks are rejected (`E_ADAPTER_EXTENSION`) so adapters cannot mutate or extend domain stores.
@@ -45,16 +45,16 @@ Because stores never import `SwiftUI` or reference generated `FlowMachine` types
 ### `stebe check <appDir>` (Strict Fast Prefix)
 
 1. Runs the compiler-backed Swift boundary guard (`swiftc -emit-imported-modules` allowlist + token scanner) across `*Store.swift` and `Adapters/*.swift`.
-2. Resolves `.proto` descriptors and `.textproto` fixtures via `protoc`, then runs all 117 Blood static checks and the `< 5 ms` exhaustive `FlowIR` model checker (`E_MODAL_COLLISION`, `E_MODAL_TRAP`, `E_DEADLOCK_STATE`, `E_NAV_CYCLE`, `E_REQUEST_REENTRANT`, `E_STATE_SPACE_LIMIT`).
+2. Resolves `.proto` descriptors and `.textproto` fixtures via `protoc`, then runs the Blood static checks and the bounded structural `FlowIR` model checker (`E_MODAL_COLLISION`, `E_MODAL_TRAP`, `E_DEADLOCK_STATE`, `E_NAV_CYCLE`, `E_REQUEST_REENTRANT`, `E_STATE_SPACE_LIMIT`).
 3. Emits Swift and runs `swiftc -typecheck` across generated SwiftUI, `FlowMachines.swift`, `StebeStore_*` protocols, domain stores, and adapters, mapping Swift errors straight back to `.stebe` lines via `#sourceLocation`.
 
 ### `stebe build <appDir>` (Complete Verification & Build Gate)
 
-Runs every `stebe check` step and then completes the full verification and artifact pipeline from the same checked AST:
+The build shares the front end with `stebe check`. Swift checks types while building the product. The checked controls, flows and resolved journeys feed all emitters. The driver publishes the staged directory in one filesystem operation after the specified checks succeed.
 
 1. **Compile & emit:** Produces clean SwiftUI modules (`swift/*.swift`), `FlowMachines.swift`, `Application.swift`, `app_graph.pb` (Protobuf `CompiledApplicationGraph`), `map.txt`, `app.sig`, an export-only `#if STEBE_EXPORT_HOST` storyboard harness (`StebeStoryboardHost.swift`), and a test-only `#if STEBE_JOURNEY_TEST` runner (`StebeJourneyRunner.swift`).
-2. **Build clean runnable app (`<Product>.app`):** Compiles the shipping SwiftUI sources **without** `STEBE_EXPORT_HOST` or `STEBE_JOURNEY_TEST`, guaranteeing zero preview, exporter, or journey symbols ship in the binary.
-3. **Compiled journeys, 500-step `FlowIR` bisimulation & store tests:** Compiles and executes `StebeJourneyRunner.swift` (running every declared `.stebe` `journey` plus 500-step deterministic `FlowIR` <-> Swift `<Flow>Machine` differential bisimulation per flow) alongside pure-Swift store contract tests in `Tests/`. Fails with `E_MISSING_VERIFICATION` if an app has neither journeys nor store tests (unless `--allow-unverified` is passed explicitly). Pass `--no-render` to stop cleanly after this stage.
+2. **Simulator app.** The app is compiled without the export and journey flags. An explicit live seed is still part of the application.
+3. **Compiled journeys, 500-step `FlowIR` trace check & store tests:** Compiles and executes `StebeJourneyRunner.swift` (running every declared `.stebe` `journey` plus 500-step deterministic `FlowIR` <-> Swift `<Flow>Machine` differential tests per flow) alongside pure-Swift store contract tests in `Tests/`. Fails with `E_MISSING_VERIFICATION` if an app has neither journeys nor store tests. Pass `--no-render` to stop cleanly after this stage.
 4. **Multi-world native storyboard capture:** Runs the compiler-emitted storyboard host headlessly across every declared preview world (`preview`, `empty`, etc.) on Apple's native iOS 27 stack (Mac Catalyst by default, or real iOS 27 Simulator via `STEBE_RENDERER=simulator`), capturing Retina PNG frames and foreground-only `element_boxes.pb`.
 5. **Hard-gating optical layout audit (`E_OPTICAL_REDLINE`):** Runs `lang/optical_redline.swift` across every captured frame to produce `layout.txt` and `layout.png`, failing `stebe build` with exit code `1` if any optical error (`TEXT_TRUNCATED`, `SMALL_HIT_TARGET`, `WRAPPED_BADGE`, `TEXT_OVERLAP`, `BAR_OVERLAP`) occurs.
 6. **Live spatial viewer (`stebe serve`):** Serves the compiled graph, multi-world native PNG frames, clickable control hitboxes, optical alignment redline overlay, and live source-file rebuilds over HTTP/SSE.

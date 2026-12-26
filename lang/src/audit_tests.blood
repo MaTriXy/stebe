@@ -37,7 +37,7 @@ test "shift-left 12: handles UTF-8 Chinese/emoji copy and rejects silent-drop/or
     pmods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     pmods.push(parse_module("PreserveMod.stebe", preserve_mod)?)
     let pproj = compile_modules(move pmods)?
-    let emitted = emit_module_swift(pproj.modules[1], pproj.modules, "base")
+    let emitted = emit_module_swift(pproj.modules[1], pproj, "base")
     assert emitted.contains(".padding(StebeSpace.tight)")
     assert emitted.contains("role: .destructive")
 }
@@ -100,7 +100,7 @@ app NotesRoot {
     rmods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     rmods.push(parse_module("RichApp.stebe", rich)?)
     let rproj = compile_modules(move rmods)?
-    let rswift = emit_module_swift(rproj.modules[1], rproj.modules, "base")
+    let rswift = emit_module_swift(rproj.modules[1], rproj, "base")
     let rmach = emit_all_flow_machines_swift(rproj.modules, rproj.flow_irs)
     assert rmach.contains("case detail(NoteItem)")
     assert rmach.contains("case alert_confirmDel")
@@ -125,7 +125,7 @@ export sheet EditNoteSheet(initialTitle: String) {
     smods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     smods.push(parse_module("SeededMod.stebe", seeded)?)
     let sproj = compile_modules(move smods)?
-    let sswift = emit_module_swift(sproj.modules[1], sproj.modules, "base")
+    let sswift = emit_module_swift(sproj.modules[1], sproj, "base")
     assert sswift.contains("@State private var title: String\n")
     assert sswift.contains("public struct StebeState")
     assert sswift.contains("let title: String = initialTitle")
@@ -192,7 +192,7 @@ export sheet TbGoodSheet {
     tmods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     tmods.push(parse_module("GoodToolbar.stebe", tb_good)?)
     let tproj = compile_modules(move tmods)?
-    let tswift = emit_module_swift(tproj.modules[1], tproj.modules, "base")
+    let tswift = emit_module_swift(tproj.modules[1], tproj, "base")
     assert tswift.contains("Button(TbCopy.cancel, action: { dismiss() })")
     assert !tswift.contains(".buttonStyle(.plain)")
 }
@@ -264,7 +264,7 @@ export flow TasksNavFlow(items: [TaskItem], onClear: effect()) navigation: stack
     let mods = Vec.new<StebeModule>()
     mods.push(parse_module("V4Native.stebe", v4)?)
     let proj = compile_modules(move mods)?
-    let sw = emit_module_swift(proj.modules[0], proj.modules, "base")
+    let sw = emit_module_swift(proj.modules[0], proj, "base")
     let mach = emit_all_flow_machines_swift(proj.modules, proj.flow_irs)
     assert sw.contains("Color.accentColor")
     assert sw.contains("Font.system(.largeTitle, design: .rounded, weight: .bold)")

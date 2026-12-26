@@ -12,58 +12,32 @@ pub struct SampleImportDecl {
     rel_path: Token,
 }
 
-// Only the Blood parser interprets Stebe declarations. The build driver passes
-// those dependencies to protoc, then supplies a typed index to the checker.
-@derive(std.Json)
-pub struct ContractInputs {
-    schemas: Vec<str>,
-    samples: Vec<SampleInput>,
-}
-
-@derive(std.Json)
-pub struct SampleInput {
-    name: str,
-    message: str,
-    path: str,
-    exported: bool,
-}
-
-pub fn contract_inputs(modules: Vec<StebeModule>) -> str {
-    let inputs = ContractInputs { schemas: Vec.new<str>(), samples: Vec.new<SampleInput>() }
-    for m in modules {
-        for p in m.proto_imports { inputs.schemas.push(p.rel_path.text.clone()) }
-        for s in m.sample_imports {
-            inputs.samples.push(SampleInput {
-                name: s.name.text.clone(), message: s.message_name.text.clone(),
-                path: s.rel_path.text.clone(), exported: s.exported,
-            })
-        }
-    }
-    std.json.encode(inputs)
-}
-
-@derive(std.Json)
 pub struct ProtoEnumDecl {
     name: str,
     cases: Vec<str>,
 }
 
-@derive(std.Json)
-pub struct ProtoMessageDecl {
+pub struct ProtoFieldDecl {
     name: str,
-    fields: Vec<str>,
+    member: str,
+    number: u32,
+    label: proto.gen.Label,
+    typ: proto.gen.TypeRef,
 }
 
-@derive(std.Json)
+pub struct ProtoMessageDecl {
+    name: str,
+    full_name: str,
+    fields: Vec<ProtoFieldDecl>,
+}
+
 pub struct ProtoSchemaFile {
     rel_path: str,
     package_name: str,
-    enums: Vec<str>,
-    enum_decls: Vec<ProtoEnumDecl>,
+    enums: Vec<ProtoEnumDecl>,
     messages: Vec<ProtoMessageDecl>,
 }
 
-@derive(std.Json)
 pub struct SampleEntityRef {
     entity_type: str,
     entity_id: str,
@@ -71,20 +45,17 @@ pub struct SampleEntityRef {
     target_id: str,
 }
 
-@derive(std.Json)
 pub struct SampleEntitySummary {
     entity_type: str,
     entity_ids: Vec<str>,
 }
 
-@derive(std.Json)
 pub struct SampleChildCount {
     entity_id: str,
     field_name: str,
     count: u64,
 }
 
-@derive(std.Json)
 pub struct ParsedSampleFile {
     name: str,
     message: str,
@@ -92,163 +63,120 @@ pub struct ParsedSampleFile {
     summaries: Vec<SampleEntitySummary>,
     refs: Vec<SampleEntityRef>,
     child_counts: Vec<SampleChildCount>,
+    titles: Map<str, str>,
 }
 
-@derive(std.Json)
-priv struct WireSchemaV1 {
-    rel_path: str,
-    package_name: str,
-    enums: Vec<str>,
-    messages: Vec<ProtoMessageDecl>,
+priv fn contract_error(at: SourceSpan, code: str, message: str) -> ProblemList {
+    ProblemList { items: [err(at, code, message)] }
 }
 
-@derive(std.Json)
-priv struct WireSampleV1 {
-    name: str,
-    message: str,
-    path: str,
-    summaries: Vec<SampleEntitySummary>,
+priv fn check_contract_path(path: str, ext: str, at: SourceSpan) fails { ProblemList } {
+    if !path.ends_with(ext) || path.starts_with("/") || path.starts_with("../")
+        || path.starts_with("-") || path.starts_with("@") || std.path.normalize(path) != path {
+        fail contract_error(at, "E_PROTO", "expected a local $ext path, got '$path'")
+    }
 }
 
-@derive(std.Json)
-priv struct WireContractIndexV1 {
-    schemas: Vec<WireSchemaV1>,
-    samples: Vec<WireSampleV1>,
+priv fn contract_source(root: str, path: str) -> str needs { std.sys.Fs } fails { ProblemList, std.sys.IoError } {
+    let source = std.sys.Fs.resolve(std.path.join(root, path))?
+    if !source.starts_with(if root == "/" { "/" } else { "$root/" }) {
+        fail contract_error(span_of(path, 1, 1), "E_PROTO", "data file resolves outside the project")
+    }
+    move source
 }
 
-@derive(std.Json)
-priv struct WireSampleV2 {
-    name: str,
-    message: str,
-    path: str,
-    summaries: Vec<SampleEntitySummary>,
-    refs: Vec<SampleEntityRef>,
+priv fn compile_schema(protoc: str, root: str, files: Vec<str>, descriptor: str) -> proto.gen.Schema
+    needs { std.sys.Fs, std.sys.Process } fails { ProblemList, std.sys.IoError } {
+    let cmd = std.sys.command(protoc)
+    cmd.cwd = root.clone()
+    cmd.args = ["--proto_path=.", "--include_imports", "--descriptor_set_out=$descriptor"]
+    for path in files { cmd.args.push(path.clone()) }
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) {
+        fail contract_error(span_of(files[0], 1, 1), "E_PROTO", result.stderr.trim())
+    }
+    let decoded = proto.gen.build_schema_from_descriptor(std.sys.Fs.read(descriptor)?)
+    let .Some(schema) = decoded.schema else {
+        fail contract_error(span_of(files[0], 1, 1), "E_PROTO", proto.gen.render_diagnostics(decoded.diagnostics))
+    }
+    move schema
 }
 
-@derive(std.Json)
-priv struct WireContractIndexV2 {
-    schemas: Vec<ProtoSchemaFile>,
-    samples: Vec<WireSampleV2>,
+// Let protoc validate the full text format against the exact descriptor we ship.
+// Redirect stdout to the wire sample, as Process.run_status decodes stdout as UTF-8.
+priv fn encode_sample(protoc: str, descriptor: str, message: ProtoMessageDecl, source: str, output: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { ProblemList, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(source)?
+    let cmd = std.sys.command(protoc)
+    cmd.args = ["--descriptor_set_in=$descriptor", "--encode=${message.full_name}", "--deterministic_output"]
+    cmd.stdout = .File { path: output.clone() }
+    let child = std.sys.spawn_stdin(cmd)?
+    let written = try child.write_all(text)
+    let result = std.sys.PipeChild.close(move child)?
+    if result.status != .Code(0) {
+        fail contract_error(span_of(source, 1, 1), "E_SAMPLE", result.stderr.trim())
+    }
+    if written is .Err(e) { fail e }
+    std.sys.Fs.read(output)?
 }
 
-@derive(std.Json)
-pub struct ContractIndex {
-    schemas: Vec<ProtoSchemaFile>,
-    samples: Vec<ParsedSampleFile>,
-}
-
-priv fn decode_contract_index(data: str, path: str) -> ContractIndex fails { ProblemList } {
-    if data.contains("\"enum_decls\"") && data.contains("\"child_counts\"") {
-        return try { std.json.decode<ContractIndex>(data)? } catch {
-            _ => {
-                let errs = Vec.new<Problem>()
-                errs.push(err(span_of(path, 1, 1), "E_PROTO", "invalid compiler contract index"))
-                fail ProblemList { items: move errs }
+pub fn bind_contracts(mut modules: Vec<StebeModule>, project_dir: str, out_dir: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ProblemList, std.sys.IoError, std.Malformed } {
+    let files = Vec.new<str>()
+    let samples = Set.new<str>()
+    for m in modules {
+        for p in m.proto_imports {
+            check_contract_path(p.rel_path.text, ".proto", p.span)?
+            if !files.contains(p.rel_path.text) { files.push(p.rel_path.text.clone()) }
+        }
+        for s in m.sample_imports {
+            check_contract_path(s.rel_path.text, ".textproto", s.rel_path.span)?
+            if !samples.insert(s.name.text.clone()) {
+                fail contract_error(s.name.span, "E_SAMPLE", "duplicate sample name '${s.name.text}'")
             }
         }
     }
-    if data.contains("\"enum_decls\"") && data.contains("\"refs\"") {
-        let w2 = try { std.json.decode<WireContractIndexV2>(data)? } catch {
-            _ => {
-                let errs = Vec.new<Problem>()
-                errs.push(err(span_of(path, 1, 1), "E_PROTO", "invalid compiler contract index"))
-                fail ProblemList { items: move errs }
-            }
-        }
-        let samples = Vec.new<ParsedSampleFile>()
-        for sm in w2.samples {
-            samples.push(ParsedSampleFile {
-                name: sm.name.clone(), message: sm.message.clone(), path: sm.path.clone(),
-                summaries: sm.summaries.clone(), refs: sm.refs.clone(),
-                child_counts: Vec.new<SampleChildCount>(),
-            })
-        }
-        return ContractIndex { schemas: move w2.schemas, samples: move samples }
+    if files.is_empty() {
+        if samples.is_empty() { return }
+        fail contract_error(span_of(project_dir, 1, 1), "E_SAMPLE", "a sample needs an imported .proto schema")
     }
-    let w = try { std.json.decode<WireContractIndexV1>(data)? } catch {
-        _ => {
-            let errs = Vec.new<Problem>()
-            errs.push(err(span_of(path, 1, 1), "E_PROTO", "invalid compiler contract index"))
-            fail ProblemList { items: move errs }
-        }
-    }
-    let schemas = Vec.new<ProtoSchemaFile>()
-    for s in w.schemas {
-        schemas.push(ProtoSchemaFile {
-            rel_path: s.rel_path.clone(), package_name: s.package_name.clone(),
-            enums: s.enums.clone(), enum_decls: Vec.new<ProtoEnumDecl>(), messages: s.messages.clone(),
-        })
-    }
-    let samples = Vec.new<ParsedSampleFile>()
-    for sm in w.samples {
-        samples.push(ParsedSampleFile {
-            name: sm.name.clone(), message: sm.message.clone(), path: sm.path.clone(),
-            summaries: sm.summaries.clone(), refs: Vec.new<SampleEntityRef>(),
-            child_counts: Vec.new<SampleChildCount>(),
-        })
-    }
-    ContractIndex { schemas: move schemas, samples: move samples }
-}
 
-pub fn bind_contracts(mut modules: Vec<StebeModule>, path: str, project_dir: str, out_dir: str) needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed } {
-    let has_contracts = for m in modules {
-        if !m.proto_imports.is_empty() || !m.sample_imports.is_empty() { break true }
-    } else { false }
-    if !has_contracts { return }
-    let errors = Vec.new<Problem>()
-    if path.is_empty() {
-        errors.push(err(span_of("", 1, 1), "E_PROTO", "use stebe build to resolve Protobuf imports"))
-        fail ProblemList { items: move errors }
+    files.sort()
+    let protoc = std.sys.Env.var("PROTOC") ?? ""
+    if protoc.is_empty() { protoc = "protoc" }
+    let root = std.sys.Fs.resolve(project_dir)?
+    let dir = std.sys.Fs.resolve(std.path.join(out_dir, "proto"))?
+    std.sys.Fs.make_dir_all(dir)?
+    let descriptor = std.path.join(dir, "app.protoset")
+    let schema = compile_schema(protoc, root, files, descriptor)?
+    let swift = "// Generated from app.protoset and checked sample messages.\nimport Foundation\n\n"
+    let types = project_schema(schema, mut swift)?
+    for file in schema.files {
+        let path = file.path
+        let src = contract_source(root, path)?
+        let dest = std.path.join(dir, path)
+        if (try std.path.parent(dest)) is .Ok(parent) { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.Fs.write(dest, std.sys.Fs.read(src)?)?
     }
-    let data = std.sys.Fs.read_text(path)?
-    let idx = decode_contract_index(data, path)?
-    let i = 0u64
-    while i < modules.len() {
+
+    for i in 0..modules.len() {
         for p in modules[i].proto_imports.clone() {
-            let found = for f in idx.schemas {
-                if p.rel_path.text == f.rel_path {
-                    let enriched = enrich_proto_schema_enums(f, project_dir)
-                    modules[i].proto_files.push(move enriched)
-                    break true
-                }
-            } else { false }
-            if !found { errors.push(err(p.span, "E_PROTO", "unresolved schema '${p.rel_path.text}'")) }
+            let file = for f in types.files {
+                if f.rel_path == p.rel_path.text { break f.clone() }
+            } else {
+                fail contract_error(p.span, "E_PROTO", "unresolved schema '${p.rel_path.text}'")
+            }
+            modules[i].proto_files.push(move file)
         }
         for s in modules[i].sample_imports.clone() {
-            let found = for f in idx.samples {
-                if s.name.text == f.name && s.message_name.text == f.message && s.rel_path.text == f.path {
-                    let enriched = enrich_sample_refs(f, project_dir, out_dir)
-                    modules[i].sample_files.push(move enriched)
-                    if !project_dir.is_empty() {
-                        let raw_tp: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(project_dir, f.path))?) } catch {
-                            std.sys.IoError { .. } => .None,
-                            std.Malformed { .. } => .None,
-                        }
-                        if raw_tp is .Some(tp_src) {
-                            let titles = parse_textproto_titles(tp_src)
-                            for tk in titles.keys_view() {
-                                if titles.lookup(tk) is .Some(tv) { modules[i].sample_titles.insert(tk.clone(), tv.clone()) }
-                            }
-                        } else if !out_dir.is_empty() {
-                            let sw_path = std.path.join(std.path.join(out_dir, "swift"), "StebeAppData.swift")
-                            let raw_sw: Option<str> = try { .Some(std.sys.Fs.read_text(sw_path)?) } catch {
-                                std.sys.IoError { .. } => .None,
-                                std.Malformed { .. } => .None,
-                            }
-                            if raw_sw is .Some(sw_src) {
-                                let titles = parse_swift_sample_titles(sw_src)
-                                for tk in titles.keys_view() {
-                                    if titles.lookup(tk) is .Some(tv) { modules[i].sample_titles.insert(tk.clone(), tv.clone()) }
-                                }
-                            }
-                        }
-                    }
-                    break true
-                }
-            } else { false }
-            if !found { errors.push(err(s.name.span, "E_SAMPLE", "unresolved sample '${s.name.text}'")) }
+            let .Some(index) = types.message_indices.lookup(s.message_name.text) else {
+                fail contract_error(s.message_name.span, "E_SAMPLE", "unknown message '${s.message_name.text}'")
+            }
+            let source = contract_source(root, s.rel_path.text)?
+            let output = std.path.join(dir, "${s.name.text}.pb")
+            let bytes = encode_sample(protoc, descriptor, app_message(types, index), source, output)?
+            modules[i].sample_files.push(project_sample(types, s, index, bytes, mut swift)?)
         }
-        i += 1
     }
-    if !errors.is_empty() { fail ProblemList { items: move errors } }
+    std.sys.write_text(std.path.join(out_dir, "swift/StebeAppData.swift"), swift)?
 }

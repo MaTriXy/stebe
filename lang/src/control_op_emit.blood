@@ -237,12 +237,12 @@ priv fn emit_flow_child_call(node: ViewNode, child: ComponentDecl, ctx: TapOpCtx
     out.push("${pad}stebeCollect_${child.name.text}(${std.text.join(parts, ", ")})\n")
 }
 
-pub fn emit_tap_candidates(pad: str, ctx: TapOpCtx, mut out: str) {
+pub fn emit_tap_candidates(pad: str, controls: Vec<WiredControlEdge>, ctx: TapOpCtx, mut out: str) {
     let ip = "$pad    "
     let explicit_rec = strip_quotes(ctx.rs.step_value)
     let comps = Map.new<str, ComponentDecl>()
     for m in ctx.modules { for c in m.components { comps.insert(c.name.text.clone(), c.clone()) } }
-    let control_map = build_control_track_map(extract_wired_controls(ctx.modules), build_copy_text_map(ctx.modules))
+    let control_map = build_control_track_map(controls, build_copy_text_map(ctx.modules))
     out.push("${pad}do {\n")
     if find_route_by_name(ctx.cur_ir, ctx.cur_scr) is .Some(rt) {
         if !rt.param_ty.is_empty() && !rt.param_name.is_empty() {

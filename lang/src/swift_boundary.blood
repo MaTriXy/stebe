@@ -1,0 +1,182 @@
+namespace stebe
+
+priv fn swift_import_allowed(name: str, adapter: bool) -> bool {
+    if name.starts_with("_DarwinFoundation") { return true }
+    match name {
+        "Swift" | "Foundation" | "Observation" | "Darwin" | "CoreFoundation"
+        | "_Concurrency" | "_StringProcessing" | "_RegexParser" => true,
+        "Dispatch" | "SwiftData" | "CoreData" | "SQLite3" | "CloudKit" | "CryptoKit"
+        | "Security" | "OSLog" | "os" | "UniformTypeIdentifiers" | "Network"
+        | "Speech" | "AVFAudio" => adapter,
+        _ => false,
+    }
+}
+
+priv fn swift_ui_error(at: SourceSpan, code: str, what: str) -> Problem {
+    err_fix(at, code, what, "define the UI in .stebe and keep hand-written Swift for stores and adapters")
+}
+
+priv fn swift_check_import(at: SourceSpan, name: str, adapter: bool, mut errors: Vec<Problem>) {
+    if swift_import_allowed(name, adapter) { return }
+    let message = "hand-written Swift imports $name"
+    if name is "SwiftUI" | "SwiftUICore" {
+        errors.push(swift_ui_error(at, "E_SWIFTUI_ESCAPE", message))
+    } else if name is "UIKit" | "AppKit" | "WatchKit" {
+        errors.push(swift_ui_error(at, "E_UIKIT_ESCAPE", message))
+    } else {
+        let fix = if adapter { "use a supported non-UI service framework in Adapters/" }
+            else { "keep stores on Foundation and Observation and put OS services in Adapters/" }
+        errors.push(err_fix(at, "E_DISALLOWED_IMPORT", message, fix))
+    }
+}
+
+priv fn swift_location(file: str, token: SwiftToken) -> SourceSpan {
+    span_of(file, token.line, token.column)
+}
+
+priv fn swift_ui_attribute(ts: Vec<SwiftToken>, i: u64) -> bool {
+    if i == 0 { return false }
+    if swift_at(ts, i - 1, "@") { return true }
+    i >= 3 && swift_at(ts, i - 3, "@") && (ts[i - 2].text is "SwiftUI" | "SwiftUICore") && swift_member(ts, i)
+}
+
+// Inspect only the declared inheritance list. A type argument or a nested
+// model named Foo.View is not itself a SwiftUI conformance.
+priv fn swift_check_inheritance(file: str, ts: Vec<SwiftToken>, start: u64, mut errors: Vec<Problem>) {
+    let i = start + 2
+    let angles = 0u64
+    let inherits = false
+    while i < ts.len() {
+        let word = ts[i].text
+        if word is "{" | "}" | ";" { return }
+        if word == "<" { angles += 1 }
+        else if word == ">" && angles > 0 { angles -= 1 }
+        else if angles == 0 {
+            if word == "where" && !ts[i].quoted { return }
+            if word == ":" { inherits = true }
+            else if !inherits {
+                if word != "." && !swift_member(ts, i) { return }
+            } else if !swift_at(ts, i + 1, ".") && (!swift_member(ts, i) ||
+                (ts[i - 2].text is "SwiftUI" | "SwiftUICore" | "UIKit" | "AppKit")) {
+                let code = match word {
+                    "View" | "ViewModifier" | "Shape" | "InsettableShape" => "E_SWIFTUI_ESCAPE",
+                    "UIView" | "UIViewController" | "UIViewRepresentable" | "UIViewControllerRepresentable"
+                    | "NSView" | "NSViewController" | "NSViewRepresentable" | "NSViewControllerRepresentable" => "E_UIKIT_ESCAPE",
+                    _ => "",
+                }
+                if !code.is_empty() {
+                    let what = "hand-written Swift declares a $word conformance on '${ts[start + 1].text}'"
+                    errors.push(swift_ui_error(swift_location(file, ts[i]), code, what))
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn swift_ambient_use(ts: Vec<SwiftToken>, i: u64) -> str {
+    let name = ts[i].text
+    if swift_member(ts, i) {
+        if i < 2 || ts[i - 2].text != "Foundation" || swift_member(ts, i - 2) { return "" }
+    } else if i > 0 && !ts[i - 1].quoted && (ts[i - 1].text is "func" | "struct" | "class"
+        | "enum" | "protocol" | "typealias" | "actor" | "case" | "let" | "var") { return "" }
+
+    let pos = i + 1
+    if swift_at(ts, pos, ".") && swift_at(ts, pos + 1, "self") { pos += 2 }
+    if swift_at(ts, pos, ".") && swift_at(ts, pos + 1, "init") { pos += 2 }
+    if swift_at(ts, pos, "(") {
+        if name == "Date" && swift_at(ts, pos + 1, "timeIntervalSinceNow") { return "Date(timeIntervalSinceNow:)" }
+        if name == "UserDefaults" { return "UserDefaults(...)" }
+        if (name is "Date" | "UUID") && swift_at(ts, pos + 1, ")") { return "$name()" }
+    }
+    if !swift_at(ts, pos, ".") || pos + 1 >= ts.len() { return "" }
+    let field = ts[pos + 1].text
+    let ambient = match name {
+        "Date" => field is "now" | "timeIntervalSinceReferenceDate",
+        "StebeSystemCapabilities" => true,
+        "Calendar" | "TimeZone" | "Locale" => field is "current" | "autoupdatingCurrent",
+        "UserDefaults" => field == "standard",
+        "URLSession" => field == "shared",
+        "FileManager" => field == "default",
+        "ProcessInfo" => field == "processInfo",
+        "Bundle" => field == "main",
+        _ => false,
+    }
+    if ambient { "$name.$field" } else { "" }
+}
+
+priv fn swift_stub(ts: Vec<SwiftToken>, start: u64) -> bool {
+    // Skip the parameter list (which can include default argument closures).
+    let depth = 0u64
+    let parameters = false
+    let i = start + 2
+    while i < ts.len() {
+        let word = ts[i].text
+        if word == "(" { depth += 1; parameters = true }
+        else if word == ")" && depth > 0 { depth -= 1 }
+        else if depth == 0 && !ts[i].quoted {
+            if word == "{" { break }
+            if word is "}" | ";" | "func" | "init" | "deinit" | "var" | "let" | "struct"
+                | "actor" | "class" | "enum" | "protocol" | "extension" | "typealias"
+                | "associatedtype" | "subscript" | "import" { return false }
+        }
+        i += 1
+    }
+    if !parameters || i >= ts.len() { return false }
+    i += 1
+    let body = Vec.new<str>()
+    while i < ts.len() && ts[i].text != "}" {
+        if ts[i].text != ";" { body.push(ts[i].text.clone()) }
+        if body.len() > 4 { return false }
+        i += 1
+    }
+    if i == ts.len() { return false }
+    if body.len() == 3 && body[0] == "_" && body[1] == "=" { return true }
+    std.text.join(body, " ") is "" | "return" | "( )" | "return ( )" | "_ = ( )"
+}
+
+// Use swiftc's import set as a second check even when a spelling wasn't
+// recognised here. Source-level checks also cover #if DEBUG and inactive code.
+priv fn swift_check_boundary(file: str, ts: Vec<SwiftToken>, adapter: bool, modules: Vec<str>, mut errors: Vec<Problem>) {
+    let seen = Set.new<str>()
+    for i in 0..ts.len() {
+        let tok = ts[i]
+        let word = tok.text
+        if swift_import(ts, i) is .Some(name) {
+            swift_check_import(swift_location(file, tok), name, adapter, mut errors)
+            let _ = seen.insert(name.clone())
+        }
+        if (word is "State" | "Binding" | "Environment" | "ViewBuilder" | "StateObject"
+            | "ObservedObject" | "EnvironmentObject" | "FocusState" | "AppStorage" | "SceneStorage")
+            && swift_ui_attribute(ts, i) {
+            errors.push(swift_ui_error(swift_location(file, tok), "E_SWIFTUI_ESCAPE", "hand-written Swift uses @$word"))
+        }
+        if !tok.quoted && !swift_member(ts, i) && (i == 0 || ts[i - 1].text != "import") {
+            if word is "struct" | "class" | "enum" | "actor" | "extension" | "protocol" {
+                swift_check_inheritance(file, ts, i, mut errors)
+            }
+            if adapter && word == "extension" {
+                errors.push(err_fix(swift_location(file, tok), "E_ADAPTER_EXTENSION",
+                    "extensions in Adapters/ can add ambient effects to domain types",
+                    "implement the declared service on a concrete adapter type"))
+            }
+            if adapter && word == "func" && swift_stub(ts, i) {
+                errors.push(err_fix(swift_location(file, tok), "E_EMPTY_ADAPTER_BODY",
+                    "live adapter method '${ts[i + 1].text}' has an empty or no-op body",
+                    "implement the live service in Adapters/"))
+            }
+        }
+        if !adapter {
+            let effect = swift_ambient_use(ts, i)
+            if !effect.is_empty() {
+                errors.push(err_fix(swift_location(file, tok), "E_AMBIENT_SIDE_EFFECT",
+                    "domain store uses ambient '$effect'", "inject a service and keep live OS calls in Adapters/"))
+            }
+        }
+    }
+    for module_name in modules {
+        if seen.insert(module_name.clone()) {
+            swift_check_import(span_of(file, 1, 1), module_name, adapter, mut errors)
+        }
+    }
+}

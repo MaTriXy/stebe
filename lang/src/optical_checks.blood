@@ -1,0 +1,183 @@
+namespace stebe.optical_checks
+
+// Run after packaging. The real SyncUps screenshot is the background for
+// controlled changes to the measurements consumed by the native redliner.
+priv struct Capture {
+    elements: str = r#"[{"node_id":"title","frame_pt":{"x":20,"y":100,"width":120,"height":22},"rendered_text":"Home"}]"#,
+    extra: str = "",
+    expected: str = r#"[{"screen_site_id":"Home","expected_text_count":1}]"#,
+    appearances: str = "light",
+    empty_png: bool = false,
+    exit: u8 = 1,
+}
+
+// Read the build_id and repeated screens fields of stebe.v1.LayoutAuditReport.
+priv fn check_wire(data: [u8], id: str, screens: u32) fails { proto.Error } {
+    let reader = proto.Reader.new(data, proto.Options {})?
+    let build = ""
+    let count = 0u32
+    while reader.next(data)? is .Some(field) {
+        if field.number() == 2 { build = reader.string(data, field)? }
+        if field.number() == 7 { count += 1 }
+    }
+    assert !build.is_empty() && build == id && count > 0 && count == screens
+}
+
+priv fn audit(tool: str, png: str, id: str, capture: Capture) -> stebe.LayoutAuditReport
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, stebe.ProblemList, proto.Error }
+{
+    let temp = std.r#test.TempDir.with_prefix("optical-check")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = std.r#test.TempDir.path(temp)
+    if capture.empty_png { std.sys.write_text("$dir/reference.png", "")? }
+    else { let _ = std.sys.Fs.copy_file(png, "$dir/reference.png")? }
+    std.sys.write_text("$dir/render_manifest.json", r#"[{
+        "screen_site_id":"Home","state_id":"preview","appearance":"light",
+        "element_boxes_json_path":"boxes.json","reference_png_path":"reference.png"
+    }]"#)?
+    let boxes = r#"{"screen_site_id":"Home","logical_width_pt":402,"logical_height_pt":874,"elements":"#
+    boxes.push(capture.elements)
+    if !capture.extra.is_empty() { boxes.push(","); boxes.push(capture.extra) }
+    boxes.push("}")
+    std.sys.write_text("$dir/boxes.json", boxes)?
+    std.sys.write_text("$dir/expected.json", capture.expected)?
+    let command = std.sys.command(tool)
+    command.args = [dir.clone(), "$dir/layout.png", "4", "--report-json", "$dir/layout_audit.json",
+        "--build-id", id.clone(), "--expected-screens", "$dir/expected.json",
+        "--expected-appearances", capture.appearances.clone()]
+    let result = std.sys.Process.run_status(command)?
+    if result.status != (std.sys.Exit.Code { code: capture.exit }) {
+        std.sys.Stdio.eprintln("$id: ${result.stdout}\n${result.stderr}")
+        fail stebe.bundle_error(id, "unexpected optical audit exit")
+    }
+    // Exercise the production JSON decoder and wire encoder for failures too.
+    let report = stebe.viewer_input<stebe.LayoutAuditReport>("$dir/layout_audit.json")?
+    stebe.write_layout_audit_pb(dir)?
+    let bytes = std.sys.Fs.read("$dir/layout_audit.pb")?
+    check_wire(bytes.view_of(), id, report.total_screens)?
+    assert report.build_id == id && report.total_screens.to_u64() == report.screens.len()
+    assert std.sys.Fs.stat("$dir/layout.png")?.len > 0
+    move report
+}
+
+priv fn single_error(report: stebe.LayoutAuditReport, status: stebe.MeasurementCoverageStatus, code: str) {
+    assert report.error_count == 1 && report.incomplete_count == 1
+    assert report.screens.len() == 1 && report.screens[0].coverage_status == status
+    let findings = report.screens[0].findings
+    assert findings.len() == 1 && findings[0].severity == .Error && findings[0].code == code
+}
+
+priv fn missing_capture(report: stebe.LayoutAuditReport, site: str, appearance: str) {
+    assert report.total_screens == 2 && report.incomplete_count == 1 && report.error_count == 1
+    let found = for screen in report.screens {
+        if screen.screen_site_id == site && screen.appearance == appearance {
+            assert screen.coverage_status == .Blind
+            assert screen.findings.len() == 1 && screen.findings[0].severity == .Error
+            break screen.findings[0].code == "E_MISSING_CAPTURE"
+        }
+    } else { false }
+    assert found
+}
+
+priv fn verify(tool: str, png: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, stebe.ProblemList, proto.Error }
+{
+    single_error(audit(tool, png, "inactive", extra: r#""text_layout_captured":false"#)?, .Blind, "E_CAPTURE_BLIND")
+    single_error(audit(tool, png, "incomplete", extra: r#""expected_text_count":5,"observed_text_count":1"#)?,
+        .Incomplete, "E_CAPTURE_BLIND")
+    single_error(audit(tool, png, "spoofed", elements: "[]", extra: r#""expected_text_count":17,"observed_text_count":17"#)?,
+        .Blind, "E_CAPTURE_BLIND")
+    single_error(audit(tool, png, "empty-image", empty_png: true)?, .Blind, "E_MISSING_CAPTURE")
+    single_error(audit(tool, png, "missing-component",
+        expected: r#"[{"screen_site_id":"Home","expected_components":["SyncUpFormSheet"]}]"#)?,
+        .Incomplete, "MISSING_COMPONENT_ATTRIBUTION")
+    single_error(audit(tool, png, "wrong-text",
+        expected: r#"[{"screen_site_id":"Home","expected_texts":["Settings"]}]"#)?,
+        .Incomplete, "E_MISSING_EXPECTED_TEXT")
+
+    missing_capture(audit(tool, png, "missing-screen",
+        expected: r#"[{"screen_site_id":"Home"},{"screen_site_id":"Detail"}]"#)?, "Detail", "light")
+    missing_capture(audit(tool, png, "missing-dark", appearances: "light,dark")?, "Home", "dark")
+
+    let placeholders = audit(tool, png, "placeholders", exit: 0, elements: r#"[
+        {"node_id":"real","rendered_text":"Design","frame_pt":{"x":20,"y":100,"width":120,"height":22}},
+        {"node_id":"placeholder","rendered_text":"SwiftUI.Text","frame_pt":{"x":20,"y":140,"width":90,"height":20}}
+    ]"#)?
+    assert placeholders.incomplete_count == 1 && placeholders.screens[0].coverage_status == .Incomplete
+    let warning = placeholders.screens[0].findings[0]
+    assert warning.code == "UNATTRIBUTED_TEXT_PLACEHOLDER" && warning.severity == .Warning
+
+    let clipped = audit(tool, png, "text-bounds", elements: r#"[
+        {"node_id":"title","rendered_text":"IntentionallyTruncated","is_text_truncated":true,
+         "intrinsic_text_width_pt":180,"frame_pt":{"x":20,"y":140,"width":60,"height":20}},
+        {"node_id":"emoji","rendered_text":"👨‍👩‍👧‍👦","is_clipped":true,
+         "intrinsic_text_width_pt":23,"frame_pt":{"x":20,"y":180,"width":8,"height":20}}
+    ]"#)?
+    let errors = Map.new<str, str>()
+    for f in clipped.screens[0].findings {
+        if f.severity == .Error { errors.insert(f.affected_node_id.clone(), f.code.clone()) }
+    }
+    assert clipped.error_count == 2 && errors.lookup("title") == .Some("TEXT_TRUNCATED")
+    assert errors.lookup("emoji") == .Some("TEXT_CLIPPED")
+
+    let bars = audit(tool, png, "bar-clearance", extra: r#"
+        "fixed_chrome_rects_pt":[{"x":0,"y":791,"width":402,"height":83}],
+        "scroll_regions":[{"viewport_frame_pt":{"x":0,"y":120,"width":402,"height":754},"max_offset_y_pt":600}],
+        "component_instances":[
+            {"instance_id":"row7","component_name":"Row","scroll_step_index":0,"frame_pt":{"x":20,"y":810,"width":84,"height":44}},
+            {"instance_id":"row7","component_name":"Row","scroll_step_index":1,"frame_pt":{"x":20,"y":335,"width":84,"height":44}},
+            {"instance_id":"pin","component_name":"Button","scroll_step_index":0,"frame_pt":{"x":220,"y":808,"width":164,"height":44}},
+            {"instance_id":"pin","component_name":"Button","scroll_step_index":1,"frame_pt":{"x":220,"y":808,"width":164,"height":44}}
+        ]"#, elements: r#"[
+            {"node_id":"text","component_instance_id":"row7","rendered_text":"Buy milk","frame_pt":{"x":20,"y":818,"width":84,"height":22}},
+            {"node_id":"btn","component_instance_id":"pin","rendered_text":"Pinned","is_interactive":true,"frame_pt":{"x":220,"y":808,"width":164,"height":44}}
+        ]"#)?
+    assert bars.error_count == 1 && bars.screens[0].findings.len() == 1
+    let overlap = bars.screens[0].findings[0]
+    assert overlap.code == "BAR_OVERLAP" && overlap.affected_component_name == "Button" && overlap.scroll_step_index == 1
+
+    let form = audit(tool, png, "native-chrome", exit: 0, elements: r#"[
+        {"node_id":"back","frame_pt":{"x":16,"y":64,"width":24,"height":24},
+         "swift_component_name":"_UINavigationBarBackIndicatorView","rendered_text":"<","is_interactive":true},
+        {"node_id":"title","rendered_text":"Title","frame_pt":{"x":36,"y":140,"width":120,"height":22}},
+        {"node_id":"date","rendered_text":"Date","frame_pt":{"x":36,"y":190,"width":120,"height":22}},
+        {"node_id":"notes","rendered_text":"Notes","frame_pt":{"x":36,"y":240,"width":120,"height":22}},
+        {"node_id":"picker","frame_pt":{"x":40,"y":290,"width":140,"height":34},
+         "swift_component_name":"_UIDatePickerIOSCompactView","is_interactive":true},
+        {"node_id":"value","parent_node_id":"picker","frame_pt":{"x":41,"y":296,"width":96,"height":22},
+         "swift_component_name":"_UIDatePickerCompactDateLabel","rendered_text":"26 Dec 2026","is_interactive":true}
+    ]"#)?
+    assert form.screens[0].findings.is_empty() && form.screens[0].coverage_status == .Complete
+    let rails = form.screens[0].rails
+    assert rails.len() == 1 && rails[0].x_pt == 36.0 && rails[0].member_count == 3
+    assert rails[0].member_node_ids.len() == 3
+    for id in ["title", "date", "notes"] { assert rails[0].member_node_ids.contains(id) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: blood run stebe.optical_checks.main -- <optical_redline> <native-build-dir>")
+            return 2
+        }
+        try {
+            let native = stebe.viewer_input<stebe.LayoutAuditReport>("${args[1]}/layout_audit.json")?
+            let wire = std.sys.Fs.read("${args[1]}/layout_audit.pb")?
+            check_wire(wire.view_of(), native.build_id, native.total_screens)?
+            let renders = "${args[1]}/renders"
+            let png = for file in std.sys.Fs.list(renders)? {
+                if file.name.ends_with(".reference.png") { break std.path.join(renders, file.name) }
+            } else { fail stebe.bundle_error(renders, "missing native reference image") }
+            verify(args[0], png)?
+            std.sys.Stdio.write_out("PASS: native optical audit, capture coverage and layout diagnostics\n")?
+            0
+        } catch {
+            stebe.ProblemList { items } => { std.sys.Stdio.eprintln(stebe.format_problem_list(items)); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+            proto.Error { .. } => { std.sys.Stdio.eprintln("invalid layout_audit.pb"); 1 }
+        }
+    }
+}

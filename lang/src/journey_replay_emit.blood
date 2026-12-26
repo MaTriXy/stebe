@@ -10,12 +10,13 @@ pub fn emit_journey_replay_steps(
     rj: ResolvedJourney,
     start_ir: FlowIR,
     tab_flows: Map<str, str>,
-    all_irs: Vec<FlowIR>,
-    modules: Vec<StebeModule>,
+    project: CompiledProject,
     pad: str,
     opts: ReplayEmitOpts,
     mut out: str,
 ) -> ReplayResult {
+    let modules = project.modules
+    let all_irs = project.flow_irs
     let check_guards = opts.check_guards
     let record_expectations = opts.record_expectations
     let stop_after_resolved_idx = opts.stop_after_resolved_idx
@@ -138,7 +139,7 @@ pub fn emit_journey_replay_steps(
                     out.push("${pad}var $hoisted_ticket: UInt64 = 0\n")
                     last_ticket = hoisted_ticket.clone()
                 }
-                emit_tap_candidates(pad, TapOpCtx {
+                emit_tap_candidates(pad, project.controls, TapOpCtx {
                     jname: rj.name.clone(), cur_scr: cur_scr.clone(), mvar: mvar.clone(), m_idx: m_idx,
                     hoisted_ticket: move hoisted_ticket, check_guards: check_guards,
                     record_controls: record_expectations, resolved_step_idx: resolved_seen,

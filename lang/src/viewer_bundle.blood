@@ -1,0 +1,158 @@
+namespace stebe
+
+fn bundle_error(file: str, message: str) -> ProblemList {
+    ProblemList { items: [err(span_of(file, 1, 1), "E_VIEWER_BUNDLE", message)] }
+}
+
+fn viewer_input<T: std.Json>(path: str) -> T
+    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
+{
+    let bytes = std.sys.Fs.read(path)?
+    try { std.json.decode_bytes<T>(bytes.view_of())? } catch {
+        bad => fail bundle_error(path, bad.format_in(bytes.view_of()))
+    }
+}
+
+@derive(std.Json)
+priv struct RunnerControl {
+    journey_name: str,
+    step_index: u64,
+    control_id: str,
+    human_label: str,
+}
+
+@derive(std.Json)
+priv struct RunnerScreen {
+    screen_site_id: str,
+    state_id: str,
+    nav_title: str,
+}
+
+@derive(Copy)
+enum CaptureTarget {
+    Screen,
+    JourneyStart(u64),
+    JourneyStep { journey: u64, step: u64 },
+}
+
+fn capture_key(site: str, world: str) -> str { "$site|$world" }
+
+priv fn expect_capture(mut targets: Map<str, CaptureTarget>, site: str, world: str, target: CaptureTarget)
+    fails { ProblemList }
+{
+    let key = capture_key(site, world)
+    if targets.contains(key) { fail bundle_error(site, "ambiguous capture for '$site' in '$world'") }
+    targets.insert(move key, target)
+}
+
+// Plan destinations by the same identifiers the Swift jobs receive. Journey
+// frames represent later snapshots of a world, never new screens in the tree.
+priv fn bind_journeys(
+    proj: CompiledProject, app: AppDecl, m: StebeModule, out: str, mut graph: ApplicationScreenGraph,
+) -> Map<str, CaptureTarget> needs { std.sys.Fs } fails { ProblemList, std.sys.IoError } {
+    let targets = Map.new<str, CaptureTarget>()
+    for site in graph.screen_sites {
+        if site.presentation_kind == "static_unreached" { continue }
+        for world in graph.available_scenario_ids {
+            expect_capture(mut targets, site.screen_site_id, world, .Screen)?
+        }
+    }
+    let journeys = proj.app.journeys
+    if journeys.len() != app.journeys.len() {
+        fail bundle_error(m.file_path, "unable to resolve every checked journey")
+    }
+    let control_file = "$out/resolved_journey_controls.json"
+    let controls = Map.new<str, RunnerControl>()
+    for c in viewer_input<Vec<RunnerControl>>(control_file)? {
+        let id = "${c.journey_name}|${c.step_index}"
+        if controls.contains(id) { fail bundle_error(control_file, "duplicate control for $id") }
+        controls.insert(move id, c.clone())
+    }
+    let screen_file = "$out/resolved_expected_screens.json"
+    let titles = Map.new<str, str>()
+    for s in viewer_input<Vec<RunnerScreen>>(screen_file)? {
+        let key = capture_key(s.screen_site_id, s.state_id)
+        if titles.contains(key) { fail bundle_error(screen_file, "duplicate expectation for $key") }
+        titles.insert(move key, s.nav_title.clone())
+    }
+    for j in journeys {
+        let record = CompiledJourneyRecord {
+            journey_id: j.name.clone(), display_title: j.display_title.clone(),
+            world_name: j.world_name.clone(), start_screen_site_id: j.start_screen_site_id.clone(),
+        }
+        let ji = graph.journeys.len()
+        let dedicated = journey_needs_step_captures(app, j, proj.flow_irs)
+        if dedicated && !is_preview_world_name(app, j.world_name) {
+            expect_capture(mut targets, "journey.${j.name}.start", j.world_name, .JourneyStart(ji))?
+        }
+        for rs in j.steps {
+            if rs.kind == "capture" || rs.kind == "assert" { continue }
+            let step = CompiledJourneyStepRecord {
+                screen_site_id: rs.screen_site_id.clone(), state_id: rs.state_id.clone(),
+                action_name: rs.action_name.clone(), human_label: rs.human_label.clone(),
+                control_id: rs.control_id.clone(), target_screen_site_id: rs.target_screen_site_id.clone(),
+                target_state_id: rs.target_state_id.clone(), state_summary: rs.state_summary.clone(),
+            }
+            let i = record.steps.len()
+            if controls.remove("${j.name}|$i") is .Some(c) {
+                if !c.control_id.is_empty() { step.control_id = c.control_id.clone() }
+                if !c.human_label.is_empty() { step.human_label = c.human_label.clone() }
+            }
+            if dedicated {
+                let site = "journey.${j.name}.step_$i"
+                expect_capture(mut targets, site, j.world_name, .JourneyStep { journey: ji, step: i })?
+                if rs.kind != "edit" && titles.lookup(capture_key(site, j.world_name)) is .Some(title) {
+                    if !title.is_empty() { step.state_summary = title.clone() }
+                }
+            }
+            record.steps.push(move step)
+        }
+        graph.journeys.push(move record)
+    }
+    if !controls.is_empty() { fail bundle_error(control_file, "runner reported an unknown journey step") }
+    for key in targets.keys_view() {
+        if !titles.contains(key) { fail bundle_error(screen_file, "runner omitted expected screen '$key'") }
+    }
+    move targets
+}
+
+fn viewer_scenarios(app: AppDecl, modules: Vec<StebeModule>) -> SampleDataScenarioManifest {
+    let scenes = SampleDataScenarioManifest { schema_version: 2 }
+    for w in storyboard_worlds(app, modules) {
+        scenes.scenarios.push(SampleDataScenarioSummary {
+            scenario_id: w.0.clone(), display_title: humanize_ident(w.0), description: w.1.clone(),
+        })
+    }
+    scenes.default_scenario_id = scenes.scenarios[0].scenario_id.clone()
+    move scenes
+}
+
+@derive(Copy)
+pub enum ViewerRender { Skipped, Simulator, Catalyst }
+
+pub fn write_viewer_bundle(
+    proj: CompiledProject, out_dir: str, build_id: str, source_hash: str, render: ViewerRender,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ProblemList, std.sys.IoError } {
+    for m in proj.modules {
+        for app in m.apps {
+            let scenes = viewer_scenarios(app, proj.modules)
+            let graph = try { viewer_graph(proj, app, scenes)? } catch {
+                Problem { at, code, message, fix } => fail ProblemList { items: [Problem { at, code, message, fix }] }
+            }
+            graph.build_id = build_id.clone()
+            graph.source_tree_hash = source_hash.clone()
+            graph.built_at_unix_ms = std.sys.Clock.wall().ns / 1000000
+            let targets = bind_journeys(proj, app, m, out_dir, mut graph)?
+            if !(render is .Skipped) {
+                graph.render_backend = if render is .Simulator { "stebe_lang_native_simulator" } else { "stebe_lang_native_catalyst" }
+                attach_renders(out_dir, targets, expected_appearances(app.appearance), mut graph)?
+            }
+            std.sys.Fs.write("$out_dir/application_screen_graph.pb", graph.encode())?
+            std.sys.write_text("$out_dir/application_screen_graph.json", std.json.encode(graph))?
+            std.sys.Fs.write("$out_dir/sample_data_scenarios.pb", scenes.encode())?
+            std.sys.write_text("$out_dir/sample_data_scenarios.json", std.json.encode(scenes))?
+            return
+        }
+    }
+    fail bundle_error(out_dir, "no application to display")
+}

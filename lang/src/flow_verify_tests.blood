@@ -53,7 +53,7 @@ export flow GuardedFlow(store: GuardStore) navigation: stack {
     mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     mods.push(parse_module("GuardMod.stebe", mod_src)?)
     let proj = compile_modules(move mods)?
-    let flow_sw = emit_module_swift(proj.modules[1], proj.modules, "base")
+    let flow_sw = emit_module_swift(proj.modules[1], proj, "base")
     let mach_sw = emit_all_flow_machines_swift(proj.modules, proj.flow_irs)
 
     // Bug 1: guard machine.<action>() runs BEFORE store.commitChange() and alert confirm BEFORE removeItem!
@@ -200,7 +200,7 @@ export flow UnwReqFlow {
     assert compile_error([("DesignSystem.stebe", base_design_module()), ("UnwReqMod.stebe", unwired_req)]).contains("E_UNWIRED_REQUEST")
 }
 
-test "m1a: bug 4 imperative modifier ban + raw removal, bug 5 store contracts, bug 6 palette exhaustiveness + textproto FK + preview worlds" {
+test "m1a: bug 4 imperative modifier ban + raw removal, bug 5 store contracts, bug 6 palette exhaustiveness + preview worlds" {
     // Bug 4: imperative modifiers rejected with E_IMPERATIVE_MODIFIER, raw(...) with E_RAW_ESCAPE_REMOVED
     let imp_mod = "module ImpMod;\nimport DesignSystem;\nexport copy ICopy { a = \"A\"; }\nexport component BadImp { Text(ICopy.a).role(pageTitle).onAppear(); }\n"
     assert compile_error([("DesignSystem.stebe", base_design_module()), ("ImpMod.stebe", imp_mod)]).contains("E_IMPERATIVE_MODIFIER")
@@ -244,11 +244,8 @@ export flow StoreUserFlow(store: DemoStore) {
         ("BadStoreFlow.stebe", bad_store_flow),
     ]).contains("E_UNKNOWN_STORE_MEMBER")
 
-    // Bug 6: palette enum exhaustiveness (E_PALETTE_INCOMPLETE + E_PALETTE_UNKNOWN_CASE) & textproto FK (E_DANGLING_REF)
-    let parsed_enums = parse_proto_enum_decls("enum ColorKind { COLOR_KIND_UNSPECIFIED = 0; COLOR_KIND_SKY_BLUE = 1; COLOR_KIND_RED = 2; }")
-    assert parsed_enums.len() == 1
-    assert parsed_enums[0].cases.len() == 3
-    assert parsed_enums[0].cases[1] == "skyBlue"
+    let file = test_schema("c.proto", "package c.v1; enum ColorKind { COLOR_KIND_UNSPECIFIED = 0; COLOR_KIND_SKY_BLUE = 1; COLOR_KIND_RED = 2; }")?
+    assert file.enums[0].cases[1] == "skyBlue"
 
     let inc_pal = r#"module IncPal;
 export palette MiniPal for ColorKind {
@@ -257,28 +254,9 @@ export palette MiniPal for ColorKind {
 }
 "#
     let pm = parse_module("IncPal.stebe", inc_pal)?
-    pm.proto_files.push(ProtoSchemaFile {
-        rel_path: "c.proto", package_name: "c.v1",
-        enums: ["ColorKind"], enum_decls: parsed_enums, messages: Vec.new<ProtoMessageDecl>(),
-    })
+    pm.proto_files.push(move file)
     let pal_err = try { let _ = compile_modules([move pm])?; "" } catch { Problem { code, .. } => code }
     assert pal_err == "E_PALETTE_INCOMPLETE"
-
-    let bad_refs = parse_textproto_refs("lists { id: \"work\" }\nreminders { id: \"r1\" list_id: \"missing-list\" }\n")
-    assert bad_refs.len() == 1
-    assert bad_refs[0].target_id == "missing-list"
-    let fk_mod = parse_module("FkMod.stebe", "module FkMod;\nexport copy FkCopy { a = \"A\"; }\n")?
-    fk_mod.sample_files.push(ParsedSampleFile {
-        name: "s", message: "Cat", path: "s.textproto",
-        summaries: [
-            SampleEntitySummary { entity_type: "ReminderList", entity_ids: ["work"] },
-            SampleEntitySummary { entity_type: "Reminder", entity_ids: ["r1"] },
-        ],
-        refs: move bad_refs,
-        child_counts: Vec.new<SampleChildCount>(),
-    })
-    let fk_err = try { let _ = compile_modules([move fk_mod])?; "" } catch { Problem { code, .. } => code }
-    assert fk_err == "E_DANGLING_REF"
 
     // Named preview worlds: E_MISSING_PREVIEW_WORLD & formatter round-trip on `provide preview "empty"`
     let named_app = r#"module NamedWorldApp;
@@ -306,7 +284,7 @@ app WorldApp {
     wmods.push(parse_module("StoreMod.stebe", store_src)?)
     wmods.push(parse_module("NamedWorldApp.stebe", wf1)?)
     let wproj = compile_modules(move wmods)?
-    let whost = emit_storyboard_host(wproj.modules[2].apps[0], wproj.modules[2], wproj.modules)
+    let whost = emit_storyboard_host(wproj.modules[2].apps[0], wproj)
     assert whost.contains("stateId: \"preview\"")
     assert whost.contains("stateId: \"empty\"")
 

@@ -1,0 +1,77 @@
+namespace stebe
+
+test "viewer: session failure opens the declared alert and returns to the actual caller on either stack" {
+    let source = r#"module MusicLesson;
+import DesignSystem;
+
+export copy LessonCopy {
+    start = "Record";
+    open = "Practise";
+    denied = "No microphone";
+    message = "Recording failed";
+    close = "Go back";
+}
+export component RecordAction(onRecord: effect()) requires { slot start; } {
+    slot start { Button(LessonCopy.start, action: onRecord); }
+}
+export flow Lessons(store: LessonStore) navigation: stack {
+    state library;
+    route practice;
+    route recording;
+    alert denied {
+        title: LessonCopy.denied;
+        message: LessonCopy.message;
+        button LessonCopy.close(cancel) -> pop;
+    }
+    session captureAudio on recording -> store.record(onFailure: reportFailure);
+    action open from library { push practice; }
+    action record from library, practice { push recording; }
+    event reportFailure from recording whenIdle { present alert denied; }
+    view library {
+        VStack {
+            Button(LessonCopy.open, action: open);
+            RecordAction(onRecord: record);
+        }
+    }
+    view practice { RecordAction(onRecord: record); }
+    view recording { Text(LessonCopy.start).role(pageTitle); }
+}
+app LessonsApp {
+    model LessonStore;
+    root -> Lessons(store: model);
+    provide preview {}
+    journey missingMic using preview {
+        tap open;
+        tap record;
+        run captureAudio(reportFailure);
+        confirm close;
+    }
+}
+"#
+    let project = compile_modules([
+        parse_module("DesignSystem.stebe", base_design_module())?,
+        parse_module("MusicLesson.stebe", source)?,
+    ])?
+    let m = project.modules[1]
+    let app = m.apps[0]
+    let graph = viewer_graph(project, app, viewer_scenarios(app, project.modules))?
+    let returns = Vec.new<str>()
+    let record_buttons = 0u64
+    for edge in graph.transition_edges {
+        if edge.source_screen_site_id == "Lessons.alert.denied" {
+            returns.push(edge.target_screen_site_id.clone())
+            assert edge.human_label == "Go back"
+            assert edge.transition_kind == .Dismiss
+        }
+        if edge.action_name == "record" {
+            assert edge.trigger_node_id == "MusicLesson.RecordAction.component.Button.onRecord.1"
+            assert edge.coverage_status == .DeclaredInSourceCode
+            record_buttons += 1
+        }
+    }
+    assert returns.len() == 2 && returns.contains("Lessons.library") && returns.contains("Lessons.practice")
+    assert record_buttons == 2
+    let js = project.app.journeys
+    assert js[0].steps[2].target_screen_site_id == "Lessons.alert.denied"
+    assert js[0].steps[3].target_screen_site_id == "Lessons.practice"
+}

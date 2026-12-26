@@ -67,39 +67,33 @@ export flow MeetingsMainFlow(items: [MeetingItem], onSave: effect(MeetingItem), 
     let bmods = Vec.new<StebeModule>()
     bmods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     let edit_mod = parse_module("EditFlow.stebe", base_flow)?
-    edit_mod.proto_files.push(ProtoSchemaFile {
-        rel_path: "meetings.proto",
-        package_name: "meetings.v1",
-        enums: Vec.new<str>(),
-        enum_decls: Vec.new<ProtoEnumDecl>(),
-        messages: [ProtoMessageDecl { name: "MeetingItem", fields: ["id", "title"] }],
-    })
+    edit_mod.proto_files.push(test_schema("meetings.proto", "package meetings.v1; message MeetingItem { string id = 1; string title = 2; }")?)
     bmods.push(move edit_mod)
     let bproj = compile_modules(move bmods)?
 
     // 1. map.txt & impact discover the shared editor, its internal toolbar buttons, and its bound onSave!
-    let map_txt = format_text_map(bproj.modules, bproj.index, bproj.design, "base")
+    let map_txt = format_text_map(bproj, "base")
     assert map_txt.contains("MeetingItem -> EditFlow.MeetingEditorSheet")
     assert map_txt.contains("SwipeAction EditCopy.edit -> sheet MeetingEditorSheet via openEdit(item.id [draft=item, onSave=onSave])")
     assert map_txt.contains("ToolbarButton EditCopy.edit -> sheet MeetingEditorSheet via openEdit(meetingId [draft=item, onSave=onSave])")
     assert map_txt.contains("ToolbarButton EditCopy.cancel -> dismiss dismiss")
     assert map_txt.contains("ToolbarButton EditCopy.done -> effect onSave(edited)+dismiss")
-    let imp = format_impact(bproj.modules, bproj.index, "MeetingItem")
+    let imp = format_impact(bproj, "MeetingItem")
     assert imp.contains("editor EditFlow.MeetingEditorSheet")
-    let imp_s = format_impact(bproj.modules, bproj.index, "MeetingEditorSheet")
-    let imp_q = format_impact(bproj.modules, bproj.index, "EditFlow.MeetingEditorSheet")
+    let imp_s = format_impact(bproj, "MeetingEditorSheet")
+    let imp_q = format_impact(bproj, "EditFlow.MeetingEditorSheet")
     assert imp_s.contains("(3 direct callers)")
     assert imp_q.contains("(3 direct callers)")
     assert imp_q.contains("flow EditFlow.MeetingsMainFlow")
     assert imp_q.contains("EditFlow.MeetingsMainFlow.list")
-    let imp_act = format_impact(bproj.modules, bproj.index, "openEdit")
-    let imp_act_q = format_impact(bproj.modules, bproj.index, "EditFlow.MeetingsMainFlow.openEdit")
+    let imp_act = format_impact(bproj, "openEdit")
+    let imp_act_q = format_impact(bproj, "EditFlow.MeetingsMainFlow.openEdit")
     assert imp_act.contains("(2 direct callers)")
     assert imp_act_q.contains("(2 direct callers)")
     assert imp_act.contains("SwipeAction EditCopy.edit")
 
     // 2. Parameterized alert emits presenting: machine.alertPayload_deleteConfirm and passes meetingId to onDelete!
-    let sw = emit_module_swift(bproj.modules[1], bproj.modules, "base")
+    let sw = emit_module_swift(bproj.modules[1], bproj, "base")
     assert sw.contains("presenting: machine.alertPayload_deleteConfirm")
     assert sw.contains("onDelete(meetingId)")
 
@@ -189,7 +183,7 @@ export flow MeetingsMainFlow(items: [MeetingItem], onSave: effect(MeetingItem), 
 "#
     let rev_err = compile_error([("DesignSystem.stebe", base_design_module()), ("EditFlow.stebe", reversed_sheet)])
     assert rev_err.contains("E_CANCEL_MUTATES")
-    let pb_before = encode_graph_protobuf(bproj.modules, bproj.index, bproj.design, "base")
+    let pb_before = encode_graph_protobuf(bproj, "base")
 
     // 5. Redirecting the onSave binding on `present MeetingEditorSheet(...)` is caught by compare & app_graph.pb!
     let redirected_save = r#"
@@ -236,10 +230,10 @@ export flow MeetingsMainFlow(items: [MeetingItem], onSave: effect(MeetingItem), 
     smods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     smods.push(parse_module("EditFlow.stebe", redirected_save)?)
     let sproj = compile_modules(move smods)?
-    let scmp = compare_projects(bproj.modules, bproj.design, sproj.modules, sproj.design)
+    let scmp = compare_projects(bproj, sproj)
     assert scmp.1
     assert scmp.0.contains("onSave=onSave")
-    let pb_redir = encode_graph_protobuf(sproj.modules, sproj.index, sproj.design, "base")
+    let pb_redir = encode_graph_protobuf(sproj, "base")
     assert pb_before != pb_redir
 }
 
@@ -296,7 +290,7 @@ app DemoApp {
     mods.push(parse_module("EventDemo.stebe", ev_mod)?)
     mods.push(parse_module("EventApp.stebe", good_app)?)
     let proj = compile_modules(move mods)?
-    let mtxt = format_text_map(proj.modules, proj.index, proj.design, "base")
+    let mtxt = format_text_map(proj, "base")
     assert mtxt.contains("UNVERIFIED EXTERNAL EVENTS (NO UI TRIGGER)")
     assert mtxt.contains("EventDemo.EvFlow.systemFailure")
     assert mtxt.contains("event systemFailure [UNVERIFIED EXTERNAL EVENT]")

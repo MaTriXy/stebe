@@ -305,29 +305,3 @@ pub fn resolve_and_verify_journey(
         start_screen_site_id: move start_site, steps: move out_steps,
     }
 }
-
-pub fn resolve_app_journeys(
-    app: AppDecl,
-    app_mod: StebeModule,
-    modules: Vec<StebeModule>,
-    all_irs: Vec<FlowIR>,
-    all_controls: Vec<WiredControlEdge>,
-) -> Vec<ResolvedJourney> {
-    let tab_flows = Map.new<str, str>()
-    if app.root_flow is .Some(rf) {
-        if resolve_app_flow(app_mod, modules, rf.text) is .Some(pair) { tab_flows.insert("root", pair.0) }
-    }
-    for t in app.tabs {
-        if resolve_app_flow(app_mod, modules, t.flow_ref.text) is .Some(pair) { tab_flows.insert(t.name.text.clone(), pair.0) }
-    }
-    let out = Vec.new<ResolvedJourney>()
-    for j in app.journeys {
-        let .Some(qflow) = tab_flows.lookup(j.start_tab.text) else { continue }
-        let .Some(start_ir) = find_flow_ir(all_irs, qflow) else { continue }
-        let res: Option<ResolvedJourney> = try {
-            .Some(resolve_and_verify_journey(app, j, start_ir, tab_flows, all_irs, all_controls, modules)?)
-        } catch { Problem { .. } => .None }
-        if res is .Some(rj) { out.push(move rj) }
-    }
-    move out
-}

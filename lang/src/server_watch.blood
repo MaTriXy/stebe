@@ -1,0 +1,108 @@
+namespace stebe
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PreviewState {
+    build_id: str,
+    rebuilding: bool = false,
+    build_error: str = "",
+}
+
+priv fn published_preview(output: str) -> Option<BuildStatus> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_text("$output/build_status.json") ?? ""
+    let .Ok(build) = try std.json.decode<BuildStatus>(data) else { return .None }
+    if build.status != "ok" || build.source_tree_hash.is_empty() || build.build_id.is_empty() { return .None }
+    let .Ok(graph) = try std.sys.Fs.stat("$output/application_screen_graph.pb") else { return .None }
+    if graph.kind != .File || graph.len == 0 { return .None }
+    .Some(move build)
+}
+
+priv fn compile_preview(command: std.sys.Command) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let result = std.sys.Process.run_status(command)?
+        result.status is .Code { code: 0 }
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("Could not run stebe build: $error")
+            false
+        }
+    }
+}
+
+@derive(Copy)
+priv enum PreviewEvent { Started, Updated, Failed }
+
+priv shareable service LivePreview {
+    fn connected() -> str
+    fn report(event: PreviewEvent, id: str)
+}
+
+priv fn status_mutex(id: str) -> std.sync.Mutex<PreviewState> {
+    std.sync.Mutex.new(PreviewState { build_id: id.clone() })
+}
+
+priv fn release_status(move state: std.sync.Mutex<PreviewState>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv layer PreviewStatus(initial: str): LivePreview needs { http.SseHub } {
+    let state: std.sync.Mutex<PreviewState> = status_mutex(initial)
+    defer release_status(move state)
+
+    fn connected() -> str { state.with { mut status => std.json.encode(status) } }
+
+    fn report(event: PreviewEvent, id: str) {
+        let data = state.with { mut status =>
+            status.build_id = id.clone()
+            status.rebuilding = event is .Started
+            status.build_error = if event is .Failed { "Build failed" } else { "" }
+            std.json.encode(status)
+        }
+        let name = match event {
+            .Started => "build_started",
+            .Updated => "build_updated",
+            .Failed => "build_failed",
+        }
+        let _ = http.SseHub.publish("build", http.SseFrame { event: move name, data: move data })
+    }
+}
+
+// One watcher owns all rebuilds. The HTTP reactor keeps serving the previous
+// publication during compilation, and edits during a build are seen next turn.
+priv fn watch_preview(source: str, output: str, command: std.sys.Command, initial: BuildStatus)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, LivePreview } {
+    let current = initial.clone()
+    let last_attempt = initial.source_tree_hash.clone()
+    let pending = ""
+    loop {
+        if (try std.tasks.sleep(std.time.millis(350))) is .Err(_) { return }
+        let hash = source_digest(source) ?? ""
+        if published_preview(output) is .Some(external) && external.build_id != current.build_id {
+            current = move external
+            last_attempt = current.source_tree_hash.clone()
+            LivePreview.report(.Updated, current.build_id)
+        }
+        if hash == last_attempt {
+            pending = ""
+            continue
+        }
+        if hash != pending {
+            pending = hash.clone()
+            continue
+        }
+        pending = ""
+        last_attempt = hash.clone()
+        if hash == current.source_tree_hash {
+            LivePreview.report(.Updated, current.build_id)
+            continue
+        }
+        if !hash.is_empty() {
+            LivePreview.report(.Started, current.build_id)
+            if compile_preview(command) && published_preview(output) is .Some(built) {
+                current = move built
+                last_attempt = current.source_tree_hash.clone()
+                LivePreview.report(.Updated, current.build_id)
+                continue
+            }
+        }
+        LivePreview.report(.Failed, current.build_id)
+    }
+}

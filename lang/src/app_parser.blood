@@ -3,7 +3,6 @@ namespace stebe
 pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
     let name = p.expect_ident()?
     p.expect("{")?
-    let swift_imports = Vec.new<Token>()
     let model_tok = Token { kind: TokenKind.Ident, text: "", span: name.span.clone() }
     let model_needs = Vec.new<Token>()
     let appearance = ""
@@ -19,8 +18,8 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
         if p.at().text == ";" { p.reject_block_semi()?; continue }
         let kw = p.expect_ident()?
         if kw.text == "swiftImport" {
-            swift_imports.push(p.expect_ident()?)
-            p.expect_semi()?
+            fail err_fix(kw.span, "E_SWIFT_IMPORT", "direct Swift imports are not permitted in app declarations",
+                "declare the required operation on a store and bind external dependencies through services")
         } else if kw.text == "model" {
             model_tok = p.expect_ident()?
             if p.eat("needs") {
@@ -145,7 +144,7 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
     }
     AppDecl {
         name: move name, model_type: move model_tok, model_needs: move model_needs, appearance: move appearance,
-        swift_imports: move swift_imports, root_flow: move root_flow, root_flow_arg: move root_flow_arg,
+        root_flow: move root_flow, root_flow_arg: move root_flow_arg,
         root_flow_args: move root_flow_args,
         tabs: move tabs, sheets: move sheets, provides: move provides, journeys: move journeys,
     }

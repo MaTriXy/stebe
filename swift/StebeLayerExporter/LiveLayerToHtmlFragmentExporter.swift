@@ -782,6 +782,7 @@ public struct ExportedScreenArtifactSummary: Codable, Sendable {
     public let screen_site_id: String
     public let state_id: String
     public let device_profile_id: String
+    public let device_profile: RenderDeviceProfile
     public let appearance: String
     public let dynamic_type_size: String
     public let scenario_id: String

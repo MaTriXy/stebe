@@ -87,12 +87,10 @@ pub fn collect_view_refs(
     }
 }
 
-pub fn encode_graph_protobuf(
-    modules: Vec<StebeModule>,
-    idx: SymbolIndex,
-    design: DesignTable,
-    active_variant: str,
-) -> Vec<u8> {
+pub fn encode_graph_protobuf(project: CompiledProject, active_variant: str) -> Vec<u8> {
+    let modules = project.modules
+    let idx = project.index
+    let design = project.design
     let root = std.bytes.Bytes.new()
     let copy_map = build_copy_text_map(modules)
 
@@ -119,7 +117,7 @@ pub fn encode_graph_protobuf(
         pb_msg(mut root, 3, mb)
     }
 
-    let all_wired = extract_wired_controls(modules)
+    let all_wired = project.controls
 
     // Field 4: repeated CompiledComponent
     for m in modules {
@@ -273,7 +271,7 @@ pub fn encode_graph_protobuf(
     }
 
     // Fields 7 & 8: preview/storyboard providers and control-bound journeys
-    encode_app_worlds_and_journeys_pb(modules, all_wired, mut root)
+    encode_app_worlds_and_journeys_pb(project, mut root)
 
     // Fields 9 & 10: Protobuf data contracts and validated textproto samples
     for m in modules {
@@ -283,7 +281,7 @@ pub fn encode_graph_protobuf(
                 pb_string(mut pmb, 1, pf.rel_path)
                 pb_string(mut pmb, 2, pf.package_name)
                 pb_string(mut pmb, 3, msg.name)
-                for fld in msg.fields { pb_string(mut pmb, 4, fld) }
+                for fld in msg.fields { pb_string(mut pmb, 4, fld.name) }
                 pb_msg(mut root, 9, pmb)
             }
         }
@@ -300,7 +298,7 @@ pub fn encode_graph_protobuf(
         }
     }
 
-    encode_app_storyboard_pb(modules, mut root)
+    encode_app_storyboard_pb(project, mut root)
 
     // Field 15 & 16: tokenised palettes and declared services
     for m in modules {

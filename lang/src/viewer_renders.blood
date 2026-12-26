@@ -1,0 +1,168 @@
+namespace stebe
+
+// A manifest entry names its own files. Neither filenames nor the order of
+// finishing Swift render workers convey identity.
+@derive(std.Json)
+priv struct RenderArtifact {
+    screen_site_id: str,
+    state_id: str,
+    scenario_id: str,
+    device_profile_id: str,
+    device_profile: DeviceHardwareProfile,
+    appearance: str,
+    dynamic_type_size: str,
+    element_boxes_json_path: str,
+    reference_png_path: str,
+    content_hash: str,
+}
+
+priv fn render_file(file: str, suffix: str) -> str fails { ProblemList } {
+    if !file.ends_with(suffix) || file.contains("/") || file.contains("\\") || file.starts_with(".") {
+        fail bundle_error("render_manifest.json", "invalid render filename '$file'")
+    }
+    "renders/$file"
+}
+
+priv fn attach_frames(boxes: RenderedScreenElementBoxes, mut edges: Vec<NavigationTransitionEdge>) {
+    for i in 0..edges.len() {
+        if edges[i].source_screen_site_id != boxes.screen_site_id || edges[i].source_state_id != boxes.state_id { continue }
+        let id = edges[i].trigger_node_id.clone()
+        if id.is_empty() { continue }
+        let match_index: Option<u64> = .None
+        for bi in 0..boxes.elements.len() {
+            let el = boxes.elements[bi]
+            if !el.is_interactive || (el.control_id != id && el.node_id != id) { continue }
+            let .Some(rect) = el.frame_pt else { continue }
+            if rect.width <= 0.0 || rect.height <= 0.0 || rect.x < 0.0 || rect.y < 0.0 ||
+               rect.x + rect.width > boxes.logical_width_pt || rect.y + rect.height > boxes.logical_height_pt { continue }
+            // Repeated rows can share a control. Leave those unpositioned.
+            if match_index.is_some() { match_index = .None; break }
+            match_index = .Some(bi)
+        }
+        if match_index is .Some(bi) {
+            edges[i].trigger_node_id = boxes.elements[bi].node_id.clone()
+            edges[i].trigger_frame_pt = boxes.elements[bi].frame_pt
+        }
+    }
+}
+
+priv fn convert_artifact(out: str, a: RenderArtifact, baseline: bool, mut graph: ApplicationScreenGraph)
+    -> RenderedScreenFragmentRef needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
+{
+    let json = render_file(a.element_boxes_json_path, ".element_boxes.json")?
+    let pb = "${json[0..json.len() - 5]}.pb"
+    let png = render_file(a.reference_png_path, ".png")?
+    let boxes = viewer_input<RenderedScreenElementBoxes>("$out/$json")?
+    if a.screen_site_id != boxes.screen_site_id || a.state_id != boxes.state_id ||
+       a.appearance != boxes.appearance || a.dynamic_type_size != boxes.dynamic_type_size ||
+       a.scenario_id != boxes.scenario_id || a.device_profile_id != boxes.device_profile_id ||
+       a.device_profile_id != a.device_profile.profile_id || a.scenario_id != a.state_id {
+        fail bundle_error(json, "capture identity differs from the native render manifest")
+    }
+    if std.sys.Fs.stat("$out/$png")?.len == 0 { fail bundle_error(png, "empty reference image") }
+    std.sys.Fs.write("$out/$pb", boxes.encode())?
+    if baseline { attach_frames(boxes, mut graph.transition_edges) }
+    RenderedScreenFragmentRef {
+        screen_site_id: a.screen_site_id.clone(), state_id: a.state_id.clone(),
+        device_profile_id: a.device_profile_id.clone(), appearance: a.appearance.clone(),
+        dynamic_type_size: a.dynamic_type_size.clone(), scenario_id: a.scenario_id.clone(),
+        element_boxes_pb_path: move pb, reference_png_path: move png, content_hash: a.content_hash.clone(),
+    }
+}
+
+priv fn attach_capture(target: CaptureTarget, move fragment: RenderedScreenFragmentRef, mut graph: ApplicationScreenGraph) {
+    let path = fragment.reference_png_path
+    let capture = JourneyStepCaptureRef { appearance: fragment.appearance.clone(), rendered_png_path: path.clone() }
+    match target {
+        .Screen => graph.rendered_fragments.push(move fragment),
+        .JourneyStart(i) => {
+            if fragment.appearance == "light" || graph.journeys[i].start_rendered_png_path.is_empty() {
+                graph.journeys[i].start_rendered_png_path = path.clone()
+            }
+            graph.journeys[i].start_captures.push(move capture)
+        },
+        .JourneyStep { journey, step } => {
+            if fragment.appearance == "light" || graph.journeys[journey].steps[step].rendered_png_path.is_empty() {
+                graph.journeys[journey].steps[step].rendered_png_path = path.clone()
+            }
+            graph.journeys[journey].steps[step].captures.push(move capture)
+        },
+    }
+}
+
+priv fn convert_layout_audit(out: str) -> LayoutAuditReport
+    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
+{
+    let audit = viewer_input<LayoutAuditReport>("$out/layout_audit.json")?
+    std.sys.Fs.write("$out/layout_audit.pb", audit.encode())?
+    move audit
+}
+
+pub fn write_layout_audit_pb(out_dir: str) needs { std.sys.Fs } fails { ProblemList, std.sys.IoError } {
+    let _ = convert_layout_audit(out_dir)?
+}
+
+// A measured preview establishes layout facts for a single fixture. Even
+// complete measurements do not certify every path or every input value.
+priv fn apply_coverage(audit: LayoutAuditReport, mut graph: ApplicationScreenGraph) {
+    graph.overall_coverage_status = .PartiallyCheckedWithinLimit
+    for flow in mut graph.named_flows { flow.coverage_status = .PartiallyCheckedWithinLimit }
+    for site in mut graph.screen_sites {
+        if site.presentation_kind == "static_unreached" { continue }
+        site.coverage_status = .PartiallyCheckedWithinLimit
+        for sc in audit.screens {
+            if sc.screen_site_id == site.screen_site_id && sc.coverage_status == .Blind {
+                site.coverage_status = .Unverified
+                break
+            }
+        }
+    }
+}
+
+fn attach_renders(out: str, targets: Map<str, CaptureTarget>, appearances: Vec<str>, mut graph: ApplicationScreenGraph)
+    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
+{
+    let manifest = "$out/renders/render_manifest.json"
+    let entries = viewer_input<Vec<RenderArtifact>>(manifest)?
+    let audit = convert_layout_audit(out)?
+    if audit.build_id != graph.build_id || audit.total_screens.to_u64() != entries.len() || entries.is_empty() {
+        fail bundle_error(manifest, "layout audit does not match the current build")
+    }
+    let measured = Set.new<str>()
+    for s in audit.screens {
+        let key = "${s.screen_site_id}|${s.state_id}|${s.appearance}|${s.device_profile_id}|${s.dynamic_type_size}|${s.scenario_id}"
+        if !measured.insert(key.clone()) { fail bundle_error("layout_audit.json", "duplicate measurement '$key'") }
+    }
+    let seen = Set.new<str>()
+    let profiles = Set.new<str>()
+    let presets = Set.new<str>()
+    let baseline = if appearances.contains("light") { "light" } else { appearances[0].clone() }
+    for a in entries {
+        let key = capture_key(a.screen_site_id, a.state_id)
+        let .Some(target) = targets.lookup(key) else { fail bundle_error(manifest, "unexpected screen '$key'") }
+        let variant = "$key|${a.appearance}"
+        if !seen.insert(variant.clone()) || !appearances.contains(a.appearance) {
+            fail bundle_error(manifest, "duplicate or unexpected capture '$variant'")
+        }
+        if !measured.remove("$variant|${a.device_profile_id}|${a.dynamic_type_size}|${a.scenario_id}") {
+            fail bundle_error(manifest, "missing layout measurement for '$variant'")
+        }
+        if profiles.insert(a.device_profile_id.clone()) { graph.device_profiles.push(a.device_profile.clone()) }
+        if presets.insert(a.dynamic_type_size.clone()) {
+            graph.dynamic_type_presets.push(DynamicTypePreset {
+                preset_id: a.dynamic_type_size.clone(), display_name: humanize_ident(a.dynamic_type_size),
+            })
+        }
+        let fragment = convert_artifact(out, a, a.appearance == baseline, mut graph)?
+        attach_capture(target, move fragment, mut graph)
+    }
+    for key in targets.keys_view() {
+        for appearance in appearances {
+            if !seen.contains("$key|$appearance") { fail bundle_error(manifest, "missing capture for '$key' in $appearance") }
+        }
+    }
+    if !measured.is_empty() { fail bundle_error(manifest, "audit contains measurements for unknown captures") }
+    graph.layout_audit_pb_path = "layout_audit.pb"
+    graph.all_screens_contact_sheet_path = "layout.png"
+    apply_coverage(audit, mut graph)
+}

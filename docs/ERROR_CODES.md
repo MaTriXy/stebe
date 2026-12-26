@@ -1,6 +1,6 @@
 # Stebe Error Codes & Optical Redliner Reference
 
-Stebe enforces **143 distinct diagnostic `E_*` codes** (**132** in the Blood compiler in `lang/src/`, **9** in the Go boundary and verification guards in `internal/stebelang/`, and **2** additional optical audit codes in `lang/optical_redline.swift`, backed by **10** objective optical layout checks plus compiler-expected text and component attribution checks). Every compile-time diagnostic reports `file:line:col: error[E_CODE]: message` alongside a concrete `fix:` hint when applicable.
+Diagnostic codes identify the failing language rule or build stage. The compiler reports the source location when available.
 
 ## 1. UI / Backend Boundary & Adapter Isolation (7 codes)
 
@@ -179,7 +179,7 @@ Stebe enforces **143 distinct diagnostic `E_*` codes** (**132** in the Blood com
 | `E_JOURNEY_GUARD_FALSE` | Journey taps a control whose guard evaluates false in the current state | Reach the prerequisite state first (diagnostic reports current progress and available action) |
 | `E_UNKNOWN_RECORD_ID` | Journey selects a record ID that does not exist (or belongs to the wrong entity type) in the active world's `.textproto` sample | Pass a valid entity ID of the expected type from the active world sample |
 | `E_UNWIRED_EDIT` | Journey `edit <field> = <value>` targets a field with no rendered editable control (`TextField`, `Slider`, `Toggle`, `Picker`, `DatePicker`) in the active sheet | Render an editable control bound to that field or fix the journey step |
-| `E_MISSING_VERIFICATION` | `.stebe` app has zero compiled `journey` blocks and zero store contract tests in `Tests/` during `stebe build` | Add at least one `journey` in your `.stebe` app or a store contract test in `Tests/Exercise<Store>.swift` (or pass `--allow-unverified` explicitly) |
+| `E_MISSING_VERIFICATION` | `.stebe` app has zero compiled `journey` blocks and zero store contract tests in `Tests/` during `stebe build` | Add at least one `journey` in your `.stebe` app or a store contract test in `Tests/Exercise<Store>.swift` |
 
 ## 9. Optical Layout Redliner & Capture Honesty Hard Gate (`E_OPTICAL_REDLINE` + 10 checks in `stebe build`)
 

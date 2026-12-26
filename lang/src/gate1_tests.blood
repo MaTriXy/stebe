@@ -40,7 +40,7 @@ export sheet ModernSheet(onConfirm: effect()) {
     mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     mods.push(parse_module("SdkOk.stebe", ok_mod)?)
     let proj = compile_modules(move mods)?
-    let sw = emit_module_swift(proj.modules[1], proj.modules, "base")
+    let sw = emit_module_swift(proj.modules[1], proj, "base")
     assert sw.contains(".toolbarVisibility(.visible, for: .navigationBar)")
     assert sw.contains(".toolbarBackgroundVisibility(.hidden, for: .navigationBar)")
     assert sw.contains(".toolbarBackground(StebeColor.surface, for: .navigationBar)")
@@ -184,13 +184,19 @@ export flow RecMainFlow(store: DemoStore) navigation: stack {
 }
 "#
     let app_src = "module RecApp;\nimport RecDemo;\napp RecDemoApp {\n    model DemoStore;\n    root -> RecMainFlow(store: model);\n    provide preview { seed: demoCatalog; }\n    journey testJourney using preview {\n$journey_body\n    }\n}\n"
-    let sample_txt = "sync_ups { id: \"design\" attendees { id: \"a1\" } attendees { id: \"a2\" } attendees { id: \"a3\" } attendees { id: \"a4\" } attendees { id: \"a5\" } attendees { id: \"a6\" } }\nsync_ups { id: \"eng\" attendees { id: \"e1\" } attendees { id: \"e2\" } }\n"
     let rec_m = parse_module("RecDemo.stebe", rec_mod)?
+    let titles = Map.new<str, str>()
+    titles.insert("design", "Design")
+    titles.insert("eng", "Engineering")
     rec_m.sample_files.push(ParsedSampleFile {
         name: "demoCatalog", message: "DemoCatalog", path: "demo.textproto",
         summaries: [SampleEntitySummary { entity_type: "DemoSyncUp", entity_ids: ["design", "eng"] }],
         refs: Vec.new<SampleEntityRef>(),
-        child_counts: parse_textproto_child_counts(sample_txt),
+        titles: move titles,
+        child_counts: [
+            SampleChildCount { entity_id: "design", field_name: "attendees", count: 6 },
+            SampleChildCount { entity_id: "eng", field_name: "attendees", count: 2 },
+        ],
     })
     let mods = Vec.new<StebeModule>()
     mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
@@ -216,7 +222,7 @@ test "gate1: speaker-1 finishLastSpeaker cheat fails at compile time naming 1 of
     let ok_body = "        tap openDetail(\"design\");\n        capture detailScreen;\n        tap openEdit;\n        tap onSave;\n        tap startMeeting;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap finishLastSpeaker;\n        capture saveOnlyAlert;\n        dismiss;\n"
     let ok_mods = speaker_guard_modules(ok_body)?
     let proj = compile_modules(move ok_mods)?
-    let jrun = emit_journey_runner_swift(proj.modules[2].apps[0], proj.modules[2], proj.modules, proj.flow_irs)
+    let jrun = emit_journey_runner_swift(proj.modules[2].apps[0], proj)
     assert jrun.contains("precondition(m_0.currentScreenName == \"detail\"")
     assert jrun.contains("if case .alert_endSaveOnly = m_0.activeModal")
     assert jrun.contains("stebeCollect_EditDemoSheet(")
@@ -266,7 +272,7 @@ export flow AnchorFlow(store: DemoStore) {
     mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     mods.push(parse_module("AnchorFocusMod.stebe", f1)?)
     let proj = compile_modules(move mods)?
-    let sw = emit_module_swift(proj.modules[1], proj.modules, "base")
+    let sw = emit_module_swift(proj.modules[1], proj, "base")
     assert sw.contains("@FocusState private var activeField: String?")
     assert sw.contains(".task(id: machine.currentScreenName == \"list\")")
     assert sw.contains("await store.watchItems()")

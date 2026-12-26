@@ -1,0 +1,82 @@
+namespace stebe
+
+pub fn expected_appearances(appearance: str) -> Vec<str> needs { std.sys.Env } {
+    let names = Vec.new<str>()
+    let override = std.sys.Env.var("STEBE_STORYBOARD_APPEARANCES") ?? ""
+    for item in override.split(",") {
+        let name = std.text.ascii_lower_str(item.trim())
+        if (name == "dark" || name == "light") && !names.contains(name) { names.push(move name) }
+    }
+    if names.is_empty() { names.push(if appearance == "dark" { "dark" } else { "light" }) }
+    move names
+}
+
+priv struct StoryboardBuild {
+    stage: str,
+    output: str,
+    id: str,
+    simulator: bool,
+}
+
+priv fn capture_storyboard(root: str, appearance: str, job: StoryboardBuild)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { ProblemList, std.sys.IoError, std.Malformed }
+{
+    let stage = job.stage
+    let script = if job.simulator { "run_stebe_sim_storyboard.sh" } else { "run_stebe_storyboard.sh" }
+    let render = std.sys.command("$root/swift/StebeLayerExporter/$script")
+    render.args = ["$stage/swift", "$stage/StebeStoryboardHost.swift", stage.clone()]
+    let output = swift_run_tool(render, script, "native storyboard capture")?
+    if !output.is_empty() { std.sys.Stdio.write_out(output)? }
+
+    let expectations = "$stage/resolved_expected_screens.json"
+    if std.sys.Fs.read_text(expectations)?.trim() == "[]" {
+        fail ProblemList { items: [err(span_of(expectations, 1, 1), "E_MISSING_CAPTURE", "no expected screens to verify")] }
+    }
+    let tool = "$root/lang/optical_redline"
+    let audit = if std.sys.Fs.exists(tool)? { std.sys.command(tool) } else { std.sys.command("xcrun") }
+    if audit.program == "xcrun" {
+        audit.args = ["swift", "$root/lang/optical_redline.swift"]
+    }
+    let appearances = expected_appearances(appearance)
+    audit.args.append_move(["$stage/renders", "$stage/layout.png", "4", "--report-json", "$stage/layout_audit.json",
+        "--build-id", job.id.clone(), "--expected-screens", move expectations,
+        "--expected-appearances", std.text.join(appearances, ",")])
+    let report = try { std.sys.Process.run(audit)? } catch {
+        std.sys.Nonzero { output } => {
+            let why = "${output.stdout}\n${output.stderr}"
+            if std.sys.Fs.exists("$stage/layout_audit.json")? {
+                std.sys.write_text("$stage/layout.txt", output.stdout.replace("$stage/layout.png", "layout.png"))?
+                write_layout_audit_pb(stage)?
+                let location = save_layout_failure(job)?
+                why.push("\nLayout diagnostics in $location")
+            }
+            fail ProblemList { items: [err(span_of("layout", 1, 1), "E_OPTICAL_REDLINE", why.trim())] }
+        }
+        _ => ?
+    }
+    if !report.stderr.is_empty() { std.sys.Stdio.eprintln(report.stderr.trim()) }
+    std.sys.write_text("$stage/layout.txt", report.stdout.replace("$stage/layout.png", "layout.png"))?
+}
+
+// Keep failed captures separate from the last successful publication.
+priv fn save_layout_failure(job: StoryboardBuild) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${job.stage}.diagnostics"
+    let destination = "${job.output}.failed-layout"
+    std.sys.Fs.make_dir_all(dir)?
+    for file in ["layout.txt", "layout.png", "layout_audit.pb", "layout_audit.json"] {
+        let path = "${job.stage}/$file"
+        if std.sys.Fs.exists(path)? { std.sys.Fs.rename(path, "$dir/$file")? }
+    }
+    if std.sys.Fs.exists(destination)? {
+        for entry in std.sys.Fs.list(destination)? {
+            if !(entry.name is "layout.txt" | "layout.png" | "layout_audit.pb" | "layout_audit.json") {
+                fail std.sys.io(.Exists, destination)
+            }
+        }
+        std.sys.Fs.exchange(dir, destination)?
+    } else {
+        std.sys.Fs.rename(dir, destination)?
+    }
+    move destination
+}

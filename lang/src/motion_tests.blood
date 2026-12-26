@@ -23,7 +23,7 @@ motion privateInstant instant reduced: instant;
     mods.push(parse_module("MotionTokens.stebe", fmt1)?)
     let proj = compile_modules(move mods)?
 
-    let sw = emit_module_swift(proj.modules[1], proj.modules, "base")
+    let sw = emit_module_swift(proj.modules[1], proj, "base")
     assert sw.contains("public enum StebeMotion {")
     assert sw.contains("public static func cardSpring(reduceMotion: Bool) -> Animation?")
     assert sw.contains("reduceMotion ? Animation.easeInOut(duration: 0.18) : Animation.spring(response: 0.35, dampingFraction: 0.82)")
@@ -43,7 +43,7 @@ motion privateInstant instant reduced: instant;
     mods2.push(parse_module("MotionTokens.stebe", fmt1)?)
     mods2.push(parse_module("ExtraMotion.stebe", "module ExtraMotion;\nexport motion extraFade fade(0.2) reduced: instant;\n")?)
     let proj2 = compile_modules(move mods2)?
-    let sw2 = emit_module_swift(proj2.modules[2], proj2.modules, "base")
+    let sw2 = emit_module_swift(proj2.modules[2], proj2, "base")
     assert sw2.contains("public extension StebeMotion {")
     assert sw2.contains("public static func extraFade(reduceMotion: Bool) -> Animation?")
 
@@ -129,8 +129,8 @@ motion hiddenSnap snappy(0.2) reduced: instant;
     assert mach_with == mach_without
 
     // SwiftUI flow emission: Reduce Motion env, withAnimation, atomic guard before emit, ZERO completion:
-    let flow_sw = emit_module_swift(proj_with.modules[2], proj_with.modules, "base")
-    let flow_sw_plain = emit_module_swift(proj_without.modules[2], proj_without.modules, "base")
+    let flow_sw = emit_module_swift(proj_with.modules[2], proj_with, "base")
+    let flow_sw_plain = emit_module_swift(proj_without.modules[2], proj_without, "base")
     assert flow_sw.contains("@Environment(\\.accessibilityReduceMotion) private var stebeReduceMotion")
     assert !flow_sw_plain.contains("accessibilityReduceMotion")
     assert flow_sw.contains("private func trigger_toggleComplete(_ id: String) { withAnimation(StebeMotion.quickSnap(reduceMotion: stebeReduceMotion)) { guard machine.toggleComplete() else { return }; store.toggleComplete(id: id) } }")
@@ -207,7 +207,7 @@ app BannerApp {
     assert mach_sw.contains("activeTicket = nil\n        phase = .overview")
 
     // SwiftUI .task(id: machine) auto-cancellation across phase, route, and modal changes
-    let flow_sw = emit_module_swift(proj.modules[1], proj.modules, "base")
+    let flow_sw = emit_module_swift(proj.modules[1], proj, "base")
     assert flow_sw.contains(".task(id: machine) {")
     assert flow_sw.contains("guard machine.activeModal == nil else { return }")
     assert flow_sw.contains("guard machine.path.isEmpty else { return }")
@@ -216,8 +216,8 @@ app BannerApp {
     assert flow_sw.contains("guard !Task.isCancelled else { return }")
     assert flow_sw.contains("_ = machine.timeout_savedBanner()")
 
-    // Journey runner + 500-step bisimulation include timeout_savedBanner()
-    let jrun = emit_journey_runner_swift(proj.modules[1].apps[0], proj.modules[1], proj.modules, proj.flow_irs)
+    // Journey runner + 500-step differential check include timeout_savedBanner()
+    let jrun = emit_journey_runner_swift(proj.modules[1].apps[0], proj)
     assert jrun.contains("precondition(m_0.timeout_savedBanner(), \"journey saveAndAutoDismiss: timeout savedBanner failed\")")
     assert jrun.contains("let gotOk = machine.timeout_savedBanner()")
     assert jrun.contains("refPhase == \"savedBanner\"")

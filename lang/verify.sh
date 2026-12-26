@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
 BLOOD="${BLOOD:-blood}"
-WORK="$(mktemp -d /tmp/stebe-lang-verify.XXXXXX)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/stebe-lang-verify.XXXXXX")"
 cleanup() {
     if [ "${STEBE_KEEP_WORK:-0}" != "1" ] && [ -d "$WORK" ]; then
         rm -r "$WORK"
@@ -41,19 +41,20 @@ for example_dir in "$ROOT"/examples/syncups "$ROOT"/examples/apple_reminders "$R
 done
 echo "PASS: all compiler modules <= 350 lines, SyncUps, Apple Reminders & Flighty UI modules <= 180, data modules <= 300"
 
-echo "=== 2. Blood check, lint, unit tests, and release build ==="
+echo "=== 2. Blood checks and tests ==="
+export BLOOD_DB="${BLOOD_DB:-$WORK/db}"
 (
     cd "$ROOT"
-    "$BLOOD" --db "$WORK/db" check --all-errors
-    "$BLOOD" --db "$WORK/db" lint
-    "$BLOOD" --db "$WORK/db" test
-    "$BLOOD" --db "$WORK/db" build --release -o "$WORK/stebe-lang"
+    "$BLOOD" check --all-errors
+    "$BLOOD" lint
+    "$BLOOD" test
 )
+echo "=== 3. Package the Blood compiler and native renderer ==="
+"$REPO_ROOT/scripts/build.sh" "$WORK/package"
+ln -s "$WORK/package/stebe" "$WORK/stebe"
 
-echo "=== 3. Go build and full test suite ==="
-(cd "$REPO_ROOT" && go build -o "$WORK/stebe" ./cmd/stebe && go test -count=1 ./...)
-export STEBE_LANG="$WORK/stebe-lang"
-
+# The package must run from outside the checkout.
+cd "$WORK"
 echo "=== 4. Canonical formatter check (stebe fmt --check) ==="
 "$WORK/stebe" fmt --check "$ROOT/examples/syncups"
 "$WORK/stebe" fmt --check "$ROOT/examples/apple_reminders"
@@ -62,6 +63,7 @@ echo "=== 4. Canonical formatter check (stebe fmt --check) ==="
 echo "=== 5. Full native build & storyboard audit on SyncUps, Apple Reminders, and Flighty ==="
 "$WORK/stebe" build "$ROOT/examples/syncups" --out "$WORK/gen_syncups"
 test -x "$WORK/gen_syncups/SyncUps.app/SyncUps"
+(cd "$ROOT" && "$BLOOD" run --dev stebe.optical_checks.main -- "$WORK/package/lang/optical_redline" "$WORK/gen_syncups")
 test -s "$WORK/gen_syncups/layout.png"
 test -s "$WORK/gen_syncups/layout.txt"
 test -s "$WORK/gen_syncups/app.sig"
@@ -756,6 +758,16 @@ assert af.get("startRenderedPngPath"), f"autoFinishRecording missing startRender
 assert all(s.get("renderedPngPath") for s in af.get("steps", [])), f"autoFinishRecording missing step PNGs: {af}"
 PY
 echo "PASS: Astra executable-binding, reusable-component, honest-caption, local-bound-field & Gate 2 checks verified"
+
+echo "=== Verify that failure preserves the previous app and browser bundle ==="
+mkdir "$WORK/publish"
+cp -R "$WORK/gen_syncups/." "$WORK/publish/"
+if "$WORK/stebe" build "$WORK/needs_mismatch_syncups" --out "$WORK/publish" > "$WORK/failure.txt" 2>&1; then
+    echo "Expected the missing dependency to prevent publication" >&2
+    exit 1
+fi
+grep -q E_STORE_NEEDS_MISMATCH "$WORK/failure.txt"
+diff -qr "$WORK/gen_syncups" "$WORK/publish"
 
 echo "=== 9. Decode compiled graphs with Protobuf schema ==="
 test -s "$WORK/gen_syncups/app_graph.pb"

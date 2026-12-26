@@ -626,11 +626,3 @@ DYLD_INSERT_LIBRARIES="$DYLIB_PATH" \
 if [[ -f "$OUT_DIR/renders/derived_runtime_manifest.json" ]]; then
     mv "$OUT_DIR/renders/derived_runtime_manifest.json" "$OUT_DIR/derived_runtime_manifest.json"
 fi
-
-if [[ "${STEBE_SKIP_VISUAL_PROOF:-0}" != "1" ]] && command -v go >/dev/null 2>&1; then
-    PROOF_BIN="$CACHE_ROOT/stebe-visual-proof"
-    if [[ ! -x "$PROOF_BIN" || "$REPO_ROOT/internal/visualproof/visual_proof_renderer.go" -nt "$PROOF_BIN" || "$REPO_ROOT/cmd/stebe-visual-proof/main.go" -nt "$PROOF_BIN" ]]; then
-        (cd "$REPO_ROOT" && go build -o "$PROOF_BIN" ./cmd/stebe-visual-proof)
-    fi
-    "$PROOF_BIN" --renders-dir "$OUT_DIR/renders"
-fi

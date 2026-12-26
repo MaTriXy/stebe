@@ -1,0 +1,191 @@
+namespace stebe
+
+// Protobuf types are qualified. The Swift app and Stebe expressions share a
+// single, flat type namespace. Resolve ambiguity before projecting any sample.
+priv struct AppDataTypes {
+    files: Vec<ProtoSchemaFile>,
+    message_indices: Map<str, MessageIndex>,
+    enum_cases: Map<str, Map<i32, str>>,
+}
+
+@derive(Copy)
+priv struct MessageIndex {
+    file: u64,
+    message: u64,
+}
+
+priv fn app_message(types: AppDataTypes, index: MessageIndex) -> view ProtoMessageDecl from { types } {
+    types.files[index.file].messages[index.message]
+}
+
+priv fn app_member(raw: str) -> str {
+    let member = std.bytes.Bytes.new()
+    let upper = false
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '_' { upper = true; continue }
+        member.push_byte(if upper { std.text.ascii_upper(c) } else { c })
+        upper = false
+    }
+    member.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn app_enum_case(typ: str, raw: str) -> str {
+    let prefix = "${to_upper_snake(typ)}_"
+    let base = if raw.starts_with(prefix) { raw[prefix.len()..raw.len()].clone() } else { raw.clone() }
+    app_member(std.text.ascii_lower_str(base))
+}
+
+priv fn swift_scalar_type(typ: proto.gen.Scalar) -> str {
+    match typ {
+        .String => "String", .Bytes => "Data", .Bool => "Bool",
+        .Double => "Double", .Float => "Float",
+        .Int32 | .Sint32 | .Sfixed32 => "Int32",
+        .Int64 | .Sint64 | .Sfixed64 => "Int64",
+        .Uint32 | .Fixed32 => "UInt32",
+        .Uint64 | .Fixed64 => "UInt64",
+    }
+}
+
+priv fn short_type_name(full_name: str) -> str {
+    let parts = full_name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn swift_field_type(field: ProtoFieldDecl) -> str {
+    let base = match field.typ {
+        .Scalar(s) => swift_scalar_type(s),
+        .Enum(name) | .Message(name) => swift_ident(short_type_name(name)),
+    }
+    if field.label is .Repeated { return "[$base]" }
+    if field.label is .Optional || field.typ is .Message(_) { return "$base?" }
+    move base
+}
+
+priv fn project_message(msg: proto.gen.Message, at: SourceSpan, mut out: str) -> ProtoMessageDecl fails { ProblemList } {
+    let fields = Vec.new<ProtoFieldDecl>()
+    let names = Set.new<str>()
+    for member in msg.members {
+        let .Field(f) = member else {
+            fail contract_error(at, "E_PROTO", "${msg.name}: oneof is unsupported in Swift projections")
+        }
+        let .Plain(typ) = f.typ else {
+            fail contract_error(at, "E_PROTO", "${msg.name}.${f.name}: maps are unsupported in Swift projections")
+        }
+        let name = app_member(f.name)
+        if name.is_empty() || is_digit(name.byte(0)) || !names.insert(name.clone()) {
+            fail contract_error(at, "E_PROTO", "${msg.name}.${f.name} produces an invalid or duplicate Swift member '$name'")
+        }
+        fields.push(ProtoFieldDecl {
+            name: f.name.clone(), member: move name, number: f.number, label: f.label, typ: typ.clone(),
+        })
+    }
+    out.push("public struct ${swift_ident(msg.name)}: Sendable, Hashable, Codable")
+    if names.contains("id") { out.push(", Identifiable") }
+    out.push(" {\n")
+    for f in fields { out.push("    public var ${swift_ident(f.member)}: ${swift_field_type(f)}\n") }
+    out.push("}\n\n")
+    ProtoMessageDecl { name: msg.name.clone(), full_name: msg.full_name.clone(), fields: move fields }
+}
+
+priv fn project_schema(schema: proto.gen.Schema, mut out: str) -> AppDataTypes fails { ProblemList } {
+    let types = AppDataTypes {
+        files: [],
+        message_indices: Map.new<str, MessageIndex>(),
+        enum_cases: Map.new<str, Map<i32, str>>(),
+    }
+    let names = Set.new<str>()
+    for file in schema.files {
+        let at = span_of(file.path, 1, 1)
+        let decl = ProtoSchemaFile {
+            rel_path: file.path.clone(), package_name: file.package.clone(),
+            enums: [], messages: [],
+        }
+        for e in file.enums {
+            if e.name != e.blood_name || !names.insert(e.name.clone()) {
+                fail contract_error(at, "E_PROTO", "nested or ambiguous Swift type '${e.full_name}'")
+            }
+            let cases = Vec.new<str>()
+            let by_number = Map.new<i32, str>()
+            out.push("public enum ${swift_ident(e.name)}: String, CaseIterable, Identifiable, Sendable, Codable {\n")
+            for v in e.values {
+                let name = app_enum_case(e.name, v.name)
+                if name.is_empty() || is_digit(name.byte(0)) || cases.contains(name) {
+                    fail contract_error(at, "E_PROTO", "${e.name}.${v.name} produces an invalid or duplicate Swift case '$name'")
+                }
+                out.push("    case ${swift_ident(name)} = \"${v.name}\"\n")
+                if !by_number.contains(v.number) { by_number.insert(v.number, name.clone()) }
+                cases.push(move name)
+            }
+            out.push("    public var id: Self { self }\n}\n\n")
+            types.enum_cases.insert(e.full_name.clone(), move by_number)
+            decl.enums.push(ProtoEnumDecl { name: e.name.clone(), cases: move cases })
+        }
+        for msg in file.messages {
+            if msg.name != msg.blood_name || !names.insert(msg.name.clone()) {
+                fail contract_error(at, "E_PROTO", "nested or ambiguous Swift type '${msg.full_name}'")
+            }
+            types.message_indices.insert(msg.name.clone(), MessageIndex { file: types.files.len(), message: decl.messages.len() })
+            decl.messages.push(project_message(msg, at, mut out)?)
+        }
+        types.files.push(move decl)
+    }
+    move types
+}
+
+priv fn write_sample_string(text: str, mut out: str) {
+    out.push("\"")
+    let start = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != 34 && c != 92 && c >= 32 && c != 127 { continue }
+        out.push(text[start..i])
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 2)}}") }
+        start = i + 1
+    }
+    out.push(text[start..text.len()])
+    out.push("\"")
+}
+
+priv fn write_value(types: AppDataTypes, value: SampleValue, pad: str, mut out: str) {
+    match value {
+        .Text(s) => write_sample_string(s, mut out),
+        .Bytes(bs) => {
+            out.push("Data([")
+            for b in bs { out.push("$b,") }
+            out.push("])")
+        },
+        .Integer(n) => out.push("$n"),
+        .Unsigned(n) => out.push("$n"),
+        .Flag(v) => out.push("$v"),
+        .Case { enum_name, member } => out.push("${swift_ident(enum_name)}.${swift_ident(member)}"),
+        .Real(x) => {
+            let text = ""
+            std.text.push_f64_shortest(mut text, x)
+            out.push(match text { "inf" => ".infinity", "-inf" => "-.infinity", "NaN" => ".nan", _ => text })
+        },
+        .Record(row) => write_record(types, row, "$pad    ", mut out),
+    }
+}
+
+priv fn write_record(types: AppDataTypes, record: SampleRecord, pad: str, mut out: str) {
+    let message = app_message(types, record.message_index)
+    out.push("${swift_ident(message.name)}(")
+    for i in 0..message.fields.len() {
+        let field = message.fields[i]
+        let values = record.columns[i]
+        let repeated = field.label is .Repeated
+        if i > 0 { out.push(",") }
+        out.push("\n$pad    ${swift_ident(field.member)}: ")
+        if repeated { out.push("[") }
+        else if values.is_empty() { out.push("nil") }
+        for j in 0..values.len() {
+            if j > 0 { out.push(", ") }
+            write_value(types, values[j], pad, mut out)
+        }
+        if repeated { out.push("]") }
+    }
+    out.push("\n$pad)")
+}

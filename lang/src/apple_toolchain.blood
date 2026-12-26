@@ -1,0 +1,169 @@
+namespace stebe
+
+priv fn swift_failure(file: str, code: str, message: str) -> ProblemList {
+    ProblemList { items: [err(span_of(file, 1, 1), code, message)] }
+}
+
+priv fn swift_run_tool(cmd: std.sys.Command, file: str, operation: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { ProblemList, std.sys.IoError } {
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => {
+            let why = match output.status {
+                .Code { code } => "exit $code",
+                .Signal { number } => "signal $number",
+                .Unknown => "unknown exit status",
+            }
+            fail swift_failure(file, "E_SWIFT_TOOL", "$operation failed ($why)\n${output.stdout}${output.stderr}")
+        }
+        _ => ?
+    }
+    if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr.trim()) }
+    move output.stdout
+}
+
+priv fn swift_simulator_command(frontend: bool) -> std.sys.Command {
+    let cmd = std.sys.command("xcrun")
+    cmd.args = ["--sdk", "iphonesimulator", "swiftc"]
+    if frontend { cmd.args.push("-frontend") }
+    cmd.args.append_move(["-target", "arm64-apple-ios27.0-simulator", "-swift-version", "6"])
+    move cmd
+}
+
+priv fn swift_imports(path: str, debug: bool) -> Vec<str>
+    needs { std.sys.Process, std.sys.Stdio } fails { ProblemList, std.sys.IoError } {
+    let cmd = swift_simulator_command(true)
+    if debug { cmd.args.append_move(["-D", "DEBUG"]) }
+    cmd.args.append_move(["-emit-imported-modules", path.clone()])
+    swift_run_tool(cmd, path, "swiftc -emit-imported-modules")?.lines()
+}
+
+priv fn swift_sources(dir: str) -> Vec<str> needs { std.sys.Fs } fails { ProblemList, std.sys.IoError } {
+    if std.sys.Fs.stat(dir)?.kind != .Dir {
+        fail swift_failure(dir, "E_SWIFT_SOURCE", "expected a real Swift source directory")
+    }
+    let names = Vec.new<str>()
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .Dir && entry.name.ends_with(".swift") {
+            if entry.kind != .File {
+                fail swift_failure(std.path.join(dir, entry.name), "E_SWIFT_SOURCE", "expected a regular Swift source file")
+            }
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    move names
+}
+
+priv fn swift_reserved(name: str) -> bool {
+    std.text.ascii_lower_str(name) is "application.swift" | "stebestoryboardhost.swift" | "stebejourneyrunner.swift"
+}
+
+priv fn swift_stage_sources(source: str, dir: str) -> Set<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProblemList, std.sys.IoError, std.Malformed } {
+    let imports = Set.new<str>()
+    let errors = Vec.new<Problem>()
+    for prefix in ["", "Adapters"] {
+        let root = std.path.join(source, prefix)
+        if !prefix.is_empty() && !std.sys.Fs.exists(root)? { continue }
+        for name in swift_sources(root)? {
+            let file = std.path.join(prefix, name)
+            let path = std.path.join(dir, name)
+            if swift_reserved(name) || std.sys.Fs.exists(path)? {
+                errors.push(err(span_of(file, 1, 1), "E_SWIFT_COLLISION", "Swift filename '$name' is already used by the compiler or another source file"))
+                continue
+            }
+            // Validate the same snapshot used for the app, renderer and tests.
+            let _ = std.sys.Fs.copy_file_with(std.path.join(source, file), path, overwrite: .FailIfExists)?
+            let tokens = swift_tokens(std.sys.Fs.read_text(path)?)
+            let active = swift_imports(path, false)?
+            for module_name in active { let _ = imports.insert(module_name.clone()) }
+            let debug = for tok in tokens { if tok.text == "DEBUG" { break true } } else { false }
+            if debug { active.append_move(swift_imports(path, true)?) }
+            swift_check_boundary(file, tokens, !prefix.is_empty(), active, mut errors)
+        }
+    }
+    if !errors.is_empty() { fail ProblemList { items: move errors } }
+    move imports
+}
+
+priv fn swift_plist(name: str, modules: Set<str>) -> str {
+    let capabilities = ""
+    if modules.contains("Speech") {
+        capabilities.push("<key>NSSpeechRecognitionUsageDescription</key><string>Used to transcribe live meetings.</string>\n")
+    }
+    if modules.contains("Speech") || modules.contains("AVFAudio") {
+        capabilities.push("<key>NSMicrophoneUsageDescription</key><string>Used to capture audio during meetings.</string>\n")
+    }
+    let bundle_id = name.replace("_", "-")
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<plist version=\"1.0\"><dict>
+<key>CFBundleExecutable</key><string>$name</string>
+<key>CFBundleIdentifier</key><string>dev.stebe.sample.$bundle_id</string>
+<key>CFBundleName</key><string>$name</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>MinimumOSVersion</key><string>27.0</string>
+<key>UIDeviceFamily</key><array><integer>1</integer></array>
+<key>UILaunchScreen</key><dict/>
+<key>UIApplicationSceneManifest</key><dict>
+<key>UIApplicationSupportsMultipleScenes</key><false/>
+</dict>
+$capabilities</dict></plist>
+"
+}
+
+pub fn build_swift_product(source: str, out_dir: str, name: str, check_only: bool, journey_count: u64)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { ProblemList, std.sys.IoError, std.Malformed } {
+    let out = std.sys.Fs.resolve(out_dir)?
+    let dir = std.path.join(out, "swift")
+    let modules = swift_stage_sources(source, dir)?
+    let files = Vec.new<str>()
+    for leaf in swift_sources(dir)? {
+        if !swift_reserved(leaf) { files.push(std.path.join(dir, leaf)) }
+    }
+    let app = std.path.join(dir, "Application.swift")
+    if !name.is_empty() {
+        let _ = std.sys.Fs.copy_file_with(std.path.join(out, "Application.swift"), app, overwrite: .FailIfExists)?
+    } else if !check_only {
+        fail swift_failure(source, "E_NO_APP", "building a simulator product requires an app declaration")
+    }
+    let module_name = if name.is_empty() { "StebeApp" } else { name.clone() }
+    let cmd = swift_simulator_command(false)
+    cmd.args.append_move(["-parse-as-library", "-module-name", move module_name])
+    cmd.args.append_cloned(files)
+    if !name.is_empty() { cmd.args.push(app.clone()) }
+    if check_only {
+        cmd.args.push("-typecheck")
+        let _ = swift_run_tool(cmd, source, "swiftc -typecheck")?
+        return
+    }
+
+    let sdk_cmd = std.sys.command("xcrun")
+    sdk_cmd.args = ["--sdk", "macosx", "--show-sdk-path"]
+    let sdk = swift_run_tool(sdk_cmd, source, "resolve macOS SDK")?.trim()
+    let tests = swift_contracts(source, name, sdk)?
+    if tests.is_empty() && journey_count == 0 {
+        fail swift_failure(source, "E_MISSING_VERIFICATION",
+            "app $name needs at least one .stebe journey or a standalone store contract in Tests/Exercise<Store>.swift")
+    }
+    let env = swift_runner_environment(out)
+    let _ = all {
+        verify_swift_contracts(out, name, sdk, files, tests, env)?,
+        compile_swift_app(source, out, name, modules, cmd)?,
+    }
+}
+
+priv fn compile_swift_app(source: str, out: str, name: str, modules: Set<str>, compiler: std.sys.Command)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProblemList, std.sys.IoError } {
+    let cmd = compiler.clone()
+    let bundle_dir = std.path.join(out, "$name.app")
+    std.sys.Fs.make_dir_all(bundle_dir)?
+    std.sys.write_text(std.path.join(bundle_dir, "Info.plist"), swift_plist(name, modules))?
+    cmd.args.append_move(["-Onone", "-whole-module-optimization", "-o", std.path.join(bundle_dir, name)])
+    let _ = swift_run_tool(cmd, source, "compile simulator app")?
+    let sign = std.sys.command("codesign")
+    sign.args = ["-s", "-", bundle_dir.clone()]
+    let _ = swift_run_tool(sign, bundle_dir, "sign simulator app")?
+}

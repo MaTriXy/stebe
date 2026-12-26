@@ -14,11 +14,11 @@ export palette SyncUpPalette for SyncUpTheme {
     let m = parse_module("ThemePalette.stebe", good)?
     m.proto_files.push(ProtoSchemaFile {
         rel_path: "syncups.proto", package_name: "syncups.v1",
-        enums: ["SyncUpTheme"], enum_decls: [ProtoEnumDecl { name: "SyncUpTheme", cases: ["unspecified", "appOrange", "appIndigo"] }],
+        enums: [ProtoEnumDecl { name: "SyncUpTheme", cases: ["unspecified", "appOrange", "appIndigo"] }],
         messages: Vec.new<ProtoMessageDecl>(),
     })
     let proj = compile_modules([move m])?
-    let sw = emit_module_swift(proj.modules[0], proj.modules, "base")
+    let sw = emit_module_swift(proj.modules[0], proj, "base")
     assert sw.contains("public enum StebePalette_SyncUpPalette")
     assert sw.contains("public extension SyncUpTheme")
     assert sw.contains("[.appOrange, .appIndigo]")
@@ -111,7 +111,7 @@ export sheet PureEditorSheet(draft: DraftItem, onSave: effect(DraftItem)) {
     mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
     mods.push(parse_module("PureControls.stebe", mod_src)?)
     let proj = compile_modules(move mods)?
-    let sw = emit_module_swift(proj.modules[1], proj.modules, "base")
+    let sw = emit_module_swift(proj.modules[1], proj, "base")
     assert sw.contains("private func stebeSliderBinding<T: BinaryInteger & Sendable>")
     assert sw.contains("Slider(value: stebeSliderBinding($$edited.durationMinutes), in: 5...30, step: 1)")
     assert sw.contains("Picker(CtrlCopy.theme, selection: $$edited.theme)")
@@ -186,7 +186,7 @@ app ItemsApp {
     mods.push(parse_module("ItemsApp.stebe", app_mod)?)
     let proj = compile_modules(move mods)?
 
-    let svc_sw = emit_module_swift(proj.modules[1], proj.modules, "base")
+    let svc_sw = emit_module_swift(proj.modules[1], proj, "base")
     assert svc_sw.contains("public protocol Clock: Sendable")
     assert svc_sw.contains("func nowIso() -> String")
     assert svc_sw.contains("public protocol Persistence: Sendable")
@@ -197,7 +197,7 @@ app ItemsApp {
     assert entry.contains("SyncUps") == false
     assert entry.contains("ItemsStore(clock: LiveClock(), persistence: FilePersistence())")
 
-    let host = emit_storyboard_host(proj.modules[3].apps[0], proj.modules[3], proj.modules)
+    let host = emit_storyboard_host(proj.modules[3].apps[0], proj)
     assert host.contains("let model = ItemsStore(clock: FixedClock(\"2026-12-25T09:41:00Z\"), persistence: InMemoryPersistence())")
     assert host.contains("stateId: \"preview\"")
 

@@ -8,8 +8,3 @@ Portions of `swift/StebeLayerExporter/SimlessTouchInjector.m` (headless UIKit `I
 
 - Copyright 2026 Abacus.AI, Inc.
 - Licensed under the Apache License, Version 2.0 (`http://www.apache.org/licenses/LICENSE-2.0`)
-
-## google.golang.org/protobuf
-
-- Copyright 2018 The Go Authors. All rights reserved.
-- Licensed under the BSD 3-Clause License.

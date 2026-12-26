@@ -97,6 +97,7 @@ priv fn propagate_one_pass(
                     let amap = edges[i].call_args.clone()
                     if inner_list.len() == 1 {
                         let inr = inner_list[0].clone()
+                        edges[i].control_id = inr.control_id.clone()
                         let sg = subst_guard_params(inr.guard_expr, amap)
                         let sd = subst_guard_params(inr.disabled_expr, amap)
                         let sa = subst_guard_params(inr.action_arg, amap)
@@ -150,6 +151,7 @@ priv fn propagate_one_pass(
                         let first_done = false
                         for inr in inner_list {
                             let ne = base_e.clone()
+                            ne.control_id = inr.control_id.clone()
                             let sg = subst_guard_params(inr.guard_expr, amap)
                             let sd = subst_guard_params(inr.disabled_expr, amap)
                             let sa = subst_guard_params(inr.action_arg, amap)
@@ -183,14 +185,8 @@ priv fn propagate_one_pass(
 }
 
 pub fn finalize_wired_controls(modules: Vec<StebeModule>, mut edges: Vec<WiredControlEdge>) {
-    // Propagate guards, labels, arguments, and lexical scopes up through nested ChildCallback chains (bounded 6 hops).
-    let pass = 0u64
-    while pass < 6 {
-        if !propagate_one_pass(modules, mut edges) { break }
-        pass += 1
-    }
-
-    // Assign deterministic, stable control_id values.
+    // Number controls where they are declared. Each forwarded callback
+    // inherits its leaf ID so the renderer and flow refer to the same button.
     let counts = Map.new<str, u64>()
     let i = 0u64
     while i < edges.len() {
@@ -199,6 +195,13 @@ pub fn finalize_wired_controls(modules: Vec<StebeModule>, mut edges: Vec<WiredCo
         counts.insert(base.clone(), next)
         edges[i].control_id = "$base.$next"
         i += 1
+    }
+
+    // Propagate guards, labels, arguments, and lexical scopes up through nested ChildCallback chains (bounded 6 hops).
+    let pass = 0u64
+    while pass < 6 {
+        if !propagate_one_pass(modules, mut edges) { break }
+        pass += 1
     }
 }
 

@@ -1,0 +1,135 @@
+namespace stebe
+
+priv struct SwiftContract {
+    file: str,
+    has_main: bool,
+    journey: bool = false,
+}
+
+// An otherwise empty main.swift still links and exits successfully. Ask the
+// target Swift parser for an actual entry point before counting a contract.
+@derive(std.Json)
+priv struct SwiftParsedFile {
+    @std.Json(rename: "_kind") kind: str,
+    items: Vec<SwiftDeclaration> = [],
+}
+
+@derive(std.Json)
+priv struct SwiftDeclaration {
+    @std.Json(rename: "_kind") kind: str,
+    attrs: Vec<SwiftAttribute> = [],
+    module_path: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct SwiftAttribute {
+    @std.Json(rename: "_kind") kind: str,
+}
+
+priv fn swift_contracts(source: str, app_name: str, sdk: str) -> Vec<SwiftContract>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProblemList, std.sys.IoError } {
+    let dir = std.path.join(source, "Tests")
+    let tests = Vec.new<SwiftContract>()
+    if !std.sys.Fs.exists(dir)? { return move tests }
+    for name in swift_sources(dir)? {
+        if !name.starts_with("Exercise") && !name.ends_with("ContractTests.swift") { continue }
+        let file = std.path.join(dir, name)
+        let parse = swift_catalyst_command(app_name, sdk, true)
+        parse.args.append_move(["-dump-parse", "-dump-ast-format", "json", file.clone()])
+        let tree = swift_run_tool(parse, file, "parse contract test")?
+        let parsed = try { std.json.decode<SwiftParsedFile>(tree)? } catch {
+            std.json.Bad { .. } => fail swift_failure(file, "E_SWIFT_TOOL", "unsupported Swift parse tree")
+        }
+        let has_main = false
+        let suite = false
+        let executable = false
+        for item in parsed.items {
+            if item.kind == "top_level_code_decl" { executable = true }
+            if item.kind == "import_decl" && !item.module_path.is_empty()
+                && (item.module_path[0] is "Testing" | "XCTest") { suite = true }
+            for attr in item.attrs {
+                if attr.kind == "main_type_attr" { has_main = true }
+            }
+        }
+        // XCTest and Swift Testing suites require their own host.
+        if !has_main && suite { continue }
+        if parsed.kind != "source_file" || (!has_main && !executable) {
+            fail swift_failure(file, "E_MISSING_VERIFICATION", "expected @main or executable top-level checks")
+        }
+        tests.push(SwiftContract { file: move file, has_main })
+    }
+    move tests
+}
+
+priv fn swift_catalyst_command(name: str, sdk: str, frontend: bool) -> std.sys.Command {
+    let support = std.path.join(sdk, "System/iOSSupport")
+    let cmd = std.sys.command("xcrun")
+    cmd.args = ["--sdk", "macosx", "swiftc"]
+    if frontend { cmd.args.push("-frontend") }
+    cmd.args.append_move([
+        "-sdk", sdk.clone(), "-target", "arm64-apple-ios27.0-macabi",
+        "-F", "$support/System/Library/Frameworks", "-I", "$support/usr/include",
+        "-swift-version", "6", "-module-name", name.clone(),
+    ])
+    if !frontend { cmd.args.append_move(["-L", "$support/usr/lib", "-Onone", "-whole-module-optimization"]) }
+    move cmd
+}
+
+priv fn swift_runner_environment(out: str) -> Vec<str> needs { std.sys.Env } {
+    let env = Vec.new<str>()
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "STEBE_EXPECTED_SCREENS_OUT" { env.push("${pair.0}=${pair.1}") }
+    }
+    env.push("STEBE_EXPECTED_SCREENS_OUT=$out/resolved_expected_screens.json")
+    move env
+}
+
+priv fn run_swift_contract(test_case: SwiftContract, compiler: std.sys.Command, out: str, workspace: str, env: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { ProblemList, std.sys.IoError } {
+    let cmd = compiler.clone()
+    let binary = std.path.join(workspace, "contract")
+    let run = std.sys.command(binary)
+    run.timeout_ns = 120_000_000_000
+    if test_case.journey {
+        cmd.args.append_move(["-D", "STEBE_JOURNEY_TEST", "-D", "STEBE_JOURNEY_RUNNER"])
+        run.env = .Some(env.clone())
+    }
+    if test_case.has_main {
+        cmd.args.append_move(["-parse-as-library", test_case.file.clone()])
+    } else {
+        // With multiple sources, Swift permits top-level code only in main.swift.
+        let main_path = std.path.join(workspace, "main.swift")
+        let _ = std.sys.Fs.copy_file(test_case.file, main_path)?
+        cmd.args.push(move main_path)
+    }
+    cmd.args.append_move(["-o", binary.clone()])
+    let _ = swift_run_tool(cmd, test_case.file, "compile contract test")?
+    let output = swift_run_tool(run, test_case.file, "contract test")?
+    if !output.is_empty() { std.sys.Stdio.write_out(output)? }
+    if test_case.journey {
+        for leaf in ["resolved_expected_screens.json", "resolved_journey_controls.json"] {
+            if !std.sys.Fs.exists(std.path.join(out, leaf))? {
+                fail swift_failure(test_case.file, "E_JOURNEY_OUTPUT", "journey runner did not produce $leaf")
+            }
+        }
+    }
+}
+
+priv fn verify_swift_contracts(out: str, name: str, sdk: str, files: Vec<str>, tests: Vec<SwiftContract>, env: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { ProblemList, std.sys.IoError } {
+    let compiler = swift_catalyst_command(name, sdk, false)
+    compiler.args.append_cloned(files)
+
+    let workspace = std.path.join(out, ".contracts")
+    std.sys.Fs.create_dir_mode(workspace, 448)?
+    defer std.sys.Fs.remove_tree(workspace)?
+    // Even an app verified by store tests alone has a generated runner. It
+    // exercises the flow machines and resolves screen expectations for capture.
+    let runner = SwiftContract {
+        file: std.path.join(out, "StebeJourneyRunner.swift"), has_main: true, journey: true,
+    }
+    run_swift_contract(runner, compiler, out, workspace, env)?
+    for t in tests { run_swift_contract(t, compiler, out, workspace, env)? }
+}

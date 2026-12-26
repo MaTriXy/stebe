@@ -1,0 +1,181 @@
+namespace stebe
+
+fn source_location(file: str, line: u64) -> Option<SourceCodeLocation> {
+    .Some(SourceCodeLocation { relative_file_path: file.clone(), start_line: line.to_u32() })
+}
+
+priv fn navigation_kind(op: str) -> NavigationTransitionKind {
+    match op {
+        "push" => .Push,
+        "pop" | "popToRoot" | "dismiss" => .Dismiss,
+        "stay" => .WithinScreenStateChange,
+        "present_sheet" => .Sheet,
+        "present_alert" | "present_dialog" => .Popover,
+        _ => .Replace,
+    }
+}
+
+// One model-checker edge may have multiple distinct UI controls. Retain
+// each control's own ID and copy. A visual label is never an identifier.
+priv fn describe_edge(ir: FlowIR, step: CheckedScreenEdge, copy: Map<str, str>) -> Vec<NavigationTransitionEdge> {
+    let edge = NavigationTransitionEdge {
+        source_screen_site_id: step.source_site_id.clone(),
+        target_screen_site_id: step.target_site_id.clone(),
+        flow_ids: [ir.name.clone()],
+        transition_kind: .Replace,
+        coverage_status: .DeclaredInSourceCode,
+        verification_source: "declared_compiled_graph",
+    }
+    let wired = false
+    match step.trigger {
+        .Action(i) => {
+            let tr = ir.transitions[i]
+            edge.action_name = tr.name.clone()
+            edge.transition_kind = navigation_kind(tr.kind)
+            if tr.is_event {
+                edge.coverage_status = .Unverified
+                edge.verification_source = "unverified_external_event"
+            } else { wired = true }
+        },
+        .Request(i) => {
+            edge.action_name = ir.requests[i].name.clone()
+            wired = true
+        },
+        .Reply { request, arm } => {
+            let rq = ir.requests[request]
+            let outcome = rq.arms[arm].case_name
+            edge.action_name = "${rq.name}($outcome)"
+            edge.human_label = "${humanize_ident(rq.name)} ($outcome)"
+        },
+        .Timeout(i) => {
+            edge.action_name = "timeout_${ir.phases[i].name}"
+            edge.human_label = "Timeout"
+        },
+        .Back => {
+            edge.action_name = "pop"
+            edge.human_label = "Back"
+            edge.transition_kind = .Dismiss
+        },
+        .Dismiss => {
+            edge.action_name = "dismiss"
+            edge.transition_kind = .Dismiss
+        },
+        .Confirm { modal, button } => {
+            let md = ir.modals[modal]
+            let btn = md.buttons[button]
+            edge.action_name = "${md.name}.$button"
+            edge.human_label = resolve_label(btn.label_expr, "button", copy)
+            edge.transition_kind = if btn.target_state.is_empty() { .Dismiss } else { navigation_kind(btn.nav_op) }
+        },
+    }
+    if edge.transition_kind == .Replace && step.source_site_id == step.target_site_id {
+        edge.transition_kind = .WithinScreenStateChange
+    }
+    let result = Vec.new<NavigationTransitionEdge>()
+    if wired {
+        for wc in ir.controls {
+            if wc.action_name != edge.action_name || "${ir.name}.${wc.from_state}" != step.source_site_id { continue }
+            if is_const_false(wc.guard_expr) || is_const_true(wc.disabled_expr) { continue }
+            let item = edge.clone()
+            item.trigger_node_id = wc.control_id.clone()
+            item.human_label = resolve_label(wc.label_expr, wc.action_name, copy)
+            result.push(move item)
+        }
+    }
+    if result.is_empty() {
+        if edge.human_label.is_empty() { edge.human_label = humanize_ident(edge.action_name) }
+        result.push(move edge)
+    }
+    move result
+}
+
+priv fn add_transitions(
+    ir: FlowIR, copy: Map<str, str>, mut flow: NamedUserFlow, mut graph: ApplicationScreenGraph,
+) {
+    for step in ir.checked_edges {
+        for edge in describe_edge(ir, step, copy) {
+            for world in graph.available_scenario_ids {
+                let item = edge.clone()
+                item.edge_id = "e-${graph.transition_edges.len() + 1}"
+                item.scenario_id = world.clone()
+                item.source_state_id = world.clone()
+                item.target_state_id = world.clone()
+                if step.trigger is .Action(i) && ir.transitions[i].is_event {
+                    let uv = UnverifiedInteractionSite {
+                        unverified_id: "uv-${item.edge_id}", screen_site_id: step.source_site_id.clone(),
+                        state_id: world.clone(), control_label: item.action_name.clone(),
+                        unverified_kind: "external_event", reason: "external event; not triggered by a UI control",
+                        source_location: source_location(ir.file_path, ir.transitions[i].line),
+                    }
+                    for si in 0..graph.screen_sites.len() {
+                        if graph.screen_sites[si].screen_site_id == step.source_site_id {
+                            graph.screen_sites[si].unverified_sites.push(uv.clone())
+                        }
+                    }
+                    graph.unverified_sites.push(move uv)
+                }
+                flow.edge_ids.push(item.edge_id.clone())
+                graph.transition_edges.push(move item)
+            }
+        }
+    }
+}
+
+fn viewer_graph(
+    proj: CompiledProject, app: AppDecl, scenarios: SampleDataScenarioManifest,
+) -> ApplicationScreenGraph fails { Problem } {
+    let graph = ApplicationScreenGraph {
+        schema_version: 3, app_display_name: app.name.text.clone(),
+        app_identifier: "dev.stebe.${std.text.ascii_lower_str(app.name.text)}",
+        locked_appearance: if app.appearance == "system" { "" } else { app.appearance.clone() },
+        overall_coverage_status: .DeclaredInSourceCode, render_backend: "stebe_lang_compiled_graph",
+    }
+    let copies = build_copy_text_map(proj.modules)
+    let components = index_components(proj, mut graph)
+    for world in scenarios.scenarios { graph.available_scenario_ids.push(world.scenario_id.clone()) }
+    let tabs = !app.tabs.is_empty()
+    for binding in proj.app.bindings {
+        let ir = binding.ir
+        let entry = "${ir.name}.${ir.initial_phase}"
+        if graph.entry_screen_site_id.is_empty() { graph.entry_screen_site_id = entry.clone() }
+        let title = humanize_ident(ir.name)
+        for t in app.tabs {
+            if t.flow_ref.text == ir.name { title = resolve_label(t.title_expr, t.name.text, copies) }
+        }
+        graph.regions.push(ApplicationRegion {
+            region_id: ir.name.clone(), display_title: title.clone(),
+            region_kind: if tabs { "main_tab" } else { "root_flow" }, root_screen_site_ids: [entry.clone()],
+        })
+        let flow = NamedUserFlow {
+            flow_id: ir.name.clone(), display_title: move title, entry_screen_site_id: entry.clone(),
+            coverage_status: .DeclaredInSourceCode,
+        }
+        for plan in collect_flow_storyboard_screens(ir) {
+            let site = ScreenSiteDefinition {
+                screen_site_id: plan.screen_site_id.clone(), display_title: humanize_ident(plan.name),
+                region_id: ir.name.clone(), participating_flow_ids: [ir.name.clone()],
+                swift_type_name: if plan.target_component.is_empty() { plan.screen_site_id.clone() } else { plan.target_component.clone() },
+                presentation_kind: if !plan.has_storyboard_job { "static_unreached" }
+                    else if tabs && plan.screen_site_id == entry { "root_tab" }
+                    else { plan.presentation_kind.clone() },
+                source_location: source_location(ir.file_path, plan.line),
+                caller_screen_site_ids: plan.caller_screen_site_ids.clone(),
+                coverage_status: if plan.has_storyboard_job { .DeclaredInSourceCode } else { .Unspecified },
+            }
+            for world in scenarios.scenarios {
+                site.stacked_states.push(StackedScreenState {
+                    state_id: world.scenario_id.clone(), scenario_id: world.scenario_id.clone(),
+                    display_title: world.display_title.clone(), model_state_summary: world.description.clone(),
+                    state_group: "world", is_default_state: world.scenario_id == scenarios.default_scenario_id,
+                    caller_screen_site_id: if plan.caller_screen_site_ids.is_empty() { "" } else { plan.caller_screen_site_ids[0].clone() },
+                })
+            }
+            record_screen_usage(proj, binding, plan, components, mut site, mut graph)?
+            flow.ordered_screen_site_ids.push(site.screen_site_id.clone())
+            graph.screen_sites.push(move site)
+        }
+        add_transitions(ir, copies, mut flow, mut graph)
+        graph.named_flows.push(move flow)
+    }
+    move graph
+}

@@ -114,7 +114,7 @@ test "storyboard: sample clauses parse, flow emits export-only initializers, and
     let proj = compile_modules(move mods)?
 
     // 1. Flow emission uses unified ActiveModal in pure-Foundation FlowMachine and guards modal inits under STEBE_EXPORT_HOST.
-    let flow_swift = emit_module_swift(proj.modules[3], proj.modules, "base")
+    let flow_swift = emit_module_swift(proj.modules[3], proj, "base")
     let mach_swift = emit_all_flow_machines_swift(proj.modules, proj.flow_irs)
     assert mach_swift.contains("public enum ActiveModal: Identifiable, Sendable, Equatable")
     assert mach_swift.contains("case sheet_openAdd")
@@ -126,7 +126,7 @@ test "storyboard: sample clauses parse, flow emits export-only initializers, and
 
     // 2. StebeStoryboardHost.swift emits direct-mount ScreenRenderJobs with exact IDs and route chains.
     let app_mod = proj.modules[4]
-    let host = emit_storyboard_host(app_mod.apps[0], app_mod, proj.modules)
+    let host = emit_storyboard_host(app_mod.apps[0], proj)
     assert host.contains("StebeExporterLauncher.runHeadlessExport")
     assert host.contains("STEBE_STORYBOARD_APPEARANCES")
     assert host.contains("return [.dark]")
@@ -153,7 +153,7 @@ test "storyboard: sample clauses parse, flow emits export-only initializers, and
     assert host.contains("stateId: \"empty\"")
 
     // 3. Protobuf graph encodes storyboard screens, appearance, root flow, and structured flow decls.
-    let pb = encode_graph_protobuf(proj.modules, proj.index, proj.design, "base")
+    let pb = encode_graph_protobuf(proj, "base")
     assert pb.len() > 200
 }
 

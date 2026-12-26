@@ -1,0 +1,44 @@
+namespace stebe
+
+test "build: reject source overwrites and refresh a nested output without changing source identity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("publication")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let source = "$root/app"
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.write_text("$source/App.stebe", "module App;")?
+        for unsafe_path in [root.clone(), source.clone()] {
+            let code = try {
+                let _ = output_directory(source, unsafe_path)?
+                ""
+            } catch {
+                ProblemList { items } => items[0].code.clone(),
+                _ => ?
+            }
+            assert code == "E_OUTPUT"
+        }
+        let output = output_directory(source, "$source/output")?
+        let hash = source_digest(source)?
+        for title in ["first", "second"] {
+            let stage = std.r#test.TempDir.new_in(source, "stebe")?
+            defer std.r#test.TempDir.close_quiet(move stage)
+            let path = std.r#test.TempDir.join(stage, "new")?
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text("$path/build_status.json", "{}")?
+            std.sys.write_text("$path/application_screen_graph.pb", title)?
+            std.sys.write_text("$path/Generated.swift", title)?
+            assert source_digest(source)? == hash
+            publish_bundle(path, output)?
+            assert std.sys.Fs.read_text("$output/application_screen_graph.pb")? == title
+            assert source_digest(source)? == hash
+        }
+        std.sys.write_text("$source/.Model.swift", "import Observation")?
+        assert source_digest(source)? != hash
+    }
+}
+
+test "build: reject hidden Swift imports before emitting a view" {
+    let source = "module Example; app Sample { swiftImport Network; }"
+    assert compile_error([("Example.stebe", source)]).contains("E_SWIFT_IMPORT")
+}

@@ -1,0 +1,84 @@
+namespace stebe
+
+priv fn swift_violations(source: str, adapter: bool) -> Vec<Problem> {
+    let errors = Vec.new<Problem>()
+    swift_check_boundary("Store.swift", swift_tokens(source), adapter, [], mut errors)
+    move errors
+}
+
+test "Swift stores are checked inside interpolations but not literal text or comments" {
+    let source = r##"import Foundation
+import Observation
+/* import UIKit /* Date.now */ @State */
+let help = #"""
+    struct Card: View {}
+    \#(UUID(uuidString: id))
+    """#
+let epoch = Date(timeIntervalSince1970: 0)
+let now = "📆 \(String(describing: "\(Foundation.Date.now)"))"
+let id = #"uuid: \#(Foundation.UUID.init())"#
+"##
+    let errors = swift_violations(source, false)
+    assert errors.len() == 2
+    assert errors[0].at.line == 9 && errors[0].code == "E_AMBIENT_SIDE_EFFECT"
+    assert errors[1].at.line == 10 && errors[1].code == "E_AMBIENT_SIDE_EFFECT"
+}
+
+test "Swift stores and adapters reject inactive, qualified and composed UI escapes" {
+    let source = r#"#if DEBUG
+@_exported import struct `SwiftUI`.Color
+import UIKit
+import Charts
+#endif
+struct Card<T: Hashable>: Sendable & SwiftUI.View {
+    @SwiftUI.State var selected = false
+}
+extension Card: UIViewRepresentable {}
+"#
+    for adapter in [false, true] {
+        let errors = swift_violations(source, adapter)
+        assert errors.len() == (if adapter { 7u64 } else { 6u64 })
+        assert errors[0].code == "E_SWIFTUI_ESCAPE" && errors[0].at.line == 2
+        assert errors[1].code == "E_UIKIT_ESCAPE"
+        assert errors[2].code == "E_DISALLOWED_IMPORT"
+        assert errors[3].code == "E_SWIFTUI_ESCAPE" && errors[3].at.line == 6
+        assert errors[4].code == "E_SWIFTUI_ESCAPE" && errors[4].at.line == 7
+        assert errors[5].code == "E_UIKIT_ESCAPE"
+        if adapter { assert errors[6].code == "E_ADAPTER_EXTENSION" }
+    }
+}
+
+test "Live adapters may use the OS but must implement their service" {
+    let source = r#"import Foundation
+import Speech
+protocol Clock { func now() -> Date }
+struct Live: Clock {
+    init() {}
+    func now() -> Date { Date.now }
+    func save<T>(_ value: T) async throws { /* TODO */ }
+    func openSettings() { return () }
+    func log(_ text: String) { _ = text }
+}"#
+    let errors = swift_violations(source, true)
+    assert errors.len() == 3
+    for i in 0..errors.len() {
+        assert errors[i].at.line == 7 + i && errors[i].code == "E_EMPTY_ADAPTER_BODY"
+    }
+}
+
+test "Live services and ambient values must stay out of stores" {
+    let source = r#"let now = Foundation.`Date`.self.init()
+let soon = Date(timeIntervalSinceNow: 1)
+let locale = Locale.autoupdatingCurrent
+let storage = UserDefaults(suiteName: "prefs")
+let network = URLSession.shared
+let files = FileManager.default
+let bundle = Bundle.main
+let process = ProcessInfo.processInfo
+StebeSystemCapabilities.openAppSettings()
+"#
+    let errors = swift_violations(source, false)
+    assert errors.len() == 9
+    for e in errors { assert e.code == "E_AMBIENT_SIDE_EFFECT" }
+    assert swift_violations(source, true).is_empty()
+}

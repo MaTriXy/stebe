@@ -1,9 +1,7 @@
 namespace stebe
 
-// Single Typed FlowIR: the single source of truth lowered once from every checked `flow`.
-// Consumed by the <5ms model checker, journey verifier, storyboard planner, wired-control
-// graph, Protobuf emitter, and pure-Foundation Swift FlowMachine + SwiftUI emitter so they
-// cannot disagree by construction.
+// Shared control model. Expressions in guards and payloads still include Swift
+// source. Navigation checks alone cannot prove facts about their values.
 
 pub struct IRPhase {
     name: str,
@@ -73,7 +71,6 @@ pub struct IRTransition {
     set_var: str,
     set_op: str,
     set_expr: str,
-    invalidates_tickets: bool,
     line: u64,
 }
 
@@ -113,55 +110,7 @@ pub struct FlowIR {
     transitions: Vec<IRTransition>,
     requests: Vec<IRRequest>,
     controls: Vec<WiredControlEdge>,
-}
-
-pub fn modal_case_for_sheet(action_name: str) -> str { "sheet_$action_name" }
-pub fn modal_case_for_alert(alert_name: str) -> str { "alert_$alert_name" }
-
-pub fn FlowIR.is_route_name(ir: FlowIR, name: str) -> bool {
-    for r in ir.routes {
-        if r.name == name { return true }
-    }
-    false
-}
-
-pub fn FlowIR.has_routes(ir: FlowIR) -> bool { !ir.routes.is_empty() }
-
-pub fn FlowIR.has_modals(ir: FlowIR) -> bool { !ir.modals.is_empty() }
-
-pub fn FlowIR.has_sheets(ir: FlowIR) -> bool {
-    for md in ir.modals {
-        if md.kind == "sheet" { return true }
-    }
-    false
-}
-
-pub fn FlowIR.has_after_timers(ir: FlowIR) -> bool {
-    for p in ir.phases {
-        if p.after_ms > 0 { return true }
-    }
-    false
-}
-
-pub fn FlowIR.find_modal_by_case(ir: FlowIR, scase: str) -> Option<IRModal> {
-    for md in ir.modals {
-        if md.swift_case == scase { return .Some(md.clone()) }
-    }
-    .None
-}
-
-pub fn FlowIR.find_transition(ir: FlowIR, name: str) -> Option<IRTransition> {
-    for tr in ir.transitions {
-        if tr.name == name { return .Some(tr.clone()) }
-    }
-    .None
-}
-
-pub fn FlowIR.find_request(ir: FlowIR, name: str) -> Option<IRRequest> {
-    for rq in ir.requests {
-        if rq.name == name { return .Some(rq.clone()) }
-    }
-    .None
+    checked_edges: Vec<CheckedScreenEdge> = [],
 }
 
 priv fn sheet_has_dismiss_control(target_name: str, modules: Vec<StebeModule>) -> bool {
@@ -178,7 +127,7 @@ priv fn sheet_has_dismiss_control(target_name: str, modules: Vec<StebeModule>) -
             }
         }
     }
-    true
+    false
 }
 
 pub fn lower_flow_ir(f: FlowDecl, m: StebeModule, modules: Vec<StebeModule>, all_controls: Vec<WiredControlEdge>) -> FlowIR {
@@ -285,7 +234,7 @@ pub fn lower_flow_ir(f: FlowDecl, m: StebeModule, modules: Vec<StebeModule>, all
             target_modal_case: move tmodal_case, target_modal_name: move tmodal_name,
             emit_effect: act.emit_effect.clone(), emit_arg: act.emit_arg.clone(),
             set_var: act.set_var.clone(), set_op: act.set_op.clone(), set_expr: act.set_expr.clone(),
-            invalidates_tickets: true, line: act.name.span.line,
+            line: act.name.span.line,
         })
     }
 

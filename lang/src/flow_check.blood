@@ -1,21 +1,30 @@
 namespace stebe
 
-pub fn check_flows_and_apps(modules: Vec<StebeModule>, idx: SymbolIndex, flow_irs: Vec<FlowIR>, mut errors: Vec<Problem>) {
+pub fn check_flows_and_apps(
+    modules: Vec<StebeModule>, idx: SymbolIndex, controls: Vec<WiredControlEdge>,
+    mut flow_irs: Vec<FlowIR>, mut errors: Vec<Problem>,
+) -> CheckedApp {
     for m in modules {
         for f in m.flows {
             try { check_single_flow(f, m, idx)? } catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
         }
     }
     if errors.is_empty() {
-        for ir in flow_irs {
-            try { verify_flow_ir(ir)? } catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
+        for i in 0..flow_irs.len() {
+            try { flow_irs[i].checked_edges = verify_flow_ir(flow_irs[i])? } catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
         }
     }
+    let app = CheckedApp {}
+    let found = false
     for m in modules {
         for a in m.apps {
-            try { check_single_app(a, m, modules, idx, flow_irs)? } catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
+            if found { errors.push(err(a.name.span, "E_APP", "only one app may be declared per project")); continue }
+            found = true
+            try { app = check_single_app(a, m, modules, idx, flow_irs, controls)? }
+            catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
         }
     }
+    move app
 }
 
 priv fn check_single_flow(f: FlowDecl, m: StebeModule, idx: SymbolIndex) fails { Problem } {

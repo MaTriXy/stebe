@@ -1,0 +1,170 @@
+namespace stebe
+
+// Each record has one column per descriptor field, including absent optionals
+// and empty lists. Both the Swift projection and the integrity checks see this
+// same data, in declaration order regardless of the order in the wire sample.
+priv struct SampleRecord {
+    message_index: MessageIndex,
+    columns: Vec<Vec<SampleValue>>,
+}
+
+priv enum SampleValue {
+    Text(str),
+    Bytes(Vec<u8>),
+    Integer(i64),
+    Unsigned(u64),
+    Real(f64),
+    Flag(bool),
+    Case { enum_name: str, member: str },
+    Record(SampleRecord),
+}
+
+priv fn sample_case(types: AppDataTypes, name: str, number: i32, path: str) -> SampleValue fails { ProblemList } {
+    if types.enum_cases.get_view(name) is .Some(cases) {
+        if cases.lookup(number) is .Some(c) { return .Case { enum_name: short_type_name(name), member: move c } }
+    }
+    fail contract_error(span_of(path, 1, 1), "E_SAMPLE", "unknown $name value $number")
+}
+
+priv fn default_value(types: AppDataTypes, typ: proto.gen.TypeRef, path: str) -> SampleValue fails { ProblemList } {
+    match typ {
+        .Scalar(.String) => .Text(""),
+        .Scalar(.Bytes) => .Bytes([]),
+        .Scalar(.Bool) => .Flag(false),
+        .Scalar(.Float) | .Scalar(.Double) => .Real(0.0),
+        .Scalar(.Uint32) | .Scalar(.Uint64) | .Scalar(.Fixed32) | .Scalar(.Fixed64) => .Unsigned(0),
+        .Scalar(_) => .Integer(0),
+        .Enum(name) => sample_case(types, name, 0, path)?,
+        .Message(_) => fail contract_error(span_of(path, 1, 1), "E_SAMPLE", "absent messages have no default value"),
+    }
+}
+
+// Blood's repeated readers accept both packed and unpacked wire values.
+priv fn read_scalars(s: proto.gen.Scalar, r: proto.Reader, data: [u8], f: proto.Field, mut out: Vec<SampleValue>)
+    fails { proto.Error } {
+    match s {
+        .String => out.push(.Text(r.string(data, f)?)),
+        .Bytes => out.push(.Bytes(r.bytes(data, f)?)),
+        .Int32 => {
+            let xs = Vec.new<i32>()
+            r.read_repeated_int32(data, f, mut xs)?
+            for x in xs { out.push(.Integer(x.to_i64())) }
+        },
+        .Int64 => {
+            let xs = Vec.new<i64>()
+            r.read_repeated_int64(data, f, mut xs)?
+            for x in xs { out.push(.Integer(x)) }
+        },
+        .Sint32 => {
+            let xs = Vec.new<i32>()
+            r.read_repeated_sint32(data, f, mut xs)?
+            for x in xs { out.push(.Integer(x.to_i64())) }
+        },
+        .Sint64 => {
+            let xs = Vec.new<i64>()
+            r.read_repeated_sint64(data, f, mut xs)?
+            for x in xs { out.push(.Integer(x)) }
+        },
+        .Sfixed32 => {
+            let xs = Vec.new<i32>()
+            r.read_repeated_sfixed32(data, f, mut xs)?
+            for x in xs { out.push(.Integer(x.to_i64())) }
+        },
+        .Sfixed64 => {
+            let xs = Vec.new<i64>()
+            r.read_repeated_sfixed64(data, f, mut xs)?
+            for x in xs { out.push(.Integer(x)) }
+        },
+        .Uint32 => {
+            let xs = Vec.new<u32>()
+            r.read_repeated_uint32(data, f, mut xs)?
+            for x in xs { out.push(.Unsigned(x.to_u64())) }
+        },
+        .Uint64 => {
+            let xs = Vec.new<u64>()
+            r.read_repeated_uint64(data, f, mut xs)?
+            for x in xs { out.push(.Unsigned(x)) }
+        },
+        .Fixed32 => {
+            let xs = Vec.new<u32>()
+            r.read_repeated_fixed32(data, f, mut xs)?
+            for x in xs { out.push(.Unsigned(x.to_u64())) }
+        },
+        .Fixed64 => {
+            let xs = Vec.new<u64>()
+            r.read_repeated_fixed64(data, f, mut xs)?
+            for x in xs { out.push(.Unsigned(x)) }
+        },
+        .Double => {
+            let xs = Vec.new<f64>()
+            r.read_repeated_double(data, f, mut xs)?
+            for x in xs { out.push(.Real(x)) }
+        },
+        .Float => {
+            let xs = Vec.new<f32>()
+            r.read_repeated_float(data, f, mut xs)?
+            for x in xs { out.push(.Real(x.to_f64())) }
+        },
+        .Bool => {
+            let xs = Vec.new<bool>()
+            r.read_repeated_bool(data, f, mut xs)?
+            for x in xs { out.push(.Flag(x)) }
+        },
+    }
+}
+
+priv fn read_record(types: AppDataTypes, message_index: MessageIndex, data: [u8], mut reader: proto.Reader, path: str)
+    -> SampleRecord fails { proto.Error, ProblemList } {
+    let message = app_message(types, message_index)
+    let columns = Vec.filled<Vec<SampleValue>>(message.fields.len(), [])
+    while reader.next(data)? is .Some(wire) {
+        let i = for pos in 0..message.fields.len() {
+            if message.fields[pos].number == wire.number() { break pos }
+        } else {
+            fail contract_error(span_of(path, 1, 1), "E_SAMPLE", "unknown field ${wire.number()} of ${message.name}")
+        }
+        match message.fields[i].typ.clone() {
+            .Scalar(s) => read_scalars(s, reader, data, wire, mut columns[i])?,
+            .Enum(name) => {
+                let xs = Vec.new<i32>()
+                reader.read_repeated_enum_i32(data, wire, mut xs)?
+                for n in xs { columns[i].push(sample_case(types, name, n, path)?) }
+            },
+            .Message(name) => {
+                let .Some(child) = types.message_indices.lookup(short_type_name(name)) else {
+                    fail contract_error(span_of(path, 1, 1), "E_SAMPLE", "unknown message '$name'")
+                }
+                let sub = reader.child(data, wire)?
+                columns[i].push(.Record(read_record(types, child, data, mut sub, path)?))
+            },
+        }
+    }
+    for i in 0..message.fields.len() {
+        let f = message.fields[i]
+        if f.label is .Singular && !(f.typ is .Message(_)) && columns[i].is_empty() {
+            columns[i].push(default_value(types, f.typ, path)?)
+        }
+    }
+    SampleRecord { message_index, columns }
+}
+
+priv fn project_sample(types: AppDataTypes, decl: SampleImportDecl, message_index: MessageIndex, data: [u8], mut out: str)
+    -> ParsedSampleFile fails { ProblemList } {
+    let sample = ParsedSampleFile {
+        name: decl.name.text.clone(), message: decl.message_name.text.clone(), path: decl.rel_path.text.clone(),
+        summaries: [], refs: [], child_counts: [], titles: Map.new<str, str>(),
+    }
+    let record = try {
+        let reader = proto.Reader.new(data, proto.Options { max_message_bytes: data.len() })?
+        read_record(types, message_index, data, mut reader, sample.path)?
+    } catch {
+        proto.Error { at, fault } => fail contract_error(decl.rel_path.span, "E_SAMPLE", "invalid wire sample at byte $at: $fault"),
+        _ => ?,
+    }
+    index_sample_record(types, record, mut sample)?
+    let visibility = if decl.exported { "public" } else { "internal" }
+    out.push("$visibility enum StebeSample_${sample.name} {\n    public static let value = ")
+    write_record(types, record, "    ", mut out)
+    out.push("\n}\n\n")
+    move sample
+}

@@ -1,0 +1,119 @@
+namespace stebe.viewer_codegen
+
+// The renderer writes snake_case JSON, the browser reads protobuf, and tools
+// consume camelCase JSON. Generate their shared types from the wire contract.
+// proto.gen's standard bindings don't derive std.Json.
+priv struct Unsupported { detail: str }
+
+priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported } {
+    let files = Map.new<str, str>()
+    let banner = "// Generated from stebe_build_artifacts.proto by blood run stebe.viewer_codegen.main.\nnamespace stebe\n"
+    let types = banner.clone()
+    let wire = banner.clone()
+    let defaults = Map.new<str, str>()
+    let names = Map.new<str, str>()
+    for e in file.enums {
+        names.insert(e.full_name.clone(), e.name.clone())
+        defaults.insert(e.full_name.clone(), ".${e.values[0].blood_name}")
+        types.push("\n@derive(Copy, Eq, std.Json)\npub enum ${e.name} {\n")
+        wire.push("\nfn ${e.name}.number(value: ${e.name}) -> i32 {\n    match value {\n")
+        for v in e.values {
+            types.push("    @std.Json(rename: \"${v.name}\") ${v.blood_name},\n")
+            wire.push("        .${v.blood_name} => ${v.number},\n")
+        }
+        types.push("}\n")
+        wire.push("    }\n}\n")
+    }
+    for msg in file.messages { names.insert(msg.full_name.clone(), msg.name.clone()) }
+    for msg in file.messages {
+        if msg.name == "RenderedElementBox" {
+            files.insert("viewer_types", move types)
+            files.insert("viewer_wire", move wire)
+            types = banner.clone()
+            wire = banner.clone()
+        }
+        let derives = if msg.name == "RectPoints" || msg.name == "EdgeInsetsPoints" { "Copy, std.Json" } else { "std.Json" }
+        types.push("\n@derive($derives)\n@std.Json(rename_all: \"camelCase\")\npub struct ${msg.name} {\n")
+        wire.push("\nfn ${msg.name}.encode(m: ${msg.name}) -> Vec<u8> {\n    let w = proto.Writer.new()\n")
+        for member in msg.members {
+            let .Field { field } = member else { fail Unsupported { detail: "unsupported oneof in ${msg.name}" } }
+            let .Plain { typ } = field.typ else { fail Unsupported { detail: "unsupported map in ${msg.name}" } }
+            let n = field.number
+            let key = field.name
+            let many = field.label == .Repeated
+            let x = if many { "item" } else { "m.$key" }
+            let t = ""
+            let default_value = ""
+            let write = ""
+            match typ {
+                .Scalar { scalar } => {
+                    t = scalar.blood_type()
+                    default_value = scalar.default_literal()
+                    if many && !(scalar is .String) { fail Unsupported { detail: "unsupported repeated scalar $key" } }
+                    let op = if many { "present_string" } else { scalar.proto_name() }
+                    write = "w.$op($n, $x)"
+                },
+                .Message { name } => {
+                    let child = names.lookup(name) ?? ""
+                    t = if many { child.clone() } else { "Option<$child>" }
+                    default_value = ".None"
+                    let send = "w.message($n, item.encode().view_of())"
+                    write = if many { move send } else { "if $x is .Some(item) { $send }" }
+                },
+                .Enum { name } => {
+                    t = names.lookup(name) ?? ""
+                    default_value = defaults.lookup(name) ?? ""
+                    write = "w.enum_i32($n, $x.number())"
+                },
+            }
+            if many {
+                t = "Vec<$t>"
+                default_value = "[]"
+                write = "for item in m.$key { $write }"
+            }
+            let attr = if key.contains("_") { "@std.Json(alias: \"$key\") " } else { "" }
+            types.push("    ${attr}$key: $t = $default_value,\n")
+            wire.push("    $write\n")
+        }
+        types.push("}\n")
+        wire.push("    w.finish()\n}\n")
+    }
+    files.insert("viewer_capture_types", move types)
+    files.insert("viewer_capture_wire", move wire)
+    move files
+}
+
+priv fn generated_files() -> Map<str, str>
+    needs { std.sys.Fs } fails { Unsupported, std.sys.IoError, std.Malformed }
+{
+    let path = "stebe_build_artifacts.proto"
+    let result = proto.gen.build_one(path, std.sys.Fs.read_text("../proto/stebe/v1/$path")?)
+    let .Some(schema) = result.schema else { fail Unsupported { detail: proto.gen.render_diagnostics(result.diagnostics) } }
+    bindings(schema.files[0])?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let output = generated_files()?
+            for stem in output.keys_view() {
+                let .Some(contents) = output.lookup(stem) else { continue }
+                std.sys.write_text("src/$stem.blood", contents)?
+            }
+            0
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+            Unsupported { detail } => { std.sys.Stdio.eprintln(detail); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid schema encoding"); 1 },
+        }
+    }
+}
+
+test "viewer: generated JSON and protobuf bindings match the viewer schema" {
+    provide { std.sys.Host } {
+        let files = generated_files()?
+        for stem in files.keys_view() {
+            assert std.sys.Fs.read_text("src/$stem.blood")? == files.get(stem)?
+        }
+    }
+}

@@ -76,10 +76,12 @@ pub fn format_app_sig(modules: Vec<StebeModule>) -> str {
 
         for pf in m.proto_files {
             for en in pf.enums {
-                lines.push("proto_enum $mn.$en package=${pf.package_name} @ ${pf.rel_path}:1")
+                lines.push("proto_enum $mn.${en.name} package=${pf.package_name} @ ${pf.rel_path}:1")
             }
             for msg in pf.messages {
-                lines.push("proto $mn.${msg.name} fields=[${std.text.join(msg.fields, ",")}] @ ${pf.rel_path}:1")
+                let fields = Vec.new<str>()
+                for f in msg.fields { fields.push(f.name.clone()) }
+                lines.push("proto $mn.${msg.name} fields=[${std.text.join(fields, ",")}] @ ${pf.rel_path}:1")
             }
         }
 

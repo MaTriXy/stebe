@@ -47,9 +47,7 @@ pub fn resolve_app_flow(app_mod: StebeModule, modules: Vec<StebeModule>, name: s
     .None
 }
 
-pub fn collect_app_flow_bindings(app: AppDecl, app_mod: StebeModule, modules: Vec<StebeModule>) -> Vec<AppFlowBinding> {
-    let all_wired = extract_wired_controls(modules)
-    let all_irs = lower_project_flow_irs(modules, all_wired)
+pub fn bind_app_flows(app: AppDecl, app_mod: StebeModule, modules: Vec<StebeModule>, all_irs: Vec<FlowIR>) -> Vec<AppFlowBinding> {
     let out = Vec.new<AppFlowBinding>()
     let seen = Set.new<str>()
     if app.root_flow is .Some(rf) {
@@ -221,7 +219,7 @@ pub fn collect_flow_storyboard_screens(ir: FlowIR) -> Vec<StoryboardScreenPlan> 
         let has_job = !modal_expr.is_empty() && mount.is_some()
         let phase_expr = if mount is .Some(m) { m.0.clone() } else { "" }
         let path_exprs = if mount is .Some(m) { m.1.clone() } else { Vec.new<str>() }
-        let site_id = if md.kind == "sheet" { "$fname.sheet.${md.name}" } else { "$fname.alert.${md.name}" }
+        let site_id = md.site_id(fname)
         let pkind = if md.kind == "sheet" { "modal_sheet" } else { md.kind.clone() }
         let title = if md.kind == "sheet" { md.target_component.clone() } else { md.name.clone() }
         out.push(StoryboardScreenPlan {
@@ -236,9 +234,9 @@ pub fn collect_flow_storyboard_screens(ir: FlowIR) -> Vec<StoryboardScreenPlan> 
     move out
 }
 
-pub fn collect_app_storyboard_screens(app: AppDecl, app_mod: StebeModule, modules: Vec<StebeModule>) -> Vec<StoryboardScreenPlan> {
+pub fn collect_app_storyboard_screens(bindings: Vec<AppFlowBinding>) -> Vec<StoryboardScreenPlan> {
     let out = Vec.new<StoryboardScreenPlan>()
-    for binding in collect_app_flow_bindings(app, app_mod, modules) {
+    for binding in bindings {
         for sp in collect_flow_storyboard_screens(binding.ir) {
             out.push(sp.clone())
         }
