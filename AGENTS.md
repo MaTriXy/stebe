@@ -7,6 +7,12 @@ The system is structured like an onion with a strict one-way dependency:
 1. **Stebe the language** makes entire classes of agent mistakes impossible to express or impossible to compile. It stands alone and delivers full value even with no viewer installed.
 2. **Stebe the visualisation product** exploits what the compiler already knows to give humans and agents complete visibility and control over the whole application. It never rediscovers or duplicates anything the language already knows.
 
+## Required for every decision
+
+Every proposal, implementation and review must agree with the Stebe vision in this file, the maintainer’s engineering principles (the engineering skill) and the original Stebe voice notes (23 December 2026). Read all three before starting or resuming after a handover. Recheck them when the direction changes and before accepting the result. Apply the maintainer’s latest explicit decisions where they amend an earlier idea.
+
+If a principle blocks a better outcome, tell the maintainer what it prevents, show a concrete example and recommend the smallest change. Do not silently relax the principle. If a source is unavailable, say which check remains open.
+
 ---
 
 ## Part 1: Stebe the language
