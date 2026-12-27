@@ -4,6 +4,57 @@ priv fn member_picker(body: str) -> str {
     "module Directory; component MemberList(members: [Member], others: [Member]) emits { pick from members; } { $body }"
 }
 
+test "a picker row sends its own selection in either view syntax" {
+    let src = r#"module Picker;
+struct Choices: View {
+    let entries: [Entry]
+    let current: String
+    let select: (String) -> Void
+    var body: some View {
+        ForEach(entries) { entry in
+            let key = entry.id
+            Button { select(key) } label: { Text(entry.title) }
+        }
+    }
+}"#
+    let _ = compile_modules([parse_module("Picker.stebe", src)?])?
+    let bad = src.replace("select(key)", "select(current)")
+    assert compile_error([("Picker.stebe", bad)]).contains("E_EVENT_ROW")
+    let alias = src.replace("key = entry.id", "key = current")
+    assert compile_error([("Picker.stebe", alias)]).contains("E_EVENT_ROW")
+    let shadow = src.replace("key = entry.id", "entry = current").replace("select(key)", "select(entry)")
+    assert compile_error([("Picker.stebe", shadow)]).contains("E_EVENT_SHADOW")
+    let legacy = "module Picker; component Choices(entries: [Entry], current: String, select: effect(String)) { ForEach(entries) { entry in Button(entry.title, action: select(current)); } }"
+    assert compile_error([("Picker.stebe", legacy)]).contains("E_EVENT_ROW")
+}
+
+test "a forwarded callback keeps the caller's row, including when a group contains more rows" {
+    let src = r#"module Picker;
+struct Row: View {
+    let group: GroupInfo
+    let selected: String
+    let choose: (String) -> Void
+    var body: some View {
+        Button(group.title) { choose(group.id) }
+    }
+}
+struct Choices: View {
+    let groups: [GroupInfo]
+    let current: String
+    let pick: (String) -> Void
+    var body: some View {
+        ForEach(groups) { entry in
+            ForEach(entry.items) { item in
+                Row(group: entry, selected: current, choose: pick)
+            }
+        }
+    }
+}"#
+    let _ = compile_modules([parse_module("Picker.stebe", src)?])?
+    let wrong = src.replace("choose(group.id)", "choose(selected)")
+    assert compile_error([("Picker.stebe", wrong)]).contains("E_EVENT_ROW")
+}
+
 test "row events follow the same member through formatting, navigation, graph and journey dispatch" {
     let list_src = r#"
 module Directory;

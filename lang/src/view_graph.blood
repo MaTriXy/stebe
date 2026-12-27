@@ -19,7 +19,7 @@ pub struct WiredControlEdge {
     guard_expr: str,
     record_binding: str,
     disabled_expr: str,
-    scope_steps: Vec<str>,
+    bindings: Vec<ControlLocal> = [],
     call_args: Map<str, str>,
     feedback: Vec<FailureFeedback> = [],
 }
@@ -31,7 +31,7 @@ priv struct WalkCtx {
     guard_expr: str,
     record_binding: str,
     disabled_expr: str,
-    scope_steps: Vec<str>,
+    bindings: Vec<ControlLocal> = [],
 }
 
 pub struct DataEditorBinding {
@@ -53,7 +53,7 @@ pub fn extract_wired_controls(modules: Vec<StebeModule>) -> Vec<WiredControlEdge
             let state_lbl = if c.is_sheet { "sheet" } else { "component" }
             let comp_effs = Set.new<str>()
             for p in c.params { if p.is_effect { let _ = comp_effs.insert(p.name.text.clone()) } }
-            let ctx = WalkCtx { flow_qname: move cq, from_state: move state_lbl, surface_ctx: "", guard_expr: "", record_binding: "", disabled_expr: "", scope_steps: Vec.new<str>() }
+            let ctx = WalkCtx { flow_qname: move cq, from_state: move state_lbl, surface_ctx: "", guard_expr: "", record_binding: "", disabled_expr: "" }
             walk_wired_node(c.body, ctx, empty_acts, empty_reqs, alert_is_dialog_empty(empty_alerts), comp_effs, mut edges)
         }
         for f in m.flows {
@@ -65,7 +65,7 @@ pub fn extract_wired_controls(modules: Vec<StebeModule>) -> Vec<WiredControlEdge
             let alert_is_dialog = Map.new<str, bool>()
             for al in f.alerts { alert_is_dialog.insert(al.name.text.clone(), al.is_dialog) }
             for vw in f.views {
-                let ctx = WalkCtx { flow_qname: fq.clone(), from_state: vw.state_name.text.clone(), surface_ctx: "", guard_expr: "", record_binding: "", disabled_expr: "", scope_steps: Vec.new<str>() }
+                let ctx = WalkCtx { flow_qname: fq.clone(), from_state: vw.state_name.text.clone(), surface_ctx: "", guard_expr: "", record_binding: "", disabled_expr: "" }
                 walk_wired_node(vw.body, ctx, act_map, req_map, alert_is_dialog, empty_effs, mut edges)
             }
         }
@@ -94,14 +94,11 @@ priv fn walk_wired_node(
     let nv = node_visibility_guard(node)
     let my_disabled = combine_or(ctx.disabled_expr, nd)
     let my_guard = combine_guards(ctx.guard_expr, nv)
-    let my_steps = ctx.scope_steps.clone()
-    if !nv.is_empty() { my_steps.push("COND:$nv") }
-    if !nd.is_empty() { my_steps.push("DIS:$nd") }
     let cur_ctx = WalkCtx {
         flow_qname: ctx.flow_qname.clone(), from_state: ctx.from_state.clone(),
         surface_ctx: move cur_surface, guard_expr: move my_guard,
         record_binding: ctx.record_binding.clone(), disabled_expr: move my_disabled,
-        scope_steps: move my_steps,
+        bindings: ctx.bindings.clone(),
     }
 
     if node.kind == "peerChoices" {
@@ -112,7 +109,7 @@ priv fn walk_wired_node(
             action_name: node.peer_action.text.clone(), action_arg: "choice", present_summary: "",
             target_kind: move tgt.0, target_name: move tgt.1, line: node.peer_action.span.line, col: node.peer_action.span.column,
             control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
-            disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+            disabled_expr: cur_ctx.disabled_expr.clone(), bindings: cur_ctx.bindings.clone(),
             call_args: Map.new<str, str>(),
         })
     } else if node.kind == "view" && node.name.text == "NavigationLink" {
@@ -128,7 +125,7 @@ priv fn walk_wired_node(
                     action_name: move act_name, action_arg: move act_arg, present_summary: "",
                     target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
                     control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
-                    disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+                    disabled_expr: cur_ctx.disabled_expr.clone(), bindings: cur_ctx.bindings.clone(),
                     call_args: Map.new<str, str>(),
                 })
             }
@@ -147,7 +144,7 @@ priv fn walk_wired_node(
                 feedback: a.feedback.clone(),
                 target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
                 control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
-                disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+                disabled_expr: cur_ctx.disabled_expr.clone(), bindings: cur_ctx.bindings.clone(),
                 call_args: Map.new<str, str>(),
             })
         }
@@ -169,7 +166,7 @@ priv fn walk_wired_node(
                     action_name: a.action_target.clone(), action_arg: a.action_arg.clone(), present_summary: move psum,
                     target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
                     control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
-                    disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+                    disabled_expr: cur_ctx.disabled_expr.clone(), bindings: cur_ctx.bindings.clone(),
                     call_args: inv_args.clone(),
                 })
             } else if act_map.contains(a.expr) || req_map.contains(a.expr) || comp_effs.contains(a.expr) {
@@ -181,7 +178,7 @@ priv fn walk_wired_node(
                     action_name: a.expr.clone(), action_arg: "", present_summary: move psum,
                     target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
                     control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
-                    disabled_expr: cur_ctx.disabled_expr.clone(), scope_steps: cur_ctx.scope_steps.clone(),
+                    disabled_expr: cur_ctx.disabled_expr.clone(), bindings: cur_ctx.bindings.clone(),
                     call_args: inv_args.clone(),
                 })
             }
@@ -197,7 +194,7 @@ priv fn walk_wired_node(
             flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
             surface_ctx: move mod_surf, guard_expr: cur_ctx.guard_expr.clone(),
             record_binding: cur_ctx.record_binding.clone(), disabled_expr: cur_ctx.disabled_expr.clone(),
-            scope_steps: cur_ctx.scope_steps.clone(),
+            bindings: cur_ctx.bindings.clone(),
         }
         for mc in md.children { walk_wired_node(mc, mod_ctx, act_map, req_map, alert_is_dialog, comp_effs, mut edges) }
     }
@@ -210,26 +207,23 @@ priv fn walk_wired_node(
         let rb = "${node.loop_item} in ${node.loop_source}"
         then_ctx.record_binding = if cur_ctx.record_binding.is_empty() { move rb } else { "${cur_ctx.record_binding}; $rb" }
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($coll).isEmpty")
-        then_ctx.scope_steps.push("FOR:$item in $coll")
+        then_ctx.bindings.push(ControlLocal { kind: .Row, name: move item, expr: move coll })
+    } else if node.kind == "let" {
+        then_ctx.bindings.push(ControlLocal { kind: .Value, name: node.let_name.clone(), expr: node.let_expr.clone() })
     } else if node.kind == "when" && !node.let_name.is_empty() {
         let rb = "${node.let_name} = ${node.let_expr}"
         then_ctx.record_binding = if cur_ctx.record_binding.is_empty() { move rb } else { "${cur_ctx.record_binding}; $rb" }
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "(${node.let_expr}) != nil")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "(${node.let_expr}) == nil")
-        then_ctx.scope_steps.push("LET:${node.let_name}=${node.let_expr}")
-        else_ctx.scope_steps.push("COND:(${node.let_expr}) == nil")
+        then_ctx.bindings.push(ControlLocal { kind: .Unwrap, name: node.let_name.clone(), expr: node.let_expr.clone() })
     } else if node.kind == "when" && !node.args.is_empty() {
-        let cond = node.args[0].expr.clone()
+        let cond = canonical_condition(node.args[0])
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
-        then_ctx.scope_steps.push("COND:$cond")
-        else_ctx.scope_steps.push("COND:!($cond)")
     } else if node.kind == "unless" && !node.args.is_empty() {
         let cond = node.args[0].expr.clone()
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
-        then_ctx.scope_steps.push("COND:!($cond)")
-        else_ctx.scope_steps.push("COND:$cond")
     }
     for ch in node.children { walk_wired_node(ch, then_ctx, act_map, req_map, alert_is_dialog, comp_effs, mut edges) }
     for ec in node.else_children { walk_wired_node(ec, else_ctx, act_map, req_map, alert_is_dialog, comp_effs, mut edges) }
@@ -292,7 +286,7 @@ pub fn extract_call_arg(expr: str) -> str {
     expr[lp + 1..expr.len() - 1].clone()
 }
 
-priv fn button_label_expr(node: ViewNode) -> str {
+fn button_title(node: ViewNode) -> str {
     for a in node.args {
         if !a.is_action && a.label.is_empty() { return a.expr.clone() }
     }
@@ -301,7 +295,18 @@ priv fn button_label_expr(node: ViewNode) -> str {
             return md.args[0].expr.clone()
         }
     }
-    first_child_label(node)
+    for ch in node.children {
+        if ch.kind != "view" { continue }
+        for a in ch.args {
+            if a.label == "title" || (a.label.is_empty() && (ch.name.text is "Label" | "Text")) { return a.expr.clone() }
+        }
+    }
+    ""
+}
+
+priv fn button_label_expr(node: ViewNode) -> str {
+    let title = button_title(node)
+    if title.is_empty() { first_child_label(node) } else { move title }
 }
 
 priv fn is_layout_container(name: str) -> bool {

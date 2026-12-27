@@ -9,7 +9,6 @@ pub struct ControlCandidate {
     action_arg: str,
     field_range_expr: str,
     field_step_expr: str,
-    scope_steps: Vec<str>,
 }
 
 pub struct ResolvedJourneyStep {
@@ -117,7 +116,6 @@ pub fn candidates_from_controls(edges: Vec<WiredControlEdge>, copy_map: Map<str,
             action_arg: raw_action_arg(wc.action_arg),
             field_range_expr: "",
             field_step_expr: "",
-            scope_steps: wc.scope_steps.clone(),
         })
     }
     move out
@@ -132,44 +130,9 @@ pub fn candidates_from_fields(fields: Vec<WiredFieldControl>) -> Vec<ControlCand
             action_arg: fc.binding_path.clone(),
             field_range_expr: fc.range_expr.clone(),
             field_step_expr: fc.step_expr.clone(),
-            scope_steps: fc.scope_steps.clone(),
         })
     }
     move out
-}
-
-pub fn forward_scope(steps: Vec<str>, mut active: Map<str, str>, mut edge: WiredControlEdge) {
-    for s in steps {
-        if s.starts_with("COND:") {
-            let sub = s[5..s.len()].clone()
-            edge.scope_steps.push("COND:${subst_guard_params(sub, active)}")
-        } else if s.starts_with("DIS:") {
-            let sub = s[4..s.len()].clone()
-            edge.scope_steps.push("DIS:${subst_guard_params(sub, active)}")
-        } else if s.starts_with("LET:") {
-            let body = s[4..s.len()].clone()
-            let eq = 0u64
-            while eq < body.len() && body.byte(eq) != 61 { eq += 1 }
-            if eq < body.len() {
-                let nm = body[0..eq].clone()
-                let rhs_raw = body[eq + 1..body.len()].clone()
-                let rhs = subst_guard_params(rhs_raw, active)
-                edge.scope_steps.push("LET:$nm=$rhs")
-                if !edge.record_binding.is_empty() { edge.record_binding.push("; ") }
-                edge.record_binding.push("$nm = $rhs")
-                if nm != "_" { let _ = active.remove(nm) }
-            }
-        } else if s.starts_with("FOR:") {
-            let p = split_record_binding_in(s[4..s.len()].clone())
-            if !p.0.is_empty() {
-                let coll = subst_guard_params(p.1, active)
-                edge.scope_steps.push("FOR:${p.0} in $coll")
-                if !edge.record_binding.is_empty() { edge.record_binding.push("; ") }
-                edge.record_binding.push("${p.0} in $coll")
-                if p.0 != "_" { let _ = active.remove(p.0) }
-            }
-        }
-    }
 }
 
 pub fn pick_sheet_controls(

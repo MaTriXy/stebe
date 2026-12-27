@@ -14,7 +14,6 @@ pub struct WiredFieldControl {
     disabled_expr: str,
     range_expr: str,
     step_expr: str,
-    scope_steps: Vec<str>,
     line: u64,
     choices: Map<str, str> = Map.new<str, str>(),
 }
@@ -24,7 +23,6 @@ priv struct FieldWalkCtx {
     guard_expr: str,
     disabled_expr: str,
     subst: Map<str, str>,
-    scope_steps: Vec<str>,
     display: DisplayContext = DisplayContext {},
 }
 
@@ -84,7 +82,7 @@ pub fn view_bindings(modules: Vec<StebeModule>) -> ViewBindings {
         for c in m.components {
             let ctx = FieldWalkCtx {
                 owner_qname: "${m.name.text}.${c.name.text}",
-                guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(), scope_steps: Vec.new<str>(),
+                guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(),
             }
             let vis = Set.new<str>()
             let _ = vis.insert(c.name.text.clone())
@@ -94,7 +92,7 @@ pub fn view_bindings(modules: Vec<StebeModule>) -> ViewBindings {
             for vw in f.views {
                 let ctx = FieldWalkCtx {
                     owner_qname: "${m.name.text}.${f.name.text}.${vw.state_name.text}",
-                    guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(), scope_steps: Vec.new<str>(),
+                    guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(),
                 }
                 walk_field_node(vw.body, ctx, comps, Set.new<str>(), mut out)
             }
@@ -114,18 +112,15 @@ priv fn walk_field_node(
     let raw_vis = subst_guard_params(node_visibility_guard(node), ctx.subst)
     let my_dis = combine_or(ctx.disabled_expr, raw_dis)
     let my_guard = combine_guards(ctx.guard_expr, raw_vis)
-    let my_steps = ctx.scope_steps.clone()
-    if !raw_vis.is_empty() { my_steps.push("COND:$raw_vis") }
-    if !raw_dis.is_empty() { my_steps.push("DIS:$raw_dis") }
     let cur_ctx = FieldWalkCtx {
         owner_qname: ctx.owner_qname.clone(),
         guard_expr: move my_guard,
         disabled_expr: move my_dis,
         subst: ctx.subst.clone(),
-        scope_steps: move my_steps,
         display: ctx.display.clone(),
     }
 
+    check_row_payloads(node, cur_ctx, mut out.problems)
     record_display(node, mut cur_ctx, mut out.display)
     if node.kind == "view" && is_input_control(node.name.text) {
         let range_ex = ""
@@ -146,7 +141,6 @@ priv fn walk_field_node(
                     disabled_expr: cur_ctx.disabled_expr.clone(),
                     range_expr: range_ex.clone(),
                     step_expr: step_ex.clone(),
-                    scope_steps: cur_ctx.scope_steps.clone(),
                     line: a.span.line,
                     choices: picker_choices(node),
                 })
@@ -173,7 +167,6 @@ priv fn walk_field_node(
                 disabled_expr: cur_ctx.disabled_expr.clone(),
                 subst: move child_subst,
                 display: child_display_context(cur_ctx.display, node),
-                scope_steps: cur_ctx.scope_steps.clone(),
             }
             walk_field_node(comp.body, child_ctx, comps, next_vis, mut out)
         }
@@ -181,6 +174,7 @@ priv fn walk_field_node(
 
     let then_ctx = cur_ctx.clone()
     let else_ctx = cur_ctx.clone()
+    bind_view_subject(node, mut then_ctx.display, mut out.problems)
     if node.kind == "let" {
         bind_display_origin(mut then_ctx.display, node.let_name, node.let_expr, "")
         then_ctx.subst.insert(node.let_name.clone(), subst_guard_params(node.let_expr, cur_ctx.subst))
@@ -189,26 +183,19 @@ priv fn walk_field_node(
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) != nil")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) == nil")
         bind_display_origin(mut then_ctx.display, node.let_name, node.let_expr, "")
-        then_ctx.scope_steps.push("LET:${node.let_name}=$lex")
-        else_ctx.scope_steps.push("COND:($lex) == nil")
     } else if node.kind == "when" && !node.args.is_empty() {
         let cond = subst_guard_params(node.args[0].expr, cur_ctx.subst)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
-        then_ctx.scope_steps.push("COND:$cond")
-        else_ctx.scope_steps.push("COND:!($cond)")
     } else if node.kind == "unless" && !node.args.is_empty() {
         let cond = subst_guard_params(node.args[0].expr, cur_ctx.subst)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
-        then_ctx.scope_steps.push("COND:!($cond)")
-        else_ctx.scope_steps.push("COND:$cond")
     } else if node.kind == "foreach" && !node.loop_source.is_empty() {
         let coll = apply_binding_subst(strip_dollar(node.loop_source), cur_ctx.subst)
         let item = strip_dollar(node.loop_item)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($coll).isEmpty")
         bind_display_origin(mut then_ctx.display, item, strip_dollar(node.loop_source), "[]")
-        then_ctx.scope_steps.push("FOR:$item in $coll")
     }
     if node.name.text == "Menu" { then_ctx.display.reveal = "menu" }
     if node.name.text == "DisclosureGroup" { then_ctx.display.reveal = "disclosure" }

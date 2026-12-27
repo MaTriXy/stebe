@@ -13,12 +13,48 @@ pub struct DisplayBinding {
 pub struct ViewBindings {
     fields: Vec<WiredFieldControl> = [],
     display: Vec<DisplayBinding> = [],
+    problems: Vec<Problem> = [],
 }
 
 priv struct DisplayContext {
     origins: Map<str, str> = Map.new<str, str>(),
     reveal: str = "",
     hidden: bool = false,
+    row: str = "",
+    row_inputs: Set<str> = Set.new<str>(),
+}
+
+// Keep the row binding through plain projections and component boundaries.
+// A query returning the same Swift type does not establish row identity.
+priv fn from_row(d: DisplayContext, arg: ViewArg) -> bool {
+    if arg.uses.len() != 1 { return false }
+    let use = arg.uses[0]
+    !use.called && use.path == strip_dollar(arg.expr) && d.row_inputs.contains(first_ident_segment(use.path))
+}
+
+fn bind_view_subject(node: ViewNode, mut d: DisplayContext, mut problems: Vec<Problem>) {
+    if node.kind == "foreach" {
+        d.row = strip_dollar(node.loop_item)
+        if d.row != "_" { let _ = d.row_inputs.insert(d.row.clone()) }
+        return
+    }
+    if d.row.is_empty() || node.let_name.is_empty() { return }
+    if node.args.len() == 1 && from_row(d, node.args[0]) {
+        let _ = d.row_inputs.insert(node.let_name.clone())
+    } else if d.row_inputs.contains(node.let_name) {
+        problems.push(err(node.name.span, "E_EVENT_SHADOW", "'${node.let_name}' shadows a row binding"))
+    }
+}
+
+fn check_row_payloads(node: ViewNode, ctx: FieldWalkCtx, mut problems: Vec<Problem>) {
+    if ctx.display.row.is_empty() { return }
+    for arg in node.args {
+        if !arg.is_action || arg.action_arg.is_empty() { continue }
+        if ctx.display.row_inputs.contains(first_ident_segment(arg.action_arg)) { continue }
+        problems.push(err_fix(arg.span, "E_EVENT_ROW",
+            "'${arg.action_target}' in '${ctx.owner_qname}' sends '${arg.action_arg}' independently of row '${ctx.display.row}'",
+            "pass the row or a field such as '${ctx.display.row}.id' at its call site and use a parameterless callback inside the child"))
+    }
 }
 
 priv fn bind_display_origin(mut d: DisplayContext, name: str, expr: str, suffix: str) {
@@ -27,9 +63,10 @@ priv fn bind_display_origin(mut d: DisplayContext, name: str, expr: str, suffix:
 }
 
 priv fn child_display_context(d: DisplayContext, node: ViewNode) -> DisplayContext {
-    let child = DisplayContext { reveal: d.reveal.clone(), hidden: d.hidden }
+    let child = DisplayContext { reveal: d.reveal.clone(), hidden: d.hidden, row: d.row.clone() }
     for a in node.args {
         if a.label.is_empty() || a.is_action { continue }
+        if from_row(d, a) { let _ = child.row_inputs.insert(a.label.clone()) }
         child.origins.insert(a.label.clone(), subst_guard_params(strip_dollar(a.expr), d.origins))
     }
     move child

@@ -1,5 +1,42 @@
 namespace stebe
 
+test "comparison follows row identity, availability and the command past the handler" {
+    let src = r#"module Inbox;
+flow Mail(store: MailStore) {
+    state inbox;
+    action archive(id: String) from inbox { emit store.archive(id), stay; }
+    view inbox {
+        VStack {
+            ForEach(store.flagged) { row in
+                Button(row.title, action: archive(row.id)).disabled(row.locked)
+            }
+            ForEach(store.other) { row in
+                Button(row.title, action: archive(row.id)).disabled(row.locked)
+            }
+        }
+    }
+}"#
+    let original = compile_modules([parse_module("Inbox.stebe", src)?])?
+    assert !compare_projects(original, original).1
+    let renamed = src.replace("row", "message")
+    let alias = src.replace("Button(row.title", "let key = row.id; Button(row.title").replace("archive(row.id)", "archive(key)")
+    for variant in [renamed, alias] {
+        let equivalent = compile_modules([parse_module("Inbox.stebe", variant)?])?
+        assert !compare_projects(original, equivalent).1
+    }
+    let guarded = src.replace("Button(row.title, action: archive(row.id)).disabled(row.locked)",
+                              "unless(row.locked) { Button(row.title, action: archive(row.id)); }")
+    let native = guarded.replace("unless(row.locked)", "if !row.locked")
+    let old = compile_modules([parse_module("Inbox.stebe", guarded)?])?
+    let new = compile_modules([parse_module("Inbox.stebe", native)?])?
+    assert !compare_projects(old, new).1
+    for pair in [("store.archive(id)", "store.delete(id)"), ("store.other", "store.flagged"),
+                 (".disabled(row.locked)", ""), ("archive(row.id)", "archive(row.title)")] {
+        let changed = compile_modules([parse_module("Inbox.stebe", src.replace(pair.0, pair.1))?])?
+        assert compare_projects(original, changed).1
+    }
+}
+
 priv fn reading_list(detail: str) -> CompiledProject fails { Problem } {
     let source = "module Reading; component Row(book: Book) { VStack { Text(book.title); $detail } }\n"
     source.push("flow Browse(store: Library) { state shelf; view shelf { List { ForEach(store.books) { entry in Row(book: entry); } } } }")

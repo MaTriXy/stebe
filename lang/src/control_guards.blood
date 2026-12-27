@@ -3,6 +3,12 @@ namespace stebe
 // Cross-component guard/disabled/label propagation, deterministic control IDs,
 // and flow wired-action / data-editor graph queries.
 
+// Keep equivalent "unless(flag)" and "if !flag" branches interchangeable.
+fn canonical_condition(arg: ViewArg) -> str {
+    if arg.uses.len() == 1 && arg.expr == "!${arg.uses[0].path}" { return "!(${arg.uses[0].path})" }
+    arg.expr.clone()
+}
+
 priv fn is_ident_char(c: u8) -> bool {
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
 }
@@ -70,6 +76,15 @@ priv fn is_unresolved_child_callback(modules: Vec<StebeModule>, e: WiredControlE
     !pair.1.is_empty() && !find_comp_qname(modules, pair.0).is_empty()
 }
 
+@derive(Copy)
+pub enum ControlLocalKind { Row, Unwrap, Value }
+
+pub struct ControlLocal {
+    kind: ControlLocalKind,
+    name: str,
+    expr: str,
+}
+
 // A forwarded control retains the row and scope of its declaring component.
 // Substitute inputs before the new row/let names come into scope.
 priv fn forward_control(outer: WiredControlEdge, inner: WiredControlEdge) -> WiredControlEdge {
@@ -78,7 +93,17 @@ priv fn forward_control(outer: WiredControlEdge, inner: WiredControlEdge) -> Wir
     let inputs = outer.call_args.clone()
     edge.guard_expr = combine_guards(outer.guard_expr, subst_guard_params(inner.guard_expr, inputs))
     edge.disabled_expr = combine_or(outer.disabled_expr, subst_guard_params(inner.disabled_expr, inputs))
-    forward_scope(inner.scope_steps, mut inputs, mut edge)
+    for binding in inner.bindings {
+        let name = binding.name
+        let expr = subst_guard_params(binding.expr, inputs)
+        if !(binding.kind is .Value) {
+            if !edge.record_binding.is_empty() { edge.record_binding.push("; ") }
+            let op = if binding.kind is .Row { "in" } else { "=" }
+            edge.record_binding.push("$name $op $expr")
+        }
+        edge.bindings.push(ControlLocal { kind: binding.kind, name: name.clone(), expr: move expr })
+        if name != "_" { let _ = inputs.remove(name) }
+    }
     if edge.action_arg.is_empty() { edge.action_arg = subst_guard_params(inner.action_arg, inputs) }
     if !inner.label_expr.is_empty() { edge.label_expr = subst_guard_params(inner.label_expr, inputs) }
     move edge
@@ -168,7 +193,6 @@ priv fn propagate_one_pass(
                     if !first_lbl.is_empty() { edges[i].label_expr = move first_lbl }
                     if all_disabled && !picked_dis.is_empty() {
                         edges[i].disabled_expr = combine_or(edges[i].disabled_expr, picked_dis)
-                        edges[i].scope_steps.push("DIS:$picked_dis")
                     }
                     changed = true
                 }

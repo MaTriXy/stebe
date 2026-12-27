@@ -143,6 +143,56 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
     move out
 }
 
+// Two controls can have the same title, handler and destination in different
+// collections or branches. A surviving copy cannot stand in for a lost one.
+@derive(Eq, Hash)
+priv struct ControlBinding {
+    flow: str, state: str, kind: str, label: str,
+    action: str, arg: str, presentation: str,
+    target_kind: str, target: str,
+    rows: str, condition: str, disabled: str,
+}
+
+priv fn control_binding(w: WiredControlEdge) -> ControlBinding {
+    // Resolve local names in declaration order. Preserve which collection
+    // owns each row when the same callback appears in more than one list.
+    let names = Map.new<str, str>()
+    let rows = Vec.new<str>()
+    for binding in w.bindings {
+        let source = subst_guard_params(binding.expr, names)
+        if binding.kind is .Row {
+            names.insert(binding.name.clone(), "@${rows.len()}")
+            rows.push(move source)
+        } else {
+            names.insert(binding.name.clone(), move source)
+        }
+    }
+    ControlBinding {
+        flow: w.flow_qname.clone(), state: w.from_state.clone(), kind: w.control_kind.clone(),
+        label: subst_guard_params(w.label_expr, names), action: w.action_name.clone(), arg: subst_guard_params(w.action_arg, names),
+        presentation: w.present_summary.clone(), target_kind: w.target_kind.clone(), target: subst_guard_params(w.target_name, names),
+        rows: std.text.join(rows, "; "), condition: subst_guard_params(w.guard_expr, names), disabled: subst_guard_params(w.disabled_expr, names),
+    }
+}
+
+priv fn effect_call(effect: str, arg: str) -> str {
+    if effect.is_empty() { return "no command" }
+    "$effect($arg)"
+}
+
+priv fn compare_commands(before: FlowIR, after: FlowIR, mut report: str) -> bool {
+    let changed = false
+    for action in before.transitions {
+        let .Some(next) = after.find_transition(action.name) else { continue }
+        if action.emit_effect == next.emit_effect && action.emit_arg == next.emit_arg { continue }
+        let old = effect_call(action.emit_effect, action.emit_arg)
+        let new = effect_call(next.emit_effect, next.emit_arg)
+        report.push("- changed command for ${before.flow_qname}.${action.name}: $old -> $new\n")
+        changed = true
+    }
+    changed
+}
+
 // Structural regression diff between two compiled module sets: returns (report, has_regressions).
 pub fn compare_projects(before: CompiledProject, after: CompiledProject) -> (str, bool) {
     let before_mods = before.modules
@@ -215,17 +265,31 @@ pub fn compare_projects(before: CompiledProject, after: CompiledProject) -> (str
         }
     }
 
-    let after_wired = Set.new<str>()
+    for ir in before.flow_irs {
+        if find_flow_ir(after.flow_irs, ir.flow_qname) is .Some(next) {
+            if compare_commands(ir, next, mut report) { regressed = true }
+        }
+    }
+    let after_wired = Map.new<ControlBinding, u64>()
     for wc in after.controls {
-        let _ = after_wired.insert("${wc.flow_qname}.${wc.from_state}|${wc.control_kind}|${wc.label_expr}|${wc.action_name}|${wc.action_arg}|${wc.present_summary}|${wc.target_kind}|${wc.target_name}")
+        let key = control_binding(wc)
+        let count = after_wired.lookup(key) ?? 0
+        after_wired.insert(move key, count + 1)
     }
     for wc in before.controls {
-        let key = "${wc.flow_qname}.${wc.from_state}|${wc.control_kind}|${wc.label_expr}|${wc.action_name}|${wc.action_arg}|${wc.present_summary}|${wc.target_kind}|${wc.target_name}"
-        if !after_wired.contains(key) {
-            let arg_s = format_wired_arg_display(wc)
-            report.push("- changed/removed wired control ${wc.flow_qname}.${wc.from_state}: ${wc.control_kind} ${wc.label_expr} -> ${wc.target_kind} ${wc.target_name} via ${wc.action_name}$arg_s\n")
-            regressed = true
+        let key = control_binding(wc)
+        let count = after_wired.lookup(key) ?? 0
+        if count > 0 {
+            after_wired.insert(move key, count - 1)
+            continue
         }
+        let arg_s = format_wired_arg_display(wc)
+        report.push("- changed/removed wired control ${wc.flow_qname}.${wc.from_state}: ${wc.control_kind} ${wc.label_expr} -> ${wc.target_kind} ${wc.target_name} via ${wc.action_name}$arg_s")
+        if !wc.record_binding.is_empty() { report.push(" for ${wc.record_binding}") }
+        if !wc.guard_expr.is_empty() { report.push(" when ${wc.guard_expr}") }
+        if !wc.disabled_expr.is_empty() { report.push(" disabled if ${wc.disabled_expr}") }
+        report.push("\n")
+        regressed = true
     }
     if compare_flow_sessions(before_mods, after_mods, mut report) { regressed = true }
 
