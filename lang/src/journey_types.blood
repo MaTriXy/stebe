@@ -12,7 +12,9 @@ pub struct ControlCandidate {
 }
 
 pub struct ResolvedJourneyStep {
+    sheet_step: SheetStep = .Stay,
     selected_tab: str = "",
+    direction: str = "",
     kind: str,
     screen_site_id: str,
     state_id: str,
@@ -149,7 +151,7 @@ pub fn pick_sheet_controls(
     let disabled_hit = ""
     let matched = Vec.new<WiredControlEdge>()
     for wc in all_controls {
-        if wc.flow_qname != modal_sheet_q || wc.action_name != action_name { continue }
+        if wc.flow_qname != modal_sheet_q || wc.action_name != action_name || wc.is_swipe() { continue }
         let gev = eval_guard(wc.guard_expr, local_ints, modal_bools, sel_id, wsample.child_counts)
         if gev == .Some(false) { continue }
         if !wc.disabled_expr.is_empty() {

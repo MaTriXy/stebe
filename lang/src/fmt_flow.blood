@@ -37,6 +37,7 @@ pub fn fmt_component(mut w: FmtWriter, c: ComponentDecl) {
         } else { w.out.push("    local ${lv.name.text}: ${lv.ty} = ${lv.init_expr};\n") }
     }
     if !c.locals.is_empty() { w.out.push("\n") }
+    fmt_sheet_actions(mut w, c)
     fmt_view_node(mut w, c.body, 1)
     w.out.push("}\n")
 }
@@ -271,12 +272,13 @@ pub fn fmt_app(mut w: FmtWriter, a: AppDecl) {
         let from_p = if j.start_tab.text == "root" { "" } else { " from ${j.start_tab.text}" }
         w.out.push("    journey ${j.name.text}$from_p using ${j.world_name.text} {\n")
         for st in j.steps {
+            let verb = if st.direction.is_empty() { st.kind.text.clone() } else { "swipe ${st.direction}" }
             if st.kind.text == "edit" { w.out.push("        edit ${st.target} = ${st.value};\n") }
             else if st.kind.text == "assert" { w.out.push("        assert ${st.value};\n") }
             else if st.target.is_empty() { w.out.push("        ${st.kind.text};\n") }
             else if !st.expected_failure.is_empty() { w.out.push("        tap ${st.target} fails ${st.expected_failure};\n") }
-            else if st.value.is_empty() { w.out.push("        ${st.kind.text} ${st.target};\n") }
-            else { w.out.push("        ${st.kind.text} ${st.target}(${st.value});\n") }
+            else if st.value.is_empty() { w.out.push("        $verb ${st.target};\n") }
+            else { w.out.push("        $verb ${st.target}(${st.value});\n") }
         }
         w.out.push("    }\n")
         wrote = true

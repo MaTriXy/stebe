@@ -375,6 +375,20 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         return false
     }
 
+    // A parent sheet can mount before its child. Waiting for the first
+    // presentation would capture the parent and audit the child later.
+    private func readySheetDepth(on window: PhoneWindow) -> Int {
+        var depth = 0
+        var controller = window.rootViewController
+        while let child = controller?.presentedViewController,
+              !child.isBeingPresented, !child.isBeingDismissed,
+              let view = child.viewIfLoaded, view.window != nil, !view.bounds.isEmpty {
+            depth += 1
+            controller = child
+        }
+        return depth
+    }
+
     private func runAllJobsSynchronously() {
         guard let window = phoneWindow else {
             fputs("stebe-layer-exporter: PhoneWindow unexpectedly nil\n", stderr)
@@ -431,7 +445,18 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                         hook(window)
                     }
                     activeMountedStateGroupKey = stateGroupKey
-                    if job.nativeOnly && expectsModal {
+                    if job.nativeOnly && job.expectedSheetDepth > 0 {
+                        let deadline = Date(timeIntervalSinceNow: max(1, job.settleDelaySeconds))
+                        while readySheetDepth(on: window) < job.expectedSheetDepth && Date() < deadline {
+                            settleHierarchyLayout(on: window, duration: 0.008)
+                        }
+                        guard readySheetDepth(on: window) == job.expectedSheetDepth else {
+                            fputs("E_CAPTURE_PRESENTATION: \(job.screenSiteId) expected \(job.expectedSheetDepth) sheets, observed \(readySheetDepth(on: window))\n", stderr)
+                            exit(1)
+                        }
+                        applyWindowVariantTraits(job, on: window)
+                        settleHierarchyLayout(on: window, duration: 0.018)
+                    } else if job.nativeOnly && expectsModal {
                         let deadline = Date(timeIntervalSinceNow: max(0.15, job.settleDelaySeconds))
                         while !hasActiveModalPresentation(on: window) && Date() < deadline {
                             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))

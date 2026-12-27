@@ -337,6 +337,7 @@ public struct ScreenRenderJob {
     public let captureReferencePng: Bool
     public let nativeOnly: Bool
     public let expectedTextCount: UInt32
+    public let expectedSheetDepth: Int
     public let viewBuilder: @MainActor () -> AnyView
     public let afterMountHook: (@MainActor (UIWindow) -> Void)?
 
@@ -351,6 +352,7 @@ public struct ScreenRenderJob {
         captureReferencePng: Bool = true,
         nativeOnly: Bool = false,
         expectedTextCount: UInt32 = 0,
+        expectedSheetDepth: Int = 0,
         viewBuilder: @escaping @MainActor () -> AnyView,
         afterMountHook: (@MainActor (UIWindow) -> Void)? = nil
     ) {
@@ -364,6 +366,7 @@ public struct ScreenRenderJob {
         self.captureReferencePng = captureReferencePng
         self.nativeOnly = nativeOnly
         self.expectedTextCount = expectedTextCount
+        self.expectedSheetDepth = expectedSheetDepth
         self.viewBuilder = viewBuilder
         self.afterMountHook = afterMountHook
     }
@@ -1083,7 +1086,6 @@ struct HarvestedViewMetadata {
     let accessibilityLabel: String
     let accessibilityValue: String
     let isInteractive: Bool
-    let isStepper: Bool
     let isImageOnly: Bool
     let isInsideTabBar: Bool
     let uiLabelText: String?
@@ -1256,7 +1258,6 @@ enum ViewAndAccessibilityMetadataHarvester {
                         accessibilityLabel: view is UIStepper ? "" : (view.accessibilityLabel ?? ""),
                         accessibilityValue: view.accessibilityValue ?? "",
                         isInteractive: interactive,
-                        isStepper: view is UIStepper,
                         isImageOnly: imageOnly,
                         isInsideTabBar: isInTabBar,
                         uiLabelText: labelText,
@@ -1348,7 +1349,6 @@ enum ViewAndAccessibilityMetadataHarvester {
                             accessibilityLabel: label,
                             accessibilityValue: value,
                             isInteractive: interactive,
-                            isStepper: false,
                             isImageOnly: traits.contains(.image) && !traits.contains(.staticText),
                             isInsideTabBar: insideTabBar,
                             uiLabelText: nil,
@@ -5335,8 +5335,8 @@ public final class LiveLayerToHtmlFragmentExporter {
             }
         }
 
-        func convertLayerRectToPrimaryWindow(_ layer: CALayer) -> CGRect {
-            let inActive = layer.convert(layer.bounds, to: activeWindow.layer)
+        func convertLayerRectToPrimaryWindow(_ layer: CALayer, rect: CGRect? = nil) -> CGRect {
+            let inActive = layer.convert(rect ?? layer.bounds, to: activeWindow.layer)
             if activeWindow === window {
                 return inActive
             }
@@ -5395,9 +5395,10 @@ public final class LiveLayerToHtmlFragmentExporter {
 
             for (idx, item) in harvestedMetadata.enumerated() {
                 if consumedHarvestedIndices.contains(idx) { continue }
-                // Reserve a stepper for its own layer, even when a
-                // SwiftUI wrapper directly above it has identical bounds.
-                if item.isStepper { continue }
+                // A native control owns a specific layer. A wrapper with
+                // similar bounds must not consume its identity and leave
+                // the actual control to be reported as a second CALayer.
+                if item.isInteractive && item.layerIdentifier != nil { continue }
                 let targetRect = item.frameInWindowPt
                 let inter = windowFramePt.intersection(targetRect)
                 guard !inter.isNull, inter.width > 0.5, inter.height > 0.5 else { continue }
@@ -5580,13 +5581,14 @@ public final class LiveLayerToHtmlFragmentExporter {
                 if layoutMatch.isTruncated {
                     isTruncated = true
                 }
-                intrinsicWidthPt = max(intrinsicWidthPt, Double(layoutMatch.typographicRectPt.width))
-                // A glyph layer may contain only ink. Compare the type's
-                // line bounds with the space allocated to the actual Text.
+                // Text.Layout reports local line metrics. Both the tracked
+                // allocation and the glyph layer frame are in window points.
+                // Convert through the layer so ancestor scales apply to both.
+                let localLines = CGRect(origin: layer.bounds.origin, size: layoutMatch.typographicRectPt.size)
+                let lines = convertLayerRectToPrimaryWindow(layer, rect: localLines)
+                intrinsicWidthPt = max(intrinsicWidthPt, Double(lines.width))
                 let allocated = matchTrackedText(for: reportedBoxRect)?.framePt ?? reportedBoxRect
-                if layoutMatch.typographicRectPt.width > allocated.width + 2.0
-                    || layoutMatch.typographicRectPt.height > allocated.height + 2.0
-                {
+                if lines.width > allocated.width + 2.0 || lines.height > allocated.height + 2.0 {
                     isClipped = true
                 }
             }
@@ -6104,6 +6106,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 while currentOffsetY < dynamicMaxY - 1.0 && Int(stepIdx) < maxScrollSteps {
                     stepIdx += 1
                     let targetY = min(dynamicMaxY, currentOffsetY + stepDelta)
+                    let previousBounds = activeCollector?.componentBounds ?? []
                     sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: targetY), animated: false)
                     window.setNeedsLayout()
                     window.layoutIfNeeded()
@@ -6111,6 +6114,18 @@ public final class LiveLayerToHtmlFragmentExporter {
                     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
                     window.layoutIfNeeded()
                     CATransaction.flush()
+
+                    // UIKit updates contentOffset before SwiftUI publishes its
+                    // anchors. A stale snapshot makes every row appear pinned.
+                    // Never infer that a particular row moved from the offset.
+                    if let activeCollector, !previousBounds.isEmpty, abs(sv.contentOffset.y - currentOffsetY) > 1 {
+                        let deadline = Date(timeIntervalSinceNow: max(0.15, job.settleDelaySeconds))
+                        while activeCollector.componentBounds == previousBounds && Date() < deadline {
+                            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+                            window.layoutIfNeeded()
+                            CATransaction.flush()
+                        }
+                    }
 
                     let actualY = sv.contentOffset.y
                     dynamicMaxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)

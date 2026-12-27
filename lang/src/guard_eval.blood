@@ -84,17 +84,17 @@ priv fn eval_int_expr(expr: str, locals: Map<str, i64>, rec_id: str, counts: Map
 }
 
 pub fn eval_guard(guard: str, ints: Map<str, i64>, bools: Map<str, bool>, rec_id: str, counts: Map<str, u64>) -> Option<bool> {
-    let s = trim_str(guard)
+    let s = strip_outer_parens(guard)
     if s.is_empty() { return .Some(true) }
     if eval_const_bool(s) is .Some(cv) { return .Some(cv) }
-    if find_substr(s, " || ") is .Some(p) {
+    if find_top_level_op(s, " || ") is .Some(p) {
         let a = eval_guard(s[0..p], ints, bools, rec_id, counts)
         let b = eval_guard(s[p + 4..s.len()], ints, bools, rec_id, counts)
         if a == .Some(true) || b == .Some(true) { return .Some(true) }
         if a == .Some(false) && b == .Some(false) { return .Some(false) }
         return .None
     }
-    if find_substr(s, " && ") is .Some(p) {
+    if find_top_level_op(s, " && ") is .Some(p) {
         let a = eval_guard(s[0..p], ints, bools, rec_id, counts)
         let b = eval_guard(s[p + 4..s.len()], ints, bools, rec_id, counts)
         if a == .Some(false) || b == .Some(false) { return .Some(false) }
@@ -137,7 +137,7 @@ pub fn eval_guard(guard: str, ints: Map<str, i64>, bools: Map<str, bool>, rec_id
 
 pub fn describe_guard_state(guard: str, ints: Map<str, i64>, rec_id: str, counts: Map<str, u64>) -> str {
     let s = trim_str(guard)
-    if find_substr(s, " && ") is .Some(p) {
+    if find_top_level_op(s, " && ") is .Some(p) {
         let a = describe_guard_state(s[0..p], ints, rec_id, counts)
         if !a.is_empty() { return move a }
         return describe_guard_state(s[p + 4..s.len()], ints, rec_id, counts)
@@ -160,7 +160,7 @@ pub fn guard_has_true_conjunct(guard: str, ints: Map<str, i64>, bools: Map<str, 
     let ev = eval_guard(guard, ints, bools, rec_id, counts)
     if ev == .Some(true) { return true }
     if ev == .Some(false) { return false }
-    if find_substr(guard, " && ") is .Some(p) {
+    if find_top_level_op(guard, " && ") is .Some(p) {
         return guard_has_true_conjunct(guard[0..p], ints, bools, rec_id, counts)
             || guard_has_true_conjunct(guard[p + 4..guard.len()], ints, bools, rec_id, counts)
     }
@@ -216,4 +216,20 @@ pub fn apply_set_clause(tr: IRTransition, mut ints: Map<str, i64>, mut bools: Ma
     if tr.set_op == "=" { ints.insert(tr.set_var.clone(), n) }
     else if tr.set_op == "+=" { ints.insert(tr.set_var.clone(), (ints.lookup(tr.set_var) ?? 0i64) + n) }
     else if tr.set_op == "-=" { ints.insert(tr.set_var.clone(), (ints.lookup(tr.set_var) ?? 0i64) - n) }
+}
+
+// Keep unknown domain predicates for the actual replay. A tracked local
+// inside a larger expression cannot make that entire expression decidable.
+fn unresolved_local(guard: str, locals: Vec<LocalVarDecl>, ints: Map<str, i64>, bools: Map<str, bool>,
+                    id: str, counts: Map<str, u64>) -> bool {
+    let expr = strip_outer_parens(guard)
+    if eval_guard(expr, ints, bools, id, counts).is_some() { return false }
+    for op in [" || ", " && "] {
+        if find_top_level_op(expr, op) is .Some(i) {
+            return unresolved_local(expr[0..i], locals, ints, bools, id, counts) ||
+                unresolved_local(expr[i+op.len()..expr.len()], locals, ints, bools, id, counts)
+        }
+    }
+    if expr.starts_with("!") { return unresolved_local(expr[1..expr.len()], locals, ints, bools, id, counts) }
+    guard_requires_static_eval(expr, locals)
 }

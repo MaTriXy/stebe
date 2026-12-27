@@ -43,6 +43,8 @@ Run `stebe import Screen.swift MemberRow.body > MemberRow.stebe` for one struct.
 
 A nonzero exit can still produce a useful draft on standard output. Read standard error for unresolved captures, unavailable data types, effects and unsupported syntax. If the source cannot be parsed or selected unambiguously, the command fails without a draft. Importing one declaration does not migrate a project or compare the original design. Supply its real dependencies, bind actions and build the project before judging the result.
 
+Run `stebe import Sources/Phone Sources/Shared --out Drafts` to import multiple source directories into a new directory. Stebe keeps the selected Swift declarations editable, links references to other views in the batch, and refuses to overwrite an existing destination. The import reports declarations it could not translate. Warnings describe source patterns worth checking, such as a callback that runs on animation completion. A migration diagnostic means that Stebe needs a decision or lacks support for the construct. An incomplete import returns a nonzero exit status even when it wrote files.
+
 Run `stebe fmt <dir>` to format a project and `stebe fmt --check <dir>` to check formatting. UI modules allow 180 lines and data modules allow 300. Declarations are private by default. Exported names need at least four characters and imports must be acyclic.
 
 ## 2. Protobuf Records, Samples & Exhaustive Palettes
@@ -88,6 +90,8 @@ Legacy `native view`, `native component`, and silent `raw(...)` escape hatches a
 
 ### Row events
 
+For continuous interaction, declare `@GestureState private var offset: CGSize = .zero` on a view. A modifier such as `.swipe(offset: $offset, left: { skip(item) }, right: { choose(item) })` exposes the offset during dragging. Cancellation resets the offset. A completed swipe sends one directional event. A journey can use `swipe right choose("b3");` to check the binding. Replay covers the decision and its consequences. It does not measure the physical feel of dragging.
+
 Declare which collection an event comes from. Stebe infers the payload type from the input and supplies the row that owns the button.
 
 ```stebe
@@ -121,6 +125,27 @@ A journey can use `edit listMode = true;` to operate a local picker with a match
 The viewer groups journeys by their provider. A journey using `provide preview` appears in Journeys. A journey using `provide test "validation"` appears in Test cases. Both run during the build. Use a test provider for deliberate invalid input and other regression cases. A passing journey establishes what happened along that sequence in its starting world. The compiler cannot tell whether the sequence is a useful task.
 
 Use `action viewBasket from list { select basket; }` to resume another tab. The selected tab keeps its own route stack and locals. Both tabs see the same application model. A journey can check this by returning to the first tab and continuing from its previous screen.
+
+### Returning to a presented sheet
+
+An action declared inside a sheet can present a child. The parent stays mounted with its own inputs and edits. The child receives the selected value when the action fires. For example, an index can open a chapter in the same model.
+
+```swift
+sheet Index(store: Library) {
+    action read(chapter: Chapter) {
+        present Reader(chapter: chapter);
+    }
+
+    List {
+        ForEach(store.chapters) { chapter in
+            Button(chapter.title) { read(chapter) }
+        }
+        Button(Words.close) { dismiss() }
+    }
+}
+```
+
+Dismissal returns to the immediate presenter. The graph retains that caller. A preview image for the child comes from an actual journey reaching it in the chosen sample. Other cases stay unverified. A scroll view can use `onScrollGeometryChange(for: Bool.self)` with a read-only transform and a single assignment to a local Boolean. The assignment cannot invoke a command.
 
 Use `commit(TaskDraft)` as the callback type for an editor that can fail. The editor works on a local copy. Bind the callback at presentation to a declared store command such as `command saveTask(_ draft: TaskDraft) fails { invalid, unavailable };`.
 
@@ -207,5 +232,7 @@ To use an existing local Swift package, place `SwiftPackage.json` beside the Ste
 - `stebe compare <baseDir> <candidateDir>` exits 3 on structural changes that require review. It reports lost display bindings, actions moved behind a menu, changed row sources, guards, disabled conditions and changes to the store command or argument emitted by a flow action. It cannot establish visual equivalence or check the meaning of arbitrary Swift methods. A normal rebuild reports presentation changes against the last published graph and permits intentional changes.
 - `stebe build <dir> [--out <outDir>] [--no-render]`: compile SwiftUI modules, run compiled journeys + 500-step `FlowIR` trace check + store contract tests (`E_MISSING_VERIFICATION`), build clean `<Product>.app`, render multi-world native iOS 27 storyboard PNGs, run hard-gating optical layout audit (`E_OPTICAL_REDLINE`, `layout.txt` + `layout.png`), and emit `app_graph.pb`, `map.txt`, and `app.sig`.
 - `stebe serve <dir>` serves the live viewer from `application_screen_graph.pb` and the matching measurements and captures. The viewer groups screens by application tab and lets you switch between compiled sample worlds.
+
+If native layout checks fail, the build exits nonzero and keeps the previous successful application. When the captures and their graph are complete, the viewer can inspect the failed result under `<outDir>.failed-layout`. It labels the failure and includes the journey frames in Redline. The total counts occurrences across the renders. A single control may account for many occurrences. A Mac Catalyst preview can differ from an iOS device in its safe areas, system bars and materials.
 
 To test a narrow layout, set `STEBE_STORYBOARD_DEVICE=iphone-12-mini` for a separate build. Set `STEBE_STORYBOARD_APPEARANCES=light,dark` for both appearances. A build can also select `STEBE_STORYBOARD_TEXT_SIZE` from `default`, `accessibility_large` or `accessibility_xxl`. Each build targets one device profile and text size. The headless Catalyst host emulates layout traits. It does not measure a physical phone.

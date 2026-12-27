@@ -1,4 +1,4 @@
-import { $, button, escape, icon, mobile } from './ui.js'
+import { $, button, count, escape, icon, mobile } from './ui.js'
 import { discoverApps, journeys, loadBundle } from './bundle.js'
 import { branch, storyboard } from './storyboard.js'
 import { overview } from './overview.js'
@@ -9,7 +9,7 @@ import { observePreviews } from './device.js'
 
 const app = $('#app'), panel = $('#panel'), outline = $('#outline'), notice = $('#notice')
 const query = new URLSearchParams(location.search)
-let catalog, model, pending, events
+let catalog, model, pending, events, live
 let railOpen = true, preference = query.get('theme') || 'light'
 const initial = () => ({mode:'', focus:null, journey:null, step:0, selected:null, component:null, sheet:''})
 let state = initial()
@@ -45,7 +45,8 @@ function restore(params) {
   const root = [...model.tree.roots,...model.tree.previews].find(s => s.site.screenSiteId === params.get('tab'))
   if (root) state.branch = branch(root)
   state.fit = params.has('fit')
-  state.focus = model.screens.find(s => s.site.screenSiteId === params.get('screen') &&
+  const targets = params.get('view') === 'redline' ? model.inspections : model.screens
+  state.focus = targets.find(s => s.site.screenSiteId === params.get('screen') &&
     (!params.has('state') || s.ref.stateId === params.get('state')))
   const journey = model.journeys.find(j => j.id === params.get('journey'))
   if (journey) {
@@ -65,21 +66,30 @@ function restore(params) {
   }
 }
 
+function showBuildStatus() {
+  const bar = $('#buildStatus')
+  const failed = model?.layoutFailed || model?.errorCount
+  const parts = []
+  if (live?.buildError) parts.push('Rebuild failed. Showing the previous build.')
+  else if (live?.rebuilding) parts.push('Rebuilding…')
+  if (failed) {
+    parts.push('Build failed layout checks')
+    if (model.errorCount) parts.push(count(model.errorCount,'error') + ' across all captures')
+  }
+  bar.textContent = parts.join(' · ')
+  bar.classList.toggle('pending', !failed && !live?.buildError)
+  bar.hidden = !parts.length
+}
+
 function watch() {
   events = new EventSource('./api/events')
-  events.addEventListener('build_updated', () => load())
-  events.addEventListener('build_failed', () => {
-    notice.hidden = false
-    notice.textContent = 'Build failed. Showing the previous build.'
-  })
-  events.addEventListener('connected', event => {
-    const data = JSON.parse(event.data)
-    if (data.buildId && data.buildId !== model?.graph.buildId) load()
-    else if (data.buildError) {
-      notice.hidden = false
-      notice.textContent = 'Build failed. Showing the previous build.'
-    }
-  })
+  for (const name of ['connected','build_started','build_updated','build_failed']) {
+    events.addEventListener(name, event => {
+      live = JSON.parse(event.data)
+      showBuildStatus()
+      if (live.buildId && live.buildId !== model?.graph.buildId) load()
+    })
+  }
 }
 
 async function load(params = new URLSearchParams(location.search)) {
@@ -97,6 +107,7 @@ async function load(params = new URLSearchParams(location.search)) {
     next.journeys = journeys(next)
     indexInspections(next)
     model = next
+    showBuildStatus()
     const title = entry?.name || model.graph.appDisplayName || model.graph.appIdentifier
     const name = $('#appMenu b')
     name.textContent = title
@@ -115,9 +126,10 @@ async function load(params = new URLSearchParams(location.search)) {
     notice.hidden = true
     restore(params)
     draw()
-    if (model.live && !events) watch()
   } catch (error) {
     if (!controller.signal.aborted) fail(error)
+  } finally {
+    if (!events && (catalog?.live || model?.live)) watch()
   }
 }
 
@@ -157,7 +169,7 @@ function renderPanel() {
   panel.classList.toggle('expanded', !!sheet)
   const audit = mode === 'redline'
   const title = audit ? 'Redline' : mode ? 'Components' : focus?.title || journey?.title || 'App Tree'
-  const auditSummary = selected?.measuredValue || (model.issues.length ? `${model.issues.length} findings` : '0 errors · 0 warnings')
+  const auditSummary = model.auditError || selected?.measuredValue || count(model.issues.length,'finding') + ' in this view'
   const detail = audit ? [auditSummary, model.incomplete.length ? 'Unverified' : ''].filter(Boolean).join(' · ') : component?.name
   const heading = mode ? 'inspector' : journey ? 'journeys' : 'screens'
   const toggle = (id,name) => `<button class="${id}Switch" data-do="${id}" aria-expanded="${sheet===id}">${name}</button>`
@@ -194,10 +206,10 @@ function draw() {
   if (overview(model,state) || (state.journey && !state.focus)) clearCanvas()
   else {
     drawCanvas(model,state)
-    const frame = state.journey?.stops[state.step].frame
+    const frame = state.journey?.stops[state.step].frame || state.focus
     if (frame?.prepare) {
       frame.prepare().then(() => {
-        if (state.focus && state.journey?.stops[state.step].frame === frame) drawCanvas(model,state)
+        if (state.focus && (state.journey?.stops[state.step].frame || state.focus) === frame) drawCanvas(model,state)
       }).catch(error => {
         if (error.name !== 'AbortError') fail(error)
       })
@@ -225,7 +237,8 @@ function chooseIssue(issue) {
 function toggle(mode) {
   if (!model) return
   if (state.mode === mode) return reset()
-  const focus = state.journey ? null : state.focus
+  const step = state.journey?.stops[state.step].frame
+  const focus = state.journey ? step?.audit && step : state.focus
   state = {...initial(),mode}
   if (mode === 'redline') {
     state.focus = focus || model.issues[0]?.screen || model.incomplete[0] || model.tree.entry
@@ -271,11 +284,12 @@ function cycle(delta) {
     state.sheet = ''
     return draw()
   }
-  const n = journey ? journey.stops.length : model.order.length
-  const index = journey ? state.step : focus ? model.order.indexOf(focus) : delta > 0 ? -1 : 0
+  const order = state.mode === 'redline' ? model.inspections : model.order
+  const n = journey ? journey.stops.length : order.length
+  const index = journey ? state.step : focus ? order.indexOf(focus) : delta > 0 ? -1 : 0
   const next = (index+delta+n)%n
   if (journey) visit(next, false)
-  else selectScreen(model.order[next])
+  else selectScreen(order[next])
 }
 
 document.querySelector('main').onclick = event => {
@@ -293,7 +307,7 @@ document.querySelector('main').onclick = event => {
   }
   if (d.issue !== undefined) return chooseIssue(model.issues[+d.issue-1])
   if (d.screen !== undefined) {
-    const screen = model.screens[d.screen]
+    const screen = model.inspections[d.screen]
     if (target.matches('.phone.current')) return
     return selectScreen(screen)
   }
@@ -378,6 +392,7 @@ function fail(error) {
   for (const element of [$('#overview'), panel, outline, $('#sequence'), $('#context')]) element.replaceChildren()
   observePreviews()
   model = null
+  showBuildStatus()
 }
 
 // Never leave annotations floating over a blank phone after a failed fetch.

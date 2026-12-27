@@ -7,6 +7,12 @@ priv fn format_wired_arg_display(wc: WiredControlEdge) -> str {
     ""
 }
 
+priv fn describe_sheet_action(a: SheetAction) -> str {
+    let args = Vec.new<str>()
+    for arg in a.args { args.push(fmt_view_arg(arg)) }
+    "${a.name.text}(${a.input.text}: ${a.ty}) -> ${a.target.text}(${std.text.join(args, ", ")})"
+}
+
 pub fn format_text_map(project: CompiledProject, variant: str) -> str {
     let modules = project.modules
     let design = project.design
@@ -61,6 +67,9 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
             let kind = if c.is_sheet { "sheet" } else { "component" }
             let cq = "${m.name.text}.${c.name.text}"
             out.push("  - $cq [$vis $kind] slots=[${std.text.join(slots, ", ")}]\n")
+            for action in c.presentations {
+                out.push("      present ${describe_sheet_action(action)}\n")
+            }
             for wc in wired {
                 if wc.flow_qname != cq { continue }
                 let arg_s = format_wired_arg_display(wc)
@@ -97,6 +106,12 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
                 out.push("      request ${req.name.text}: [${std.text.join(fr, ",")}] -> ${req.pending_state.text} { ${std.text.join(arms, ", ")} }\n")
             }
             let fq = "${m.name.text}.${f.name.text}"
+            for site in project.sheet_sites {
+                if site.flow_qname != fq { continue }
+                if site.origin is .Child { parent, .. } {
+                    out.push("      sheet ${site.site} -> ${site.owner} from ${project.sheet_sites[parent].site}\n")
+                }
+            }
             for wc in wired {
                 if wc.flow_qname != fq { continue }
                 let arg_s = format_wired_arg_display(wc)

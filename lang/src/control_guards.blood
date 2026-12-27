@@ -90,6 +90,11 @@ pub struct ControlLocal {
 priv fn forward_control(outer: WiredControlEdge, inner: WiredControlEdge) -> WiredControlEdge {
     let edge = outer.clone()
     edge.control_id = inner.control_id.clone()
+    if inner.dismiss_after_action && !edge.dismiss_after_action {
+        edge.dismiss_after_action = true
+        edge.target_name.push("+dismiss")
+    }
+    if inner.is_swipe() { edge.control_kind = inner.control_kind.clone() }
     let inputs = outer.call_args.clone()
     edge.guard_expr = combine_guards(outer.guard_expr, subst_guard_params(inner.guard_expr, inputs))
     edge.disabled_expr = combine_or(outer.disabled_expr, subst_guard_params(inner.disabled_expr, inputs))
@@ -105,7 +110,8 @@ priv fn forward_control(outer: WiredControlEdge, inner: WiredControlEdge) -> Wir
         if name != "_" { let _ = inputs.remove(name) }
     }
     if edge.action_arg.is_empty() { edge.action_arg = subst_guard_params(inner.action_arg, inputs) }
-    if !inner.label_expr.is_empty() { edge.label_expr = subst_guard_params(inner.label_expr, inputs) }
+    if inner.is_swipe() { edge.label_expr = inner.label_expr.clone() }
+    else if !inner.label_expr.is_empty() { edge.label_expr = subst_guard_params(inner.label_expr, inputs) }
     move edge
 }
 
@@ -146,14 +152,14 @@ priv fn propagate_one_pass(
                     let has_open_guard = false
                     let all_disabled = true
                     let any_disabled = false
-                    let has_binding = false
+                    let preserve_leaves = false
                     let picked_dis = ""
                     let distinct_args = Set.new<str>()
                     let distinct_labels = Set.new<str>()
                     let first_lbl = ""
                     let first_arg = ""
                     for inr in inner_list {
-                        if !inr.record_binding.is_empty() { has_binding = true }
+                        if inr.is_swipe() || inr.dismiss_after_action || !inr.record_binding.is_empty() { preserve_leaves = true }
                         let sa = subst_guard_params(inr.action_arg, amap)
                         let sl = subst_guard_params(inr.label_expr, amap)
                         if first_lbl.is_empty() && !sl.is_empty() { first_lbl = sl.clone() }
@@ -177,7 +183,7 @@ priv fn propagate_one_pass(
                             if has_open_guard { break }
                         }
                     }
-                    if has_binding || distinct_args.len() > 1 || distinct_labels.len() > 1 || !has_open_guard || any_disabled {
+                    if preserve_leaves || distinct_args.len() > 1 || distinct_labels.len() > 1 || !has_open_guard || any_disabled {
                         let base_e = edges[i].clone()
                         let first_done = false
                         for inr in inner_list {

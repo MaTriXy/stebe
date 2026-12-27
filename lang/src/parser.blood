@@ -194,9 +194,12 @@ priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) ->
         if p.eat("local") { locals.push(p.parse_local_var()?) }
         else { p.pos += 1; locals.push(p.parse_focus_var()?) }
     }
+    let children = Vec.new<SheetAction>()
+    if is_sheet { while p.eat("action") { children.push(p.sheet_action()?) } }
     let body = p.parse_view_body()?
     p.expect("}")?
     ComponentDecl {
+        presentations: move children,
         exported, is_sheet, name: move name, params: move params,
         locals: move locals, required_slots: move slots, value_refs: p.take_value_refs(), body: move body,
     }

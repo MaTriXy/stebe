@@ -97,7 +97,8 @@ priv fn verify(tool: str, png: str)
         expected: r#"[{"screen_site_id":"Home","expected_texts":["Settings"]}]"#)?,
         .Incomplete, "E_MISSING_EXPECTED_TEXT")
     let alternatives = r#"[{"screen_site_id":"Home","text_alternatives":[["Bread and soup","Bread"]]}]"#
-    assert audit(tool, png, "short-fits", exit: 0, expected: alternatives.clone())?.error_count == 0
+    assert audit(tool, png, "short-fits", exit: 0, expected: alternatives.clone(),
+        elements: r#"[{"node_id":"title","rendered_text":"Bread","frame_pt":{"x":20,"y":100,"width":120,"height":22}}]"#)?.error_count == 0
     single_error(audit(tool, png, "neither-fits", expected: alternatives,
         elements: r#"[{"node_id":"title","rendered_text":"Other","frame_pt":{"x":20,"y":100,"width":120,"height":22}}]"#)?,
         .Incomplete, "E_MISSING_EXPECTED_TEXT")
@@ -126,6 +127,43 @@ priv fn verify(tool: str, png: str)
     }
     assert clipped.error_count == 2 && errors.lookup("title") == .Some("TEXT_TRUNCATED")
     assert errors.lookup("emoji") == .Some("TEXT_CLIPPED")
+
+    // One menu can expose a spoken label, a native button and visible text.
+    // Keep each real small target and any error on its painted label.
+    let menus = audit(tool, png, "menu-labels", elements: r#"[
+        {"node_id":"a","swift_component_name":"AccessibilityNode","is_interactive":true,"rendered_text":"Colour: Blue",
+         "frame_pt":{"x":20,"y":110,"width":120,"height":26}},
+        {"node_id":"button","parent_node_id":"a","swift_component_name":"ViewBasedUIButton<Style>","is_interactive":true,
+         "frame_pt":{"x":20,"y":110,"width":120,"height":26}},
+        {"node_id":"label","parent_node_id":"button","rendered_text":"Blue","is_text_truncated":true,
+         "frame_pt":{"x":30,"y":113,"width":40,"height":20}},
+        {"node_id":"another","swift_component_name":"ViewBasedUIButton<Style>","is_interactive":true,
+         "frame_pt":{"x":20,"y":150,"width":120,"height":26}},
+        {"node_id":"b","parent_node_id":"another","swift_component_name":"AccessibilityNode","is_interactive":true,
+         "rendered_text":"Size: Small","frame_pt":{"x":20,"y":150,"width":120,"height":26}},
+        {"node_id":"small","parent_node_id":"b","rendered_text":"Small","frame_pt":{"x":30,"y":153,"width":40,"height":20}},
+        {"node_id":"nested","parent_node_id":"b","swift_component_name":"ViewBasedUIButton<Style>","is_interactive":true,
+         "frame_pt":{"x":100,"y":153,"width":20,"height":20}}
+    ]"#)?
+    let menu_errors = Map.new<str, str>()
+    for f in menus.screens[0].findings {
+        if f.severity == .Error { menu_errors.insert(f.affected_node_id.clone(), f.code.clone()) }
+    }
+    assert menus.error_count == 4 && menu_errors.lookup("label") == .Some("TEXT_TRUNCATED")
+    for id in ["a", "b", "nested"] { assert menu_errors.lookup(id) == .Some("SMALL_HIT_TARGET") }
+
+    single_error(audit(tool, png, "spoken-label-is-not-text",
+        expected: r#"[{"screen_site_id":"Home","expected_text_count":2}]"#, elements: r#"[
+            {"node_id":"menu","swift_component_name":"AccessibilityNode","is_interactive":true,"rendered_text":"Colour: Blue",
+             "frame_pt":{"x":20,"y":110,"width":120,"height":44}},
+            {"node_id":"label","parent_node_id":"menu","rendered_text":"Blue","frame_pt":{"x":30,"y":120,"width":40,"height":20}}
+        ]"#)?, .Incomplete, "E_CAPTURE_BLIND")
+
+    let collision = audit(tool, png, "sibling-text", elements: r#"[
+        {"node_id":"left","rendered_text":"Monday","frame_pt":{"x":20,"y":100,"width":80,"height":22}},
+        {"node_id":"right","rendered_text":"Tuesday","frame_pt":{"x":80,"y":100,"width":80,"height":22}}
+    ]"#)?
+    assert collision.error_count == 1 && collision.screens[0].findings[0].code == "TEXT_OVERLAP"
 
     let bars = audit(tool, png, "bar-clearance", extra: r#"
         "fixed_chrome_rects_pt":[{"x":0,"y":791,"width":402,"height":83}],

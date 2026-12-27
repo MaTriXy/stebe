@@ -122,7 +122,7 @@ export function drawCanvas(model, state) {
   phones.replaceChildren(...visible.map((s,i) => phone(s,single,group[i] === tree.entry,redline,
     journey?.stops[state.step].frame || group[i])))
   for (const child of phones.children) {
-    const screen = screens[child.dataset.screen]
+    const screen = model.inspections[child.dataset.screen]
     inspect(child, journey?.stops[state.step].frame || screen,
       {redline, component, current:single, selected:selected?.screen === screen ? selected : null})
   }

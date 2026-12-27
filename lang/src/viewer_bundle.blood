@@ -33,7 +33,7 @@ priv struct RunnerScreen {
 enum CaptureTarget {
     Screen,
     JourneyStart(u64),
-    JourneyStep { journey: u64, step: u64 },
+    JourneyStep { journey: u64, step: u64, preview: Option<u64> },
 }
 
 fn capture_key(site: str, world: str) -> str { "$site|$world" }
@@ -58,6 +58,7 @@ priv fn bind_journeys(
             expect_capture(mut targets, site.screen_site_id, state.scenario_id, .Screen)?
         }
     }
+    let pending = pending_sheet_previews(graph)
     let journeys = proj.app.journeys
     if journeys.len() != app.journeys.len() {
         fail bundle_error(m.file_path, "unable to resolve every checked journey")
@@ -117,7 +118,15 @@ priv fn bind_journeys(
             }
             if dedicated {
                 let site = "journey.${j.name}.step_$i"
-                expect_capture(mut targets, site, j.world_name, .JourneyStep { journey: ji, step: i })?
+                let preview: Option<u64> = if record.is_test { .None } else { claim_sheet_preview(rs, j.world_name, graph, mut pending) }
+                expect_capture(mut targets, site, j.world_name, .JourneyStep { journey: ji, step: i, preview })?
+                if preview.is_some() {
+                    for edge in mut graph.transition_edges {
+                        if edge.source_screen_site_id != step.target_screen_site_id || edge.source_state_id != j.world_name { continue }
+                        let key = sample_control_key(edge.action_name, edge.trigger_node_id)
+                        edge.unavailable_in_sample = unavailable.contains("$site|${j.world_name}|$key")
+                    }
+                }
                 if rs.kind != "edit" && rs.expected_failure.is_empty() && titles.lookup(capture_key(site, j.world_name)) is .Some(title) {
                     if !title.is_empty() { step.state_summary = title.clone() }
                 }
@@ -164,6 +173,7 @@ pub fn write_viewer_bundle(
                 graph.render_backend = if render is .Simulator { "stebe_lang_native_simulator" } else { "stebe_lang_native_catalyst" }
                 attach_renders(out_dir, targets, expected_appearances(app.appearance), mut graph)?
             }
+            mark_uncaptured_sheets(mut graph)
             std.sys.Fs.write("$out_dir/application_screen_graph.pb", graph.encode())?
             std.sys.write_text("$out_dir/application_screen_graph.json", std.json.encode(graph))?
             std.sys.Fs.write("$out_dir/sample_data_scenarios.pb", scenes.encode())?

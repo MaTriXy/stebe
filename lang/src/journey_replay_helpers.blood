@@ -29,7 +29,7 @@ pub fn collect_flow_sheet_states(ir: FlowIR, modules: Vec<StebeModule>) -> Vec<s
     for md in ir.modals {
         if md.kind != "sheet" { continue }
         if find_sheet_component(modules, md.target_component) is .Some(c) {
-            let has_loc = for lv in c.locals { if !lv.is_focus { break true } } else { false }
+            let has_loc = comp_has_non_focus_local(c)
             if has_loc && seen.insert(c.name.text.clone()) {
                 out.push(c.name.text.clone())
             }
@@ -77,7 +77,7 @@ pub fn find_sheet_component(modules: Vec<StebeModule>, sheet_name: str) -> Optio
 
 pub fn sheet_has_state(modules: Vec<StebeModule>, sheet_name: str) -> bool {
     if find_sheet_component(modules, sheet_name) is .Some(c) {
-        for lv in c.locals { if !lv.is_focus { return true } }
+        return comp_has_non_focus_local(c)
     }
     false
 }
@@ -86,11 +86,9 @@ pub fn build_sheet_init_call_args(c: ComponentDecl, md: IRModal, payload_var: st
     let amap = Map.new<str, str>()
     for a in md.present_args {
         if !a.label.is_empty() && !a.is_action {
-            let ev = if !payload_var.is_empty() && !md.param_name.is_empty() && a.expr == md.param_name {
-                payload_var.clone()
-            } else {
-                map_token_expr(a.expr)
-            }
+            // The initializer closure binds the selected value under its
+            // source name. Preserve call labels and nested member paths.
+            let ev = map_token_expr(a.expr)
             amap.insert(a.label.clone(), move ev)
         }
     }
@@ -191,7 +189,7 @@ pub fn split_record_bindings(rb: str) -> Vec<str> {
 pub fn journey_mutates_local(rj: ResolvedJourney, ir: FlowIR, local_name: str) -> bool {
     for rs in rj.steps {
         if rs.kind == "selection" && rs.action_name == local_name { return true }
-        if rs.kind == "tap" || rs.kind == "emit" {
+        if rs.kind is "tap" | "swipe" | "emit" {
             if ir.find_transition(rs.action_name) is .Some(tr) {
                 if tr.set_var == local_name { return true }
             }
@@ -209,7 +207,7 @@ pub fn mutates_open_sheet(rj: ResolvedJourney, start: u64, resolved: i64, stop: 
         if step.kind == "capture" || step.kind == "assert" { continue }
         index += 1
         if stop >= 0 && index > stop { break }
-        if step.kind == "edit" { return true }
+        if step.kind == "edit" || step.sheet_step is .Present(_) { return true }
         if step.kind != "sheet_tap" { break }
         if modal is .Some(md) {
             for commit in md.commits { if commit.action_name == step.action_name { return true } }

@@ -1,0 +1,53 @@
+namespace stebe
+
+// The geometry transform can read display values. Its only output is a
+// component-local flag. No arbitrary Swift statements run during scrolling.
+pub struct ScrollObservation {
+    geometry: Token,
+    condition: ViewArg,
+    value: Token,
+    flag: Token,
+}
+
+fn Parser.parse_scroll_observation(mut p: Parser, move name: Token) -> ModifierCall fails { Problem } {
+    for word in ["(", "for", ":", "Bool", ".", "self", ")", "{"] { p.expect(word)? }
+    let g = p.expect_ident()?
+    p.expect("in")?
+    let condition = p.parse_view_arg()?
+    if condition.is_raw || condition.is_string_lit || condition.is_hex_lit || !condition.label.is_empty() {
+        fail err(condition.span, "E_SCROLL_OBSERVATION", "expected a boolean expression over geometry and declared view inputs")
+    }
+    for word in ["}", "action", ":", "{", "_", ","] { p.expect(word)? }
+    let value = p.expect_ident()?
+    p.expect("in")?
+    let flag = p.expect_ident()?
+    p.expect("=")?
+    p.expect(value.text)?
+    p.expect("}")?
+    ModifierCall { name: move name, args: [], children: [], has_block: true,
+        scroll: .Some(ScrollObservation { geometry: move g, condition: move condition, value: move value, flag: move flag }) }
+}
+
+fn check_scroll_observation(change: ScrollObservation, scope: ViewScope, owner: str) fails { Problem } {
+    if !scope.local_flags.contains(change.flag.text) || change.flag.text == change.value.text || scope.in_loop {
+        fail err(change.flag.span, "E_SCROLL_OBSERVATION", "a single scroll view must own a local Bool for '${change.flag.text}'")
+    }
+    let transform = scope.clone()
+    if !transform.names.insert(change.geometry.text.clone()) {
+        fail err(change.geometry.span, "E_SCROLL_OBSERVATION", "geometry shadows an existing input")
+    }
+    check_value(change.condition, owner, transform, .Render)?
+    let seen = false
+    for use in change.condition.uses {
+        let root = first_ident_segment(use.path)
+        if root == change.geometry.text { seen = true }
+        if root == change.flag.text { fail err(use.span, "E_SCROLL_OBSERVATION", "the transform depends on its own output") }
+    }
+    if !seen { fail err(change.geometry.span, "E_SCROLL_OBSERVATION", "the condition must read the observed scroll geometry") }
+}
+
+fn ScrollObservation.format(c: ScrollObservation, pad: str, swift: bool) -> str {
+    let predicate = if swift { map_token_expr(c.condition.expr) } else { c.condition.expr.clone() }
+    let initial = ".onScrollGeometryChange(for: Bool.self) { ${c.geometry.text} in\n$pad    $predicate\n"
+    "$initial$pad} action: { _, ${c.value.text} in\n$pad    ${c.flag.text} = ${c.value.text}\n$pad}"
+}

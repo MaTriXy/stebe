@@ -1,0 +1,93 @@
+namespace stebe
+
+// A child snapshot is a value captured at the tap, never a new query every
+// time the parent redraws. Indirection allows a detail to open another detail.
+fn emit_child_presenter(c: ComponentDecl, modules: Vec<StebeModule>, mut out: str) {
+    if c.presentations.is_empty() { return }
+    out.push("    indirect enum StebeChild: Identifiable {\n")
+    for a in c.presentations {
+        out.push("        case show_${a.name.text}(${a.target.text}.StebeState)\n")
+    }
+    out.push("        var id: String {\n            switch self {\n")
+    for a in c.presentations {
+        out.push("            case .show_${a.name.text}: return \"${a.name.text}\"\n")
+    }
+    out.push("            }\n        }\n    }\n")
+    out.push("    @State private var stebeChild: StebeChild?\n")
+    for a in c.presentations {
+        let .Some(child) = find_sheet_component(modules, a.target.text) else { continue }
+        let params = Vec.new<str>()
+        params.push("_ ${swift_ident(a.input.text)}: ${a.ty}")
+        for p in c.params {
+            if !p.is_effect { params.push("${swift_ident(p.name.text)}: ${p.ty}") }
+        }
+        let args = Vec.new<str>()
+        for p in child.params {
+            if p.is_effect { continue }
+            for arg in a.args {
+                if arg.label == p.name.text { args.push("${swift_ident(arg.label)}: ${map_token_expr(arg.expr)}") }
+            }
+        }
+        let target = a.target.text
+        let name = a.name.text
+        out.push("    @MainActor static func make_$name(${std.text.join(params, ", ")}) -> $target.StebeState {\n")
+        out.push("        $target.StebeState(${std.text.join(args, ", ")})\n    }\n")
+        let call = child_factory(c, a, "item", "self")
+        out.push("    private func ${swift_ident(name)}(_ item: ${a.ty}) {\n")
+        out.push("        guard stebeChild == nil else { return }\n        stebeChild = .show_$name($call)\n    }\n")
+    }
+}
+
+fn child_factory(c: ComponentDecl, a: SheetAction, input: str, parent: str) -> str {
+    let args = Vec.new<str>()
+    args.push(input.clone())
+    for p in c.params {
+        if p.is_effect { continue }
+        let pn = swift_ident(p.name.text)
+        args.push("$pn: $parent.$pn")
+    }
+    "${c.name.text}.make_${a.name.text}(${std.text.join(args, ", ")})"
+}
+
+fn emit_child_modal(c: ComponentDecl, modules: Vec<StebeModule>, mut out: str) {
+    if c.presentations.is_empty() { return }
+    out.push("        .sheet(item: $$stebeChild) { child in\n            switch child {\n")
+    for a in c.presentations {
+        let .Some(child) = find_sheet_component(modules, a.target.text) else { continue }
+        let args = Vec.new<str>()
+        for param in child.params {
+            let name = swift_ident(param.name.text)
+            if !param.is_effect { args.push("$name: state.$name"); continue }
+            for arg in a.args {
+                if arg.label == param.name.text { args.push("$name: ${map_token_expr(arg.expr)}") }
+            }
+        }
+        let target = a.target.text
+        out.push("            case .show_${a.name.text}(let state):\n")
+        out.push("                #if STEBE_EXPORT_HOST\n")
+        let live = std.text.join(args, ", ")
+        args.push("stebeInitialState: state")
+        out.push("                $target(${std.text.join(args, ", ")}).stebeTrackComponent(\"$target\", instanceID: \"${c.name.text}.sheet.${a.name.text}\").stebeWrapExportSheet()\n")
+        out.push("                #else\n                $target($live)\n                #endif\n")
+    }
+    out.push("            }\n        }\n")
+}
+
+fn emit_child_expectation(c: ComponentDecl, comps: Map<str, ComponentDecl>, mut out: str) {
+    if c.presentations.is_empty() { return }
+    out.push("        if let child = stebeSt.stebeChild {\n            switch child {\n")
+    for a in c.presentations {
+        let .Some(child) = comps.lookup(a.target.text) else { continue }
+        let args = Vec.new<str>()
+        for p in child.params {
+            let name = swift_ident(p.name.text)
+            if !p.is_effect { args.push("$name: state.$name") }
+        }
+        args.push("stebeInitialState: state")
+        args.push("acc: &acc")
+        out.push("            case .show_${a.name.text}(let state):\n")
+        out.push("                acc = StebeExpectAcc()\n                acc.comps.append(\"${a.target.text}\")\n")
+        out.push("                expect_comp_${a.target.text}(${std.text.join(args, ", ")})\n")
+    }
+    out.push("            }\n            return true\n        }\n")
+}

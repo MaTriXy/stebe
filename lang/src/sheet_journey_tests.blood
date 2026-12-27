@@ -1,0 +1,57 @@
+namespace stebe
+
+priv fn library_editor(target: str) -> str {
+    "module Books;
+    copy Words { close = \"Close\"; edit = \"Edit\"; }
+    sheet Rename(title: String) { Button(Words.close) { dismiss() } }
+    sheet Details(book: Book) {
+        action edit(entry: Book) { present $target; }
+        Button(Words.edit) { edit(book) }
+    }"
+}
+
+test "a child sheet must accept the selected record, and cannot invent a store read" {
+    let source = library_editor("Rename(title: entry.title)")
+    let project = compile_modules([parse_module("Books.stebe", source)?])?
+    let swift = emit_module_swift(project.modules[0], project, "base")
+    assert swift.contains("Rename.StebeState(title: entry.title)")
+    assert swift.contains("guard stebeChild == nil")
+    let formatted = format_stebe_source("Books.stebe", source)?
+    assert format_stebe_source("Books.stebe", formatted)? == formatted
+    for pair in [("Rename(title: book.title)", "E_ACTION_ARG"), ("Rename(text: entry.title)", "E_CALL_ARGS"),
+                 ("Rename(title: current.title)", "E_GLOBAL_STATE"), ("Unknown(title: entry.title)", "E_SHEET_REF")] {
+        assert compile_error([("Books.stebe", library_editor(pair.0))]).contains(pair.1)
+    }
+}
+
+test "scroll geometry can derive a local visibility flag, never invoke a callback or write a parent" {
+    let source = r#"module Books;
+sheet Reader(title: String) {
+    local past: Bool = false;
+    ScrollView { Text(title) }
+        .onScrollGeometryChange(for: Bool.self) { g in
+            g.contentOffset.y > g.containerSize.height
+        } action: { _, value in
+            past = value
+        }
+        .overlay { if past { Text(title) } }
+}"#
+    let formatted = format_stebe_source("Books.stebe", source)?
+    assert format_stebe_source("Books.stebe", formatted)? == formatted
+    let project = compile_modules([parse_module("Books.stebe", formatted)?])?
+    assert emit_module_swift(project.modules[0], project, "base").contains("past = value")
+    assert compile_error([("Books.stebe", source.replace("past = value", "title = value"))]).contains("E_SCROLL_OBSERVATION")
+    assert !compile_error([("Books.stebe", source.replace("past = value", "dismiss()"))]).is_empty()
+    assert compile_error([("Books.stebe", source.replace("g.containerSize.height", "Date.now"))]).contains("E_AMBIENT_SIDE_EFFECT")
+}
+
+test "picker state still gates a swipe when a second condition belongs to a live query" {
+    let ints = Map.new<str, i64>()
+    let counts = Map.new<str, u64>()
+    let bools = Map.new<str, bool>()
+    bools.insert("list", false)
+    let guard = "!(plan.locked || list) && !(store.full)"
+    assert eval_guard(guard, ints, bools, "", counts).is_none()
+    bools.insert("list", true)
+    assert eval_guard(guard, ints, bools, "", counts) == .Some(false)
+}

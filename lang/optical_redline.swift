@@ -18,7 +18,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-struct RectPt: Codable {
+struct RectPt: Codable, Equatable {
     let x: Double
     let y: Double
     let width: Double
@@ -502,9 +502,43 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         return true
     }
 
+    // SwiftUI can insert a native button between the accessibility wrapper
+    // and its painted label. Follow the actual hierarchy through that layer.
+    func isDescendant(_ child: ElementBox, of ancestor: ElementBox) -> Bool {
+        var current = child
+        var seen = Set<String>()
+        while let id = current.parent_node_id, !id.isEmpty, seen.insert(id).inserted,
+              let parent = elementById[id] {
+            if id == ancestor.node_id { return true }
+            current = parent
+        }
+        return false
+    }
+
+    // A row's accessibility label includes its child text, often with a
+    // value or hint appended. Its touch rectangle isn't a second glyph box.
+    let spokenLabels = Set(rawTextBoxes.filter { el in
+        guard el.is_interactive == true, el.swift_component_name == "AccessibilityNode",
+              el.is_text_truncated != true, el.is_clipped != true else {
+            return false
+        }
+        let combined = (el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let f = el.frame_pt
+        let enclosedChildren = rawTextBoxes.filter { other in
+            guard other.node_id != el.node_id, other.is_interactive != true else { return false }
+            let ot = (other.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ot.isEmpty, combined.contains(ot) else { return false }
+            return rectContains(f, other.frame_pt, tolerance: 2.0)
+        }
+        return enclosedChildren.count >= 2 || enclosedChildren.contains {
+            isDescendant($0, of: el) || (el.control_id?.isEmpty == false && $0.control_id == el.control_id)
+        }
+    }.map(\.node_id))
+    let textBoxes = rawTextBoxes.filter { !spokenLabels.contains($0.node_id) }
+
     // 0. Measurement coverage honesty — recompute observed elements directly from `elements[]`,
     //    NEVER trust JSON counters or unattributed placeholder strings!
-    let trimmedElementTexts = screen.elements.map {
+    let trimmedElementTexts = screen.elements.filter { !spokenLabels.contains($0.node_id) }.map {
         ($0.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
     let actualRealTextCount = UInt32(trimmedElementTexts.filter {
@@ -726,26 +760,6 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         }
     }
 
-    // A row's accessibility label includes its child text, often with a
-    // value or hint appended. Its touch rectangle isn't a second glyph box.
-    let textBoxes = rawTextBoxes.filter { el in
-        guard el.is_interactive == true, el.swift_component_name == "AccessibilityNode" else {
-            return true
-        }
-        let combined = (el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let f = el.frame_pt
-        let enclosedChildren = rawTextBoxes.filter { other in
-            guard other.node_id != el.node_id, other.is_interactive != true else { return false }
-            let ot = (other.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !ot.isEmpty, combined.contains(ot) else { return false }
-            return rectContains(f, other.frame_pt, tolerance: 2.0)
-        }
-        if enclosedChildren.contains(where: {
-            $0.parent_node_id == el.node_id || (el.control_id?.isEmpty == false && $0.control_id == el.control_id)
-        }) { return false }
-        return enclosedChildren.count < 2
-    }
-
     // 1. Text truncation (TEXT_TRUNCATED) and narrow-glyph clipping (TEXT_CLIPPED)
     for tb in textBoxes {
         let txt = (tb.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -940,10 +954,28 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
     }
 
     // 3b. Interactive hit target floor (< 44pt), excluding native iOS navigation bar and Form row sub-controls
-    for el in screen.elements where el.is_interactive == true
-        && !isNativeFormOrSystemInputChrome(el, byId: elementById, datePickerRects: datePickerRects)
-        && !isNativeBackButtonInnerElement(el, allElements: screen.elements)
-    {
+    let targets = screen.elements.filter { el in
+        el.is_interactive == true
+            && !isNativeFormOrSystemInputChrome(el, byId: elementById, datePickerRects: datePickerRects)
+            && !isNativeBackButtonInnerElement(el, allElements: screen.elements)
+    }
+    // The accessibility node can wrap the native button or be its child.
+    // Count that hit rectangle once, keeping the accessible name. Siblings,
+    // different control bindings and smaller nested targets remain distinct.
+    let targetIds = Set(targets.map(\.node_id))
+    var duplicateTargets = Set<String>()
+    for child in targets {
+        guard let id = child.parent_node_id, targetIds.contains(id), let parent = elementById[id],
+              parent.frame_pt == child.frame_pt, parent.scroll_step_index == child.scroll_step_index,
+              parent.control_id == child.control_id else { continue }
+        let (wrapper, button) = parent.swift_component_name == "AccessibilityNode" ? (parent, child) : (child, parent)
+        if wrapper.swift_component_name == "AccessibilityNode",
+           button.swift_component_name?.hasPrefix("ViewBasedUIButton") == true,
+           (button.rendered_text ?? "").isEmpty {
+            duplicateTargets.insert(button.node_id)
+        }
+    }
+    for el in targets where !duplicateTargets.contains(el.node_id) {
         let f = el.frame_pt
         if f.width > 1 && f.height > 1 && f.y >= 44 && f.maxY <= H + 2 {
             if f.width < 43.5 || f.height < 43.5 {
@@ -958,7 +990,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
                     measuredValue: "\(Int(f.width))x\(Int(f.height))pt",
                     expectedValue: ">=44x44pt",
                     fix: "expand hit region to at least 44x44pt via .frame(minWidth: 44, minHeight: 44) or native toolbar/control chrome",
-                    scrollStepIndex: 0
+                    scrollStepIndex: el.scroll_step_index ?? 0
                 ))
             }
         }

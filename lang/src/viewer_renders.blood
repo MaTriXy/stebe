@@ -86,11 +86,18 @@ priv fn convert_artifact(out: str, a: RenderArtifact, baseline: bool, target: Ca
     }
     if std.sys.Fs.stat("$out/$png")?.len == 0 { fail bundle_error(png, "empty reference image") }
     if std.sys.Fs.stat("$out/$thumbnail")?.len == 0 { fail bundle_error(thumbnail, "empty thumbnail") }
+    // Publish the same frame and measured geometry under the destination's
+    // canonical ID. The journey retains its own reference to these files.
+    if target.sheet_preview() is .Some(i) {
+        boxes.screen_site_id = graph.screen_sites[i].screen_site_id.clone()
+        if baseline { record_sheet_preview(target, mut graph) }
+    }
     std.sys.Fs.write("$out/$pb", boxes.encode())?
     if baseline { attach_frames(boxes, mut graph.transition_edges) }
-    let geometry = if target is .Screen { add_geometry(mut indexes, move boxes) } else { "" }
+    let site = boxes.screen_site_id.clone()
+    let geometry = if target is .Screen || target.sheet_preview().is_some() { add_geometry(mut indexes, move boxes) } else { "" }
     RenderedScreenFragmentRef {
-        screen_site_id: a.screen_site_id.clone(), state_id: a.state_id.clone(),
+        screen_site_id: move site, state_id: a.state_id.clone(),
         device_profile_id: a.device_profile_id.clone(), appearance: a.appearance.clone(),
         dynamic_type_size: a.dynamic_type_size.clone(), scenario_id: a.scenario_id.clone(),
         element_boxes_pb_path: move pb, reference_png_path: move png, thumbnail_png_path: move thumbnail,
@@ -101,6 +108,7 @@ priv fn convert_artifact(out: str, a: RenderArtifact, baseline: bool, target: Ca
 priv fn attach_capture(target: CaptureTarget, move fragment: RenderedScreenFragmentRef, mut graph: ApplicationScreenGraph) {
     let path = fragment.reference_png_path
     let capture = JourneyStepCaptureRef {
+        screen_site_id: fragment.screen_site_id.clone(),
         appearance: fragment.appearance.clone(), rendered_png_path: path.clone(),
         thumbnail_png_path: fragment.thumbnail_png_path.clone(),
         element_boxes_pb_path: fragment.element_boxes_pb_path.clone(),
@@ -113,25 +121,19 @@ priv fn attach_capture(target: CaptureTarget, move fragment: RenderedScreenFragm
             }
             graph.journeys[i].start_captures.push(move capture)
         },
-        .JourneyStep { journey, step } => {
+        .JourneyStep { journey, step, preview } => {
             if fragment.appearance == "light" || graph.journeys[journey].steps[step].rendered_png_path.is_empty() {
                 graph.journeys[journey].steps[step].rendered_png_path = path.clone()
             }
             graph.journeys[journey].steps[step].captures.push(move capture)
+            if preview.is_some() { graph.rendered_fragments.push(move fragment) }
         },
     }
 }
 
-priv fn convert_layout_audit(out: str) -> LayoutAuditReport
-    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
-{
+pub fn write_layout_audit_pb(out: str) needs { std.sys.Fs } fails { ProblemList, std.sys.IoError } {
     let audit = viewer_input<LayoutAuditReport>("$out/layout_audit.json")?
     std.sys.Fs.write("$out/layout_audit.pb", audit.encode())?
-    move audit
-}
-
-pub fn write_layout_audit_pb(out_dir: str) needs { std.sys.Fs } fails { ProblemList, std.sys.IoError } {
-    let _ = convert_layout_audit(out_dir)?
 }
 
 // A measured preview establishes layout facts for a single fixture. Even
@@ -156,7 +158,7 @@ fn attach_renders(out: str, targets: Map<str, CaptureTarget>, appearances: Vec<s
 {
     let manifest = "$out/renders/render_manifest.json"
     let entries = viewer_input<Vec<RenderArtifact>>(manifest)?
-    let audit = convert_layout_audit(out)?
+    let audit = viewer_input<LayoutAuditReport>("$out/layout_audit.json")?
     if audit.build_id != graph.build_id || audit.total_screens.to_u64() != entries.len() || entries.is_empty() {
         fail bundle_error(manifest, "layout audit does not match the current build")
     }
@@ -198,6 +200,16 @@ fn attach_renders(out: str, targets: Map<str, CaptureTarget>, appearances: Vec<s
     for i in 0..indexes.files.len() {
         std.sys.Fs.write("$out/${geometry_path(i)}", indexes.files[i].encode())?
     }
+    let remapped = false
+    for screen in mut audit.screens {
+        let key = capture_key(screen.screen_site_id, screen.state_id)
+        if targets.lookup(key) is .Some(target) && target.sheet_preview() is .Some(i) {
+            screen.screen_site_id = graph.screen_sites[i].screen_site_id.clone()
+            remapped = true
+        }
+    }
+    std.sys.Fs.write("$out/layout_audit.pb", audit.encode())?
+    if remapped { std.sys.write_text("$out/viewer_layout_audit.json", std.json.encode(audit))? }
     graph.layout_audit_pb_path = "layout_audit.pb"
     graph.all_screens_contact_sheet_path = "layout.png"
     apply_coverage(audit, mut graph)

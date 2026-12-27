@@ -18,6 +18,7 @@ pub fn resolve_and_verify_journey(
     let cur_ir = start_ir.clone()
     let phase = cur_ir.initial_phase.clone()
     let nav = Vec.new<str>()
+    let parents = Vec.new<SheetCaller>()
     let active_modal = ""
     let modal_kind = ""
     let modal_name = ""
@@ -82,48 +83,41 @@ pub fn resolve_and_verify_journey(
             rs.expected_modal_case = active_modal.clone()
             rs.step_value = st.value.clone()
             out_steps.push(move rs)
-        } else if st.kind.text == "dismiss" {
-            if active_modal.is_empty() {
-                fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' calls 'dismiss' in state '$cur_scr' when no sheet, alert, or dialog is active")
+        } else if (st.kind.text is "tap" | "dismiss") && modal_kind == "sheet" && !modal_sheet_q.is_empty() {
+            let action = if st.kind.text == "dismiss" { "dismiss" } else { st.target.clone() }
+            let matches = pick_sheet_controls(all_controls, modal_sheet_q, action, local_ints, modal_bools, sel_id, wsample, st.kind.span, j.name.text)?
+            if matches.is_empty() {
+                fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot tap '$action' inside sheet '$modal_sheet_q' (no enabled control wires it)")
             }
-            let cid = ""; let hlbl = "Dismiss"; let cg = ""; let cd = ""; let dcands = Vec.new<ControlCandidate>()
-            if modal_kind == "sheet" && !modal_sheet_q.is_empty() {
-                let wcs = pick_sheet_controls(all_controls, modal_sheet_q, "dismiss", local_ints, modal_bools, sel_id, wsample, st.kind.span, j.name.text)?
-                if wcs.is_empty() {
-                    fail err(st.kind.span, "E_JOURNEY_NO_CONTROL", "journey '${j.name.text}' cannot dismiss sheet '$modal_sheet_q': no enabled dismiss control exists")
+            let control = matches[0]
+            let previous_args = modal_present_args.clone()
+            let was_new = modal_is_new.clone()
+            let travel: SheetStep = .Stay
+            if sheet_named(modules, modal_sheet_q) is .Some(owner) && owner.presentation(action) is .Some(call) {
+                let child = enter_sheet(modules, call, modal_name)?
+                parents.push(SheetCaller { name: move modal_name, qualified: move modal_sheet_q,
+                    args: move modal_present_args, bools: move modal_bools, is_new: move modal_is_new })
+                modal_sheet_q = move child.qualified; modal_name = move child.name
+                modal_present_args = move child.args; modal_bools = move child.bools; modal_is_new = move child.is_new
+                travel = .Present(move call)
+            } else if control.dismisses_sheet() && st.expected_failure.is_empty() {
+                if (try parents.pop()) is .Ok(caller) {
+                    modal_sheet_q = move caller.qualified; modal_name = move caller.name
+                    modal_present_args = move caller.args; modal_bools = move caller.bools; modal_is_new = move caller.is_new
+                    travel = .Resume
+                } else {
+                    active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; modal_is_new = ""; pending_req = ""
                 }
-                let wc = wcs[0].clone()
-                cid = wc.control_id.clone(); hlbl = resolve_label(wc.label_expr, "dismiss", copy_map); cg = wc.guard_expr.clone(); cd = wc.disabled_expr.clone()
-                dcands = candidates_from_controls(wcs, copy_map)
             }
+            let after = active_site_id(ActiveSiteInfo { ir_name: cur_ir.name.clone(), cur_scr: cur_scr.clone(), active_modal: active_modal.clone(), modal_kind: modal_kind.clone(), modal_name: modal_name.clone() })
+            let location = SheetLocation { before: move before_site, after: move after, screen: move cur_scr,
+                world: wname.clone(), modal: active_modal.clone() }
+            out_steps.push(resolve_sheet_control(st, location, matches, previous_args, copy_map, was_new, move travel)?)
+        } else if st.kind.text == "dismiss" {
+            if active_modal.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' has no active presentation") }
             active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; modal_is_new = ""; pending_req = ""
-            let rs = mk_step(StepBase { kind: "dismiss", before: before_site, after: "${cur_ir.name}.$cur_scr", world: wname.clone(), act: "dismiss", lbl: hlbl.clone(), exp_scr: cur_scr.clone(), rec_id: sel_id.clone(), summary: humanize_ident(cur_scr) })
-            rs.control_id = move cid; rs.control_guard_expr = move cg; rs.control_disabled_expr = move cd; rs.candidates = move dcands
-            out_steps.push(move rs)
-        } else if st.kind.text == "tap" && !active_modal.is_empty() && modal_kind == "sheet" {
-            let matched = pick_sheet_controls(all_controls, modal_sheet_q, st.target, local_ints, modal_bools, sel_id, wsample, st.kind.span, j.name.text)?
-            if matched.is_empty() {
-                fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot tap '${st.target}' inside sheet '$modal_sheet_q' (no enabled control wires it)")
-            }
-            let ctrl = matched[0].clone()
-            let save_eff = for pa in modal_present_args { if pa.label == st.target { break pa.expr.clone() } } else { "" }
-            check_expected_failure(st, ctrl)?
-            let lbl = resolve_label(ctrl.label_expr, st.target, copy_map)
-            let saved_is_new = modal_is_new.clone()
-            if ctrl.target_kind == "dismiss" || ctrl.target_name.ends_with("+dismiss") || (ctrl.target_kind == "commit" && st.expected_failure.is_empty()) {
-                active_modal = ""; modal_kind = ""; modal_name = ""; modal_sheet_q = ""; modal_is_new = ""
-            }
-            let after_site = active_site_id(ActiveSiteInfo { ir_name: cur_ir.name.clone(), cur_scr: cur_scr.clone(), active_modal: active_modal.clone(), modal_kind: modal_kind.clone(), modal_name: modal_name.clone() })
-            let rs = mk_step(StepBase { kind: "sheet_tap", before: before_site, after: after_site, world: wname.clone(), act: st.target.clone(), lbl: lbl.clone(), exp_scr: cur_scr, rec_id: sel_id.clone(), summary: lbl })
-            rs.control_id = ctrl.control_id.clone(); rs.expected_modal_case = active_modal.clone()
-            rs.step_value = st.value.clone(); rs.sheet_save_effect = move save_eff
-            rs.expected_failure = st.expected_failure.clone()
-            if !st.expected_failure.is_empty() { rs.state_summary = resolve_label(feedback_copy(ctrl.feedback, st.expected_failure), st.expected_failure, copy_map) }
-            rs.control_action_arg = raw_action_arg(ctrl.action_arg)
-            rs.control_guard_expr = ctrl.guard_expr.clone(); rs.control_disabled_expr = ctrl.disabled_expr.clone()
-            rs.sheet_is_new = move saved_is_new; rs.candidates = candidates_from_controls(matched, copy_map)
-            out_steps.push(move rs)
-        } else if st.kind.text == "tap" || st.kind.text == "emit" {
+            out_steps.push(mk_step(StepBase { kind: "dismiss", before: before_site, after: "${cur_ir.name}.$cur_scr", world: wname.clone(), act: "dismiss", lbl: "Dismiss", exp_scr: cur_scr.clone(), rec_id: sel_id.clone(), summary: humanize_ident(cur_scr) }))
+        } else if st.kind.text is "tap" | "swipe" | "emit" {
             let want_event = st.kind.text == "emit"
             if !active_modal.is_empty() {
                 fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot ${st.kind.text} '${st.target}' while modal '$active_modal' is active; dismiss it first")
@@ -156,13 +150,13 @@ pub fn resolve_and_verify_journey(
             if !want_event {
                 let failed_guard = ""; let disabled_hit = ""; let unres_guard = ""
                 for wc in cur_ir.controls {
-                    if wc.from_state != cur_scr || wc.action_name != st.target { continue }
+                    if wc.from_state != cur_scr || wc.action_name != st.target || !matches_gesture(wc, st.direction) { continue }
                     if !wc.disabled_expr.is_empty() && eval_guard(wc.disabled_expr, local_ints, local_bools, sel_id, wsample.child_counts) == .Some(true) {
                         disabled_hit = wc.disabled_expr.clone(); continue
                     }
                     let ev = eval_guard(wc.guard_expr, local_ints, local_bools, sel_id, wsample.child_counts)
                     if ev == .Some(false) { failed_guard = wc.guard_expr.clone(); continue }
-                    if ev.is_none() && guard_requires_static_eval(wc.guard_expr, cur_ir.locals) && !guard_has_true_conjunct(wc.guard_expr, local_ints, local_bools, sel_id, wsample.child_counts) {
+                    if ev.is_none() && unresolved_local(wc.guard_expr, cur_ir.locals, local_ints, local_bools, sel_id, wsample.child_counts) {
                         unres_guard = wc.guard_expr.clone(); continue
                     }
                     live_cands.push(wc.clone())
@@ -207,7 +201,7 @@ pub fn resolve_and_verify_journey(
                 if want_event && !tr.is_event { fail err(st.kind.span, "E_JOURNEY_EMIT_ACTION", "journey '${j.name.text}' uses 'emit' on UI action '${st.target}'; use 'tap ${st.target}'") }
                 if !want_event && tr.is_event { fail err(st.kind.span, "E_JOURNEY_TAP_EVENT", "journey '${j.name.text}' cannot 'tap' external event '${st.target}' (no UI control triggers it; use 'emit ${st.target}')") }
                 if !vec_contains_str(tr.from_states, cur_scr) { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' invokes '${st.target}' in state '$cur_scr', where it is illegal") }
-                if !want_event && picked_cid.is_empty() { fail err(st.kind.span, "E_JOURNEY_NO_CONTROL", "journey '${j.name.text}' cannot tap '${st.target}' in '$cur_scr': no rendered control triggers it") }
+                if !want_event && picked_cid.is_empty() { fail err(st.kind.span, "E_JOURNEY_NO_CONTROL", "journey '${j.name.text}' no enabled ${st.kind.text} control triggers '${st.target}' in '$cur_scr'") }
                 pending_req = ""
                 apply_set_clause(tr, mut local_ints, mut local_bools)
                 if tr.kind == "push" { nav.push(tr.target_state.clone()) }
@@ -241,7 +235,7 @@ pub fn resolve_and_verify_journey(
                 }
             } else if !want_event && cur_ir.find_request(st.target) is .Some(rq) {
                 if !vec_contains_str(rq.from_states, cur_scr) { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' starts request '${st.target}' in state '$cur_scr', where it is illegal") }
-                if picked_cid.is_empty() { fail err(st.kind.span, "E_JOURNEY_NO_CONTROL", "journey '${j.name.text}' cannot tap request '${st.target}' in '$cur_scr': no rendered control triggers it") }
+                if picked_cid.is_empty() { fail err(st.kind.span, "E_JOURNEY_NO_CONTROL", "journey '${j.name.text}' no enabled ${st.kind.text} control triggers request '${st.target}' in '$cur_scr'") }
                 phase = rq.pending_state.clone(); nav = Vec.new<str>(); pending_req = rq.name.clone()
                 step_sum = humanize_ident(rq.pending_state)
             } else {
@@ -251,7 +245,7 @@ pub fn resolve_and_verify_journey(
             let nxt_scr = if !nav.is_empty() { nav[nav.len() - 1].clone() } else { phase.clone() }
             let after_site = active_site_id(ActiveSiteInfo { ir_name: cur_ir.name.clone(), cur_scr: nxt_scr.clone(), active_modal: active_modal.clone(), modal_kind: modal_kind.clone(), modal_name: modal_name.clone() })
             let rs = mk_step(StepBase { kind: st.kind.text.clone(), before: before_site, after: after_site, world: wname.clone(), act: st.target.clone(), lbl: picked_lbl, exp_scr: nxt_scr, rec_id: sel_id.clone(), summary: step_sum })
-            rs.control_id = move picked_cid; rs.expected_modal_case = active_modal.clone(); rs.step_value = st.value.clone()
+            rs.direction = st.direction.clone(); rs.control_id = move picked_cid; rs.expected_modal_case = active_modal.clone(); rs.step_value = st.value.clone()
             rs.control_guard_expr = move p_guard; rs.control_disabled_expr = move p_dis
             rs.control_record_binding = move p_rb; rs.control_action_arg = move p_arg; rs.sheet_is_new = modal_is_new.clone()
             if !want_event { rs.candidates = candidates_from_controls(live_cands, copy_map) }
@@ -301,7 +295,7 @@ pub fn resolve_and_verify_journey(
             rs.expected_modal_case = active_modal.clone()
             out_steps.push(move rs)
         } else {
-            fail err(st.kind.span, "E_JOURNEY_STEP", "unknown journey verb '${st.kind.text}' (expected tap, emit, reply, timeout, tab, pop, dismiss, edit, assert, or capture)")
+            fail err(st.kind.span, "E_JOURNEY_STEP", "unknown journey verb '${st.kind.text}' (expected tap, swipe, emit, reply, timeout, tab, pop, dismiss, edit, assert, or capture)")
         }
         let last = out_steps.len() - 1
         let tab = selected_tab(cur_ir, out_steps[last])

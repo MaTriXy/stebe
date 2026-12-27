@@ -27,6 +27,7 @@ pub fn emit_journey_replay_steps(
     machines.insert(active_tab.clone(), m_idx)
     let step_idx = 0u64
     let draft_idx = 0u64
+    let callers = Vec.new<ReplayCaller>()
     let cur_state_var = ""
     let cur_sheet_name = ""
     let cur_sheet_init_args = ""
@@ -86,7 +87,7 @@ pub fn emit_journey_replay_steps(
                 record_controls: record_expectations, resolved_step_idx: resolved_seen,
                 rs: rs.clone(), modules: modules.clone(),
             }, mut out)
-            cur_state_var = ""; cur_sheet_name = ""; cur_sheet_init_args = ""; cur_modal_case = ""
+            if callers.is_empty() { cur_state_var = ""; cur_sheet_name = ""; cur_sheet_init_args = ""; cur_modal_case = "" }
         } else if rs.kind == "sheet_tap" {
             emit_sheet_tap_candidates(pad, SheetOpCtx {
                 jname: rj.name.clone(), mvar: mvar.clone(), sheet_name: cur_sheet_name.clone(),
@@ -97,7 +98,7 @@ pub fn emit_journey_replay_steps(
             if rs.expected_modal_case.is_empty() {
                 cur_state_var = ""; cur_sheet_name = ""; cur_sheet_init_args = ""; cur_modal_case = ""
             }
-        } else if rs.kind == "tap" || rs.kind == "emit" {
+        } else if rs.kind is "tap" | "swipe" | "emit" {
             let cur_scr = extract_screen_from_site(rs.screen_site_id)
             let tr_opt = cur_ir.find_transition(rs.action_name)
             let rq_opt = cur_ir.find_request(rs.action_name)
@@ -126,7 +127,7 @@ pub fn emit_journey_replay_steps(
                 }
             }
 
-            if rs.kind == "tap" && !rs.candidates.is_empty() {
+            if (rs.kind is "tap" | "swipe") && !rs.candidates.is_empty() {
                 let hoisted_ticket = ""
                 if tr_opt.is_none() && rq_opt is .Some(rq0) {
                     hoisted_ticket = "ticket_${step_idx}_${rq0.name}"
@@ -199,18 +200,6 @@ pub fn emit_journey_replay_steps(
                 } else {
                     cur_state_var = ""
                     cur_sheet_init_args = ""
-                    if find_sheet_component(modules, cur_sheet_name) is .Some(scomp) {
-                        if next_modal_opt is .Some(nmd) {
-                            let mpay = ""
-                            if next_modal_has_payload && !next_modal_param_name.is_empty() {
-                                draft_idx += 1
-                                mpay = "stebeModalPayload_$draft_idx"
-                                out.push("${pad}guard case .${swift_ident(cur_modal_case)}(let $mpay) = $mvar.activeModal else { preconditionFailure(\"journey ${rj.name}: expected active modal $cur_modal_case\") }\n")
-                                out.push("${pad}_ = $mpay\n")
-                            }
-                            cur_sheet_init_args = build_sheet_init_call_args(scomp, nmd, mpay)
-                        }
-                    }
                 }
             }
         } else if rs.kind == "reply" {
@@ -256,6 +245,28 @@ pub fn emit_journey_replay_steps(
             }
         }
 
+        match rs.sheet_step {
+            .Present(call) => {
+                callers.push(ReplayCaller { owner: move cur_sheet_name, state: cur_state_var.clone(), action: call.name.text.clone() })
+                draft_idx += 1
+                let child = "stebeSheet_$draft_idx"
+                out.push("${pad}guard case .show_${call.name.text}(var $child) = $cur_state_var.stebeChild else { preconditionFailure(\"journey ${rj.name}: child sheet did not open\") }\n")
+                out.push("${pad}_ = $child\n")
+                cur_state_var = move child
+                cur_sheet_name = call.target.text.clone()
+            },
+            .Resume => {
+                if (try callers.pop()) is .Ok(caller) {
+                    cur_sheet_name = move caller.owner
+                    cur_state_var = move caller.state
+                    out.push("${pad}$cur_state_var.stebeChild = nil\n")
+                }
+            },
+            .Stay => {},
+        }
+        if !callers.is_empty() && (rs.kind is "edit" | "dismiss" | "sheet_tap") {
+            write_child_states(callers, cur_state_var, pad, mut out)
+        }
         if !rs.selected_tab.is_empty() {
             let .Some(nq) = tab_flows.lookup(rs.selected_tab) else { continue }
             let .Some(nir) = find_flow_ir(all_irs, nq) else { continue }
@@ -284,7 +295,7 @@ pub fn emit_journey_replay_steps(
         }
         if is_resolved_step {
             if record_expectations && journey_needs_step_captures(app, rj, all_irs) {
-                let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, SheetStateOverride { sheet_name: cur_sheet_name.clone(), swift_var: cur_state_var.clone() })
+                let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, root_override(callers, cur_sheet_name, cur_state_var))
                 out.push("${pad}recordExpectation(\"journey.${rj.name}.step_$resolved_seen\", \"${rj.world_name}\", $ecall)\n")
             }
             if stop_after_resolved_idx >= 0 && resolved_seen == stop_after_resolved_idx { break }
@@ -292,8 +303,9 @@ pub fn emit_journey_replay_steps(
         }
     }
 
+    let root = root_override(callers, cur_sheet_name, cur_state_var)
     ReplayResult {
-        final_ir: move cur_ir, machine_var: move mvar, sheet_override_sheet: move cur_sheet_name,
-        sheet_override_var: move cur_state_var, active_tab: move active_tab,
+        final_ir: move cur_ir, machine_var: move mvar, sheet_override_sheet: move root.sheet_name,
+        sheet_override_var: move root.swift_var, active_tab: move active_tab,
     }
 }

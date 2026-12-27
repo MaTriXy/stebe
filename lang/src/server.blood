@@ -24,28 +24,24 @@ priv fn serve_project(source: str, output: str, cli: Arguments) -> u8
     command.stderr = .Inherit
 
     let hash = source_digest(source)?
-    let publication = published_preview(output)
-    let fresh = publication is .Some(build) && build.source_tree_hash == hash
-    if !fresh || (!skip_render && !(std.sys.Fs.exists("$output/layout_audit.pb")?)) {
-        if !compile_preview(command) { return 1 }
-        publication = published_preview(output)
+    let publication = matching_preview(output, hash, skip_render)
+    if publication.is_none() {
+        publication = compile_preview(command, source, output, skip_render)
     }
-    let .Some(current) = move publication else {
-        fail ProblemList { items: [err(span_of(output, 1, 1), "E_PREVIEW", "build did not publish a viewer bundle")] }
-    }
+    let .Some(current) = move publication else { return 1 }
 
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
     provide {
         http.SseHub.Memory(http.SseHubConfig {}),
         http.WorkerLane.None, http.PipeLane.None, http.Ticker.None,
-        PreviewStatus(current.build_id), PreviewRoutes(canvas, output)
+        PreviewStatus(current), PreviewRoutes(canvas, output)
     } {
         let (server, handle) = http.BoundServer.bind(move config)?
         defer handle.release()
         std.sys.Stdio.eprintln("Stebe preview listening on port ${handle.port()}")
         scope {
-            let watcher = fork { watch_preview(source, output, command, current) }
+            let watcher = fork { watch_preview(source, output, command, current, skip_render) }
             defer std.tasks.Task.cancel(move watcher)
             try {
                 server.run_on_signals(signals)?
@@ -69,13 +65,25 @@ priv layer PreviewRoutes(canvas: str, output: str): http.Exchange
         if meta.match_status == 405 { return .Reply(http.Response.wrong_method("GET, HEAD")) }
         if meta.route_id == 1 && req.method() is .Get {
             if !http.SseHub.subscribe(meta.conn_id, "build") { return .Reply(http.Response.status(503)) }
-            let data = LivePreview.connected()
+            let data = std.json.encode(LivePreview.current())
             let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame { event: "connected", data: move data })
             return .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 20_000 } }
         }
         if meta.route_id != 2 { return .Reply(http.Response.status(404)) }
         let path = std.bytes.to_str(req.path()) ?? ""
-        .Reply(preview_file(req, path, canvas, output))
+        let current = LivePreview.current()
+        let root = if current.layout_failed { "$output.failed-layout" } else { output.clone() }
+        let response = preview_file(req, path, canvas, root, current)
+        // The compiler swaps whole directories. Check the version after the
+        // read so a new capture can never appear under an older graph's URL.
+        if path.starts_with("/artifacts/") || path.starts_with("/api/") {
+            let .Some(build) = read_build_status(root) else { return .Reply(http.Response.status(409)) }
+            if build.build_id != current.build_id { return .Reply(http.Response.status(409)) }
+            if current.layout_failed {
+                return .Reply(response.with_header("X-Stebe-Build-Status", "failed-layout"))
+            }
+        }
+        .Reply(move response)
     }
 }
 
@@ -96,7 +104,7 @@ priv fn serve_asset(req: http.Request, root: str, name: str, cache: str) -> http
 
 // The output also contains generated Swift, build intermediates and the app.
 // Only the viewer's public bundle and its three inspection endpoints belong here.
-priv fn preview_file(req: http.Request, path: str, canvas: str, output: str) -> http.Response needs { std.sys.Fs } {
+priv fn preview_file(req: http.Request, path: str, canvas: str, output: str, current: PreviewState) -> http.Response needs { std.sys.Fs } {
     if path.contains("/.") || path.contains("%") { return http.Response.status(404) }
     if path == "/apps.json" {
         return http.Response.ok("{\"apps\":[],\"live\":true}").with_content_type("application/json").with_header("Cache-Control", "no-store")
@@ -104,14 +112,19 @@ priv fn preview_file(req: http.Request, path: str, canvas: str, output: str) -> 
     if path == "/" || path == "/index.html" { return static_file(req, canvas, "index.html") }
     if path == "/api/graph" { return static_file(req, output, "application_screen_graph.json") }
     if path == "/api/scenarios" { return static_file(req, output, "sample_data_scenarios.json") }
-    if path == "/api/audit" { return static_file(req, output, "layout_audit.json") }
+    if path == "/api/audit" {
+        if std.sys.Fs.exists("$output/viewer_layout_audit.json") ?? false {
+            return static_file(req, output, "viewer_layout_audit.json")
+        }
+        return static_file(req, output, "layout_audit.json")
+    }
 
     if (try std.text.strip_prefix(path, "/artifacts/")) is .Ok(name) {
         let capture = name.starts_with("renders/") && name.split("/").len() == 2 &&
             (name.ends_with(".element_boxes.pb") || name.ends_with(".geometry.pb") || name.ends_with(".png"))
         if capture || name == "application_screen_graph.pb" || name == "sample_data_scenarios.pb" ||
             name == "layout_audit.pb" || name == "layout.png" {
-            return versioned_file(req, output, name)
+            return versioned_file(req, output, name, current.build_id)
         }
     }
     if (path.starts_with("/js/") && path.ends_with(".js")) ||
@@ -121,9 +134,7 @@ priv fn preview_file(req: http.Request, path: str, canvas: str, output: str) -> 
     http.Response.status(404)
 }
 
-// The compiler swaps the entire bundle atomically. Check the version after
-// the file read so a newer capture cannot appear under an older graph's URL.
-priv fn versioned_file(req: http.Request, output: str, name: str) -> http.Response needs { std.sys.Fs } {
+priv fn versioned_file(req: http.Request, output: str, name: str, id: str) -> http.Response needs { std.sys.Fs } {
     if req.query().is_empty() { return static_file(req, output, name) }
     let .Ok(raw) = try std.bytes.to_str(req.query()) else { return http.Response.status(400) }
     let .Ok(pairs) = try http.parse_query_pairs(raw) else { return http.Response.status(400) }
@@ -134,8 +145,6 @@ priv fn versioned_file(req: http.Request, output: str, name: str) -> http.Respon
         version = pair.1.clone()
     }
     if version.is_empty() { return static_file(req, output, name) }
-    let response = serve_asset(req, output, name, "private, max-age=3600, immutable")
-    let .Some(build) = published_preview(output) else { return http.Response.status(409) }
-    if build.build_id != version { return http.Response.status(409) }
-    move response
+    if id != version { return http.Response.status(409) }
+    serve_asset(req, output, name, "private, max-age=3600, immutable")
 }

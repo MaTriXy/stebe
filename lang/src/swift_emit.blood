@@ -2,6 +2,7 @@ namespace stebe
 
 priv fn emit_component_swift(
     c: ComponentDecl,
+    modules: Vec<StebeModule>,
     mod_name: str,
     file_path: str,
     body: ViewNode,
@@ -18,6 +19,7 @@ priv fn emit_component_swift(
     let protocol_name = if c.button_style { "ButtonStyle" } else { "View" }
     out.push("${vis}struct ${c.name.text}: $protocol_name {\n")
     emit_layout_environment(c, mut out)
+    for field in c.gestures { out.push("    @GestureState private var ${field.text}: CGSize = .zero\n") }
     if uses_motion_environment(body) {
         out.push("    @Environment(\\.accessibilityReduceMotion) private var stebeReduceMotion\n")
     }
@@ -32,6 +34,7 @@ priv fn emit_component_swift(
     }
     if uses_dismiss { out.push("    @Environment(\\.dismiss) private var dismiss\n") }
     if has_commit { emit_sheet_commit_methods(c, mut out) }
+    emit_child_presenter(c, modules, mut out)
     let val_params = Vec.new<str>()
     let val_call_args = Vec.new<str>()
     for p in c.params {
@@ -41,9 +44,10 @@ priv fn emit_component_swift(
         if p.is_binding { val_call_args.push("$pn: $pn.wrappedValue") }
         else { val_call_args.push("$pn: $pn") }
     }
-    let has_non_focus_locals = for lv in c.locals { if !lv.is_focus { break true } } else { false }
+    let has_non_focus_locals = comp_has_non_focus_local(c)
     if has_non_focus_locals {
         out.push("    public struct StebeState {\n")
+        if !c.presentations.is_empty() { out.push("        var stebeChild: StebeChild?\n") }
         if has_commit { out.push("        var stebeCommitFailure: LocalizedStringResource?\n") }
         for p in c.params {
             if !p.is_effect { out.push("        public let ${swift_ident(p.name.text)}: ${p.ty}\n") }
@@ -79,6 +83,7 @@ priv fn emit_component_swift(
         out.push("    #if STEBE_EXPORT_HOST\n")
         out.push("    public init(${std.text.join(export_init_params, ", ")}) {\n")
         out.push("        let stebeState = stebeInitialState ?? StebeState(${std.text.join(val_call_args, ", ")})\n")
+        if !c.presentations.is_empty() { out.push("        self._stebeChild = State(initialValue: stebeState.stebeChild)\n") }
         if has_commit { out.push("        self._stebeCommitFailure = State(initialValue: stebeState.stebeCommitFailure)\n") }
         for p in c.params {
             let pn = swift_ident(p.name.text)
@@ -122,8 +127,33 @@ priv fn emit_component_swift(
     if has_commit { out.push("        VStack(spacing: 0) {\n") }
     emit_view_swift(body, if has_commit { 3u64 } else { 2u64 }, vctx, mut out)
     if has_commit { emit_sheet_commit_feedback(c, mut out) }
+    emit_child_modal(c, modules, mut out)
     emit_focus_init_task(c.locals, mut out)
     out.push("    }\n}\n#sourceLocation()\n\n")
+}
+
+// Tokens share one application namespace. Declare each Swift namespace
+// exactly once, even when separate features contribute their own tokens.
+priv fn emit_project_tokens(m: StebeModule, modules: Vec<StebeModule>, tint: str, mut out: str) {
+    if m.tokens_decls.is_empty() { return }
+    let tokens = m.tokens_decls[0].clone()
+    let first = true
+    for source in modules {
+        for td in source.tokens_decls {
+            if first {
+                if m.name.text != source.name.text { return }
+                first = false
+                continue
+            }
+            tokens.colors.append_move(td.colors.clone())
+            tokens.spaces.append_move(td.spaces.clone())
+            tokens.radii.append_move(td.radii.clone())
+            tokens.hit_targets.append_move(td.hit_targets.clone())
+            tokens.types.append_move(td.types.clone())
+            tokens.icons.append_move(td.icons.clone())
+        }
+    }
+    emit_tokens_swift(tokens, tint, mut out)
 }
 
 pub fn emit_module_swift(m: StebeModule, project: CompiledProject, active_variant: str) -> str {
@@ -132,13 +162,16 @@ pub fn emit_module_swift(m: StebeModule, project: CompiledProject, active_varian
     out.push("\n")
 
     let tint = app_tint(all_modules)
-    for td in m.tokens_decls { emit_tokens_swift(td, tint, mut out) }
+    emit_project_tokens(m, all_modules, tint, mut out)
     emit_motions_swift(m, all_modules, mut out)
     for pal in m.palettes { emit_palette_swift(pal, mut out) }
     for r in m.roles { emit_role_swift(r, all_modules, mut out) }
     for cp in m.copies { emit_copy_swift(cp, mut out) }
     for svc in m.services { emit_service_swift(svc, mut out) }
     emit_module_primitive_helpers(m, mut out)
+    for c in m.components {
+        if !c.gestures.is_empty() { out.push(swipe_helper_swift()); break }
+    }
     let comp_names = collect_component_names(all_modules)
     let copy_map = build_copy_text_map(all_modules)
     let copy_keys = Set.new<str>()
@@ -155,7 +188,7 @@ pub fn emit_module_swift(m: StebeModule, project: CompiledProject, active_varian
                 }
             }
         }
-        emit_component_swift(c, m.name.text, m.file_path, chosen_body, !tint.is_empty(), comp_names, control_map, copy_keys, mut out)
+        emit_component_swift(c, all_modules, m.name.text, m.file_path, chosen_body, !tint.is_empty(), comp_names, control_map, copy_keys, mut out)
     }
     for f in m.flows {
         let chosen_views = f.views.clone()

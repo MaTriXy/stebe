@@ -1,0 +1,55 @@
+namespace stebe
+
+// Velocity is in points per second. Require some movement in the same
+// direction for a flick. A diagonal release resolves to at most one event.
+fn swipe_helper_swift() -> str {
+    r#"
+private enum StebeSwipe {
+    case left, right, up, down
+
+    static func release(_ translation: CGSize, velocity: CGSize) -> Self? {
+        let x = translation.width, y = translation.height
+        if -y > abs(x) && (y < -84 || (y < -24 && velocity.height < -520)) { return .up }
+        if x > 100 || (x > 12 && velocity.width > 520) { return .right }
+        if x < -100 || (x < -12 && velocity.width < -520) { return .left }
+        if y > 130 || (y > 12 && velocity.height > 520) { return .down }
+        return nil
+    }
+}
+
+"#
+}
+
+// SwiftUI owns cancellation and reset. Dispatch at release, never from
+// an animation completion that could outlive the displayed value.
+fn emit_swipe_swift(md: ModifierCall, pad: str, ctx: ViewEmitCtx, mut out: str) {
+    let offset = md.args[0]
+    out.push("\n${pad}    .animation(!stebeReduceMotion && ${offset.root_ident} == .zero ? .interpolatingSpring(stiffness: 320, damping: 34) : nil, value: ${offset.root_ident})")
+    out.push("\n${pad}    .highPriorityGesture(DragGesture(minimumDistance: 8, coordinateSpace: .global)")
+    out.push("\n${pad}        .updating(${offset.expr}) { drag, state, transaction in")
+    out.push("\n${pad}            transaction.disablesAnimations = true")
+    out.push("\n${pad}            state = drag.translation")
+    out.push("\n${pad}        }")
+    out.push("\n${pad}        .onEnded { drag in")
+    out.push("\n${pad}            switch StebeSwipe.release(drag.translation, velocity: drag.velocity) {")
+    for a in md.args {
+        if !a.is_handler { continue }
+        let arg = if a.action_arg.is_empty() { "" } else { "self.${swift_ident(a.action_arg)}" }
+        out.push("\n${pad}            case .${a.label}: self.${swift_ident(a.action_target)}($arg)")
+    }
+    out.push("\n${pad}            default: break\n${pad}            }\n${pad}        })")
+    for a in md.args {
+        if a.is_handler { emit_ctrl_track(ctx, a.span, a.action_target, pad, mut out) }
+    }
+}
+
+fn emit_swipe_candidates(md: ModifierCall, ctx: CompWalkCtx, pad: str, mut out: str) {
+    for a in md.args {
+        if !a.is_handler { continue }
+        let id = lookup_ctrl_identity(ctx.control_map, ctx.owner_qname, ctx.state_name, a.span, a.action_target)
+        let arg = if a.action_arg.is_empty() { "" } else { ", ${swift_ident(a.action_arg)}" }
+        out.push("${pad}if stebeHits.accepts(.${a.label}) {\n")
+        out.push("${pad}    ${swift_ident(a.action_target)}(\"${escape_swift_str(id.0)}\", \"${escape_swift_str(id.1)}\", false$arg)\n")
+        out.push("${pad}}\n")
+    }
+}

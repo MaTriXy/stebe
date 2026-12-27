@@ -17,7 +17,7 @@ priv fn navigation_kind(op: str) -> NavigationTransitionKind {
 
 // One model-checker edge may have multiple distinct UI controls. Retain
 // each control's own ID and copy. A visual label is never an identifier.
-priv fn describe_edge(ir: FlowIR, step: CheckedScreenEdge, copy: Map<str, str>) -> Vec<NavigationTransitionEdge> {
+priv fn describe_edge(proj: CompiledProject, ir: FlowIR, step: CheckedScreenEdge, copy: Map<str, str>) -> Vec<NavigationTransitionEdge> {
     let edge = NavigationTransitionEdge {
         source_screen_site_id: step.source_site_id.clone(),
         target_screen_site_id: step.target_site_id.clone(),
@@ -57,6 +57,11 @@ priv fn describe_edge(ir: FlowIR, step: CheckedScreenEdge, copy: Map<str, str>) 
             edge.transition_kind = .Dismiss
         },
         .Dismiss => {
+            for sheet in proj.sheet_sites {
+                if sheet.site != step.source_site_id { continue }
+                let buttons = sheet_return_edges(proj, sheet, step.target_site_id, copy, ir.name)
+                if !buttons.is_empty() { return move buttons }
+            }
             edge.action_name = "dismiss"
             edge.transition_kind = .Dismiss
         },
@@ -101,21 +106,26 @@ priv fn describe_edge(ir: FlowIR, step: CheckedScreenEdge, copy: Map<str, str>) 
     move result
 }
 
+fn register_viewer_edge(move edge: NavigationTransitionEdge, world: str, mut flow: NamedUserFlow, mut graph: ApplicationScreenGraph) {
+    edge.edge_id = "e-${graph.transition_edges.len() + 1}"
+    edge.scenario_id = world.clone()
+    edge.source_state_id = world.clone()
+    edge.target_state_id = world.clone()
+    flow.edge_ids.push(edge.edge_id.clone())
+    graph.transition_edges.push(move edge)
+}
+
 priv fn add_transitions(
-    ir: FlowIR, copy: Map<str, str>, mut flow: NamedUserFlow, mut graph: ApplicationScreenGraph,
+    proj: CompiledProject, ir: FlowIR, copy: Map<str, str>, mut flow: NamedUserFlow, mut graph: ApplicationScreenGraph,
 ) {
+    let worlds = graph.available_scenario_ids.clone()
     for step in ir.checked_edges {
-        for edge in describe_edge(ir, step, copy) {
-            for world in graph.available_scenario_ids {
-                let item = edge.clone()
-                item.edge_id = "e-${graph.transition_edges.len() + 1}"
-                item.scenario_id = world.clone()
-                item.source_state_id = world.clone()
-                item.target_state_id = world.clone()
+        for edge in describe_edge(proj, ir, step, copy) {
+            for world in worlds {
                 if step.trigger is .Action(i) && ir.transitions[i].is_event {
                     let uv = UnverifiedInteractionSite {
-                        unverified_id: "uv-${item.edge_id}", screen_site_id: step.source_site_id.clone(),
-                        state_id: world.clone(), control_label: item.action_name.clone(),
+                        unverified_id: "uv-e-${graph.transition_edges.len() + 1}", screen_site_id: step.source_site_id.clone(),
+                        state_id: world.clone(), control_label: edge.action_name.clone(),
                         unverified_kind: "external_event", reason: "external event; not triggered by a UI control",
                         source_location: source_location(ir.file_path, ir.transitions[i].line),
                     }
@@ -126,8 +136,7 @@ priv fn add_transitions(
                     }
                     graph.unverified_sites.push(move uv)
                 }
-                flow.edge_ids.push(item.edge_id.clone())
-                graph.transition_edges.push(move item)
+                register_viewer_edge(edge.clone(), world, mut flow, mut graph)
             }
         }
     }
@@ -187,7 +196,8 @@ fn viewer_graph(
             flow.ordered_screen_site_ids.push(site.screen_site_id.clone())
             graph.screen_sites.push(move site)
         }
-        add_transitions(ir, copies, mut flow, mut graph)
+        add_transitions(proj, ir, copies, mut flow, mut graph)
+        add_nested_sheets(proj, binding, components, copies, mut flow, mut graph)
         graph.named_flows.push(move flow)
     }
     move graph

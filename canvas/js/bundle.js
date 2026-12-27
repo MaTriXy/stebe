@@ -40,7 +40,13 @@ function directory(path) {
 
 export async function loadBundle(basePath, preference, signal, params = new URLSearchParams(), live = false) {
   let root = directory(basePath || (live ? './artifacts' : '.'))
-  const readGraph = () => binary(new URL('application_screen_graph.pb', root), decodeApplicationScreenGraph, signal)
+  let layoutFailed = false
+  async function readGraph() {
+    const response = await request(new URL('application_screen_graph.pb', root), signal)
+    if (!response) return null
+    layoutFailed = response.headers.get('X-Stebe-Build-Status') === 'failed-layout'
+    return decodeApplicationScreenGraph(await response.arrayBuffer())
+  }
   let graph = await readGraph()
   if (!graph && !basePath && !live) {
     root = directory('./artifacts')
@@ -107,7 +113,7 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
     if (ref.elementBoxesPbPath) {
       const boxes = await indexedBoxes(ref) ??
         await measurement(asset(ref.elementBoxesPbPath), decodeRenderedScreenElementBoxes, signal)
-      if (boxes && (ref.screenSiteId ? matches(boxes, ref) : boxes.appearance === ref.appearance)) screen.boxes = boxes
+      if (boxes && (ref.screenSiteId ? matches(ref, boxes) : boxes.appearance === ref.appearance)) screen.boxes = boxes
     }
     screen.width = screen.boxes?.logicalWidthPt || device?.logicalWidthPt || screen.width || 402
     screen.height = screen.boxes?.logicalHeightPt || device?.logicalHeightPt || screen.height || 874
@@ -123,15 +129,18 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
     ...workers,
   ])
   const outdated = audit?.buildId && graph.buildId && audit.buildId !== graph.buildId
+  const measurements = new Map()
   if (audit && !outdated) {
     for (const record of audit.screens) {
       if (record.appearance !== appearance) continue
+      measurements.set(JSON.stringify([record.screenSiteId, record.stateId]), record)
       const targets = screens.filter(s => matches(record, s.ref))
       if (targets.length === 1) targets[0].audit = record
     }
   }
   return {
     graph, screens, loadScreen, asset, appearance, live, worlds, world, locked: !!graph.lockedAppearance || appearances.size < 2,
+    measurements, layoutFailed, errorCount: outdated ? 0 : audit?.errorCount || 0,
     auditError: outdated ? 'Audit is from a different build.' : !audit ? 'Layout audit unavailable.' : '',
   }
 }
@@ -152,7 +161,7 @@ function pickJourneyCapture(captures, fallbackPath, appearance) {
   if (fallbackPath && appearance === 'light') return {renderedPngPath:fallbackPath}
 }
 
-export function journeys({graph, screens, asset, appearance, loadScreen}) {
+export function journeys({graph, screens, asset, appearance, loadScreen, measurements}) {
   const mode = (appearance || 'light').toLowerCase()
   return graph.journeys.map(j => {
     const stops = []
@@ -163,11 +172,19 @@ export function journeys({graph, screens, asset, appearance, loadScreen}) {
       const title = match?.title || screen?.site.displayTitle || [site, state].filter(Boolean).join(' · ')
       // Only a focused step needs scroll geometry. Its content can differ
       // from the screen's initial state, even on a self-transition.
-      const frame = hasDedicatedCapture ? {
-        ref, title, image: asset(ref?.renderedPngPath), thumbnail: asset(ref?.thumbnailPngPath),
-        device: screen?.device, width: screen?.width || 402, height: screen?.height || 874,
-      } : screen
-      if (ref?.elementBoxesPbPath) frame.prepare = () => loadScreen(frame)
+      let frame = screen
+      if (hasDedicatedCapture && (!ref || ref.renderedPngPath !== screen?.ref.referencePngPath)) {
+        const audit = measurements?.get(JSON.stringify([ref?.screenSiteId, j.worldName]))
+        const width = screen?.width || 402, height = screen?.height || 874
+        frame = {
+          site: {screenSiteId: ref?.screenSiteId}, ref: {...ref, stateId:j.worldName}, audit,
+          title: (j.displayTitle || j.journeyId) + ' · ' + (stops.length + 1) + ' · ' + title,
+          image: asset(ref?.renderedPngPath), thumbnail: asset(ref?.thumbnailPngPath),
+          device: screen?.device, width, height, scrolls: [],
+          x:0, y:0, size:1, w:width+20, h:height+20,
+        }
+        if (ref?.elementBoxesPbPath) frame.prepare = () => loadScreen(frame)
+      }
       stops.push({screen, frame, title, label, summary})
     }
     const startHasCapture = Boolean(j.startCaptures?.length || j.startRenderedPngPath)

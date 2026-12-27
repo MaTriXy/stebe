@@ -97,10 +97,9 @@ priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, loop_item: 
             // On iOS, Slider's label closure is accessibility-only and not rendered visually.
         } else {
             if nm == "Text" {
-                out.push("${ip}acc.texts += 1\n")
                 if node.args.len() == 1 && !node.args[0].is_action && node.args[0].label.is_empty() {
-                    out.push("${ip}acc.addText(stebeTextString(${map_token_expr(node.args[0].expr)}))\n")
-                }
+                    out.push("${ip}do { let value = stebeTextString(${map_token_expr(node.args[0].expr)}); if !value.isEmpty { acc.texts += 1; acc.addText(value) } }\n")
+                } else { out.push("${ip}acc.texts += 1\n") }
             } else if has_visible_stepper_title(node) {
                 out.push("${ip}acc.texts += 1\n")
                 out.push("${ip}acc.addText(stebeTextString(${map_token_expr(node.args[0].expr)}))\n")
@@ -121,11 +120,12 @@ priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, loop_item: 
                 for a in node.args {
                     if !a.label.is_empty() && !a.is_action { amap.insert(a.label.clone(), map_token_expr(ex_strip_dollar(a.expr))) }
                 }
-                out.push("${ip}acc.comps.append(\"$nm\")\n")
+                out.push("${ip}if expect_comp_${swift_ident(nm)}(${ex_comp_call_args(amap, comp, Vec.new<str>())}) {\n")
+                out.push("${ip}    acc.comps.append(\"$nm\")\n")
                 if !loop_item.is_empty() {
                     out.push("${ip}do { let rid = stebeRecordID($loop_item); if !rid.isEmpty { acc.compRecords.append(\"$nm#\\(rid)\") } }\n")
                 }
-                out.push("${ip}expect_comp_${swift_ident(nm)}(${ex_comp_call_args(amap, comp, Vec.new<str>())})\n")
+                out.push("${ip}}\n")
             }
             if nm != "Menu" { emit_ex_children(node.children, comps, loop_item, ip, mut out) }
             for cl in node.extra_closures { emit_ex_children(cl.children, comps, loop_item, ip, mut out) }
@@ -148,7 +148,7 @@ priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, loop_item: 
 priv fn emit_ex_component_fn(c: ComponentDecl, comps: Map<str, ComponentDecl>, mut out: str) {
     let parts = Vec.new<str>()
     let init_args = Vec.new<str>()
-    let has_loc = for lv in c.locals { if !lv.is_focus { break true } } else { false }
+    let has_loc = comp_has_non_focus_local(c)
     for p in c.params {
         if p.is_effect { continue }
         let pn = swift_ident(p.name.text)
@@ -157,7 +157,7 @@ priv fn emit_ex_component_fn(c: ComponentDecl, comps: Map<str, ComponentDecl>, m
     }
     if has_loc { parts.push("stebeInitialState: ${c.name.text}.StebeState? = nil") }
     parts.push("acc: inout StebeExpectAcc")
-    out.push("    @MainActor private static func expect_comp_${swift_ident(c.name.text)}(${std.text.join(parts, ", ")}) {\n")
+    out.push("    @discardableResult @MainActor private static func expect_comp_${swift_ident(c.name.text)}(${std.text.join(parts, ", ")}) -> Bool {\n")
     if has_loc {
         out.push("        let stebeSt = stebeInitialState ?? ${c.name.text}.StebeState(${std.text.join(init_args, ", ")})\n")
         if sheet_has_commit(c) {
@@ -168,8 +168,19 @@ priv fn emit_ex_component_fn(c: ComponentDecl, comps: Map<str, ComponentDecl>, m
     } else {
         for p in c.params { if !p.is_effect { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
     }
+    emit_child_expectation(c, comps, mut out)
+    emit_resting_view_inputs(c, mut out)
+    // A component whose entire body is a conditional has no frame to
+    // attribute when its only branch is absent. Use the same lexical values.
+    let root = c.body
+    if root.else_children.is_empty() && (root.kind is "when" | "unless") && root.args.len() == 1 {
+        let condition = map_token_expr(root.args[0].expr)
+        let predicate = if !root.let_name.is_empty() { "($condition) != nil" }
+            else if root.kind == "unless" { "!($condition)" } else { condition.clone() }
+        out.push("        guard $predicate else { return false }\n")
+    }
     emit_ex_node(c.body, comps, "", "        ", mut out)
-    out.push("    }\n\n")
+    out.push("        return true\n    }\n\n")
 }
 
 priv fn emit_ex_flow_fn(f: FlowDecl, ir: FlowIR, project: CompiledProject, comps: Map<str, ComponentDecl>, mut out: str) {

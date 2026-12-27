@@ -1,0 +1,95 @@
+namespace stebe
+
+// The projection is consumed once, by a recogniser in the declaring view.
+// A new instance of that view owns its own gesture, including in a list.
+fn Parser.parse_gesture_state(mut p: Parser) -> Token fails { Problem } {
+    p.expect("private")?
+    p.expect("var")?
+    let field = p.expect_ident()?
+    for word in [":", "CGSize", "=", ".", "zero"] {
+        if !p.eat(word) {
+            fail err_fix(field.span, "E_SWIPE_OFFSET", "a swipe starts at zero translation",
+                "write '@GestureState private var ${field.text}: CGSize = .zero'")
+        }
+    }
+    p.end_view_statement()?
+    move field
+}
+
+fn Parser.swipe_direction(mut p: Parser) -> str fails { Problem } {
+    let dir = p.expect_ident()?
+    if !(dir.text is "left" | "right" | "up" | "down") {
+        fail err(dir.span, "E_SWIPE_DIRECTION", "expected left, right, up or down")
+    }
+    move dir.text
+}
+
+fn Parser.parse_swipe(mut p: Parser, node: ViewNode) -> Vec<ViewArg> fails { Problem } {
+    if node.kind != "view" || for md in node.mods { if md.name.text == "swipe" { break true } } else { false } {
+        fail err(node.name.span, "E_SWIPE_OWNER", "attach one swipe to a concrete view")
+    }
+    p.expect("(")?
+    let offset = p.parse_view_arg()?
+    if offset.is_raw || offset.label != "offset" || offset.expr != "$$${offset.root_ident}" || !p.unbound_gestures.remove(offset.root_ident) {
+        fail err(offset.span, "E_SWIPE_OFFSET", "offset requires the projection of an unused @GestureState in this view")
+    }
+    let args = Vec.new<ViewArg>()
+    args.push(move offset)
+    let seen = Set.new<str>()
+    while p.eat(",") && p.at().text != ")" {
+        let dir = p.swipe_direction()?
+        if !seen.insert(dir.clone()) { fail err(p.at().span, "E_SWIPE_DIRECTION", "duplicate swipe '$dir'") }
+        p.expect(":")?
+        let handler = p.parse_handler(dir)?
+        if handler.action_dismiss || handler.action_target == "dismiss" {
+            fail err(handler.span, "E_HANDLER_BODY", "a swipe sends one event to its owner")
+        }
+        args.push(move handler)
+    }
+    p.expect(")")?
+    if seen.is_empty() || p.at().text == "{" {
+        fail err(node.name.span, "E_SWIPE_DIRECTION", "declare a handler for each supported direction inside .swipe(...)")
+    }
+    move args
+}
+
+fn check_swipe_shadowing(node: ViewNode, scope: ViewScope) fails { Problem } {
+    let name = if node.kind == "foreach" { strip_leading_dollar(node.loop_item) } else { node.let_name.clone() }
+    if name.is_empty() { return }
+    if scope.gestures.contains(name) || for param in scope.swipe_params { if param.name.text == name { break true } } else { false } {
+        fail err(node.name.span, "E_EVENT_SHADOW", "'$name' shadows an input or gesture in this view")
+    }
+}
+
+fn check_swipe(md: ModifierCall, scope: ViewScope) fails { Problem } {
+    if scope.in_loop {
+        fail err(md.name.span, "E_SWIPE_OWNER", "give each row its own gesture state by moving the swipe into the row view")
+    }
+    for a in md.args {
+        if !a.is_handler { continue }
+        let expected = for p in scope.swipe_params {
+            if p.is_effect && p.name.text == a.action_target { break p.effect_arg_ty.clone() }
+        } else { fail err(a.span, "E_UNRESOLVED_ACTION", "no declared output '${a.action_target}' for swipe ${a.label}") }
+        if expected.is_empty() && a.action_arg.is_empty() { continue }
+        let valid = for p in scope.swipe_params {
+            if !p.is_effect && !p.is_binding && p.name.text == a.action_arg && p.ty == expected && !scope.stores.contains(a.action_arg) { break true }
+        } else { false }
+        if !valid {
+            let input = if expected.is_empty() { "no input" } else { "a $expected value input" }
+            fail err(a.span, "E_HANDLER_INPUT", "'${a.action_target}' expects $input")
+        }
+    }
+}
+
+// A swipe and a tap can share the same target. Keep the modality on
+// the leaf even when it passes through several layers of callbacks.
+fn swipe_kind(direction: str) -> str { "Swipe${humanize_ident(direction)}" }
+
+fn WiredControlEdge.is_swipe(edge: WiredControlEdge) -> bool {
+    edge.control_kind is "SwipeLeft" | "SwipeRight" | "SwipeUp" | "SwipeDown"
+}
+
+fn matches_gesture(edge: WiredControlEdge, direction: str) -> bool {
+    if direction.is_empty() { return !edge.is_swipe() }
+    edge.control_kind == swipe_kind(direction)
+}

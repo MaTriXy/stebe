@@ -71,6 +71,7 @@ pub fn check_call_signatures(modules: Vec<StebeModule>, idx: SymbolIndex, mut er
         for c in m.components {
             let sig = call_signature(c.params)
             if c.is_sheet { sig.handlers.insert("dismiss", "") }
+            for a in c.presentations { sig.handlers.insert(a.name.text.clone(), a.ty.clone()) }
             sigs.insert("${m.name.text}.${c.name.text}", move sig)
         }
         for f in m.flows {
@@ -161,6 +162,10 @@ priv fn check_node_calls(node: ViewNode, m: StebeModule, idx: SymbolIndex, sigs:
                 }
                 if !seen.insert(a.label.clone()) {
                     errors.push(err(a.span, "E_CALL_ARGS", "duplicate argument '${a.label}:' in call to '${node.name.text}'"))
+                }
+                if expected.handlers.lookup(a.label) is .Some(payload) && owner.handlers.lookup(a.expr) is .Some(input) && payload != input {
+                    errors.push(err(a.span, "E_HANDLER_INPUT",
+                        "'${node.name.text}.${a.label}' sends ($payload) but '${a.expr}' expects ($input)"))
                 }
                 if expected.events.lookup(a.label) is .Some(payload) {
                     if owner.handlers.lookup(a.expr) != .Some(payload.clone()) {

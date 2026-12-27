@@ -198,7 +198,9 @@ priv fn presentation_children(node: ViewNode) -> Vec<ViewNode> {
     let children = Vec.new<ViewNode>()
     for ch in node.children {
         if ch.name.text == "Spacer" && ch.mods.is_empty() { continue }
-        children.push(ch.clone())
+        if (ch.name.text is "HStack" | "VStack") && ch.mods.is_empty() && ch.extra_closures.is_empty() {
+            children.append_move(presentation_children(ch))
+        } else { children.push(ch.clone()) }
     }
     move children
 }

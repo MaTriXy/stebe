@@ -1,0 +1,180 @@
+namespace stebe
+
+priv fn swipe_source() -> str {
+    r#"module Inbox;
+struct MessageView: View {
+    let title: String
+    let onRead: (String) -> Void
+    let onArchive: (String) -> Void
+    let onFlag: (String) -> Void
+    @GestureState private var offset: CGSize = .zero
+
+    var body: some View {
+        let progress = min(1, max(abs(offset.width), offset.height) / 100)
+        Button { onRead(title) } label: {
+            Text(title).scaleEffect(1 + progress / 10)
+        }
+        .offset(offset)
+        .swipe(offset: $offset, left: { onArchive(title) }, right: { onFlag(title) }, up: { onRead(title) })
+    }
+}
+flow InboxFlow {
+    local count: Int = 0;
+    state list;
+    action read(title: String) from list { set count += 1, stay; }
+    action archive(title: String) from list { set count += 2, stay; }
+    action flag(title: String) from list { set count += 4, stay; }
+    view list {
+        MessageView(title: String(count), onRead: read, onArchive: archive, onFlag: flag)
+    }
+}
+app InboxApp {
+    root -> InboxFlow();
+    provide live {}
+    provide preview {}
+    journey triage using preview {
+        swipe left archive("0");
+        swipe right flag("2");
+        swipe up read("6");
+        tap read("7");
+        assert count == 8;
+    }
+}
+"#
+}
+
+test "swipe and tap deliver the same typed payload through different controls" {
+    let source = format_stebe_source("Inbox.stebe", swipe_source())?
+    assert source.contains("swipe left archive(\"0\");")
+    assert format_stebe_source("Inbox.stebe", source)? == source
+    let project = compile_modules([parse_module("Inbox.stebe", source)?])?
+    let steps = project.app.journeys[0].steps
+    let swift = emit_module_swift(project.modules[0], project, "base")
+    let runner = emit_journey_runner_swift(project.modules[0].apps[0], project)
+    assert project.flow_irs[0].controls.len() == 4
+    for i in 0..4 {
+        let step = steps[i]
+        assert step.candidates.len() == 1
+        assert step.control_action_arg == "String(count)"
+        assert swift.contains(".stebeTrackControl(\"${step.control_id}\"")
+        assert runner.contains("\"${step.control_id}\"")
+    }
+    assert steps[2].human_label == "Swipe up"
+    assert steps[2].control_id != steps[3].control_id
+    assert swift.contains("case .left: self.onArchive(self.title)")
+    assert !swift.contains("case .down:")
+    assert swift.contains(".updating($$offset)")
+    assert runner.contains("let offset = CGSize.zero")
+}
+
+priv fn swipe_error(from: str, to: str) -> str {
+    compile_error([("Inbox.stebe", swipe_source().replace(from, to))])
+}
+
+test "a swipe cannot stand in for a tap or an unsupported direction" {
+    assert swipe_error("swipe left archive", "tap archive").contains("E_JOURNEY_NO_CONTROL")
+    assert swipe_error("swipe left archive", "swipe right archive").contains("E_JOURNEY_NO_CONTROL")
+    assert swipe_error("swipe up read", "swipe down read").contains("E_JOURNEY_NO_CONTROL")
+    assert swipe_error("swipe left archive", "swipe north archive").contains("E_SWIPE_DIRECTION")
+    assert swipe_error(".offset(offset)", ".disabled(true)").contains("E_UNUSED_EFFECT")
+    assert swipe_error("up: { onRead(title) }", "down: { onRead(title) }").contains("E_JOURNEY_NO_CONTROL")
+    assert swipe_error("up: { onRead(title) }", "up: { onRead(title) }, down: { onRead(title) }").is_empty()
+}
+
+test "a swipe can update only its own temporary translation and send one checked event per direction" {
+    for pair in [
+        ("onArchive(title); onFlag(title)", "E_HANDLER_BODY"),
+        ("onArchive(title); dismiss()", "E_HANDLER_BODY"),
+        ("notDeclared(title)", "E_UNRESOLVED_ACTION"),
+        ("onArchive(offset)", "E_HANDLER_INPUT"),
+        ("onArchive()", "E_HANDLER_INPUT"),
+    ] {
+        assert swipe_error("onArchive(title)", pair.0).contains(pair.1)
+    }
+    assert swipe_error("onArchive: (String)", "onArchive: (Bool)").contains("E_HANDLER_INPUT")
+    assert swipe_error("action archive(title: String)", "action archive(title: Int)").contains("E_HANDLER_INPUT")
+    assert swipe_error("left:", "right:").contains("E_SWIPE_DIRECTION")
+    assert swipe_error("offset: $$offset", "offset: offset").contains("E_SWIPE_OFFSET")
+    assert swipe_error("offset: $$offset", "offset: $$title").contains("E_SWIPE_OFFSET")
+    assert swipe_error("offset.width", "offset.size").contains("E_SWIPE_OFFSET")
+    assert swipe_error(".offset(offset)", ".offset($$offset)").contains("E_SWIPE_OFFSET")
+    assert swipe_error("CGSize = .zero", "Bool = false").contains("E_SWIPE_OFFSET")
+    assert swipe_error("let progress", "let title = String(42)\n        let progress").contains("E_EVENT_SHADOW")
+    assert swipe_error(".offset(offset)", ".gesture(title)").contains("E_IMPERATIVE_MODIFIER")
+}
+
+test "swipe branches retain their own controls when labels and payloads coincide" {
+    let source = r#"module Reading;
+struct ArticleView: View {
+    let compact: Bool
+    let onSave: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.displayScale) private var scale
+    @GestureState private var small: CGSize = .zero
+    @GestureState private var large: CGSize = .zero
+
+    var body: some View {
+        let inset = reduced ? 0 : 1 / scale
+        if compact {
+            Rectangle().offset(x: small.width + inset).swipe(offset: $small, left: { onSave() })
+        } else {
+            Circle().offset(x: large.width + inset).swipe(offset: $large, left: { onSave() })
+        }
+    }
+}
+flow ReadingFlow {
+    local compact: Bool = false;
+    state list;
+    action save from list { set compact = true, stay; }
+    view list { ArticleView(compact: compact, onSave: save) }
+}
+app Articles {
+    root -> ReadingFlow();
+    provide live {}
+    provide preview {}
+    journey saves using preview {
+        swipe left save;
+        swipe left save;
+    }
+}
+"#
+    let project = compile_modules([parse_module("Reading.stebe", source)?])?
+    let steps = project.app.journeys[0].steps
+    assert steps[0].control_id != steps[1].control_id
+    assert steps[0].human_label == "Swipe left"
+    let runner = emit_journey_runner_swift(project.modules[0].apps[0], project)
+    assert runner.contains("let reduced = EnvironmentValues().accessibilityReduceMotion")
+    assert runner.contains("let scale = EnvironmentValues().displayScale")
+}
+
+
+test "a swipe in a list must carry the displayed row and keep translation local to that row" {
+    let source = r#"module Bookmarks;
+struct BookmarkRow: View {
+    let entry: Bookmark
+    let fallback: Bookmark
+    let left: (Bookmark) -> Void
+    @GestureState private var offset: CGSize = .zero
+    var body: some View {
+        Text(entry.title).offset(offset).swipe(offset: $offset, left: { left(entry) })
+    }
+}
+flow BookmarksFlow(entries: [Bookmark], first: Bookmark, onSave: effect(Bookmark)) {
+    state browsing;
+    action save(entry: Bookmark) from browsing { emit onSave(entry), stay; }
+    view browsing {
+        ForEach(entries) { item in
+            BookmarkRow(entry: item, fallback: first, left: save)
+        }
+    }
+}
+"#
+    let project = compile_modules([parse_module("Bookmarks.stebe", source)?])?
+    let edge = project.flow_irs[0].controls[0]
+    assert edge.action_arg == "item" && edge.record_binding == "item in entries"
+    assert edge.label_expr == "\"Swipe left\""
+    let wrong = source.replace("left(entry)", "left(fallback)")
+    assert compile_error([("Bookmarks.stebe", wrong)]).contains("E_EVENT_ROW")
+    let shared = source.replace("Text(entry.title)", "ForEach(entry.links) { link in Text(link.title)").replace("left(entry) })", "left(entry) }) }")
+    assert compile_error([("Bookmarks.stebe", shared)]).contains("E_SWIPE_OWNER")
+}

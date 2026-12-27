@@ -150,7 +150,9 @@ priv fn fmt_mod_chain(mut w: FmtWriter, node: ViewNode, mod_indent: u64) {
         let md = node.mods[i]
         let is_last = i + 1 == n
         w.flush_comments_to(md.name.span.line, mod_indent)
-        if md.has_block {
+        if md.scroll is .Some(change) {
+            w.out.push("$pad${change.format(pad, false)}\n")
+        } else if md.has_block {
             let head = fmt_arg_list(".${md.name.text}", md.args, false, mod_indent).0
             w.out.push("$pad$head {\n")
             for ch in md.children { fmt_view_node(mut w, ch, mod_indent + 1) }

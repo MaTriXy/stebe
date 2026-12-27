@@ -36,6 +36,7 @@ priv fn comp_has_effect_param(c: ComponentDecl) -> bool {
 }
 
 pub fn comp_has_non_focus_local(c: ComponentDecl) -> bool {
+    if c.is_sheet { return true }
     for lv in c.locals { if !lv.is_focus { return true } }
     false
 }
@@ -181,6 +182,11 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
             out.push("${cur_pad}    if stebeExplicitRec.isEmpty && stebeHits.count > stebeBeforeFor_$fid { break }\n${cur_pad}}\n")
         }
     } else if node.kind == "view" {
+        for md in node.mods {
+            if md.name.text == "swipe" { emit_swipe_candidates(md, ctx, cur_pad, mut out) }
+        }
+        let tap = node.name.text is "Button" | "NavigationLink"
+        if tap && !ctx.sample { out.push("${cur_pad}if stebeHits.accepts(.tap) {\n") }
         if node.name.text == "Button" {
             for a in node.args {
                 if !a.is_action { continue }
@@ -221,6 +227,7 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
                 emit_comp_child_call(node, child_comp, ctx, cur_pad, mut out)
             }
         }
+        if tap && !ctx.sample { out.push("${cur_pad}}\n") }
         for md in node.mods { for mc in md.children { emit_comp_walk_node(mc, ctx, cur_pad, mut uid, mut out) } }
         for ch in node.children { emit_comp_walk_node(ch, ctx, cur_pad, mut uid, mut out) }
         for cl in node.extra_closures { for ch in cl.children { emit_comp_walk_node(ch, ctx, cur_pad, mut uid, mut out) } }
@@ -257,6 +264,8 @@ priv fn emit_comp_child_call(node: ViewNode, child: ComponentDecl, ctx: CompWalk
             let args = "id, _, _"
             for _i in 0..count_type_args(p.effect_arg_ty) { args.push(", _") }
             parts.push("$pn: { $args in stebeMissing.remove(\"${escape_swift_str(action)}|\" + id) }")
+        } else if a.is_action && a.action_target == "dismiss" && p.effect_arg_ty.is_empty() {
+            parts.push("$pn: { id, label, _ in stebeDismiss(id, label) }")
         } else if !a.is_action && ctx.eff_params.contains(a.expr) {
             parts.push("$pn: ${swift_ident(a.expr)}")
         } else if a.is_action && ctx.eff_params.lookup(a.action_target) is .Some(oep) {
@@ -281,7 +290,9 @@ pub fn emit_component_control_collectors(project: CompiledProject, mut out: str)
     for m in modules { for c in m.components { comps.insert(c.name.text.clone(), c.clone()) } }
     let active_collectors = collect_active_collector_comps(modules)
 
-    out.push("    private final class StebeHitCounter { var count: Int = 0 }\n")
+    out.push("    private final class StebeHitCounter {\n        enum Input { case tap, left, right, up, down }\n")
+    out.push("        var count = 0\n        let input: Input?\n        init(_ input: Input? = .tap) { self.input = input }\n")
+    out.push("        func accepts(_ value: Input) -> Bool { input == nil || input == value }\n    }\n")
     out.push("    private static func stebeMatchesExplicitRec<T>(_ value: T, _ target: String) -> Bool {\n")
     out.push("        if let s = value as? String { return s == target }\n")
     out.push("        let r = stebeRecordID(value)\n")
@@ -296,7 +307,7 @@ pub fn emit_component_control_collectors(project: CompiledProject, mut out: str)
             let eff_map = Map.new<str, ParamDecl>()
             let has_st = comp_has_non_focus_local(c)
             let st_args = Vec.new<str>()
-            for p in c.params {
+            for p in c.handler_params() {
                 let pn = swift_ident(p.name.text)
                 if p.is_effect {
                     eff_map.insert(p.name.text.clone(), p.clone())
@@ -329,6 +340,7 @@ pub fn emit_component_control_collectors(project: CompiledProject, mut out: str)
                 comps: comps.clone(), active_collectors: active_collectors.clone(), control_map: control_map.clone(),
             }
             let uid = 0u64
+            emit_resting_view_inputs(c, mut out)
             emit_comp_walk_node(c.body, wctx, "        ", mut uid, mut out)
             out.push("    }\n\n")
         }

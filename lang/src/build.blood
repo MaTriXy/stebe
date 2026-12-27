@@ -41,7 +41,9 @@ priv fn emit_swift_sources(project: CompiledProject, out: str, check_only: bool)
         fail ProblemList { items: [err(span_of(project.modules[0].file_path, 1, 1), "E_APP", "expected an app declaration")] }
     }
     std.sys.write_text(std.path.join(dir, "FlowMachines.swift"), emit_all_flow_machines_swift(project.modules, project.flow_irs))?
-    std.sys.write_text(std.path.join(dir, "StebeViewSupport.swift"), emit_view_support_swift())?
+    let support = emit_view_support_swift()
+    support.push(bundled_photos(out)?)
+    std.sys.write_text(std.path.join(dir, "StebeViewSupport.swift"), support)?
     move product
 }
 
@@ -68,20 +70,46 @@ priv fn build_application(source: str, output: str, skip_render: bool)
     let render: ViewerRender = if skip_render { .Skipped } else if simulator { .Simulator } else { .Catalyst }
     let domain = build_swift_product(source, stage, product.name, false, product.journey_count, render)?
     std.sys.Fs.make_dir_all(std.path.join(stage, "renders"))?
-    if !skip_render {
+    let failure: Option<str> = if skip_render { .None } else {
         let root = resource_root(std.sys.Process.self_path()?)?
-        let job = StoryboardBuild { stage: stage.clone(), output: output.clone(), id: id.clone(), simulator, domain: move domain }
+        let job = StoryboardBuild { stage: stage.clone(), id: id.clone(), simulator, domain: move domain }
         capture_storyboard(root, product.appearance, job)?
     }
-    write_viewer_bundle(project, stage, id, digest, render)?
+    let viewer_error: Option<str> = try {
+        if !skip_render && std.sys.Fs.stat("$stage/layout.png")?.len == 0 {
+            fail bundle_error("layout.png", "empty layout sheet")
+        }
+        write_viewer_bundle(project, stage, id, digest, render)?
+        .None
+    } catch {
+        ProblemList { items } => {
+            if failure.is_none() { fail ProblemList { items: move items } }
+            .Some(format_problem_list(items))
+        },
+        std.sys.IoError { path, kind } => {
+            if failure.is_none() { fail std.sys.IoError { path, kind } }
+            .Some("$path: $kind")
+        },
+    }
     if source_digest(source)? != digest {
         fail ProblemList { items: [err(span_of(source, 1, 1), "E_SOURCE_CHANGED", "the project changed during the build")] }
     }
     let status = BuildStatus {
-        status: "ok", build_id: id.clone(), source_tree_hash: digest.clone(),
+        status: if failure.is_some() { "failed-layout" } else { "ok" },
+        build_id: id.clone(), source_tree_hash: digest.clone(),
         updated_at_unix_ms: std.sys.Clock.wall().ns / 1000000,
     }
-    std.sys.write_text(std.path.join(stage, "build_status.json"), std.json.encode(status))?
+    std.sys.write_text("$stage/build_status.json", std.json.encode(status))?
+    if failure is .Some(message) {
+        let why = message.clone()
+        if viewer_error is .Some(problem) {
+            why.push("\nViewer unavailable: $problem")
+            write_layout_audit_pb(stage)?
+        }
+        let location = save_layout_failure(stage, output, viewer_error.is_none())?
+        why.push("\nLayout diagnostics in $location")
+        fail ProblemList { items: [err(span_of("layout", 1, 1), "E_OPTICAL_REDLINE", why.trim())] }
+    }
     publish_bundle(stage, output)?
     let mode = if skip_render { "native rendering and layout audit skipped" } else { "native storyboard and layout audit complete" }
     std.sys.Stdio.write_out("Built ${product.name}.app in $output ($id)\n$mode\n")?

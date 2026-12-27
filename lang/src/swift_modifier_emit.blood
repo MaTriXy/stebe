@@ -54,6 +54,11 @@ priv fn emit_mods_swift(mods: Vec<ModifierCall>, lvl: u64, ctx: ViewEmitCtx, mut
 
 priv fn emit_single_mod_swift(md: ModifierCall, lvl: u64, ctx: ViewEmitCtx, mut out: str) {
     let pad = indent(lvl)
+    if md.scroll is .Some(change) { out.push("\n$pad    ${change.format("$pad    ", true)}"); return }
+    if md.name.text == "swipe" {
+        emit_swipe_swift(md, pad, ctx, mut out)
+        return
+    }
     if md.name.text == "role" && md.args.len() == 1 {
         out.push("\n${pad}    .modifier(StebeRole_${md.args[0].expr}())")
         return
@@ -118,7 +123,7 @@ priv fn emit_single_mod_swift(md: ModifierCall, lvl: u64, ctx: ViewEmitCtx, mut 
 
 fn uses_motion_environment(node: ViewNode) -> bool {
     for md in node.mods {
-        if md.name.text is "animation" | "transition" { return true }
+        if md.name.text is "animation" | "transition" | "swipe" { return true }
         for child in md.children { if uses_motion_environment(child) { return true } }
     }
     for child in node.children { if uses_motion_environment(child) { return true } }

@@ -1,30 +1,36 @@
 namespace stebe
 
-priv fn build_sheet_collect_prefix_args(scomp: ComponentDecl, state_var: str, init_args: str) -> Vec<str> {
+priv fn build_sheet_collect_prefix_args(scomp: ComponentDecl, state_var: str, init_args: str, record: str) -> Vec<str> {
     let parts = Vec.new<str>()
     if !state_var.is_empty() {
-        for p in scomp.params {
+        for p in scomp.handler_params() {
             if !p.is_effect { let pn = swift_ident(p.name.text); parts.push("$pn: $state_var.$pn") }
         }
         parts.push("stebeState: $state_var")
     } else if !init_args.is_empty() {
         parts.push(init_args.clone())
     }
-    parts.push("stebeExplicitRec: \"\"")
+    if !record.is_empty() { parts.push("stebeExplicitRec: $record") }
     parts.push("stebeHits: stebeHits")
     move parts
 }
 
 priv fn effect_callback(ip: str, ctx: SheetOpCtx, n_in: u64) -> str {
     let abind = if n_in > 0 { ", stebeArg" } else { "" }
-    let has_eff = !ctx.rs.sheet_save_effect.is_empty()
+    let has_eff = !ctx.rs.sheet_save_effect.is_empty() || ctx.rs.sheet_step is .Present(_)
     let key_s = if has_eff && n_in > 0 { "(stebeDis ? \"d:\" : \"k:\") + String(describing: stebeArg)" } else { "(stebeDis ? \"d:\" : \"k:\")" }
     let eff_call = if has_eff && n_in > 0 { "${ctx.rs.sheet_save_effect}(stebeArg)" } else if has_eff { "${ctx.rs.sheet_save_effect}()" } else { "" }
     let cb = "${swift_ident(ctx.rs.action_name)}: { stebeCid, stebeLbl, stebeDis$abind in\n"
+    if !ctx.rs.step_value.is_empty() && n_in > 0 {
+        cb.push("${ip}    guard stebeMatchesExplicitRec(stebeArg, ${ctx.rs.step_value}) else { return }\n")
+    }
     cb.push("${ip}    stebeHits.count += 1\n")
     cb.push("${ip}    stebeMatched.append((stebeCid, stebeLbl, $key_s, {\n")
-    if !eff_call.is_empty() { cb.push("${ip}        $eff_call\n") }
-    cb.push("${ip}        if stebeDis { precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: sheet ${ctx.rs.action_name} dismiss failed\") }\n")
+    if ctx.rs.sheet_step is .Present(action) && find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(owner) {
+        let call = child_factory(owner, action, "stebeArg", ctx.state_var)
+        cb.push("${ip}        ${ctx.state_var}.stebeChild = .show_${action.name.text}($call)\n")
+    } else if !eff_call.is_empty() { cb.push("${ip}        $eff_call\n") }
+    if !(ctx.rs.sheet_step is .Resume) { cb.push("${ip}        if stebeDis { precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: sheet ${ctx.rs.action_name} dismiss failed\") }\n") }
     cb.push("${ip}    }))\n${ip}}")
     move cb
 }
@@ -50,8 +56,8 @@ pub fn emit_sheet_tap_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
     out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
     out.push("${ip}let stebeHits = StebeHitCounter(); _ = stebeHits\n")
     if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
-        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args)
-        for p in scomp.params {
+        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args, ctx.rs.step_value)
+        for p in scomp.handler_params() {
             if !p.is_effect || p.name.text != ctx.rs.action_name { continue }
             if p.is_commit { parts.push(commit_callback(ip, ctx)) }
             else { parts.push(effect_callback(ip, ctx, count_type_args(p.effect_arg_ty))) }
@@ -75,8 +81,9 @@ pub fn emit_sheet_dismiss_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
     out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
     out.push("${ip}let stebeHits = StebeHitCounter(); _ = stebeHits\n")
     if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
-        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args)
-        parts.push("stebeDismiss: { stebeCid, stebeLbl in stebeHits.count += 1; stebeMatched.append((stebeCid, stebeLbl, \"dismiss\", { precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: dismiss failed\") })) }")
+        let parts = build_sheet_collect_prefix_args(scomp, ctx.state_var, ctx.sheet_init_args, "")
+        let op = if ctx.rs.sheet_step is .Resume { "" } else { "precondition(${ctx.mvar}.dismissModal(), \"journey ${ctx.jname}: dismiss failed\")" }
+        parts.push("stebeDismiss: { stebeCid, stebeLbl in stebeHits.count += 1; stebeMatched.append((stebeCid, stebeLbl, \"dismiss\", { $op })) }")
         out.push("${ip}stebeCollect_${scomp.name.text}(${std.text.join(parts, ", ")})\n")
     }
     emit_match_dispatch(ip, MatchDispatchInfo {

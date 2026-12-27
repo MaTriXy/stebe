@@ -1,9 +1,11 @@
 namespace stebe
 
 pub struct ComponentDecl {
+    presentations: Vec<SheetAction> = [],
     is_struct: bool = false,
     button_style: bool = false,
     environment: Vec<(str, Token)> = [],
+    gestures: Vec<Token> = [],
     exported: bool,
     is_sheet: bool,
     name: Token,
@@ -35,6 +37,7 @@ fn Parser.parse_view_struct(mut p: Parser, exported: bool) -> ComponentDecl fail
     let style = p.eat("ButtonStyle")
     if !style { p.expect("View")? }
     let environment = Vec.new<(str, Token)>()
+    let gestures = Vec.new<Token>()
     p.expect("{")?
     let params = Vec.new<ParamDecl>()
     let seen = Set.new<str>()
@@ -44,6 +47,13 @@ fn Parser.parse_view_struct(mut p: Parser, exported: bool) -> ComponentDecl fail
         let binding = p.eat("@")
         if binding {
             let attr = p.expect_ident()?
+            if attr.text == "GestureState" && !style {
+                let field = p.parse_gesture_state()?
+                if !seen.insert(field.text.clone()) { fail err(field.span, "E_CALL_ARGS", "duplicate gesture input '${field.text}'") }
+                let _ = p.unbound_gestures.insert(field.text.clone())
+                gestures.push(move field)
+                continue
+            }
             if attr.text == "Environment" {
                 let key = p.layout_environment_key()?
                 let _ = p.eat("private")
@@ -83,13 +93,18 @@ fn Parser.parse_view_struct(mut p: Parser, exported: bool) -> ComponentDecl fail
     p.expect("View")?
     p.expect("{")?
     let body = p.parse_view_body()?
+    for field in gestures {
+        if p.unbound_gestures.contains(field.text) {
+            fail err(field.span, "E_SWIPE_OFFSET", "no swipe updates '${field.text}'")
+        }
+    }
     if style && (body.name.text != "configuration.label" || body.has_block || !body.args.is_empty()) {
         fail err(body.name.span, "E_STYLE_BODY", "style configuration.label with declarative modifiers")
     }
     p.expect("}")?
     p.expect("}")?
     ComponentDecl {
-        name: move name, exported, is_sheet: false, is_struct: true, button_style: style, environment: move environment, params: move params,
+        name: move name, exported, is_sheet: false, is_struct: true, button_style: style, environment: move environment, gestures: move gestures, params: move params,
         required_slots: [], locals: [], value_refs: [], body: move body,
     }
 }
@@ -104,7 +119,11 @@ fn fmt_view_struct(mut w: FmtWriter, c: ComponentDecl) {
         w.out.push("    $kw ${p.name.text}: ${p.ty}\n")
     }
     emit_layout_environment(c, mut w.out)
-    if !c.params.is_empty() || !c.environment.is_empty() { w.out.push("\n") }
+    for field in c.gestures {
+        w.flush_comments_to(field.span.line, 1)
+        w.out.push("    @GestureState private var ${field.text}: CGSize = .zero\n")
+    }
+    if !c.params.is_empty() || !c.environment.is_empty() || !c.gestures.is_empty() { w.out.push("\n") }
     if c.button_style { w.out.push("    func makeBody(configuration: Configuration) -> some View {\n") }
     else { w.out.push("    var body: some View {\n") }
     fmt_view_node(mut w, c.body, 2)
@@ -209,5 +228,18 @@ fn Parser.parse_view_input(mut p: Parser, move input: Token, binding: bool) -> P
 fn emit_layout_environment(c: ComponentDecl, mut out: str) {
     for env in c.environment {
         out.push("    @Environment(\\.${env.0}) private var ${env.1.text}\n")
+    }
+}
+
+// Expectations and journeys run between interactions, after SwiftUI
+// has reset the gesture. They never persist a translation as app state.
+fn emit_resting_view_inputs(c: ComponentDecl, mut out: str) {
+    // Collectors have no mounted view. Use SwiftUI's defaults for the
+    // declared environment keys, never implicit reads from the host.
+    for env in c.environment {
+        out.push("        let ${env.1.text} = EnvironmentValues().${env.0}; _ = ${env.1.text}\n")
+    }
+    for field in c.gestures {
+        out.push("        let ${field.text} = CGSize.zero; _ = ${field.text}\n")
     }
 }

@@ -22,6 +22,7 @@ pub struct WiredControlEdge {
     bindings: Vec<ControlLocal> = [],
     call_args: Map<str, str>,
     feedback: Vec<FailureFeedback> = [],
+    dismiss_after_action: bool = false,
 }
 
 priv struct WalkCtx {
@@ -52,9 +53,9 @@ pub fn extract_wired_controls(modules: Vec<StebeModule>) -> Vec<WiredControlEdge
             let cq = "${m.name.text}.${c.name.text}"
             let state_lbl = if c.is_sheet { "sheet" } else { "component" }
             let comp_effs = Set.new<str>()
-            for p in c.params { if p.is_effect { let _ = comp_effs.insert(p.name.text.clone()) } }
+            for p in c.handler_params() { if p.is_effect { let _ = comp_effs.insert(p.name.text.clone()) } }
             let ctx = WalkCtx { flow_qname: move cq, from_state: move state_lbl, surface_ctx: "", guard_expr: "", record_binding: "", disabled_expr: "" }
-            walk_wired_node(c.body, ctx, empty_acts, empty_reqs, alert_is_dialog_empty(empty_alerts), comp_effs, mut edges)
+            walk_wired_node(c.body, ctx, empty_acts, empty_reqs, empty_alerts, comp_effs, mut edges)
         }
         for f in m.flows {
             let fq = "${m.name.text}.${f.name.text}"
@@ -73,8 +74,6 @@ pub fn extract_wired_controls(modules: Vec<StebeModule>) -> Vec<WiredControlEdge
     finalize_wired_controls(modules, mut edges)
     move edges
 }
-
-priv fn alert_is_dialog_empty(m: Map<str, bool>) -> Map<str, bool> { m.clone() }
 
 priv fn walk_wired_node(
     node: ViewNode,
@@ -135,18 +134,7 @@ priv fn walk_wired_node(
         let kind = if cur_ctx.surface_ctx.is_empty() { "Button" } else { cur_ctx.surface_ctx.clone() }
         for a in node.args {
             if !a.is_action { continue }
-            let tgt = resolve_action_target(a, act_map, req_map, alert_is_dialog)
-            let psum = format_present_summary(a.action_target, act_map)
-            edges.push(WiredControlEdge {
-                flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
-                control_kind: kind.clone(), label_expr: lbl.clone(),
-                action_name: a.action_target.clone(), action_arg: a.action_arg.clone(), present_summary: move psum,
-                feedback: a.feedback.clone(),
-                target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
-                control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
-                disabled_expr: cur_ctx.disabled_expr.clone(), bindings: cur_ctx.bindings.clone(),
-                call_args: Map.new<str, str>(),
-            })
+            edges.push(wire_action(a, kind, lbl, cur_ctx, act_map, req_map, alert_is_dialog))
         }
     } else if node.kind == "view" {
         let inv_args = Map.new<str, str>()
@@ -158,17 +146,9 @@ priv fn walk_wired_node(
         }
         for a in node.args {
             if a.is_action {
-                let tgt = resolve_action_target(a, act_map, req_map, alert_is_dialog)
-                let psum = format_present_summary(a.action_target, act_map)
-                edges.push(WiredControlEdge {
-                    flow_qname: cur_ctx.flow_qname.clone(), from_state: cur_ctx.from_state.clone(),
-                    control_kind: "ChildCallback", label_expr: "${node.name.text}.${a.label}",
-                    action_name: a.action_target.clone(), action_arg: a.action_arg.clone(), present_summary: move psum,
-                    target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
-                    control_id: "", guard_expr: cur_ctx.guard_expr.clone(), record_binding: cur_ctx.record_binding.clone(),
-                    disabled_expr: cur_ctx.disabled_expr.clone(), bindings: cur_ctx.bindings.clone(),
-                    call_args: inv_args.clone(),
-                })
+                let edge = wire_action(a, "ChildCallback", "${node.name.text}.${a.label}", cur_ctx, act_map, req_map, alert_is_dialog)
+                edge.call_args = inv_args.clone()
+                edges.push(move edge)
             } else if act_map.contains(a.expr) || req_map.contains(a.expr) || comp_effs.contains(a.expr) {
                 let tgt = resolve_target_info(a.expr, act_map, req_map, alert_is_dialog)
                 let psum = format_present_summary(a.expr, act_map)
@@ -186,6 +166,13 @@ priv fn walk_wired_node(
     }
 
     for md in node.mods {
+        if md.name.text == "swipe" {
+            for a in md.args {
+                if !a.is_handler { continue }
+                edges.push(wire_action(a, swipe_kind(a.label), "\"Swipe ${a.label}\"", cur_ctx, act_map, req_map, alert_is_dialog))
+            }
+            continue
+        }
         let mod_surf = if md.name.text == "toolbar" { "ToolbarButton" }
             else if md.name.text == "swipeActions" { "SwipeAction" }
             else if md.name.text == "contextMenu" { "ContextMenu" }
@@ -232,6 +219,21 @@ priv fn walk_wired_node(
     }
 }
 
+priv fn wire_action(a: ViewArg, kind: str, label: str, ctx: WalkCtx, acts: Map<str, ActionDecl>,
+               reqs: Map<str, RequestDecl>, dialogs: Map<str, bool>) -> WiredControlEdge {
+    let tgt = resolve_action_target(a, acts, reqs, dialogs)
+    WiredControlEdge {
+        flow_qname: ctx.flow_qname.clone(), from_state: ctx.from_state.clone(),
+        control_kind: kind.clone(), label_expr: label.clone(),
+        action_name: a.action_target.clone(), action_arg: a.action_arg.clone(),
+        present_summary: format_present_summary(a.action_target, acts), feedback: a.feedback.clone(),
+        dismiss_after_action: a.action_dismiss,
+        target_kind: move tgt.0, target_name: move tgt.1, line: a.span.line, col: a.span.column,
+        control_id: "", guard_expr: ctx.guard_expr.clone(), record_binding: ctx.record_binding.clone(),
+        disabled_expr: ctx.disabled_expr.clone(), bindings: ctx.bindings.clone(), call_args: Map.new<str, str>(),
+    }
+}
+
 priv fn resolve_action_target(a: ViewArg, act_map: Map<str, ActionDecl>, req_map: Map<str, RequestDecl>, alert_is_dialog: Map<str, bool>) -> (str, str) {
     if !a.feedback.is_empty() { return ("commit", "${a.action_target}(${a.action_arg}) -> dismiss, onFailure: ${format_feedback(a.feedback)}") }
     if a.action_target == "dismiss" { return ("dismiss", "dismiss") }
@@ -244,14 +246,8 @@ priv fn resolve_action_target(a: ViewArg, act_map: Map<str, ActionDecl>, req_map
 }
 
 priv fn format_present_summary(name: str, act_map: Map<str, ActionDecl>) -> str {
-    if act_map.lookup(name) is .Some(act) {
-        if act.present_sheet is .Some(_) && !act.present_args.is_empty() {
-            let parts = Vec.new<str>()
-            for pa in act.present_args {
-                if pa.label.is_empty() { parts.push(pa.expr.clone()) } else { parts.push("${pa.label}=${pa.expr}") }
-            }
-            return "[${std.text.join(parts, ", ")}]"
-        }
+    if act_map.lookup(name) is .Some(act) && act.present_sheet.is_some() {
+        return sheet_argument_summary(act.present_args)
     }
     ""
 }

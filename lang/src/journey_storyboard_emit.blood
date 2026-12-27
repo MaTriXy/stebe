@@ -15,7 +15,7 @@ pub fn journey_needs_step_captures(app: AppDecl, rj: ResolvedJourney, all_irs: V
     for rs in rj.steps { if rs.kind == "run_session" || !rs.selected_tab.is_empty() { return true } }
     if !is_preview_world_name(app, rj.world_name) { return true }
     for rs in rj.steps {
-        if rs.kind is "edit" | "selection" | "sheet_tap" { return true }
+        if rs.kind is "edit" | "selection" | "sheet_tap" | "swipe" { return true }
         if rs.kind == "tap" && !rs.step_value.is_empty() { return true }
         if rs.kind == "tap" {
             for ir in all_irs {
@@ -137,10 +137,17 @@ pub fn emit_journey_storyboard_jobs(
 
         let step_idx = 0i64
         let prefix_has_session = false
+        let nested = 0u64
         for rs in rj.steps {
             if rs.kind == "capture" || rs.kind == "assert" { continue }
             if rs.kind == "run_session" { prefix_has_session = true }
             let is_modal = !rs.expected_modal_case.is_empty()
+            match rs.sheet_step {
+                .Present(_) => nested += 1,
+                .Resume => nested -= 1,
+                .Stay => {},
+            }
+            let depth = if rs.expected_modal_case.starts_with("sheet_") { 1u64 + nested } else { 0u64 }
             let settle = if is_modal { "0.25" } else { "0.04" }
             out.push("        for appearance in appearances {\n")
             if prefix_has_session {
@@ -160,6 +167,7 @@ pub fn emit_journey_storyboard_jobs(
                 out.push("                    settleDelaySeconds: $settle,\n")
                 out.push("                    captureReferencePng: true,\n")
                 out.push("                    nativeOnly: true,\n")
+                out.push("                    expectedSheetDepth: $depth,\n")
                 out.push("                    viewBuilder: {\n")
                 emit_replayed_mount(app, bindings, res, rs.expected_modal_case.starts_with("sheet_"), mut out)
                 out.push("                    }")
@@ -175,6 +183,7 @@ pub fn emit_journey_storyboard_jobs(
                 out.push("                    settleDelaySeconds: $settle,\n")
                 out.push("                    captureReferencePng: true,\n")
                 out.push("                    nativeOnly: true,\n")
+                out.push("                    expectedSheetDepth: $depth,\n")
                 out.push("                    viewBuilder: {\n")
                 if has_model && !wexpr.is_empty() {
                     out.push("                        let model = $wexpr\n")

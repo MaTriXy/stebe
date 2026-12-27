@@ -25,7 +25,8 @@ test "build: reject source overwrites and refresh a nested output without changi
             defer std.r#test.TempDir.close_quiet(move stage)
             let path = std.r#test.TempDir.join(stage, "new")?
             std.sys.Fs.make_dir_all(path)?
-            std.sys.write_text("$path/build_status.json", "{}")?
+            let build = BuildStatus { status: "ok", build_id: title.clone(), source_tree_hash: hash.clone(), updated_at_unix_ms: 1 }
+            std.sys.write_text("$path/build_status.json", std.json.encode(build))?
             std.sys.write_text("$path/application_screen_graph.pb", title)?
             std.sys.write_text("$path/Generated.swift", title)?
             assert source_digest(source)? == hash

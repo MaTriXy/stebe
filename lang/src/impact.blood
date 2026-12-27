@@ -51,6 +51,14 @@ pub fn format_impact(project: CompiledProject, symbol: str) -> str {
             for p in c.params {
                 if p.ty == symbol || p.ty == "[$symbol]" || p.ty == short_sym || p.ty == "[$short_sym]" { hit = true }
             }
+            for action in c.presentations {
+                if action.name.text == symbol || "$q.${action.name.text}" == symbol { matched_any = true }
+                let target = try { resolve_visible_symbol(idx, m, action.target.text, "sheet", action.target.span)? }
+                    catch { Problem { .. } => .None }
+                if symbol == action.target.text || target == .Some(symbol.clone()) || action.ty == symbol || action.ty == short_sym {
+                    callers.push("sheet $q presents ${describe_sheet_action(action)} (${m.file_path}:${action.name.span.line})")
+                }
+            }
             let kind = if c.is_sheet { "sheet" } else { "component" }
             if hit && c.name.text != short_sym { callers.push("$kind $q (${m.file_path}:${c.name.span.line})") }
         }

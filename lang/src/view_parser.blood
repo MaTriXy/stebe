@@ -9,6 +9,7 @@ pub struct Parser {
     collect_value_refs: bool = false,
     value_refs: Vec<Token> = [],
     uses: Vec<ViewUse> = [],
+    unbound_gestures: Set<str> = Set.new<str>(),
 }
 
 pub fn make_parser(file: str, move tokens: Vec<Token>) -> Parser {
@@ -325,7 +326,11 @@ pub fn Parser.parse_view_node(mut p: Parser, depth: u64) -> ViewNode fails { Pro
     let ended_with_block = node.has_block
     while p.eat(".") {
         let mname = p.expect_ident()?
-        let margs = p.parse_arg_list()?
+        if mname.text == "onScrollGeometryChange" {
+            node.mods.push(p.parse_scroll_observation(move mname)?)
+            ended_with_block = true; continue
+        }
+        let margs = if mname.text == "swipe" { p.parse_swipe(node)? } else { p.parse_arg_list()? }
         let mchildren = Vec.new<ViewNode>()
         let mhas_block = false
         if p.eat("{") {
@@ -335,11 +340,7 @@ pub fn Parser.parse_view_node(mut p: Parser, depth: u64) -> ViewNode fails { Pro
         ended_with_block = mhas_block
         node.mods.push(ModifierCall { name: move mname, args: move margs, children: move mchildren, has_block: mhas_block })
     }
-    if ended_with_block {
-        p.reject_block_semi()?
-    } else {
-        // Swift view builders end an expression at a newline or the end
-        // of a block. Two calls on the same line still need a separator.
+    if ended_with_block { p.reject_block_semi()? } else {
         node.has_semi = p.eat(";")
         if !node.has_semi && p.at().text != "}" && p.at().span.line == p.tokens[p.pos-1].span.line {
             fail err(p.at().span, "E_VIEW_SEPARATOR", "start the next view on a new line or separate the calls with ';'")

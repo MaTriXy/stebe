@@ -1,0 +1,160 @@
+namespace stebe
+
+priv fn article_app(journey: str) -> CompiledProject fails { Problem } {
+    let articles = r#"module Articles;
+copy ArticleWords { more = "Read next"; close = "Back to index"; }
+struct Heading: View {
+    let text: String
+    var body: some View { Text(text) }
+}
+export sheet Article(title: String) {
+    action follow(link: String) { present Article(title: link); }
+    VStack {
+        Heading(text: title)
+        Button(ArticleWords.more) { follow(title) }
+        Button(ArticleWords.close) { dismiss() }
+    }
+}
+"#
+    let picker = r#"module Contents;
+import Articles;
+copy IndexWords { open = "Read chapter"; close = "Close"; }
+export sheet ChapterIndex(title: String) {
+    action read(chapter: String) { present Article(title: chapter); }
+    VStack {
+        Button(IndexWords.open) { read(title) }
+        Button(IndexWords.close) { dismiss() }
+    }
+}
+"#
+    let main = r#"module Shelf;
+import Contents;
+copy BookWords { index = "Chapters"; }
+flow Books(store: BookStore) {
+    state shelf;
+    action show from shelf { present ChapterIndex(title: store.title); }
+    view shelf { Button(BookWords.index) { show() } }
+}
+app BookApp {
+    model BookStore;
+    root -> Books(store: model);
+    provide live {}
+    provide preview {}
+    provide preview "alternate" {}
+"#
+    main.push("$journey\n}")
+    compile_modules([parse_module("Articles.stebe", articles)?, parse_module("Contents.stebe", picker)?, parse_module("Shelf.stebe", main)?])?
+}
+
+test "viewer: nested sheets have labelled triggers, their own components and the immediate return path" {
+    let project = article_app("")?
+    let app = project.modules[2].apps[0]
+    let graph = viewer_graph(project, app, viewer_scenarios(app, project.modules))?
+    let caller = "Books.sheet.show"
+    let article = child_site(caller, "read")
+    let next = child_site(article, "follow")
+    assert graph.screen_sites.len() == 4
+    let site = graph.screen_sites[2]
+    assert site.screen_site_id == article && site.caller_screen_site_ids == [caller.clone()]
+    assert site.used_component_names == ["Article", "Heading"]
+    assert !graph.screen_sites[1].used_component_names.contains("Heading")
+    assert graph.screen_sites[3].screen_site_id == next
+    assert graph.named_flows[0].ordered_screen_site_ids.contains(next)
+    assert graph.named_flows[0].edge_ids.len() == graph.transition_edges.len()
+    let pushes = 0u64
+    let returns = 0u64
+    for edge in graph.transition_edges {
+        if edge.source_screen_site_id == caller && edge.target_screen_site_id == article {
+            assert edge.transition_kind == .Sheet && edge.human_label == "Read chapter"
+            assert edge.trigger_node_id == "Contents.ChapterIndex.sheet.Button.read.1"
+            pushes += 1
+        }
+        if edge.source_screen_site_id == caller && edge.transition_kind == .Dismiss {
+            assert edge.target_screen_site_id == "Books.shelf" && edge.human_label == "Close"
+            assert edge.trigger_node_id == "Contents.ChapterIndex.sheet.Button.dismiss.1"
+        }
+        if edge.source_screen_site_id == next {
+            assert edge.target_screen_site_id == article && edge.transition_kind == .Dismiss
+            assert edge.human_label == "Back to index"
+            returns += 1
+        }
+    }
+    assert pushes == 2 && returns == 2
+    let book_map = format_text_map(project, "base")
+    assert book_map.contains("sheet $next -> Articles.Article from $article")
+    assert book_map.contains("read(chapter: String) -> Article(title: chapter)")
+    assert book_map.contains("Button IndexWords.open -> sheet Article via read(title [title=chapter])")
+    assert format_impact(project, "Articles.Article").contains("Contents.ChapterIndex presents read")
+    assert format_impact(project, "Contents.ChapterIndex.read").contains("control Contents.ChapterIndex")
+    mark_uncaptured_sheets(mut graph)
+    assert graph.screen_sites[2].coverage_status == .Unverified
+    assert graph.screen_sites[2].unverified_sites.len() == 2
+    assert graph.screen_sites[2].stacked_states.is_empty()
+    assert graph.rendered_fragments.is_empty()
+}
+
+test "viewer: sheet preview selection never crosses samples, substitutes a dismissal, or changes on a later visit" {
+    let project = article_app(r#"    journey browse using alternate {
+        tap show;
+        tap read;
+        tap follow;
+        tap follow;
+        dismiss;
+        dismiss;
+        dismiss;
+        tap read;
+    }"#)?
+    let app = project.modules[2].apps[0]
+    let graph = viewer_graph(project, app, viewer_scenarios(app, project.modules))?
+    let pending = pending_sheet_previews(graph)
+    let steps = project.app.journeys[0].steps
+    let child = graph.screen_sites[2].screen_site_id.clone()
+    assert graph.screen_sites.len() == 5
+    assert steps[3].target_screen_site_id == graph.screen_sites[4].screen_site_id
+    assert steps[5].target_screen_site_id == child
+    assert claim_sheet_preview(steps[5], "alternate", graph, mut pending).is_none()
+    assert claim_sheet_preview(steps[1], "preview", graph, mut pending).is_none()
+    let preview = claim_sheet_preview(steps[1], "alternate", graph, mut pending)
+    assert preview == .Some(2)
+    assert claim_sheet_preview(steps[7], "alternate", graph, mut pending).is_none()
+    graph.journeys.push(CompiledJourneyRecord {
+        world_name: "alternate", steps: [CompiledJourneyStepRecord {
+            screen_site_id: steps[1].screen_site_id.clone(), target_screen_site_id: child.clone(),
+        }],
+    })
+    let target = CaptureTarget.JourneyStep { journey: 0, step: 0, preview }
+    record_sheet_preview(target, mut graph)
+    attach_capture(target, RenderedScreenFragmentRef {
+        screen_site_id: child.clone(), state_id: "alternate", scenario_id: "alternate",
+        appearance: "light", reference_png_path: "renders/first.png", element_boxes_pb_path: "renders/first.element_boxes.pb",
+    }, mut graph)
+    mark_uncaptured_sheets(mut graph)
+    let site = graph.screen_sites[2]
+    assert site.stacked_states.len() == 1 && site.stacked_states[0].scenario_id == "alternate"
+    assert !site.stacked_states[0].is_default_state
+    assert site.unverified_sites.len() == 1 && site.unverified_sites[0].state_id == "preview"
+    assert graph.rendered_fragments.len() == 1
+    assert graph.journeys[0].steps[0].rendered_png_path == graph.rendered_fragments[0].reference_png_path
+    assert graph.journeys[0].steps[0].captures[0].element_boxes_pb_path == graph.rendered_fragments[0].element_boxes_pb_path
+}
+
+test "viewer: a control cannot open a sheet while dismissing its presenter, including via a forwarded callback" {
+    let source = r#"module Picker;
+copy Choices { select = "Select"; close = "Close"; }
+component OptionRow(name: String, onPick: effect(String)) {
+    Button(Choices.select) { onPick(name) }
+}
+sheet Selection(name: String) {
+    action choose(item: String) { present Selection(name: item); }
+    VStack {
+        OptionRow(name: name, onPick: choose)
+        Button(Choices.close) { dismiss() }
+    }
+}
+"#
+    assert compile_error([("Picker.stebe", source.clone())]).is_empty()
+    let forwarded = source.replace("onPick(name)", "onPick(name); dismiss()")
+    assert compile_error([("Picker.stebe", forwarded)]).contains("E_SHEET_ACTION")
+    let direct = source.replace("OptionRow(name: name, onPick: choose)", "Button(Choices.select) { choose(name); dismiss() }")
+    assert compile_error([("Picker.stebe", direct)]).contains("E_SHEET_ACTION")
+}

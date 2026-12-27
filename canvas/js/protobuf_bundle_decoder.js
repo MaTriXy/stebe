@@ -302,6 +302,7 @@ const JourneyStepCaptureRef = {
   2: ['renderedPngPath', 'string'],
   3: ['elementBoxesPbPath', 'string'],
   4: ['thumbnailPngPath', 'string'],
+  5: ['screenSiteId', 'string'],
 }
 
 const CompiledJourneyStepRecord = {

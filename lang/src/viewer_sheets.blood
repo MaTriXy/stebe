@@ -1,0 +1,66 @@
+namespace stebe
+
+priv fn sheet_control_edge(wc: WiredControlEdge, sheet: SheetSite, destination: str, copy: Map<str, str>,
+                           kind: NavigationTransitionKind, flow: str) -> NavigationTransitionEdge {
+    let label = sheet.inputs.lookup(wc.label_expr) ?? wc.label_expr.clone()
+    NavigationTransitionEdge {
+        source_screen_site_id: sheet.site.clone(), target_screen_site_id: destination.clone(),
+        action_name: wc.action_name.clone(), trigger_node_id: wc.control_id.clone(),
+        human_label: resolve_label(label, wc.action_name, copy),
+        transition_kind: kind, flow_ids: [flow.clone()],
+        coverage_status: .DeclaredInSourceCode, verification_source: "declared_compiled_graph",
+    }
+}
+
+// A flow's checked edge identifies the return destination. Attach the
+// controls on that sheet just as for a nested return. Commits have their
+// own success and rejection edges from the flow verifier.
+fn sheet_return_edges(proj: CompiledProject, sheet: SheetSite, destination: str,
+                      copies: Map<str, str>, flow: str) -> Vec<NavigationTransitionEdge> {
+    let edges = Vec.new<NavigationTransitionEdge>()
+    for wc in proj.controls {
+        if wc.flow_qname != sheet.owner || wc.target_kind == "commit" || !wc.dismisses_sheet() { continue }
+        if is_const_false(wc.guard_expr) || is_const_true(wc.disabled_expr) { continue }
+        edges.push(sheet_control_edge(wc, sheet, destination, copies, .Dismiss, flow))
+    }
+    move edges
+}
+
+priv fn add_sheet_edges(proj: CompiledProject, parent: SheetSite, child: SheetSite, action: SheetAction,
+                        copies: Map<str, str>, mut flow: NamedUserFlow, mut graph: ApplicationScreenGraph) {
+    let edges = Vec.new<NavigationTransitionEdge>()
+    for wc in proj.controls {
+        if wc.flow_qname != parent.owner || wc.action_name != action.name.text { continue }
+        if is_const_false(wc.guard_expr) || is_const_true(wc.disabled_expr) { continue }
+        edges.push(sheet_control_edge(wc, parent, child.site, copies, .Sheet, flow.flow_id))
+    }
+    edges.append_move(sheet_return_edges(proj, child, parent.site, copies, flow.flow_id))
+    let worlds = graph.available_scenario_ids.clone()
+    for edge in edges {
+        for world in worlds { register_viewer_edge(edge.clone(), world, mut flow, mut graph) }
+    }
+}
+
+fn add_nested_sheets(proj: CompiledProject, binding: AppFlowBinding, components: ComponentUsageIndex,
+                     copies: Map<str, str>, mut flow: NamedUserFlow, mut graph: ApplicationScreenGraph) {
+    for child in proj.sheet_sites {
+        if child.flow_qname != binding.flow_qname { continue }
+        let .Child { parent: pi, action: ai } = child.origin else { continue }
+        let parent = proj.sheet_sites[pi]
+        let owner = proj.modules[parent.module_index]
+        let action = owner.components[parent.component_index].presentations[ai]
+        let site = ScreenSiteDefinition {
+            screen_site_id: child.site.clone(), display_title: humanize_ident(action.name.text),
+            region_id: flow.flow_id.clone(), participating_flow_ids: [flow.flow_id.clone()],
+            swift_type_name: action.target.text.clone(), presentation_kind: "modal_sheet",
+            source_location: source_location(owner.file_path, action.name.span.line),
+            caller_screen_site_ids: [parent.site.clone()], coverage_status: .Unverified,
+        }
+        let roots = Set.new<str>()
+        let _ = roots.insert(child.owner.clone())
+        record_component_tree(move roots, Set.new<str>(), components, mut site, mut graph)
+        flow.ordered_screen_site_ids.push(child.site.clone())
+        graph.screen_sites.push(move site)
+        add_sheet_edges(proj, parent, child, action, copies, mut flow, mut graph)
+    }
+}

@@ -169,7 +169,7 @@ priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid
             for md in node.mods { for mc in md.children { emit_flow_walk_node(mc, fw, "$cur_pad    ", mut uid, mut out) } }
             out.push("${cur_pad}    if stebeExplicitRec.isEmpty && stebeHits.count > stebeBeforeFor_$fid { break }\n${cur_pad}}\n")
         }
-    } else if node.kind == "peerChoices" && node.peer_action.text == target_act {
+    } else if node.kind == "peerChoices" && node.peer_action.text == target_act && fw.ctx.rs.kind == "tap" {
         let idp = lookup_ctrl_identity(fw.control_map, fw.ctx.cur_ir.flow_qname, fw.ctx.cur_scr, node.peer_action.span, target_act)
         let fid = uid; uid += 1
         out.push("${cur_pad}for choice in (${map_token_expr(node.peer_collection)}) {\n${cur_pad}    let stebeBeforeFor_$fid = stebeHits.count\n")
@@ -178,7 +178,7 @@ priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid
     } else if node.kind == "view" {
         if node.name.text == "Button" {
             for a in node.args {
-                if a.is_action && a.action_target == target_act {
+                if a.is_action && a.action_target == target_act && fw.ctx.rs.kind == "tap" {
                     let idp = lookup_ctrl_identity(fw.control_map, fw.ctx.cur_ir.flow_qname, fw.ctx.cur_scr, a.span, target_act)
                     out.push("${cur_pad}do {\n")
                     emit_transition_append("$cur_pad    ", fw.ctx, "\"${escape_swift_str(idp.0)}\"", replay_button_label(node), map_token_expr(a.action_arg), false, mut out)
@@ -187,7 +187,7 @@ priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid
             }
         } else if node.name.text == "NavigationLink" {
             for a in node.args {
-                if a.label == "to" && a.root_ident == target_act {
+                if a.label == "to" && a.root_ident == target_act && fw.ctx.rs.kind == "tap" {
                     let idp = lookup_ctrl_identity(fw.control_map, fw.ctx.cur_ir.flow_qname, fw.ctx.cur_scr, a.span, target_act)
                     out.push("${cur_pad}do {\n")
                     emit_transition_append("$cur_pad    ", fw.ctx, "\"${escape_swift_str(idp.0)}\"", "\"${escape_swift_str(idp.1)}\"", map_token_expr(extract_call_arg(a.expr)), false, mut out)
@@ -272,7 +272,8 @@ pub fn emit_tap_candidates(pad: str, controls: Vec<WiredControlEdge>, ctx: TapOp
         }
     }
     out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
-    out.push("${ip}let stebeHits = StebeHitCounter()\n")
+    let input = if ctx.rs.direction.is_empty() { "tap" } else { ctx.rs.direction.clone() }
+    out.push("${ip}let stebeHits = StebeHitCounter(.$input)\n")
     out.push("${ip}let stebeExplicitRec = \"${escape_swift_str(explicit_rec)}\"; _ = (stebeHits, stebeExplicitRec)\n")
     if find_flow_view_body(ctx.modules, ctx.cur_ir.flow_qname, ctx.cur_scr) is .Some(vbody) {
         let fw = FlowWalkState {

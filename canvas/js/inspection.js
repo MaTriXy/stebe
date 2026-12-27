@@ -33,6 +33,20 @@ export function indexInspections(model) {
       group.instances.get(screen).push(instance)
       group.total++
     }
+  }
+  // Inspect dedicated journey captures without adding snapshots to the tree.
+  // Some steps reuse a screen's actual capture and already have its findings.
+  const inspections = [...model.screens]
+  for (const journey of model.journeys) {
+    if (model.worlds.includes(journey.world) && journey.world !== model.world) continue
+    for (const {frame} of journey.stops) {
+      if (!frame?.audit || frame.index !== undefined) continue
+      frame.index = inspections.length
+      inspections.push(frame)
+    }
+  }
+  model.inspections = inspections
+  for (const screen of inspections) {
     const status = screen.audit?.coverageStatus
     screen.incomplete = status !== 'MEASUREMENT_COVERAGE_STATUS_COMPLETE'
     screen.coverage = status === 'MEASUREMENT_COVERAGE_STATUS_BLIND' ? 'Blind capture' :
@@ -46,7 +60,7 @@ export function indexInspections(model) {
   }
   model.issues = issues
   model.components = [...components.values()].filter(c => c.total)
-  model.incomplete = model.screens.filter(s => s.incomplete)
+  model.incomplete = inspections.filter(s => s.incomplete)
 }
 
 export function gallery(model, selected) {
@@ -78,8 +92,8 @@ export function redline(model, selected) {
   const errors = issues.filter(f => f.severity === 'AUDIT_SEVERITY_ERROR').length
   const warnings = issues.filter(f => f.warn).length
   let html = incomplete.length ? `<div class="coverage"><i class="partial"></i> Unverified measurements on ${count(incomplete.length,'screen')}</div>` : ''
-  if (issues.length || !incomplete.length) html += `<p>${count(errors,'error')} · ${count(warnings,'warning')}</p>`
-  for (const screen of model.screens) {
+  if (issues.length || !incomplete.length) html += `<p>In this view · ${count(errors,'error')} · ${count(warnings,'warning')}</p>`
+  for (const screen of model.inspections) {
     if (!screen.issues.length && !screen.incomplete) continue
     html += `<h3><button data-screen="${screen.index}">${escape(screen.title)}</button></h3>`
     if (screen.incomplete) {

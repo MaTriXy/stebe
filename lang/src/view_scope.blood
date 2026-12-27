@@ -4,6 +4,10 @@ namespace stebe
 // or state view. Rendering an expression is never an event dispatch.
 struct ViewScope {
     names: Set<str>,
+    local_flags: Set<str> = Set.new<str>(),
+    gestures: Set<str> = Set.new<str>(),
+    swipe_params: Vec<ParamDecl> = [],
+    in_loop: bool = false,
     effects: Set<str> = Set.new<str>(),
     stores: Map<str, StoreDecl> = Map.new<str, StoreDecl>(),
 }
@@ -17,6 +21,7 @@ fn view_scope(m: StebeModule, modules: Vec<StebeModule>, params: Vec<ParamDecl>,
         }
     }
     for local in locals {
+        if !local.is_focus && local.ty == "Bool" { let _ = scope.local_flags.insert(local.name.text.clone()) }
         for use in local.uses { check_read(use, local.name.text, scope, .Render)? }
     }
     move scope
@@ -51,7 +56,7 @@ fn check_root_allowed(root: str, full_expr: str, at: SourceSpan, owner: str, all
 }
 
 @derive(Copy)
-priv enum UsePosition { Render, Forward, StoreInput, Route, Delete }
+enum UsePosition { Render, Forward, StoreInput, Route, Delete }
 
 priv fn matches_query(member: StoreMember, use: ViewUse, path_length: u64) -> bool {
     if member.is_property { return path_length > 2 || !use.called }
@@ -76,6 +81,9 @@ priv fn check_read(use: ViewUse, owner: str, scope: ViewScope, position: UsePosi
             "provide a value from the flow or a declared service")
     }
     check_root_allowed(root, path, use.span, owner, scope.names)?
+    if scope.gestures.contains(root) && (use.called || use.projected || !(path == root || path == "$root.width" || path == "$root.height")) {
+        fail err(use.span, "E_SWIPE_OFFSET", "read '$root' as a CGSize or use its width or height")
+    }
     if scope.effects.contains(root) && !(position is .Forward | .Route) {
         fail err_fix(use.span, "E_RENDER_EFFECT", "'$owner' cannot use event '$root' while drawing",
             "bind the event to an interactive control")
@@ -100,7 +108,7 @@ priv fn check_read(use: ViewUse, owner: str, scope: ViewScope, position: UsePosi
         "declare the query or move the operation into a flow action")
 }
 
-priv fn check_value(a: ViewArg, owner: str, scope: ViewScope, position: UsePosition) fails { Problem } {
+fn check_value(a: ViewArg, owner: str, scope: ViewScope, position: UsePosition) fails { Problem } {
     for i in 0..a.uses.len() {
         let use = a.uses[i]
         let outer = if position is .Forward | .StoreInput { a.expr == use.path } else { i == 0 && first_ident_segment(use.path) == a.root_ident }
@@ -150,8 +158,17 @@ fn check_view_scope(node: ViewNode, owner: str, scope: ViewScope, m: StebeModule
     }
     let body = scope.clone()
     if !node.let_name.is_empty() { let _ = body.names.insert(node.let_name.clone()) }
-    if node.kind == "foreach" { let _ = body.names.insert(strip_leading_dollar(node.loop_item)) }
+    if node.kind == "foreach" {
+        body.in_loop = true
+        let _ = body.names.insert(strip_leading_dollar(node.loop_item))
+    }
+    if !scope.gestures.is_empty() { check_swipe_shadowing(node, scope)? }
     for md in node.mods {
+        if md.scroll is .Some(change) { check_scroll_observation(change, scope, owner)?; continue }
+        if md.name.text == "swipe" {
+            check_swipe(md, scope)?
+            continue
+        }
         for a in md.args {
             if a.is_raw || md.name.text == "role" { continue }
             if md.name.text == "animation" && a.label.is_empty() && a.expr.starts_with("motion.") {

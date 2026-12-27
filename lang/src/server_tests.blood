@@ -1,13 +1,13 @@
 namespace stebe
 
 test "live preview serves the viewer and current captures without exposing the build directory" {
+    let build = BuildStatus { status: "ok", build_id: "first", source_tree_hash: "src", updated_at_unix_ms: 1 }
     provide {
-        std.sys.MemFs, http.SseHub.None, PreviewStatus("first"), PreviewRoutes("/canvas", "/out")
+        std.sys.MemFs, http.SseHub.None, PreviewStatus(build), PreviewRoutes("/canvas", "/out")
     } {
         std.sys.Fs.make_dir_all("/canvas")?
         std.sys.Fs.make_dir_all("/out/renders")?
         std.sys.write_text("/canvas/index.html", "Stebe")?
-        let build = BuildStatus { status: "ok", build_id: "first", source_tree_hash: "src", updated_at_unix_ms: 1 }
         std.sys.write_text("/out/build_status.json", std.json.encode(build))?
         std.sys.write_text("/out/application_screen_graph.pb", "graph")?
         std.sys.write_text("/out/renders/list.reference.png", "current")?
@@ -34,5 +34,63 @@ test "live preview serves the viewer and current captures without exposing the b
         assert server.get("/artifacts/renders/link.png").status == 404
         assert server.get("/artifacts/renders/%2e%2e/private.png").status == 404
         assert server.call(http.TestReq.post("/api/rebuild")).status == 405
+    }
+}
+
+test "live preview switches between successful and failed layouts without mixing builds" {
+    let good = BuildStatus { status: "ok", build_id: "first", source_tree_hash: "src", updated_at_unix_ms: 1 }
+    provide {
+        std.sys.MemFs, http.SseHub.None, PreviewStatus(good), PreviewRoutes("/canvas", "/out")
+    } {
+        std.sys.Fs.make_dir_all("/out/renders")?
+        std.sys.write_text("/out/build_status.json", std.json.encode(good))?
+        std.sys.write_text("/out/application_screen_graph.pb", "first")?
+        std.sys.write_text("/out/layout_audit.pb", "no errors")?
+        std.sys.write_text("/out/renders/list.reference.png", "current")?
+        let server = http.TestServer.new()?
+        let failed = BuildStatus { status: "failed-layout", build_id: "second", source_tree_hash: "src", updated_at_unix_ms: 2 }
+        std.sys.Fs.make_dir_all("/new/renders")?
+        std.sys.write_text("/new/renders/render_manifest.json", "[]")?
+        std.sys.write_text("/new/renders/list.reference.png", "overlap")?
+        std.sys.write_text("/new/layout_audit.pb", "error")?
+        std.sys.write_text("/new/layout_audit.json", "failure report")?
+        std.sys.write_text("/new/build_status.json", std.json.encode(failed))?
+        for file in ["application_screen_graph.pb", "application_screen_graph.json",
+                     "sample_data_scenarios.pb", "sample_data_scenarios.json", "Product.swift"] {
+            std.sys.write_text("/new/$file", "second")?
+        }
+        let dir = save_layout_failure("/new", "/out", true)?
+        assert !std.sys.Fs.exists("$dir/Product.swift")?
+        assert std.sys.Fs.read_text("/out/application_screen_graph.pb")? == "first"
+        assert matching_preview("/out", "edit", false).is_none()
+        assert matching_preview("/out", "src", true) is .Some(b) && b.build_id == "first"
+        let .Some(diagnostic) = matching_preview("/out", "src", false) else { assert false; return }
+        assert diagnostic.build_id == "second"
+        LivePreview.report(.Updated, diagnostic)
+        assert LivePreview.current().layout_failed
+        let graph = server.get("/artifacts/application_screen_graph.pb")
+        assert graph.body_text()? == "second"
+        assert (graph.header("X-Stebe-Build-Status") ?? "") == "failed-layout"
+        assert server.get("/api/audit").body_text()? == "failure report"
+        std.sys.write_text("$dir/viewer_layout_audit.json", "sheet report")?
+        assert server.get("/api/audit").body_text()? == "sheet report"
+        assert server.get("/artifacts/renders/list.reference.png?b=first").status == 409
+        assert server.get("/artifacts/renders/list.reference.png?b=second").body_text()? == "overlap"
+        let fixed = BuildStatus { status: "ok", build_id: "third", source_tree_hash: "src", updated_at_unix_ms: 3 }
+        std.sys.write_text("/out/build_status.json", std.json.encode(fixed))?
+        let .Some(current) = matching_preview("/out", "src", false) else { assert false; return }
+        assert current.build_id == "third"
+        LivePreview.report(.Updated, current)
+        assert !LivePreview.current().layout_failed
+        assert server.get("/artifacts/renders/list.reference.png?b=second").status == 409
+        assert server.get("/artifacts/renders/list.reference.png?b=third").body_text()? == "current"
+        let partial = BuildStatus { status: "failed-layout", build_id: "fourth", source_tree_hash: "src", updated_at_unix_ms: 4 }
+        std.sys.write_text("/new/build_status.json", std.json.encode(partial))?
+        std.sys.write_text("/new/layout_audit.json", "missing frame")?
+        std.sys.write_text("/new/application_screen_graph.pb", "partial")?
+        let _ = save_layout_failure("/new", "/out", false)?
+        assert !std.sys.Fs.exists("$dir/application_screen_graph.pb")?
+        assert matching_preview("/out", "src", false).is_none()
+        assert std.sys.Fs.read_text("$dir/layout_audit.json")? == "missing frame"
     }
 }

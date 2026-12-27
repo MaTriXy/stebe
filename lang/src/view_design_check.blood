@@ -89,7 +89,7 @@ pub fn is_imperative_modifier(name: str) -> bool {
 }
 
 pub fn is_allowed_declarative_modifier(name: str) -> bool {
-    sdk_is_declarative_modifier(name)
+    name == "swipe" || sdk_is_declarative_modifier(name)
 }
 
 priv fn extract_button_role_case(expr: str) -> str {
@@ -196,6 +196,7 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
     let has_role = role_count > 0
 
     for md in node.mods {
+        if md.scroll.is_some() { continue }
         if is_imperative_modifier(md.name.text) {
             fail err_fix(md.name.span, "E_IMPERATIVE_MODIFIER",
                 "imperative SwiftUI modifier '.${md.name.text}' is forbidden in Stebe views",

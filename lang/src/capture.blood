@@ -13,13 +13,12 @@ pub fn expected_appearances(appearance: str) -> Vec<str> needs { std.sys.Env } {
 
 priv struct StoryboardBuild {
     stage: str,
-    output: str,
     id: str,
     simulator: bool,
     domain: str,
 }
 
-priv fn capture_storyboard(root: str, appearance: str, job: StoryboardBuild)
+priv fn capture_storyboard(root: str, appearance: str, job: StoryboardBuild) -> Option<str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { ProblemList, std.sys.IoError, std.Malformed }
 {
@@ -47,40 +46,44 @@ priv fn capture_storyboard(root: str, appearance: str, job: StoryboardBuild)
     audit.args.append_move(["$stage/renders", "$stage/layout.png", "4", "--report-json", "$stage/layout_audit.json",
         "--build-id", job.id.clone(), "--expected-screens", move expectations,
         "--expected-appearances", std.text.join(appearances, ",")])
-    let report = try { std.sys.Process.run(audit)? } catch {
-        std.sys.Nonzero { output } => {
-            let why = "${output.stdout}\n${output.stderr}"
-            if std.sys.Fs.exists("$stage/layout_audit.json")? {
-                std.sys.write_text("$stage/layout.txt", output.stdout.replace("$stage/layout.png", "layout.png"))?
-                write_layout_audit_pb(stage)?
-                let location = save_layout_failure(job)?
-                why.push("\nLayout diagnostics in $location")
-            }
+    let report = std.sys.Process.run_status(audit)?
+    std.sys.write_text("$stage/layout.txt", report.stdout.replace("$stage/layout.png", "layout.png"))?
+    if !(report.status is .Code { code: 0 }) {
+        let why = "${report.stdout}\n${report.stderr}"
+        if !(report.status is .Code { code: 1 }) || !std.sys.Fs.exists("$stage/layout_audit.json")? {
             fail ProblemList { items: [err(span_of("layout", 1, 1), "E_OPTICAL_REDLINE", why.trim())] }
         }
-        _ => ?
+        return .Some(move why)
     }
     if !report.stderr.is_empty() { std.sys.Stdio.eprintln(report.stderr.trim()) }
-    std.sys.write_text("$stage/layout.txt", report.stdout.replace("$stage/layout.png", "layout.png"))?
+    .None
 }
 
-// Keep failed captures separate from the last successful publication.
-priv fn save_layout_failure(job: StoryboardBuild) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = "${job.stage}.diagnostics"
-    let destination = "${job.output}.failed-layout"
+// Keep diagnostics even if the viewer rejected a missing or inconsistent
+// capture. Never move a runnable app, source or a partial graph here.
+priv fn save_layout_failure(stage: str, output: str, inspectable: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$stage.diagnostics"
+    let destination = "$output.failed-layout"
+    let diagnostics: Vec<str> = ["layout.txt", "layout.png", "layout_audit.pb", "layout_audit.json",
+                                 "viewer_layout_audit.json", "renders"]
+    let viewer: Vec<str> = ["application_screen_graph.pb", "application_screen_graph.json",
+                            "sample_data_scenarios.pb", "sample_data_scenarios.json"]
     std.sys.Fs.make_dir_all(dir)?
-    // Keep the original frames with the diagnostics. Redlines can obscure
-    // the very pixels needed to diagnose failures on a narrow device.
-    for file in ["layout.txt", "layout.png", "layout_audit.pb", "layout_audit.json", "renders"] {
-        let path = "${job.stage}/$file"
-        if std.sys.Fs.exists(path)? { std.sys.Fs.rename(path, "$dir/$file")? }
+    std.sys.Fs.rename("$stage/build_status.json", "$dir/build_status.json")?
+    for file in diagnostics {
+        if std.sys.Fs.exists("$stage/$file")? { std.sys.Fs.rename("$stage/$file", "$dir/$file")? }
+    }
+    if inspectable {
+        for file in viewer { std.sys.Fs.rename("$stage/$file", "$dir/$file")? }
     }
     if std.sys.Fs.exists(destination)? {
+        let owned = read_build_status(destination) is .Some(previous) && previous.status == "failed-layout"
         for entry in std.sys.Fs.list(destination)? {
             if entry.name == "renders" && entry.kind == .Dir &&
                 std.sys.Fs.exists("$destination/layout_audit.json")? &&
                 std.sys.Fs.exists("$destination/renders/render_manifest.json")? { continue }
-            if !(entry.name is "layout.txt" | "layout.png" | "layout_audit.pb" | "layout_audit.json") {
+            let generated = owned && (entry.name == "build_status.json" || viewer.contains(entry.name))
+            if entry.kind != .File || !(diagnostics.contains(entry.name) || generated) {
                 fail std.sys.io(.Exists, destination)
             }
         }

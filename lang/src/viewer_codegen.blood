@@ -33,7 +33,12 @@ priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported
             wire = banner.clone()
         }
         let derives = if msg.name == "RectPoints" || msg.name == "EdgeInsetsPoints" { "Copy, std.Json" } else { "std.Json" }
-        types.push("\n@derive($derives)\n@std.Json(rename_all: \"camelCase\")\npub struct ${msg.name} {\n")
+        // The audit endpoint serves the native report directly when no
+        // journey frame becomes a preview. Both paths use the same keys.
+        let audit = msg.name is "LayoutAuditReport" | "ScreenLayoutAudit" | "AlignmentRail" | "OpticalAuditFinding"
+        types.push("\n@derive($derives)\n")
+        if !audit { types.push("@std.Json(rename_all: \"camelCase\")\n") }
+        types.push("pub struct ${msg.name} {\n")
         wire.push("\nfn ${msg.name}.encode(m: ${msg.name}) -> Vec<u8> {\n    let w = proto.Writer.new()\n")
         for member in msg.members {
             let .Field { field } = member else { fail Unsupported { detail: "unsupported oneof in ${msg.name}" } }
@@ -71,7 +76,7 @@ priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported
                 default_value = "[]"
                 write = "for item in m.$key { $write }"
             }
-            let attr = if key.contains("_") { "@std.Json(alias: \"$key\") " } else { "" }
+            let attr = if !audit && key.contains("_") { "@std.Json(alias: \"$key\") " } else { "" }
             types.push("    ${attr}$key: $t = $default_value,\n")
             wire.push("    $write\n")
         }

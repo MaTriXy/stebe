@@ -9,6 +9,13 @@ priv struct BuildStatus {
     updated_at_unix_ms: i64,
 }
 
+priv fn read_build_status(output: str) -> Option<BuildStatus> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_text("$output/build_status.json") ?? ""
+    let .Ok(build) = try std.json.decode<BuildStatus>(data) else { return .None }
+    if build.source_tree_hash.is_empty() || build.build_id.is_empty() { return .None }
+    .Some(move build)
+}
+
 // Assets are installed beside the executable. Never run exporters discovered
 // by walking up from an untrusted app directory.
 priv fn resource_root(exe: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, ProblemList } {
@@ -62,7 +69,7 @@ priv fn output_directory(source: str, requested: str) -> str needs { std.sys.Fs 
 
 priv fn check_bundle_destination(output: str) needs { std.sys.Fs } fails { std.sys.IoError, ProblemList } {
     if !std.sys.Fs.exists(output)? || std.sys.Fs.list(output)?.is_empty() { return }
-    if !std.sys.Fs.exists(std.path.join(output, "build_status.json"))? ||
+    if !(read_build_status(output) is .Some(build) && build.status == "ok") ||
        !std.sys.Fs.exists(std.path.join(output, "application_screen_graph.pb"))? {
         fail ProblemList { items: [err(span_of(output, 1, 1), "E_OUTPUT", "refusing to replace a non-empty directory that is not a Stebe build")] }
     }

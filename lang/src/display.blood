@@ -48,7 +48,14 @@ fn bind_view_subject(node: ViewNode, mut d: DisplayContext, mut problems: Vec<Pr
 
 fn check_row_payloads(node: ViewNode, ctx: FieldWalkCtx, mut problems: Vec<Problem>) {
     if ctx.display.row.is_empty() { return }
-    for arg in node.args {
+    check_row_arguments(node.args, ctx, mut problems)
+    for md in node.mods {
+        if md.name.text == "swipe" { check_row_arguments(md.args, ctx, mut problems) }
+    }
+}
+
+priv fn check_row_arguments(args: Vec<ViewArg>, ctx: FieldWalkCtx, mut problems: Vec<Problem>) {
+    for arg in args {
         if !arg.is_action || arg.action_arg.is_empty() { continue }
         if ctx.display.row_inputs.contains(first_ident_segment(arg.action_arg)) { continue }
         problems.push(err_fix(arg.span, "E_EVENT_ROW",
@@ -82,7 +89,14 @@ priv fn record_display(node: ViewNode, mut ctx: FieldWalkCtx, mut out: Vec<Displ
     }
     if node.kind != "view" { return }
     for md in node.mods {
-        if md.name.text is "navigationTitle" | "navigationSubtitle" | "badge" {
+        if md.name.text == "swipe" {
+            let gesture = ctx.clone()
+            for a in md.args {
+                if !a.is_handler { continue }
+                gesture.display.reveal = "swipe ${a.label}"
+                add_display(gesture, a.action_target, "action", mut out)
+            }
+        } else if md.name.text is "navigationTitle" | "navigationSubtitle" | "badge" {
             for a in md.args { if a.label.is_empty() { add_display(ctx, a.expr, "text", mut out) } }
         } else if md.name.text == "searchable" {
             for a in md.args {

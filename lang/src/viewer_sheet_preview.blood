@@ -1,0 +1,77 @@
+namespace stebe
+
+// These sites have no standalone render job. Only a recorded arrival from
+// the declaring caller in the same preview world can fill the gap.
+fn pending_sheet_previews(graph: ApplicationScreenGraph) -> Map<str, u64> {
+    let pending = Map.new<str, u64>()
+    for i in 0..graph.screen_sites.len() {
+        let site = graph.screen_sites[i]
+        if site.presentation_kind != "modal_sheet" || !site.stacked_states.is_empty() { continue }
+        for world in graph.available_scenario_ids {
+            pending.insert(capture_key(site.screen_site_id, world), i)
+        }
+    }
+    move pending
+}
+
+fn claim_sheet_preview(step: ResolvedJourneyStep, world: str, graph: ApplicationScreenGraph,
+                       mut pending: Map<str, u64>) -> Option<u64> {
+    if !(step.sheet_step is .Present(_)) { return .None }
+    if step.target_state_id != world || step.state_id != world { return .None }
+    let key = capture_key(step.target_screen_site_id, world)
+    let .Some(i) = pending.lookup(key) else { return .None }
+    if !graph.screen_sites[i].caller_screen_site_ids.contains(step.screen_site_id) { return .None }
+    // Use the first arrival in journey order, regardless of render order.
+    pending.remove(key)
+}
+
+fn CaptureTarget.sheet_preview(target: CaptureTarget) -> Option<u64> {
+    if target is .JourneyStep { preview, .. } { return preview }
+    .None
+}
+
+fn record_sheet_preview(target: CaptureTarget, mut graph: ApplicationScreenGraph) {
+    let .JourneyStep { journey, step, preview: .Some(i) } = target else { return }
+    let j = graph.journeys[journey]
+    let arrival = j.steps[step]
+    let world = j.world_name
+    let state = StackedScreenState {
+        state_id: world.clone(), scenario_id: world.clone(),
+        display_title: j.display_title.clone(), model_state_summary: arrival.state_summary.clone(),
+        state_group: "journey", is_default_state: world == graph.available_scenario_ids[0],
+        caller_screen_site_id: arrival.screen_site_id.clone(),
+    }
+    graph.screen_sites[i].stacked_states.push(move state)
+}
+
+// Missing captures are not evidence that the underlying controls are absent.
+// Keep the declared edges and identify the specific unverified sample.
+fn mark_uncaptured_sheets(mut graph: ApplicationScreenGraph) {
+    let missing = Set.new<str>()
+    let worlds = graph.available_scenario_ids.clone()
+    for i in 0..graph.screen_sites.len() {
+        if graph.screen_sites[i].presentation_kind != "modal_sheet" { continue }
+        let site = graph.screen_sites[i].clone()
+        for world in worlds {
+            if for state in site.stacked_states { if state.scenario_id == world { break true } } else { false } { continue }
+            let _ = missing.insert(capture_key(site.screen_site_id, world))
+            let gap = UnverifiedInteractionSite {
+                unverified_id: "uv-${site.screen_site_id}-$world", screen_site_id: site.screen_site_id.clone(),
+                state_id: world.clone(), control_label: site.display_title.clone(),
+                unverified_kind: "missing_preview", reason: "No captured journey opened this sheet in this sample.",
+                source_location: site.source_location.clone(),
+            }
+            site.unverified_sites.push(gap.clone())
+            graph.unverified_sites.push(move gap)
+        }
+        if site.stacked_states.is_empty() { site.coverage_status = .Unverified }
+        graph.screen_sites[i] = move site
+    }
+    if missing.is_empty() { return }
+    for edge in mut graph.transition_edges {
+        if missing.contains(capture_key(edge.source_screen_site_id, edge.source_state_id)) ||
+           missing.contains(capture_key(edge.target_screen_site_id, edge.target_state_id)) {
+            edge.coverage_status = .Unverified
+        }
+    }
+}

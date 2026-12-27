@@ -71,7 +71,7 @@ priv fn emit_edit_walk_node(
         out.push("${cur_pad}}\n")
     } else if node.kind == "foreach" {
         let coll = map_token_expr(strip_leading_dollar(node.loop_source))
-        out.push("${cur_pad}if !($coll).isEmpty {\n")
+        out.push("${cur_pad}for ${strip_leading_dollar(node.loop_item)} in ($coll) {\n")
         for ch in node.children { emit_edit_walk_node(ch, owner_qname, bparams, comps, edit_comps, "$cur_pad    ", mut out) }
         out.push("${cur_pad}}\n")
     } else if node.kind == "view" {
@@ -151,6 +151,7 @@ pub fn emit_component_edit_collectors(modules: Vec<StebeModule>, comps: Map<str,
             } else {
                 for p in c.params { if !p.is_effect { out.push("        _ = ${swift_ident(p.name.text)}\n") } }
             }
+            emit_resting_view_inputs(c, mut out)
             emit_edit_walk_node(c.body, cq, bparams, comps, edit_comps, "        ", mut out)
             out.push("    }\n\n")
         }
@@ -267,7 +268,7 @@ priv fn emit_sheet_edit_walk(
         out.push("${cur_pad}}\n")
     } else if node.kind == "foreach" {
         let coll = map_token_expr(strip_leading_dollar(node.loop_source))
-        out.push("${cur_pad}if !($coll).isEmpty {\n")
+        out.push("${cur_pad}for ${strip_leading_dollar(node.loop_item)} in ($coll) {\n")
         for ch in node.children { emit_sheet_edit_walk(ch, ctx, comps, edit_comps, "$cur_pad    ", mut out) }
         out.push("${cur_pad}}\n")
     } else if node.kind == "view" {
@@ -305,6 +306,18 @@ pub fn emit_edit_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
     if !ctx.state_var.is_empty() { emit_sheet_scope_bindings(ip, ctx.sheet_name, ctx.state_var, ctx.modules, mut out) }
     out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
     if ctx.rs.kind == "selection" {
+        if ctx.mvar != "m_0" {
+            for m in ctx.modules {
+                for flow in m.flows {
+                    if "${m.name.text}.${flow.name.text}" != ctx.sheet_name { continue }
+                    for lv in flow.locals {
+                        if lv.is_focus { continue }
+                        let name = swift_ident(lv.name.text)
+                        out.push("${ip}let $name = $name${ctx.mvar[1..ctx.mvar.len()]}; _ = $name\n")
+                    }
+                }
+            }
+        }
         if find_flow_view_body(ctx.modules, ctx.sheet_name, ctx.rs.expected_screen_name) is .Some(body) {
             emit_sheet_edit_walk(body, ctx, comps, collect_edit_collector_comps(ctx.modules), ip, mut out)
         }

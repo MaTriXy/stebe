@@ -129,6 +129,7 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
                     steps.push(JourneyStep { kind: move sk, target: "", value: move val })
                     continue
                 }
+                let direction = if sk.text == "swipe" { p.swipe_direction()? } else { "" }
                 let target = if sk.text == "dismiss" || sk.text == "pop" { "" } else { p.parse_dotted_path()?.0 }
                 let val = ""
                 if p.eat("(") && !p.eat(")") {
@@ -147,7 +148,7 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
                     else { p.expect(".")?; expected_failure = ".${p.expect_ident()?.text}" }
                 }
                 p.expect_semi()?
-                steps.push(JourneyStep { kind: move sk, target: move target, value: move val, expected_failure: move expected_failure })
+                steps.push(JourneyStep { kind: move sk, direction: move direction, target: move target, value: move val, expected_failure: move expected_failure })
             }
             journeys.push(JourneyDecl { name: move jname, start_tab: move start_tab, world_name: move world_name, steps: move steps })
         } else {
