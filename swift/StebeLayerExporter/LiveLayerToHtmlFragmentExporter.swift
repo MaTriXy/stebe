@@ -5178,7 +5178,6 @@ public final class LiveLayerToHtmlFragmentExporter {
             return ResolvedControlBounds(controlId: ctrl.controlId, label: ctrl.label, framePt: shiftRect(ctrl.framePt))
         }
         var consumedTextLayoutIndices = Set<Int>()
-        var matchedTrackedControlIds = Set<String>()
 
         func matchTrackedText(for rectPt: CGRect) -> ResolvedTextBounds? {
             guard !initialTrackedTexts.isEmpty, rectPt.width > 0.5, rectPt.height > 0.5 else { return nil }
@@ -5249,11 +5248,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                     bestMatch = (score, candArea, ctrl)
                 }
             }
-            if let matched = bestMatch?.item {
-                matchedTrackedControlIds.insert(matched.controlId)
-                return matched
-            }
-            return nil
+            return bestMatch?.item
         }
 
         func matchTextLayout(for rectPt: CGRect) -> CapturedTextLayoutEntry? {
@@ -5400,6 +5395,14 @@ public final class LiveLayerToHtmlFragmentExporter {
                 // the actual control to be reported as a second CALayer.
                 if item.isInteractive && item.layerIdentifier != nil { continue }
                 let targetRect = item.frameInWindowPt
+                // A combined row can contain several labels. The glyphs
+                // for one label must not consume the row's accessibility
+                // node. Keep that node for its own hit rectangle below.
+                if hasText && item.isInteractive && item.uiViewClassName == "AccessibilityNode",
+                   targetRect.insetBy(dx: -1, dy: -1).contains(windowFramePt),
+                   targetRect.height > windowFramePt.height + 2 || targetRect.width > windowFramePt.width + 2 {
+                    continue
+                }
                 let inter = windowFramePt.intersection(targetRect)
                 guard !inter.isNull, inter.width > 0.5, inter.height > 0.5 else { continue }
                 let interArea = Double(inter.width * inter.height)
@@ -5676,10 +5679,7 @@ public final class LiveLayerToHtmlFragmentExporter {
 
                 let effectiveCopyKey = (meta?.copyKey.isEmpty == false) ? meta!.copyKey : resolvedCopyKey
                 let effectiveControlId: String = {
-                    if let cid = meta?.controlId, !cid.isEmpty {
-                        matchedTrackedControlIds.insert(cid)
-                        return cid
-                    }
+                    if let cid = meta?.controlId, !cid.isEmpty { return cid }
                     return matchTrackedControl(for: reportedBoxRect, text: resolvedText, isInteractive: isInteractive)?.controlId ?? ""
                 }()
 
@@ -5766,10 +5766,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             let trackedTextForItem = matchTrackedText(for: framePt)
             let itemCopyKey = (item.metadata?.copyKey.isEmpty == false) ? item.metadata!.copyKey : (trackedTextForItem?.copyKey ?? "")
             let itemControlId: String = {
-                if let cid = item.metadata?.controlId, !cid.isEmpty {
-                    matchedTrackedControlIds.insert(cid)
-                    return cid
-                }
+                if let cid = item.metadata?.controlId, !cid.isEmpty { return cid }
                 return matchTrackedControl(for: framePt, text: boxText, isInteractive: item.isInteractive)?.controlId ?? ""
             }()
             emittedElementBoxes.append(
@@ -5985,10 +5982,11 @@ public final class LiveLayerToHtmlFragmentExporter {
             emittedTextRects.append(r)
         }
 
-        // Ensure every onscreen compiler-tracked control has a real `control_id` element box even on
-        // iOS Simulator runs where SwiftUI does not populate UIAccessibilityElement nodes.
+        // A control declaration may be instantiated once per row. A label
+        // inside it, or a button in a different row, is not its hit target.
+        // Prefer the actual interactive frame when UIKit exposes one.
         for ctrl in initialTrackedControls {
-            guard !ctrl.controlId.isEmpty, !matchedTrackedControlIds.contains(ctrl.controlId) else { continue }
+            guard !ctrl.controlId.isEmpty else { continue }
             let r = ctrl.framePt
             guard r.width > 1, r.height > 1,
                   r.maxX >= 0, r.minX <= window.bounds.width,
@@ -6000,7 +5998,16 @@ public final class LiveLayerToHtmlFragmentExporter {
                 }
                 if !hasForegroundOverlap { continue }
             }
-            matchedTrackedControlIds.insert(ctrl.controlId)
+            let centre = CGPoint(x: r.midX, y: r.midY)
+            if emittedElementBoxes.contains(where: { box in
+                guard box.is_interactive, box.control_id == ctrl.controlId else { return false }
+                let f = box.frame_pt
+                let native = CGRect(x: f.x, y: f.y, width: f.width, height: f.height)
+                // In a List the anchor can be the leading label but
+                // UIKit extends the same button over the entire row.
+                return native.insetBy(dx: -1, dy: -1).contains(r)
+                    || (native.contains(centre) && r.contains(CGPoint(x: native.midX, y: native.midY)))
+            }) { continue }
             let inTopBar = isRectInsideFixedChrome(r) && r.maxY <= 124.0
             let overlapsText = emittedTextRects.contains { existing in
                 let inter = r.intersection(existing)
@@ -6009,7 +6016,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             let ctrlText = overlapsText ? "" : ctrl.label.trimmingCharacters(in: .whitespacesAndNewlines)
             emittedElementBoxes.append(
                 ProtoRenderedElementBox(
-                    node_id: nextNodeId(ctrl.controlId),
+                    node_id: nextNodeId(nil),
                     parent_node_id: "",
                     frame_pt: ProtoRectPoints(rect: r),
                     swift_component_name: inTopBar ? "_UIBarButtonItem" : "SwiftUI.Control",

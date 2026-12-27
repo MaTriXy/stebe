@@ -366,6 +366,9 @@ func isNativeFormOrSystemInputChrome(_ el: ElementBox, byId: [String: ElementBox
     let cls = el.swift_component_name ?? ""
     if cls.contains("UIKitTextField")
         || cls.contains("UITextField")
+        // The text field inside SwiftUI's native .searchable bar is
+        // shorter than the bar. UIKit owns its intrinsic height.
+        || cls == "UISearchTextField" || cls == "UISearchBarTextField"
         || cls.contains("UISlider")
         || cls.contains("UIStepper")
         || cls.contains("UISwitch")
