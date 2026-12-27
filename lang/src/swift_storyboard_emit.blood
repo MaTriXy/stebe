@@ -113,17 +113,15 @@ pub fn emit_storyboard_host(app: AppDecl, project: CompiledProject) -> str {
     out.push("        var jobs: [ScreenRenderJob] = []\n")
 
     let worlds = storyboard_worlds(app, modules)
-    let has_model = !app.model_type.text.is_empty()
     let bindings = project.app.bindings
 
     for w in worlds {
         let wname = w.0
-        let wexpr = w.1
         for binding in bindings {
             let screens = collect_flow_storyboard_screens(binding.ir)
             for plan in screens {
-                if !plan.has_storyboard_job {
-                    out.push("        // skipped ${plan.screen_site_id} ($wname): parameterized without sample:\n")
+                if preview_origin(project.app, binding.ir, plan, wname) is .Unverified {
+                    out.push("        // skipped ${plan.screen_site_id} ($wname): no verified starting data\n")
                     continue
                 }
                 let settle = if !plan.initial_modal_expr.is_empty() {
@@ -143,7 +141,7 @@ pub fn emit_storyboard_host(app: AppDecl, project: CompiledProject) -> str {
                 out.push("                    settleDelaySeconds: $settle,\n")
                 out.push("                    captureReferencePng: true,\n")
                 out.push("                    nativeOnly: true,\n")
-                emit_job_view_builder(app, binding, plan, wexpr, has_model, mut out)
+                emit_preview_job(app, project, binding, plan, w, mut out)
                 out.push("                )\n")
                 out.push("            )\n")
                 out.push("        }\n")

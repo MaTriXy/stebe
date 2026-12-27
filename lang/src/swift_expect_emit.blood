@@ -321,29 +321,6 @@ pub fn emit_expectation_runtime_helpers(
         }
     }
 
-    let bindings = project.app.bindings
-    let has_model = !app.model_type.text.is_empty()
-    let worlds = storyboard_worlds(app, modules)
-
-    out.push("    @MainActor private static func collectDeclaredScreenExpectations() {\n")
-    for w in worlds {
-        for binding in bindings {
-            for plan in collect_flow_storyboard_screens(binding.ir) {
-                if !plan.has_storyboard_job { continue }
-                out.push("        do {\n")
-                if has_model && !w.1.is_empty() { out.push("            let model = ${w.1}; let store = model; _ = store\n") }
-                let call_args = Vec.new<str>()
-                for a in binding.args {
-                    if ex_is_val_flow_param(binding.flow, a.label) { call_args.push("${swift_ident(a.label)}: ${map_token_expr(a.expr)}") }
-                }
-                let pex = if !plan.initial_phase_expr.is_empty() { plan.initial_phase_expr.clone() } else { ".${swift_ident(binding.ir.initial_phase)}" }
-                call_args.push("phase: $pex")
-                if binding.ir.has_routes() { call_args.push("path: [${std.text.join(plan.initial_path_exprs, ", ")}]") }
-                if binding.ir.has_modals() { call_args.push("activeModal: ${if !plan.initial_modal_expr.is_empty() { plan.initial_modal_expr.clone() } else { "nil" }}") }
-                for lv in binding.ir.locals { if !lv.is_focus { call_args.push("${swift_ident(lv.name.text)}: ${map_token_expr(lv.init_expr)}") } }
-                out.push("            recordExpectation(\"${plan.screen_site_id}\", \"${w.0}\", expect_flow_${binding.ir.name}(${std.text.join(call_args, ", ")}))\n        }\n")
-            }
-        }
-    }
+    emit_declared_expectations(project, app, mut out)
     out.push("    }\n\n")
 }

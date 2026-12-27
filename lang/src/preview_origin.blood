@@ -1,0 +1,104 @@
+namespace stebe
+
+// A transient presentation reached by changing the model cannot be pictured
+// by assigning a phase to a fresh store. Use an actual checked arrival in the
+// same sample, or leave that sample visibly unverified.
+@derive(Copy)
+enum PreviewOrigin {
+    Seed,
+    Arrival { journey: u64, step: i64 },
+    Unverified,
+}
+
+fn preview_origin(app: CheckedApp, ir: FlowIR, plan: StoryboardScreenPlan, world: str) -> PreviewOrigin {
+    if !plan.has_storyboard_job { return .Unverified }
+    if plan.presentation_kind != "root_screen" || plan.name == ir.initial_phase { return .Seed }
+    let timed = for phase in ir.phases {
+        if phase.name == plan.name && phase.after_ms > 0 { break true }
+    } else { false }
+    if !timed { return .Seed }
+    let inputs = Set.new<str>()
+    for tr in ir.transitions {
+        if tr.kind == "become" && tr.target_state == plan.name && (!tr.emit_effect.is_empty() || !tr.set_var.is_empty()) {
+            let _ = inputs.insert(tr.name.clone())
+        }
+    }
+    if inputs.is_empty() { return .Seed }
+    for i in 0..app.journeys.len() {
+        let j = app.journeys[i]
+        if j.world_name != world || !app.tab_flows.contains(j.start_tab) { continue }
+        let index = 0i64
+        for step in j.steps {
+            if step.kind is "capture" | "assert" { continue }
+            if step.kind == "run_session" { break }
+            if step.target_screen_site_id == plan.screen_site_id && step.kind == "tap" && inputs.contains(step.action_name) {
+                return .Arrival { journey: i, step: index }
+            }
+            index += 1
+        }
+    }
+    .Unverified
+}
+
+// The renderer and its expectation evaluator run the same prefix. In
+// particular they select the same row through the same component callback.
+fn emit_arrival(app: AppDecl, project: CompiledProject, journey: u64, step: i64, pad: str, mut out: str) -> ReplayResult {
+    let checked = project.app
+    let j = checked.journeys[journey]
+    let start = for binding in checked.bindings {
+        if checked.tab_flows.lookup(j.start_tab) == .Some(binding.flow_qname.clone()) { break binding.ir.clone() }
+    } else { assert false; checked.bindings[0].ir.clone() }
+    emit_journey_replay_steps(app, checked.bindings, j, start, checked.tab_flows, project, pad,
+        ReplayEmitOpts { check_guards: false, record_expectations: false, stop_after_resolved_idx: step }, mut out)
+}
+
+fn emit_preview_job(app: AppDecl, project: CompiledProject, binding: AppFlowBinding, plan: StoryboardScreenPlan,
+                    world: (str, str), mut out: str) {
+    if preview_origin(project.app, binding.ir, plan, world.0) is .Arrival { journey, step } {
+        out.push("                    viewBuilder: {\n")
+        if !app.model_type.text.is_empty() {
+            out.push("                        let model = ${world.1}; let store = model; _ = store\n")
+        }
+        let res = emit_arrival(app, project, journey, step, "                        ", mut out)
+        emit_replayed_mount(app, project.app.bindings, res, false, mut out)
+        out.push("                    }\n")
+    } else {
+        emit_job_view_builder(app, binding, plan, world.1, !app.model_type.text.is_empty(), mut out)
+    }
+}
+
+fn emit_declared_expectations(project: CompiledProject, app: AppDecl, mut out: str) {
+    let modules = project.modules
+    let bindings = project.app.bindings
+    let has_model = !app.model_type.text.is_empty()
+    let worlds = storyboard_worlds(app, modules)
+
+    out.push("    @MainActor private static func collectDeclaredScreenExpectations() {\n")
+    for w in worlds {
+        for binding in bindings {
+            for plan in collect_flow_storyboard_screens(binding.ir) {
+                let origin = preview_origin(project.app, binding.ir, plan, w.0)
+                if origin is .Unverified { continue }
+                out.push("        do {\n")
+                if has_model && !w.1.is_empty() { out.push("            let model = ${w.1}; let store = model; _ = store\n") }
+                if origin is .Arrival { journey, step } {
+                    let replay = emit_arrival(app, project, journey, step, "            ", mut out)
+                    let call = emit_expect_flow_call_expr(app, bindings, replay.final_ir, replay.machine_var,
+                        SheetStateOverride { sheet_name: "", swift_var: "" })
+                    out.push("            recordExpectation(\"${plan.screen_site_id}\", \"${w.0}\", $call)\n        }\n")
+                    continue
+                }
+                let call_args = Vec.new<str>()
+                for a in binding.args {
+                    if ex_is_val_flow_param(binding.flow, a.label) { call_args.push("${swift_ident(a.label)}: ${map_token_expr(a.expr)}") }
+                }
+                let pex = if !plan.initial_phase_expr.is_empty() { plan.initial_phase_expr.clone() } else { ".${swift_ident(binding.ir.initial_phase)}" }
+                call_args.push("phase: $pex")
+                if binding.ir.has_routes() { call_args.push("path: [${std.text.join(plan.initial_path_exprs, ", ")}]") }
+                if binding.ir.has_modals() { call_args.push("activeModal: ${if !plan.initial_modal_expr.is_empty() { plan.initial_modal_expr.clone() } else { "nil" }}") }
+                for lv in binding.ir.locals { if !lv.is_focus { call_args.push("${swift_ident(lv.name.text)}: ${map_token_expr(lv.init_expr)}") } }
+                out.push("            recordExpectation(\"${plan.screen_site_id}\", \"${w.0}\", expect_flow_${binding.ir.name}(${std.text.join(call_args, ", ")}))\n        }\n")
+            }
+        }
+    }
+}

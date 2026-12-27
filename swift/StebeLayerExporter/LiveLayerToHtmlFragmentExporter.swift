@@ -5026,17 +5026,23 @@ public final class LiveLayerToHtmlFragmentExporter {
         format.opaque = true
         let safeTopPt = min(viewportRectPt.maxY - 1, max(viewportRectPt.minY, topFixedChromeMaxY))
         let safeBottomPt = min(viewportRectPt.maxY, bottomFixedChromeMinY ?? viewportRectPt.maxY)
-        let safeHeightPt = max(1, safeBottomPt - safeTopPt)
+        guard safeBottomPt > safeTopPt else { return nil }
         return UIGraphicsImageRenderer(size: CGSize(width: windowSizePt.width, height: totalHeightPt), format: format).image { ctx in
             first.image.draw(in: CGRect(origin: .zero, size: windowSizePt))
             guard stepImages.count > 1 else { return }
+            // The overlap is already present in the previous viewport. Do
+            // not paint the next viewport's grabber or floating controls over it.
+            var paintedThrough = safeBottomPt
             for step in stepImages.dropFirst() {
                 let deltaY = max(0, step.offsetY - baseOffsetY)
+                let sourceTop = max(safeTopPt, paintedThrough - deltaY)
+                let stripHeight = safeBottomPt - sourceTop
+                guard stripHeight > 0 else { continue }
                 let srcCropPx = CGRect(
                     x: max(0, floor(viewportRectPt.minX * scale)),
-                    y: max(0, floor(safeTopPt * scale)),
+                    y: max(0, floor(sourceTop * scale)),
                     width: min(CGFloat(step.image.cgImage?.width ?? 0), ceil(viewportRectPt.width * scale)),
-                    height: min(CGFloat(step.image.cgImage?.height ?? 0) - floor(safeTopPt * scale), ceil(safeHeightPt * scale))
+                    height: min(CGFloat(step.image.cgImage?.height ?? 0) - floor(sourceTop * scale), ceil(stripHeight * scale))
                 )
                 if let cg = step.image.cgImage,
                    srcCropPx.width > 1,
@@ -5045,11 +5051,12 @@ public final class LiveLayerToHtmlFragmentExporter {
                 {
                     let dstRect = CGRect(
                         x: viewportRectPt.minX,
-                        y: safeTopPt + deltaY,
+                        y: sourceTop + deltaY,
                         width: viewportRectPt.width,
-                        height: safeHeightPt
+                        height: stripHeight
                     )
                     UIImage(cgImage: cropped, scale: scale, orientation: .up).draw(in: dstRect)
+                    paintedThrough = safeBottomPt + deltaY
                 }
             }
         }

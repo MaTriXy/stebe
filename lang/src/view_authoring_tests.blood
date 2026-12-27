@@ -141,9 +141,10 @@ test "re-entering a timed phase keeps one SwiftUI subtree, restarts the deadline
 module Basket;
 copy Words { remove = "Remove"; undo = "Undo"; items = "Items"; }
 flow BasketFlow {
+    local removedCount: Int = 0;
     state browsing;
     state removed after 5000ms -> become browsing;
-    action remove from browsing, removed { become removed; }
+    action remove from browsing, removed { set removedCount += 1, become removed; }
     action restore from removed { become browsing; }
     view browsing, removed {
         ScrollView {
@@ -180,6 +181,10 @@ app BasketApp {
     let machines = emit_all_flow_machines_swift(proj.modules, proj.flow_irs)
     assert machines.contains("didSet { phaseEntry &+= 1 }")
     assert machines.contains("lhs.phaseEntry == rhs.phaseEntry")
+    let screens = collect_flow_storyboard_screens(proj.flow_irs[0])
+    let origin = preview_origin(proj.app, proj.flow_irs[0], screens[1], "preview")
+    assert origin is .Arrival { journey: 0, step: 0 }
+    assert preview_origin(proj.app, proj.flow_irs[0], screens[1], "empty") is .Unverified
     for edge in proj.flow_irs[0].controls {
         if edge.action_name == "restore" { assert edge.from_state == "removed" }
     }
