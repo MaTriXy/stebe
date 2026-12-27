@@ -1,0 +1,95 @@
+namespace stebe
+
+// swiftc's parse dump has optional children and several kinds of "name".
+// Missing syntax deliberately yields no match, never a partial access path.
+@derive(Copy)
+struct SwiftNode {
+    raw: std.json.DocNode,
+    missing: bool = false,
+}
+
+fn SwiftNode.child(n: SwiftNode, key: str) -> SwiftNode from { n } {
+    if !n.missing && n.raw.get(key) is .Some(raw) { return SwiftNode { raw } }
+    SwiftNode { raw: n.raw, missing: true }
+}
+
+fn SwiftNode.at(n: SwiftNode, index: u64) -> SwiftNode from { n } {
+    if !n.missing && n.raw.at(index) is .Some(raw) { return SwiftNode { raw } }
+    SwiftNode { raw: n.raw, missing: true }
+}
+
+fn SwiftNode.count(n: SwiftNode) -> u64 { if n.missing { 0 } else { n.raw.len() } }
+
+fn SwiftNode.text(n: SwiftNode, field: str) -> str {
+    if !n.missing && n.raw.get(field) is .Some(raw) { return raw.as_str() ?? "" }
+    ""
+}
+
+fn SwiftNode.kind(n: SwiftNode) -> str { n.text("_kind") }
+
+fn SwiftNode.start(n: SwiftNode) -> Option<u64> {
+    let start = n.child("range").child("start")
+    if start.missing { .None } else { start.raw.as_u64() }
+}
+
+fn SwiftNode.path(n: SwiftNode) -> str {
+    match n.kind() {
+        "unresolved_decl_ref_expr" => n.text("name")
+        "unresolved_dot_expr" => {
+            let base = n.child("base").path()
+            if base.is_empty() { return "" }
+            let name = n.text("field")
+            if base == "self" { return move name }
+            "$base.$name"
+        }
+        _ => ""
+    }
+}
+
+fn SwiftNode.argument(n: SwiftNode, label: str) -> str {
+    let args = n.child("args").child("args")
+    for i in 0..args.count() {
+        let arg = args.at(i)
+        if arg.text("label") == label { return arg.child("expr").path() }
+    }
+    ""
+}
+
+// A parsed reference is a potential dependency, not proof of name resolution.
+// In particular an argument label or a field of another record isn't a capture.
+priv struct SwiftUses {
+    names: Set<str> = Set.new<str>(),
+    labels: Vec<SwiftActionLabel> = [],
+    forwards: Vec<SwiftForward> = [],
+    completions: Vec<(str, u64)> = [],
+    clears: Vec<SwiftClear> = [],
+    modifiers: Vec<(str, u64)> = [],
+}
+
+priv fn swift_uses(n: SwiftNode, mut uses: SwiftUses) {
+    if n.missing { return }
+
+    if n.raw.is_array() {
+        let elems = n.raw.elems()
+        while elems.next(n.raw) is .Some(elem) { swift_uses(SwiftNode { raw: elem }, mut uses) }
+        return
+    }
+    if !n.raw.is_object() { return }
+    match n.kind() {
+        "unresolved_decl_ref_expr" => {
+            let _ = uses.names.insert(n.text("name"))
+            return
+        }
+        "unresolved_dot_expr" => {
+            if n.child("base").text("name") == "self" { let _ = uses.names.insert(n.text("field")) }
+        }
+        "call_expr" => swift_inspect_call(n, mut uses)
+        _ => {}
+    }
+    let fields = n.raw.fields()
+    while fields.next(n.raw) is .Some(field) {
+        // A pattern binding also contains a second copy of the initializer.
+        if field.key_eq("processed_init") && n.raw.get("original_init").is_some() { continue }
+        swift_uses(SwiftNode { raw: field.value }, mut uses)
+    }
+}

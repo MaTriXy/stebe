@@ -18,13 +18,26 @@ public struct Title: View {
         std.sys.write_text(path, source)?
         let draft = read_swift_draft(path, "Title.body")?
         check_swift_draft(mut draft)?
-        assert draft.problems.is_empty()
+        assert draft.unresolved.is_empty() && draft.problems.is_empty()
         std.sys.write_text(path, source.replace("displayScale", "openURL"))?
         let unsafe = read_swift_draft(path, "Title.body")?
-        assert format_problem_list(unsafe.problems).contains("Title.scale")
+        assert format_problem_list(unsafe.unresolved).contains("Title.scale")
         for directive in ["#if os(iOS)", "#elseif os(macOS)", "#else", "#endif", "#available(iOS 27, *)"] {
             assert compile_error([("Title.stebe", "module Title; $directive")]).contains("E_SWIFT_DIRECTIVE")
         }
+        std.sys.write_text(path, source.replace("Text(name)", "#if os(iOS)\n        Text(name)\n        #endif"))?
+        let conditional = read_swift_draft(path, "Title.body")?
+        check_swift_draft(mut conditional)?
+        assert conditional.problems.is_empty() && conditional.warnings.is_empty()
+        assert conditional.unresolved[0].code == "E_SWIFT_DIRECTIVE"
+        let task = source.replace("Text(name)", "Text(name.description).task { await Task.yield() }")
+            .replace("name: String", "name: any CustomStringConvertible")
+        std.sys.write_text(path, task)?
+        let blocked = read_swift_draft(path, "Title.body")?
+        check_swift_draft(mut blocked)?
+        assert blocked.problems.is_empty() && blocked.warnings.is_empty()
+        assert blocked.unresolved[0].code == "E_IMPORT_MODIFIER"
+        assert blocked.unresolved[1].code == "E_VIEW_SEPARATOR"
     }
 }
 
@@ -55,7 +68,7 @@ test "Swift import keeps a checked struct, binding and destructive context menu 
         std.sys.write_text(path, source)?
         let draft = read_swift_draft(path, "MenuCard.body")?
         check_swift_draft(mut draft)?
-        assert draft.problems.is_empty()
+        assert draft.unresolved.is_empty() && draft.problems.is_empty()
         assert draft.source == "module MenuCard;\n\nexport $declaration\n"
         let project = compile_modules([parse_module("MenuCard.stebe", draft.source)?])?
         let swift = emit_module_swift(project.modules[0], project, "base")
@@ -96,7 +109,7 @@ struct Inspector: View {
         let actions = read_swift_draft(path, "Inspector.actions")?
         check_swift_draft(mut actions)?
         assert actions.source.contains("component Actions(title: String, onRemove: effect(), favourite: binding(Bool))")
-        assert actions.problems.is_empty()
+        assert actions.unresolved.is_empty() && actions.problems.is_empty()
         let heading = read_swift_draft(path, "Inspector.heading")?
         assert heading.source.contains("component Heading(title: String)")
     }
@@ -128,7 +141,7 @@ private struct Accessory: View {
             assert draft.source.contains("@State private var selected = false")
             assert draft.source.contains("private func choose() { selected.toggle() }")
             assert draft.source.contains("Accessory(onOpen: { choose() })")
-            let errors = format_problem_list(draft.problems)
+            let errors = format_problem_list(draft.unresolved)
             assert errors.contains("Gallery.swift:4:5")
             assert errors.contains("Gallery.selected")
             assert errors.contains("Gallery.choose")
@@ -144,4 +157,120 @@ test "a system image in a SwiftUI row needs an icon token, never a copy key" {
     let src = r#"module Artwork;
 struct Badge: View { var body: some View { Image(systemName: "star") } }"#
     assert compile_error([("Artwork.stebe", src)]).contains("E_RAW_SYMBOL")
+}
+
+test "Swift import traces conflicting action names through child view arguments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/Playback.swift"
+        let source = r#"import SwiftUI
+struct Playback: View {
+    let track: Track
+    let playPause: () -> Void
+    let stop: () -> Void
+    var body: some View {
+        PlaybackKey(active: track.playing, tap: playPause)
+            .contextMenu { controls }
+    }
+    var controls: some View {
+        Button(action: playPause) {
+            Label(track.playing ? Words.pause : Words.play, systemImage: track.icon)
+        }
+    }
+}
+struct PlaybackKey: View {
+    let active: Bool
+    let tap: () -> Void
+    var body: some View {
+        Button(action: tap) { Image(systemName: "music.note") }
+            .buttonStyle(.plain)
+            .accessibilityLabel(active ? Words.play : Words.pause)
+    }
+}
+"#
+        std.sys.write_text(path, source)?
+        let draft = read_swift_draft(path, "Playback.body")?
+        assert draft.warnings.len() == 1
+        let warning = draft.warnings[0]
+        assert warning.code == "W_REVERSED_ACTION_LABEL" && warning.at.line == 20
+        assert warning.message.contains("line 11") && warning.message.contains("track.playing")
+        assert warning.message.contains("playPause")
+        assert read_swift_draft(path, "Playback.controls")?.warnings.is_empty()
+        for other in [
+            source.replace("active ? Words.play : Words.pause", "active ? Words.pause : Words.play"),
+            source.replace("tap: playPause", "tap: stop"),
+            source.replace("active: track.playing", "active: track.buffering"),
+        ] {
+            std.sys.write_text(path, other)?
+            assert read_swift_draft(path, "Playback.body")?.warnings.is_empty()
+        }
+    }
+}
+
+test "Swift import distinguishes missed inputs and delayed callbacks from migration errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/Search.swift"
+        let source = r#"import SwiftUI
+struct Search: View {
+    @Binding var query: String?
+    @State var ready = true
+    let search: (String) -> Void
+    var body: some View {
+        ProgressView().onChange(of: query) { _, value in
+            guard let value else { return }
+            query = nil
+            guard ready else { return }
+            submit(value)
+        }
+    }
+    func submit(_ value: String) {
+        withAnimation { ready = false } completion: {
+            search(value)
+        }
+    }
+}
+"#
+        std.sys.write_text(path, source)?
+        let draft = read_swift_draft(path, "Search.body")?
+        assert draft.warnings.len() == 2
+        let lost = draft.warnings[0]
+        assert lost.code == "W_DROPPED_INPUT" && lost.at.line == 10 && lost.message.contains("query")
+        let delayed = draft.warnings[1]
+        assert delayed.code == "W_ANIMATION_CALLBACK" && delayed.at.line == 15 && delayed.message.contains("search")
+        assert format_problem_list(draft.unresolved).contains("E_IMPORT_MODIFIER")
+        assert draft.source.contains("search(value)")
+        let safe = source.replace("query = nil\n            guard ready else { return }", "guard ready else { return }\n            query = nil")
+            .replace("withAnimation { ready = false } completion: {\n            search(value)", "search(value)\n        withAnimation { ready = false } completion: {\n            ready = true")
+        std.sys.write_text(path, safe)?
+        assert read_swift_draft(path, "Search.body")?.warnings.is_empty()
+    }
+}
+
+test "Swift import can warn on an otherwise compilable view" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/Transport.swift"
+        std.sys.write_text(path, r#"import SwiftUI
+struct Transport: View {
+    let playing: Bool
+    let playTitle: String
+    let pauseTitle: String
+    let toggle: () -> Void
+    var body: some View {
+        Button(action: toggle) {
+            Text(playing ? pauseTitle : playTitle)
+        }
+        .accessibilityLabel(playing ? playTitle : pauseTitle)
+    }
+}
+"#)?
+        let draft = read_swift_draft(path, "Transport.body")?
+        assert draft.warnings.len() == 1
+        assert draft.warnings[0].code == "W_REVERSED_ACTION_LABEL"
+        assert run_swift_import(path, "Transport.body")? == 0
+    }
 }

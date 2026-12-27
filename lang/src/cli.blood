@@ -3,6 +3,7 @@ namespace stebe
 priv fn usage() -> str {
     let help = "Usage:\n"
     help.push("  stebe import <source.swift> <Type.member>  (writes an editable component to stdout)\n")
+    help.push("  stebe import <directory> [more directories] --out <new directory>  (recursively imports view structs)\n")
     help.push("  stebe build <project> [--out <dir>] [--no-render]\n")
     help.push("  stebe serve <project> [--out <dir>] [--listen <host:port>] [--no-render]\n")
     help.push("  stebe check <project>\n")
@@ -24,6 +25,7 @@ priv struct Arguments {
     listen: str,
     check_format: bool,
     skip_render: bool,
+    import_dirs: Vec<str> = [],
 }
 
 priv fn parse_arguments(args: Vec<str>) -> Arguments fails { UsageError } {
@@ -36,6 +38,20 @@ priv fn parse_arguments(args: Vec<str>) -> Arguments fails { UsageError } {
     let opts = Arguments {
         action: action.clone(), source: "", operand: "", output: "",
         listen: "0.0.0.0:7890", check_format: false, skip_render: false,
+    }
+    if action == "import" && args.contains("--out") {
+        if args.len() < 4 || args[args.len()-2] != "--out" {
+            fail UsageError { detail: "expected source directories followed by --out <new directory>" }
+        }
+        for i in 1..args.len() {
+            if i == args.len()-2 { continue }
+            if args[i].is_empty() || args[i].starts_with("-") {
+                fail UsageError { detail: "invalid import path '${args[i]}'" }
+            }
+            if i == args.len()-1 { opts.output = args[i].clone() }
+            else { opts.import_dirs.push(args[i].clone()) }
+        }
+        return move opts
     }
     let i = 1u64
     while i < args.len() {

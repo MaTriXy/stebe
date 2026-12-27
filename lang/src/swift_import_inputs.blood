@@ -11,9 +11,12 @@ priv fn swift_attribute_start(attrs: Vec<SwiftImportAttribute>, fallback: u64, c
 
 priv fn swift_member_span(file: str, src: str, item: SwiftBuilder) -> SourceSpan {
     let .Some(r) = item.range else { return span_of(file, 1, 1) }
+    swift_offset_span(file, src, swift_attribute_start(item.attrs, r.start, true))
+}
+
+priv fn swift_offset_span(file: str, src: str, offset: u64) -> SourceSpan {
     let line = 1u64
     let begin = 0u64
-    let offset = swift_attribute_start(item.attrs, r.start, true)
     for i in 0..offset {
         if swift_byte(src, i) == 10 { line += 1; begin = i + 1 }
     }
@@ -187,7 +190,7 @@ priv fn draft_swift_helper(file: str, src: str, owner: SwiftOwner, selected: u64
             else if field.kind == "func_decl" { "declare the behaviour as a flow action or query" }
             else if field.kind is "struct_decl" | "enum_decl" { "declare the model in the domain contract" }
             else { "supply a typed input and route writes through the flow" }
-        draft.problems.push(err_fix(at, "E_IMPORT_DEPENDENCY", "'$target' $detail", fix))
+        draft.unresolved.push(err_fix(at, "E_IMPORT_DEPENDENCY", "'$target' $detail", fix))
         pending.push("\n${src[start..end].trim()}\n")
     }
     let signature = if inputs.is_empty() { "" } else { "(${std.text.join(inputs, ", ")})" }

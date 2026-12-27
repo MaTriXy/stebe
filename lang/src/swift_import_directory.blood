@@ -1,0 +1,140 @@
+namespace stebe
+
+priv struct SwiftImportBatch {
+    drafts: Vec<SwiftDraft> = [],
+    skipped: Vec<Problem> = [],
+    errors: Vec<Problem> = [],
+}
+
+// Reject links rather than following them out of the selected source tree.
+// Overlapping directories should still parse each file just once.
+priv fn collect_import_paths(dir: str, mut paths: Set<str>)
+    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
+{
+    for entry in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind == .Dir { collect_import_paths(path, mut paths)? }
+        else if entry.kind == .Symlink || (entry.name.ends_with(".swift") && entry.kind != .File) {
+            fail swift_failure(path, "E_SWIFT_SOURCE", "expected regular Swift files and directories")
+        } else if entry.name.ends_with(".swift") { let _ = paths.insert(move path) }
+    }
+}
+
+priv fn collect_swift_drafts(input: SwiftImportSource, mut batch: SwiftImportBatch) {
+    // -dump-parse can omit entire conditional declarations, even active
+    // ones. Account for the directive itself without guessing its contents.
+    let tokens = swift_tokens(input.source)
+    for i in 0..tokens.len() {
+        if tokens[i].text == "#" && swift_at(tokens, i+1, "if") {
+            batch.skipped.push(err(span_of(input.file, tokens[i].line, tokens[i].column), "E_SWIFT_DIRECTIVE",
+                "Swift's parse tree can omit declarations inside #if. Check the target branches before migration"))
+            break
+        }
+    }
+    for i in 0..input.tree.items.len() {
+        let owner = input.tree.items[i]
+        if owner.kind == "import_decl" { continue }
+        let name = owner.name.base_name.name
+        let at = if owner.range is .Some(r) { swift_offset_span(input.file, input.source, r.start) }
+            else { span_of(input.file, 1, 1) }
+        let bodies = swift_body_properties(owner)
+        if bodies.len() > 1 {
+            batch.errors.push(err(at, "E_IMPORT_AMBIGUOUS", "multiple body properties in '$name'. No draft written"))
+        } else if bodies.is_empty() || !swift_view_builder(input.source, owner.members[bodies[0]]) {
+            let label = if name.is_empty() { owner.extended_type } else { name }
+            batch.skipped.push(err(at, "E_IMPORT_SKIPPED",
+                "unprocessed ${owner.kind} '$label'. Expected a top-level struct with var body: some View"))
+        } else {
+            try { batch.drafts.push(swift_draft(input, (i, bodies[0]))?) } catch {
+                ProblemList { items } => batch.errors.append_move(move items)
+            }
+        }
+    }
+}
+
+// Flattening multiple source directories into a Stebe project requires
+// unique module filenames, including on case-insensitive Apple volumes.
+priv fn unique_import_names(mut batch: SwiftImportBatch) -> Set<str> {
+    let seen = Set.new<str>()
+    let conflicts = Set.new<str>()
+    for draft in batch.drafts {
+        let key = std.text.ascii_lower_str(draft.name)
+        if !seen.insert(key.clone()) { let _ = conflicts.insert(move key) }
+    }
+    let names = Set.new<str>()
+    for draft in batch.drafts {
+        if conflicts.contains(std.text.ascii_lower_str(draft.name)) {
+            batch.errors.push(err(draft.at, "E_IMPORT_AMBIGUOUS",
+                "multiple declarations map to '${draft.name}.stebe'. No draft written for this name"))
+        } else { let _ = names.insert(draft.name.clone()) }
+    }
+    move names
+}
+
+priv fn write_new_draft(path: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, source)?
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn run_swift_directory_import(roots: Vec<str>, output: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { ProblemList, std.sys.IoError, std.Malformed }
+{
+    let paths = Set.new<str>()
+    for root in roots {
+        let dir = std.path.resolve(root)?
+        if std.sys.Fs.stat(dir)?.kind != .Dir { fail swift_failure(root, "E_SWIFT_SOURCE", "expected a directory") }
+        collect_import_paths(dir, mut paths)?
+    }
+    if paths.len() == 0 { fail swift_failure(roots[0], "E_NO_FILES", "no Swift source files found") }
+    // Reserve the requested name atomically, without resolving a dangling
+    // symlink, replacing an existing directory or ever truncating a file.
+    try { std.sys.Fs.create_dir(output)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail swift_failure(output, "E_OUTPUT", "choose a new output directory")
+        _ => ?
+    }
+    let batch = SwiftImportBatch {}
+    let files = [path.clone() for path in paths.items_view()]
+    files.sort()
+    for file in files {
+        try { collect_swift_drafts(read_swift_file(file)?, mut batch) } catch {
+            ProblemList { items } => batch.errors.append_move(move items)
+            std.Malformed { .. } => batch.errors.push(err(span_of(file, 1, 1), "E_SWIFT_SOURCE", "invalid UTF-8 input"))
+            _ => ?
+        }
+    }
+    let names = unique_import_names(mut batch)
+    let modules = Vec.new<StebeModule>()
+    let warnings = 0u64
+    for issue in batch.skipped { report_swift_issue(issue, "migration") }
+    let pending = batch.skipped.len()
+    for draft in move batch.drafts {
+        if !names.contains(draft.name) { continue }
+        finish_swift_draft(mut draft, names)
+        let path = std.path.join(output, "${draft.name}.stebe")
+        write_new_draft(path, draft.source)?
+        std.sys.Stdio.eprintln("${draft.at.file}:${draft.at.line}:${draft.at.column} -> $path")
+        if parse_swift_draft(mut draft) is .Some(parsed) { modules.push(move parsed) }
+        for issue in draft.warnings { report_swift_issue(issue, "warning") }
+        for issue in draft.unresolved { report_swift_issue(issue, "migration") }
+        warnings += draft.warnings.len()
+        pending += draft.unresolved.len()
+        batch.errors.append_move(move draft.problems)
+    }
+    if names.len() == 0 {
+        batch.errors.push(err(span_of(output, 1, 1), "E_IMPORT_VIEW", "no unambiguous SwiftUI view structs to import"))
+    } else if !modules.is_empty() {
+        check_swift_modules(move modules, output, pending == 0 && batch.errors.is_empty(), mut batch.errors)?
+    }
+    if !batch.errors.is_empty() { std.sys.Stdio.eprintln(format_problem_list(batch.errors)) }
+    std.sys.Stdio.eprintln("${files.len()} Swift files, ${names.len()} drafts, $warnings warnings, $pending migration issues, ${batch.errors.len()} errors")
+    if pending != 0 || !batch.errors.is_empty() {
+        std.sys.Stdio.eprintln("Import incomplete. Resolve the reported issues before building.")
+        return 1
+    }
+    0
+}

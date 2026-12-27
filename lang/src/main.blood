@@ -6,6 +6,7 @@ pub struct CompiledProject {
     design: DesignTable,
     flow_irs: Vec<FlowIR>,
     controls: Vec<WiredControlEdge>,
+    sheet_sites: Vec<SheetSite>,
     app: CheckedApp,
     display: Vec<DisplayBinding>,
 }
@@ -77,6 +78,7 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
     check_component_slots_and_effects(modules, mut errors)
     check_dead_guards_and_disabled(modules, mut errors)
     let wired_edges = extract_wired_controls(modules)
+    bind_sheet_targets(modules, mut wired_edges, mut errors)
     let bindings = view_bindings(modules)
     errors.append_move(move bindings.problems)
     check_draft_commits(mut modules, mut wired_edges, bindings.fields, mut errors)
@@ -97,7 +99,11 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
         one.push(err(span_of("", 1, 1), "E_INTERNAL", "missing design table"))
         fail ProblemList { items: move one }
     }
+    let sheet_sites = try { compile_sheet_sites(modules, idx, app)? } catch {
+        Problem { at, code, message, fix } => fail ProblemList { items: [Problem { at, code, message, fix }] }
+    }
     CompiledProject {
+        sheet_sites: move sheet_sites,
         modules: move modules, index: move idx, design: move design, flow_irs: move flow_irs,
         controls: move wired_edges, app: move app, display: move bindings.display,
     }
@@ -118,6 +124,7 @@ pub fn main() -> u8 {
                 }
             }
             if cli.action == "fmt" { return run_fmt_command(cli.source, cli.check_format)? }
+            if !cli.import_dirs.is_empty() { return run_swift_directory_import(cli.import_dirs, cli.output)? }
             let source = std.path.resolve(cli.source)?
             if cli.action == "import" {
                 return run_swift_import(source, cli.operand)?

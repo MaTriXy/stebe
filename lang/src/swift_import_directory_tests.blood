@@ -1,0 +1,95 @@
+namespace stebe
+
+test "directory import checks linked views from several source roots and refuses an existing output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$root/Library/Parts")?
+        std.sys.Fs.create_dir("$root/Pages")?
+        let declaration = r#"struct Heading: View {
+    let title: String
+    var body: some View { Text(title) }
+}"#
+        std.sys.write_text("$root/Library/Parts/Titles.swift", "import SwiftUI\n$declaration\n")?
+        std.sys.write_text("$root/Pages/Overview.swift", r#"import SwiftUI
+struct Overview: View {
+    let title: String
+    var body: some View {
+        VStack { Heading(title: title) }
+    }
+}
+"#)?
+        let cli = parse_arguments(["import", "$root/Pages", "$root/Library", "--out", "$root/Drafts"])?
+        assert run_swift_directory_import(cli.import_dirs, cli.output)? == 0
+        assert std.sys.Fs.read_text("$root/Drafts/Heading.stebe")? == "module Heading;\n\nexport $declaration\n"
+        assert std.sys.Fs.read_text("$root/Drafts/Overview.stebe")?.contains("import Heading;")
+        std.sys.write_text("$root/Drafts/Heading.stebe", "edits")?
+        std.sys.Fs.symlink("$root/NotCreated", "$root/Dangling")?
+        std.sys.Fs.create_dir("$root/Empty")?
+        for existing in [cli.output.clone(), "$root/Dangling", "$root/Empty"] {
+            try {
+                let _ = run_swift_directory_import(cli.import_dirs, existing)?
+                assert false
+            } catch {
+                ProblemList { items } => assert items[0].code == "E_OUTPUT"
+                _ => ?
+            }
+        }
+        assert !std.sys.Fs.exists("$root/NotCreated")?
+        assert std.sys.Fs.read_text("$root/Drafts/Heading.stebe")? == "edits"
+        let one = parse_arguments(["import", "Overview.swift", "Overview.body"])?
+        assert one.import_dirs.is_empty() && one.operand == "Overview.body"
+        assert (try parse_arguments(["import", "Library", "--out"])).is_err()
+        assert (try parse_arguments(["import", "Library", "--out", "One", "--out", "Two"])).is_err()
+    }
+}
+
+test "directory import preserves partial work without choosing between ambiguous declarations" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.create_dir("$root/Input")?
+        let common = "struct Caption: View { var body: some View { EmptyView() } }"
+        let draft = "struct Toolbar: View { @State var shown = false; var body: some View { EmptyView() } }"
+        std.sys.write_text("$root/Input/Left.swift", "import SwiftUI\n$common\n$draft\n")?
+        std.sys.write_text("$root/Input/Right.swift", "import SwiftUI\n$common\n")?
+        std.sys.write_text("$root/Input/Broken.swift", "struct Broken {")?
+        assert run_swift_directory_import(["$root/Input"], "$root/Drafts")? == 1
+        assert std.sys.Fs.list("$root/Drafts")?.len() == 1
+        assert std.sys.Fs.read_text("$root/Drafts/Toolbar.stebe")?.contains(draft)
+        assert std.sys.Fs.read_text("$root/Input/Broken.swift")? == "struct Broken {"
+    }
+}
+
+test "directory import accounts for unsupported and conditional declarations even alongside a valid view" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.create_dir("$root/Input")?
+        let file = "$root/Input/Combined.swift"
+        std.sys.write_text(file, r#"import SwiftUI
+@available(iOS 26, *)
+struct Heading: View { var body: some View { EmptyView().modifier(Framing()) } }
+struct Framing: ViewModifier {
+    func body(content: Content) -> some View { content }
+}
+extension Custom: View { var body: some View { EmptyView() } }
+#if DEBUG
+struct DebugDetails: View { var body: some View { EmptyView() } }
+#endif
+"#)?
+        let batch = SwiftImportBatch {}
+        collect_swift_drafts(read_swift_file(file)?, mut batch)
+        assert batch.skipped.len() == 3
+        assert batch.skipped[0].code == "E_SWIFT_DIRECTIVE"
+        assert batch.skipped[1].message.contains("Framing")
+        assert batch.skipped[2].message.contains("Custom")
+        assert run_swift_directory_import(["$root/Input"], "$root/Drafts")? == 1
+        let heading = std.sys.Fs.read_text("$root/Drafts/Heading.stebe")?
+        assert heading.contains("@available(iOS 26, *)\nstruct Heading")
+        assert !heading.contains("import Framing;")
+    }
+}
