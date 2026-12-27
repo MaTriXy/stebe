@@ -5032,17 +5032,23 @@ public final class LiveLayerToHtmlFragmentExporter {
             guard stepImages.count > 1 else { return }
             // The overlap is already present in the previous viewport. Do
             // not paint the next viewport's grabber or floating controls over it.
-            var paintedThrough = safeBottomPt
+            // Work in device pixels. Offsets can be thirds of a point on a
+            // 2x capture. Resampling fractional tiles leaves grey seams in text.
+            let top = ceil(safeTopPt * scale)
+            let bottom = floor(safeBottomPt * scale)
+            var paintedThrough = bottom
             for step in stepImages.dropFirst() {
-                let deltaY = max(0, step.offsetY - baseOffsetY)
-                let sourceTop = max(safeTopPt, paintedThrough - deltaY)
-                let stripHeight = safeBottomPt - sourceTop
+                let delta = (max(0, step.offsetY - baseOffsetY) * scale).rounded()
+                // Replace the previous viewport's last pixel (sheet border)
+                // with the same row from the interior of the next capture.
+                let sourceTop = max(top, paintedThrough - delta - 1)
+                let stripHeight = bottom - sourceTop
                 guard stripHeight > 0 else { continue }
                 let srcCropPx = CGRect(
                     x: max(0, floor(viewportRectPt.minX * scale)),
-                    y: max(0, floor(sourceTop * scale)),
+                    y: sourceTop,
                     width: min(CGFloat(step.image.cgImage?.width ?? 0), ceil(viewportRectPt.width * scale)),
-                    height: min(CGFloat(step.image.cgImage?.height ?? 0) - floor(sourceTop * scale), ceil(stripHeight * scale))
+                    height: stripHeight
                 )
                 if let cg = step.image.cgImage,
                    srcCropPx.width > 1,
@@ -5050,13 +5056,13 @@ public final class LiveLayerToHtmlFragmentExporter {
                    let cropped = cg.cropping(to: srcCropPx)
                 {
                     let dstRect = CGRect(
-                        x: viewportRectPt.minX,
-                        y: sourceTop + deltaY,
-                        width: viewportRectPt.width,
-                        height: stripHeight
+                        x: srcCropPx.minX / scale,
+                        y: (sourceTop + delta) / scale,
+                        width: CGFloat(cropped.width) / scale,
+                        height: CGFloat(cropped.height) / scale
                     )
                     UIImage(cgImage: cropped, scale: scale, orientation: .up).draw(in: dstRect)
-                    paintedThrough = safeBottomPt + deltaY
+                    paintedThrough = bottom + delta
                 }
             }
         }
