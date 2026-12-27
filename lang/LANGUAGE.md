@@ -4,20 +4,44 @@
 
 Stebe is a compiled UI language for native iOS 27 SwiftUI applications. `.stebe` modules own views, layouts, design tokens, tokenised palettes, copy decks, Apple HIG guardrails, typed `store` contracts, `FlowIR` navigation and modal state machines, async ticket fencing, and typed failure handling. Pure domain stores stay in Foundation/Observation Swift behind declared `.proto` records, `service` protocols, and `store` contracts, while live OS and persistence adapters live in `Adapters/` (`E_SWIFTUI_ESCAPE`, `E_UIKIT_ESCAPE`, `E_DISALLOWED_IMPORT`, `E_AMBIENT_SIDE_EFFECT`, `E_ADAPTER_EXTENSION`).
 
-## 1. Syntax Discipline & Canonical Formatting
+## 1. Authoring SwiftUI in Stebe
 
-- **Explicit semicolons (`;`):** Every non-block statement ends with `;` (`module`, `import`, `import proto`, `sample`, `color`, `pair`, `type`, `space`, `radius`, `hitTarget`, `icon`, `case`, `role` and `alert` properties, `copy` entries, `slot` in `requires`, `local`, `state`/`terminal state`/`route`/`recursive route`, `action`/`event` body transitions, `on`/`on fail`, `button`, `service` methods, `store` members, `model`, `appearance`, `root`, `tab`, `sheet`, `seed`, `provide` bindings, `journey` steps, and leaf/call-terminated view expressions including modifier chains ending in `)`).
-- **Clean block termination:** Block constructs (`{ ... }`) end at `}` with zero `};` noise (`E_UNEXPECTED_SEMICOLON`). Never place `;` between `}` and a chained `.modifier(...)`. If a block construct is followed by a modifier chain ending in `)`, terminate the chain with `;`:
-  ```stebe
-  VStack(spacing: space.gutter) {
-      ProgressView();
-      Text(SyncCopy.loadingLabel).role(rowSecondary);
-  }
-  .frame(maxWidth: .infinity, maxHeight: .infinity)
-  .background(color.ground);
-  ```
-- **Trailing commas & formatting:** Multi-line parameter and argument lists use trailing commas. Run `stebe fmt <dir>` to format canonically (4-space indent, explicit `;`, idempotent) or `stebe fmt --check <dir>` in CI. Missing semicolons fail with `E_MISSING_SEMICOLON`.
-- **Module discipline:** UI modules (`component`, `sheet`, `flow`, `variant`, `app`) max 180 lines; data modules (`tokens`, `palette`, `role`, `copy`, `service`, `store`, `sample`) max 300 lines (`E_MODULE_SIZE`). Private by default (`E_PRIVATE_SYMBOL`); exported symbols require descriptive names (`>= 4` chars, `E_TERSE_NAME`); no import cycles (`E_IMPORT_CYCLE`).
+<!-- Written by AI on 2026.12.27 by GPT-6.3 Astra. -->
+
+Keep the SwiftUI view declaration, stored inputs, closures and modifiers. In a Stebe module, `export` makes the view visible to importing modules. A view builder separates statements by newlines. A semicolon can separate statements on the same line. Module declarations, data contracts and flow actions still use explicit semicolons.
+
+```swift
+module Directory;
+
+export struct MemberRow: View {
+    let member: Member
+    let onOpen: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            Text(member.name)
+        }
+        .contextMenu {
+            Button(role: .destructive, action: onRemove) {
+                Text(Words.remove)
+            }
+        }
+    }
+}
+```
+
+Here the application supplies the record type and copy. A callback is an event input. The button can send it and a parent can forward it. Drawing a label, resolving a modifier or evaluating a condition cannot dispatch a callback or call a store command. The compiler checks nested reads against the declared query surface. A hand-written Swift query implementation remains a trust boundary.
+
+The checked subset includes immutable view inputs, callback inputs with zero or one argument, `@Binding`, local `let` bindings, `if`, `if let`, multiple child views, and view modifiers. A ButtonStyle can style `configuration.label` with its pressed state and read-only inputs. Layout can read `displayScale` and `accessibilityReduceMotion` from the SwiftUI environment. Other environment and state dependencies need an explicit owner. A native control or modifier must also pass Apple's type checker.
+
+### Import a view
+
+Run `stebe import Screen.swift MemberRow.body > MemberRow.stebe` for one struct. A selector such as `Screen.cardsGrid` extracts a helper into a component. The Apple Swift frontend supplies declaration ranges. Blood preserves the selected source and checks the editable draft. The original file is never edited.
+
+A nonzero exit can still produce a useful draft on standard output. Read standard error for unresolved captures, unavailable data types, effects and unsupported syntax. If the source cannot be parsed or selected unambiguously, the command fails without a draft. Importing one declaration does not migrate a project or compare the original design. Supply its real dependencies, bind actions and build the project before judging the result.
+
+Run `stebe fmt <dir>` to format a project and `stebe fmt --check <dir>` to check formatting. UI modules allow 180 lines and data modules allow 300. Declarations are private by default. Exported names need at least four characters and imports must be acyclic.
 
 ## 2. Protobuf Records, Samples & Exhaustive Palettes
 
@@ -84,9 +108,13 @@ flow TeamFlow(store: TeamStore) navigation: stack {
 }
 ```
 
-The button must be inside a `ForEach` over the declared input. A button can emit a named event without arguments. Supplying a record, calling `pick` as an effect, shadowing the row, or wiring `pick` to an action expecting a different type fails compilation. The flow can project the selected record to an ID as shown above.
+In the same loop, a row component can accept `onOpen: { pick(member) }`. Blood binds the event to the current row of the declared collection. Supplying another record, shadowing the row or sending an event to a handler with a different input type fails compilation. The short `emit: pick` form derives the same argument.
 
 ## 5. Flows, `FlowIR` Model Checking, Navigation & Typed Failures
+
+Two parameterless phases can share one SwiftUI subtree, for example `view browsing, removed { … }`. Inside the builder, `if phase == .removed { … }` exposes controls only in that phase. The compiler checks the two control sets independently and emits one switch case so the scroll position survives. Entering a timed phase again restarts its deadline.
+
+A journey can use `edit listMode = true;` to operate a local picker with a matching enabled `.tag(true)`. The picker can be inside a child view that receives a binding. The compiler resolves the tag and checks the binding against the active view. The runner checks that the control exists and is enabled in the sample before selecting it. Dynamic option lists require a different selection mechanism.
 
 Use `action viewBasket from list { select basket; }` to resume another tab. The selected tab keeps its own route stack and locals. Both tabs see the same application model. A journey can check this by returning to the first tab and continuing from its previous screen.
 
@@ -165,6 +193,8 @@ To use an existing local Swift package, place `SwiftPackage.json` beside the Ste
 - `E_MONOSPACE_PROSE`: rejects full `monospaced` font family on low-rank prose (`rank <= 2`); use `tabular: true` or mark `custom`.
 
 ## 8. CLI Commands
+
+- `stebe import <source.swift> <Type.member>` writes one editable draft to standard output and returns a nonzero exit status for unresolved work.
 
 - `stebe fmt <dir> [--check]`: format `.stebe` files canonically (or verify formatting in CI).
 - `stebe check <dir>` runs the static checks and Swift typecheck with source locations mapped back to Stebe.

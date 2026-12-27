@@ -136,7 +136,8 @@ pub fn lex_source(file: str, src: str) -> LexResult fails { Problem } {
             tokens.push(Token { kind: TokenKind.Arrow, text: "->", span: span_of(file, line, col) })
             continue
         }
-        if i + 1 < n {
+        if c >= 128 { fail err(span_of(file, line, col), "E_LEX", "expected an ASCII identifier or symbol") }
+        if i + 1 < n && src.byte(i + 1) < 128 {
             let two = src[begin..begin + 2].clone()
             if two == ">=" || two == "<=" || two == "==" || two == "!=" || two == "+=" || two == "-=" || two == "&&" || two == "||" {
                 i += 2
@@ -146,7 +147,7 @@ pub fn lex_source(file: str, src: str) -> LexResult fails { Problem } {
         }
         i += 1
         let ch_str = src[begin..i].clone()
-        if c < 128 && "{}(),:.[]=!$$;?-+<>".contains(ch_str) {
+        if c < 128 && "{}(),:.[]=!$$;?-+<>@*/%\\".contains(ch_str) {
             tokens.push(Token { kind: TokenKind.Punct, text: move ch_str, span: span_of(file, line, col) })
             continue
         }

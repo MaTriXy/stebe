@@ -5603,6 +5603,14 @@ public final class LiveLayerToHtmlFragmentExporter {
             }
             let matchedItem = matched?.item
             let meta = matchedItem?.metadata
+            // A button's painted background can be smaller than its interactive
+            // bounds. When the label comes from accessibility, its frame must
+            // come from the same node, not from the inner shape we matched.
+            if !hasText, let item = matchedItem, item.isInteractive,
+               item.uiViewClassName == "AccessibilityNode",
+               item.frameInWindowPt.insetBy(dx: -0.5, dy: -0.5).contains(reportedBoxRect) {
+                reportedBoxRect = item.frameInWindowPt
+            }
             if resolvedText.isEmpty, let matchedItem, matchedItem.isInteractive, !(matchedItem.isImageOnly && matchedItem.uiLabelText == nil) {
                 let fallbackLabel = (matchedItem.uiLabelText?.isEmpty == false ? matchedItem.uiLabelText! : matchedItem.accessibilityLabel)
                     .trimmingCharacters(in: .whitespacesAndNewlines)

@@ -1,0 +1,317 @@
+namespace stebe
+
+priv fn dinner_grid() -> str {
+    r#"
+module Grid;
+import DesignSystem;
+
+component DinnerCard(dinner: Dinner, onRemove: effect()) {
+    Button(role: .destructive) { onRemove() } label: {
+        if let name = dinner.name {
+            Text(name).foregroundStyle(dinner.cooked ? color.muted : color.ink);
+        } else {
+            Text(dinner.day);
+        }
+    }
+    .accessibilityLabel(dinner.day);
+}
+
+component DinnerGrid(dinners: [Dinner], others: [Dinner]) emits { remove from dinners; } {
+    LazyVGrid(columns: [GridItem(.flexible(), spacing: space.tight)], alignment: .leading, spacing: space.standard) {
+        ForEach(dinners) { dinner in
+            DinnerCard(dinner: dinner, onRemove: { remove(dinner) });
+        }
+    }
+}
+
+store PlanStore {
+    query dinners: [Dinner];
+    query others: [Dinner];
+    command remove(_ dinner: Dinner);
+}
+
+flow Plan(store: PlanStore) navigation: stack {
+    state week;
+    action removeDinner(dinner: Dinner) from week { emit store.remove(dinner), stay; }
+    view week { DinnerGrid(dinners: store.dinners, others: store.others, remove: removeDinner); }
+}
+"#
+}
+
+priv fn grid_error(from: str, to: str) -> str {
+    compile_error([("DesignSystem.stebe", base_design_module()), ("Grid.stebe", dinner_grid().replace(from, to))])
+}
+
+test "the native grid keeps its layout and forwards the displayed dinner to one flow action" {
+    let source = format_stebe_source("Grid.stebe", dinner_grid())?
+    assert source.contains("onRemove: { remove(dinner) }")
+    assert source.contains("if let name = dinner.name")
+    assert format_stebe_source("Grid.stebe", source)? == source
+    let proj = compile_modules([parse_module("DesignSystem.stebe", base_design_module())?, parse_module("Grid.stebe", source)?])?
+    let controls = proj.flow_irs[0].controls
+    assert controls.len() == 1
+    assert controls[0].record_binding == "dinner in store.dinners"
+    assert controls[0].action_name == "removeDinner"
+    assert controls[0].action_arg == "dinner"
+    assert controls[0].label_expr == "dinner.day"
+    let swift = emit_module_swift(proj.modules[1], proj, "base")
+    assert swift.contains("LazyVGrid(columns: [GridItem(.flexible(), spacing: StebeSpace.tight)], alignment: .leading, spacing: StebeSpace.standard)")
+    assert swift.contains("dinner.cooked ? StebeColor.muted : StebeColor.ink")
+    assert swift.contains("Button(role: .destructive, action: { onRemove() })")
+    assert swift.contains("onRemove: { remove(dinner) }")
+}
+
+test "a handler cannot choose a different dinner, do arbitrary work or name an undeclared action" {
+    for pair in [
+        ("remove(others.first)", "E_EVENT_ROW"),
+        ("remove(dinner.name)", "E_EVENT_ROW"),
+        ("unknown(dinner)", "E_UNRESOLVED_ACTION"),
+        ("selection = dinner.id", "E_UNRESOLVED_ACTION"),
+        ("store.remove(dinner)", "E_UNRESOLVED_ACTION"),
+        ("remove(dinner); remove(dinner)", "E_HANDLER_BODY"),
+    ] {
+        assert grid_error("{ remove(dinner) }", "{ ${pair.0} }").contains(pair.1)
+    }
+    assert grid_error("ForEach(dinners)", "ForEach(others)").contains("E_EVENT_ROW")
+    assert grid_error("onRemove()", "onRemove(dinner)").contains("E_HANDLER_INPUT")
+    assert grid_error("Text(name)", "Text(name, value: { onRemove() })").contains("E_HANDLER_SLOT")
+}
+
+test "render expressions cannot dispatch effects through an argument, guard, modifier or nested call" {
+    for expr in ["String(describing: onRemove())", "String(action: onRemove())", "onRemove()", "String(describing: [onRemove()])"] {
+        assert grid_error("Text(name)", "Text($expr)").contains("E_RENDER_EFFECT")
+    }
+    assert grid_error("dinner.name {", "onRemove() {").contains("E_RENDER_EFFECT")
+    assert grid_error(".accessibilityLabel(dinner.day)", ".accessibilityLabel(String(describing: onRemove()))").contains("E_RENDER_EFFECT")
+    for expr in ["store.remove(store.dinners.first)", "String(describing: store.remove())", "removeDinner(store.dinners.first)"] {
+        assert grid_error("others: store.others", "others: $expr").contains("E_RENDER_EFFECT")
+    }
+    assert grid_error("others: store.others", "others: store.hidden").contains("E_UNDECLARED_QUERY")
+    assert grid_error("others: store.others", "others: store.others()").contains("E_UNDECLARED_QUERY")
+    assert grid_error("others: store.others", "others: Optional(store)").contains("E_STORE_VALUE")
+    assert grid_error("Text(name)", "Text(.now, style: .date)").contains("E_AMBIENT_SIDE_EFFECT")
+    assert grid_error("others: store.others", "others: UserDefaults.standard").contains("E_GLOBAL_STATE")
+    assert grid_error("Text(name)", "Text(String(describing: UserDefaults.standard))").contains("E_GLOBAL_STATE")
+    for expr in ["Date()", "Date.now.description", "Date(timeIntervalSinceNow: 1)", "Locale.current.identifier", "Int.random(in: 1...4)"] {
+        assert grid_error("Text(name)", "Text(String(describing: $expr))").contains("E_AMBIENT_SIDE_EFFECT")
+    }
+    assert grid_error("Text(name)", "Text(String(describing: Date(timeIntervalSince1970: 0)))").is_empty()
+}
+
+test "design checks apply inside a native grid, its conditional branches and the button label" {
+    assert grid_error("space.tight", "space.missing").contains("E_UNKNOWN_TOKEN")
+    assert grid_error("color.ink", "color.missing").contains("E_UNKNOWN_TOKEN")
+    assert grid_error("Text(name)", "Text((\"Title\"))").contains("E_RAW_COPY")
+    assert grid_error("Text(name)", "Text(name).font(.caption)").contains("E_RAW_FONT")
+    assert grid_error(".accessibilityLabel(dinner.day)", ".frame(height: 22)").contains("E_HIT_TARGET")
+}
+
+test "import writes a separate editable component and preserves the Swift it cannot bind" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/Screen.swift"
+        let original = r#"
+import SwiftUI
+// 🍋 Check Swift's byte offsets across multi-byte characters.
+struct Screen {
+    func heading(_ title: String) -> some View { Text(title) }
+    func grid(_ dinners: [Dinner]) -> some View {
+        ForEach(dinners) { dinner in
+            DinnerCard(dinner: dinner, onOpen: { selection = dinner.id })
+        }
+    }
+}
+"#
+        std.sys.write_text(path, original)?
+        let heading = import_view(path, "Screen.heading")?
+        assert heading.contains("export component Heading(title: String)")
+        assert heading.contains("Text(title)")
+        assert compile_error([("Heading.stebe", heading)]).is_empty()
+        let grid = import_view(path, "Screen.grid")?
+        assert grid.contains("export component Grid(dinners: [Dinner])")
+        assert grid.contains("onOpen: { selection = dinner.id }")
+        assert compile_error([("Grid.stebe", grid)]).contains("E_UNRESOLVED_ACTION")
+        assert std.sys.Fs.read_text(path)? == original
+    }
+}
+
+test "re-entering a timed phase keeps one SwiftUI subtree, restarts the deadline and scopes Undo" {
+    let source = r#"
+module Basket;
+copy Words { remove = "Remove"; undo = "Undo"; items = "Items"; }
+flow BasketFlow {
+    state browsing;
+    state removed after 5000ms -> become browsing;
+    action remove from browsing, removed { become removed; }
+    action restore from removed { become browsing; }
+    view browsing, removed {
+        ScrollView {
+            Text(Words.items)
+            Button(Words.remove) { remove() }
+        }
+        .overlay(alignment: .bottom) {
+            if phase == .removed {
+                Button(Words.undo) { restore() }
+            }
+        }
+    }
+}
+app BasketApp {
+    root -> BasketFlow();
+    provide live {}
+    provide preview {}
+    journey undoLatest using preview {
+        tap remove;
+        tap remove;
+        tap restore;
+        tap remove;
+        timeout removed;
+    }
+}
+"#
+    let formatted = format_stebe_source("Basket.stebe", source)?
+    assert formatted.contains("view browsing, removed {")
+    assert format_stebe_source("Basket.stebe", formatted)? == formatted
+    let proj = compile_modules([parse_module("Basket.stebe", formatted)?])?
+    let swift = emit_module_swift(proj.modules[0], proj, "base")
+    assert swift.contains("case .browsing, .removed:")
+    assert swift.contains("if phase == .removed")
+    let machines = emit_all_flow_machines_swift(proj.modules, proj.flow_irs)
+    assert machines.contains("didSet { phaseEntry &+= 1 }")
+    assert machines.contains("lhs.phaseEntry == rhs.phaseEntry")
+    for edge in proj.flow_irs[0].controls {
+        if edge.action_name == "restore" { assert edge.from_state == "removed" }
+    }
+    let missing_phase = source.replace("phase == .removed", "phase == .expired")
+    assert compile_error([("Basket.stebe", missing_phase)]).contains("E_SHARED_STATE")
+}
+
+test "selection journeys use the real picker binding and the labels of its visible alternatives" {
+    let source = r#"
+module Modes;
+copy Words { grid = "Cards"; list = "List"; mode = "View"; }
+struct ModePicker: View {
+    @Binding var list: Bool
+    var body: some View {
+        Picker(Words.mode, selection: $list) {
+            Text(Words.grid).tag(false)
+            Text(Words.list).tag(true)
+        }
+        .pickerStyle(.segmented)
+    }
+}
+flow Browse {
+    local listMode: Bool = false;
+    state browse;
+    action reset from browse { set listMode = false, stay; }
+    view browse {
+        VStack {
+            ModePicker(list: $listMode)
+            if listMode {
+                Button(Words.grid) { reset() }
+            }
+        }
+    }
+}
+app TestApp {
+    root -> Browse();
+    provide live {}
+    provide preview {}
+    journey switchMode using preview {
+        edit listMode = true;
+        tap reset;
+    }
+}
+"#
+    let proj = compile_modules([parse_module("Modes.stebe", source)?])?
+    let runner = emit_journey_runner_swift(proj.modules[0].apps[0], proj)
+    assert runner.contains("stebeCollectEdit_ModePicker")
+    assert runner.contains("listMode = true")
+    assert runner.contains("List")
+    let disabled = source.replace("Text(Words.list).tag(true)", "Text(Words.list).tag(true).disabled(true)")
+    assert compile_error([("Modes.stebe", disabled)]).contains("E_PICKER_CHOICE")
+    let unbound = source.replace("ModePicker(list: $$listMode)", "Text(Words.mode)")
+    assert compile_error([("Modes.stebe", unbound)]).contains("E_UNWIRED_EDIT")
+}
+
+test "adaptive layout checks one rendition only when the two layouts show the same data" {
+    let src = r#"
+module Compact;
+struct Preview: View {
+    let title: String
+    let note: String
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack { Text(title).fixedSize(); Spacer(); Text(note) }
+            VStack { Text(title); Text(note) }
+        }
+    }
+}
+"#
+    let m = parse_module("Compact.stebe", src)?
+    assert adaptive_stack(m.components[0].body)
+    let changed = parse_module("Compact.stebe", src.replace("VStack { Text(title); Text(note) }", "VStack { Text(title) }"))?
+    assert !adaptive_stack(changed.components[0].body)
+}
+
+test "a press style can read system motion and its configuration but cannot acquire an effect" {
+    let source = r#"module Press;
+motion quick spring(duration: 0.26, bounce: 0.14) reduced: easeOut(0.16);
+struct PressStyle: ButtonStyle {
+    let scale: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.7 : 1)
+            .scaleEffect(configuration.isPressed && !reduced ? scale : 1)
+            .animation(motion.quick, value: configuration.isPressed)
+    }
+}
+struct Header: View {
+    let label: String
+    let choose: () -> Void
+    @Environment(\.displayScale) private var scale
+    var body: some View {
+        Button(action: choose) { Text(label) }
+            .buttonStyle(PressStyle(scale: 0.94))
+            .accessibilityIdentifier("heading")
+            .overlay(alignment: .bottom) {
+                Rectangle().frame(height: 1 / scale)
+            }
+    }
+}
+"#
+    let formatted = format_stebe_source("Press.stebe", source)?
+    assert format_stebe_source("Press.stebe", formatted)? == formatted
+    let project = compile_modules([parse_module("Press.stebe", formatted)?])?
+    let swift = emit_module_swift(project.modules[0], project, "base")
+    assert swift.contains("struct PressStyle: ButtonStyle")
+    assert swift.contains("StebeMotion.quick(reduceMotion: stebeReduceMotion)")
+    assert swift.contains(".frame(height: 1 / scale)")
+    let mutation = source.replace("let scale: CGFloat", "let send: () -> Void")
+    assert compile_error([("Press.stebe", mutation)]).contains("E_STYLE_INPUT")
+    let storage = source.replace(".displayScale", ".openURL")
+    assert compile_error([("Press.stebe", storage)]).contains("E_VIEW_STORAGE")
+    let missing = source.replace("motion.quick", "motion.undefined")
+    assert compile_error([("Press.stebe", missing)]).contains("E_UNKNOWN_MOTION")
+}
+
+test "a native menu has a visible label but its actions are not visible at rest" {
+    let source = r#"module Commands;
+copy Words { remove = "Remove"; options = "Options"; }
+struct ActionMenu: View {
+    let onRemove: () -> Void
+    var body: some View {
+        Menu {
+            Button(Words.remove) { onRemove() }
+        } label: { Text(Words.options) }
+    }
+}
+"#
+    let p = compile_modules([parse_module("Commands.stebe", source)?])?
+    let c = p.modules[0].components[0]
+    let counts = eval_node_exp(c.body, true, Map.new<str, ComponentDecl>(), Set.new<str>())
+    assert counts.0 == 1
+    assert p.controls[0].action_name == "onRemove"
+}

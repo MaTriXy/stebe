@@ -155,7 +155,7 @@ priv fn walk_wired_node(
         let inv_args = Map.new<str, str>()
         for a in node.args {
             if !a.label.is_empty() {
-                let val = if a.is_action { a.action_target.clone() } else { a.expr.clone() }
+                let val = if a.is_action { a.action_target.clone() } else { strip_leading_dollar(a.expr) }
                 inv_args.insert(a.label.clone(), move val)
             }
         }
@@ -296,15 +296,12 @@ priv fn button_label_expr(node: ViewNode) -> str {
     for a in node.args {
         if !a.is_action && a.label.is_empty() { return a.expr.clone() }
     }
-    let child_lbl = first_child_label(node)
-    if child_lbl.starts_with("icon.") || child_lbl == "Button" {
-        for md in node.mods {
-            if md.name.text == "accessibilityLabel" && md.args.len() == 1 {
-                return md.args[0].expr.clone()
-            }
+    for md in node.mods {
+        if md.name.text == "accessibilityLabel" && md.args.len() == 1 {
+            return md.args[0].expr.clone()
         }
     }
-    move child_lbl
+    first_child_label(node)
 }
 
 priv fn is_layout_container(name: str) -> bool {

@@ -1,0 +1,113 @@
+namespace stebe
+
+test "Swift import keeps a checked struct, binding and destructive context menu as written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/MenuCard.swift"
+        let declaration = r#"struct MenuCard: View {
+    let title: String
+    let onOpen: () -> Void
+    let onRemove: () -> Void
+    @Binding var favourite: Bool
+
+    var body: some View {
+        VStack {
+            Button(action: onOpen) { Text(title) }
+                .contextMenu {
+                    Button(role: .destructive, action: onRemove) {
+                        Text(title)
+                    }
+                }
+            Toggle(title, isOn: $favourite)
+        }
+    }
+}"#
+        let source = "import SwiftUI\n// 🍋\n$declaration\n"
+        std.sys.write_text(path, source)?
+        let draft = read_swift_draft(path, "MenuCard.body")?
+        check_swift_draft(mut draft)?
+        assert draft.problems.is_empty()
+        assert draft.source == "module MenuCard;\n\nexport $declaration\n"
+        let project = compile_modules([parse_module("MenuCard.stebe", draft.source)?])?
+        let swift = emit_module_swift(project.modules[0], project, "base")
+        assert swift.contains(".contextMenu")
+        assert swift.contains("Button(role: .destructive, action: { onRemove() })")
+        assert swift.contains("isOn: $$favourite")
+        assert std.sys.Fs.read_text(path)? == source
+
+        std.sys.write_text(path, source.replace("title: String", "title: MissingDomainType"))?
+        let incomplete = read_swift_draft(path, "MenuCard.body")?
+        check_swift_draft(mut incomplete)?
+        assert format_problem_list(incomplete.problems).contains("MissingDomainType")
+    }
+}
+
+test "Swift import selects a computed builder and resolves its captured values and callbacks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/Inspector.swift"
+        std.sys.write_text(path, r#"
+import SwiftUI
+struct Inspector: View {
+    let title: String
+    let onRemove: () -> Void
+    let role: String
+    @Binding var favourite: Bool
+    var body: some View { Text(title).contextMenu { actions } }
+
+    @ViewBuilder private var actions: some View {
+        Button(role: .destructive, action: onRemove) { Text(title) }
+        Toggle(title, isOn: $favourite)
+    }
+
+    private func heading(_ title: String) -> some View { Text(title) }
+}
+"#)?
+        let actions = read_swift_draft(path, "Inspector.actions")?
+        check_swift_draft(mut actions)?
+        assert actions.source.contains("component Actions(title: String, onRemove: effect(), favourite: binding(Bool))")
+        assert actions.problems.is_empty()
+        let heading = read_swift_draft(path, "Inspector.heading")?
+        assert heading.source.contains("component Heading(title: String)")
+    }
+}
+
+test "Swift import retains unresolved state, transitive mutations and referenced sibling views" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/Gallery.swift"
+        std.sys.write_text(path, r#"
+import SwiftUI
+struct Gallery: View {
+    @State private var selected = false
+    var body: some View { actions() }
+    func actions() -> some View {
+        Accessory(onOpen: { choose() })
+    }
+    private func choose() { selected.toggle() }
+}
+private struct Accessory: View {
+    let onOpen: () -> Void
+    var body: some View { Button(action: onOpen) { Text("Open") } }
+}
+"#)?
+        for target in ["Gallery.body", "Gallery.actions"] {
+            let draft = read_swift_draft(path, target)?
+            assert draft.source.contains("import Accessory;")
+            assert draft.source.contains("@State private var selected = false")
+            assert draft.source.contains("private func choose() { selected.toggle() }")
+            assert draft.source.contains("Accessory(onOpen: { choose() })")
+            let errors = format_problem_list(draft.problems)
+            assert errors.contains("Gallery.swift:4:5")
+            assert errors.contains("Gallery.selected")
+            assert errors.contains("Gallery.choose")
+            assert !compile_error([("Gallery.stebe", draft.source.clone())]).is_empty()
+        }
+        let unresolved = read_swift_draft(path, "Accessory.body")?
+        check_swift_draft(mut unresolved)?
+        assert format_problem_list(unresolved.problems).contains("E_RAW_COPY")
+    }
+}

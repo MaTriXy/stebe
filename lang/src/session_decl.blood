@@ -17,11 +17,17 @@ pub fn Parser.parse_focus_var(mut p: Parser) -> LocalVarDecl fails { Problem } {
     p.expect(":")?
     let ty = p.parse_type_name()?
     let init_expr = ""
+    let uses = Vec.new<ViewUse>()
     if p.eat("=") {
-        init_expr = p.parse_view_arg()?.expr
+        let initial = p.parse_view_arg()?
+        if initial.is_string_lit || initial.is_raw {
+            fail err(initial.span, "E_LOCAL_INITIALIZER", "use a focus case or a typed value")
+        }
+        init_expr = move initial.expr
+        uses = move initial.uses
     }
     p.expect_semi()?
-    LocalVarDecl { name: move fname, ty: move ty, init_expr: move init_expr, is_focus: true }
+    LocalVarDecl { name: move fname, ty: move ty, init_expr: move init_expr, is_focus: true, uses: move uses }
 }
 
 pub fn Parser.parse_set_clause(mut p: Parser) -> (str, str, str) fails { Problem } {

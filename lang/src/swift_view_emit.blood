@@ -8,6 +8,7 @@ fn indent(level: u64) -> str {
 }
 
 pub struct ViewEmitCtx {
+    phases: Vec<str> = [],
     app_ink: bool = false,
     is_confirmation: bool = false,
     in_flow: bool,
@@ -24,6 +25,19 @@ pub struct ViewEmitCtx {
 }
 
 priv fn emit_ctrl_track(ctx: ViewEmitCtx, span: SourceSpan, act_name: str, pad: str, mut out: str) {
+    if !ctx.phases.is_empty() {
+        let id = "\"\""
+        let label = "\"\""
+        for state in ctx.phases {
+            let k = "${ctx.flow_qname}::$state::${span.line}:${span.column}::$act_name"
+            if ctx.control_map.lookup(k) is .Some(item) {
+                id = "phase == .${swift_ident(state)} ? \"${escape_swift_lit(item.0)}\" : ($id)"
+                label = "phase == .${swift_ident(state)} ? \"${escape_swift_lit(item.1)}\" : ($label)"
+            }
+        }
+        out.push("\n${pad}    .stebeTrackControl($id, label: $label)")
+        return
+    }
     let key = "${ctx.flow_qname}::${ctx.state_name}::${span.line}:${span.column}::$act_name"
     if ctx.control_map.lookup(key) is .Some(pair) {
         out.push("\n${pad}    .stebeTrackControl(\"${escape_swift_lit(pair.0)}\", label: \"${escape_swift_lit(pair.1)}\")")
@@ -37,7 +51,7 @@ pub fn emit_view_swift(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
 priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str) {
     let pad = indent(lvl)
     let child_ctx = ViewEmitCtx {
-        app_ink: ctx.app_ink && inherits_app_ink(node),
+        phases: ctx.phases.clone(), app_ink: ctx.app_ink && inherits_app_ink(node),
         is_confirmation: ctx.is_confirmation || is_confirmation_item(node),
         in_flow: ctx.in_flow,
         in_toolbar: ctx.in_toolbar || node.name.text == "ToolbarItem" || node.name.text == "ToolbarItemGroup",
@@ -46,8 +60,8 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         comp_names: ctx.comp_names.clone(), flow_acts: ctx.flow_acts.clone(), push_routes: ctx.push_routes.clone(),
         control_map: ctx.control_map.clone(), copy_keys: ctx.copy_keys.clone(),
     }
-    if node.kind == "slot" {
-        out.push("${pad}// slot: ${node.slot_name}\n")
+    if node.kind is "slot" | "block" | "let" {
+        emit_local_value(node, pad, mut out)
         for ch in node.children { emit_view_node(ch, lvl, child_ctx, mut out) }
         return
     }
@@ -71,7 +85,7 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         out.push("${pad}ForEach(${node.loop_source}) { ${node.loop_item} in\n")
         let clean_item = if node.loop_item.starts_with("$") { node.loop_item[1..node.loop_item.len()].clone() } else { node.loop_item.clone() }
         let loop_ctx = ViewEmitCtx {
-            app_ink: child_ctx.app_ink, is_confirmation: child_ctx.is_confirmation,
+            phases: child_ctx.phases.clone(), app_ink: child_ctx.app_ink, is_confirmation: child_ctx.is_confirmation,
             in_flow: child_ctx.in_flow, in_toolbar: child_ctx.in_toolbar,
             owner_id: child_ctx.owner_id.clone(), loop_item: move clean_item,
             flow_qname: child_ctx.flow_qname.clone(), state_name: child_ctx.state_name.clone(),
@@ -138,21 +152,6 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         return
     }
 
-    if node.kind == "view" && node.name.text == "LazyVGrid" {
-        let cols = "2"
-        let sp = "12"
-        for a in node.args {
-            if a.label == "columns" { cols = a.expr.clone() }
-            if a.label == "spacing" { sp = map_token_expr(a.expr) }
-        }
-        out.push("${pad}LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: $sp), count: $cols), spacing: $sp) {\n")
-        for ch in node.children { emit_view_node(ch, lvl + 1, child_ctx, mut out) }
-        out.push("${pad}}")
-        emit_mods_swift(node.mods, lvl, child_ctx, mut out)
-        out.push("\n")
-        return
-    }
-
     let rendered_args = Vec.new<str>()
     let has_role_mod = for md in node.mods { if md.name.text == "role" { break true } } else { false }
     let is_button_with_title_and_role = node.name.text == "Button" && node.children.is_empty() && has_role_mod && !ctx.in_toolbar
@@ -196,10 +195,18 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
             if titled_stepper && a.label.is_empty() { continue }
             if a.is_action {
                 let call_stmt = format_action_stmt(a, ctx.in_flow)
-                rendered_args.push("action: { $call_stmt }")
+                let label = if a.label == "emit" { "action" } else { a.label.clone() }
+                rendered_args.push("$label: { $call_stmt }")
             } else {
                 let val = if ctx.in_flow && ctx.flow_acts.contains(a.expr) { "trigger_${a.expr}" } else { map_token_expr(a.expr) }
-                if node.name.text == "Slider" && a.label == "value" {
+                if node.name.text == "LazyVGrid" && a.label == "columns" && a.is_number_lit {
+                    // Retain the original numeric shorthand, but only adapt
+                    // that argument. Native columns and all other labels pass through.
+                    let spacing = for arg in node.args {
+                        if arg.label == "spacing" { break map_token_expr(arg.expr) }
+                    } else { "nil" }
+                    val = "Array(repeating: GridItem(.flexible(), spacing: $spacing), count: $val)"
+                } else if node.name.text == "Slider" && a.label == "value" {
                     val = "stebeSliderBinding($val)"
                 } else if node.name.text == "ProgressView" && a.label == "value" && !progress_has_total {
                     val = "min(max(Double($val), 0.0), 1.0)"
@@ -214,7 +221,7 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         out.push(format_label_with_icon_swift(node, pad, ctx.copy_keys))
     } else if is_title_section {
         out.push("${pad}Section")
-    } else if node.name.text.starts_with("Color.") && rendered_args.is_empty() {
+    } else if (node.name.text.starts_with("Color.") || node.name.text == "configuration.label") && rendered_args.is_empty() {
         out.push("${pad}${node.name.text}")
     } else {
         out.push("${pad}${node.name.text}(${std.text.join(rendered_args, ", ")})")

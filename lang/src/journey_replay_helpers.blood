@@ -190,6 +190,7 @@ pub fn split_record_bindings(rb: str) -> Vec<str> {
 
 pub fn journey_mutates_local(rj: ResolvedJourney, ir: FlowIR, local_name: str) -> bool {
     for rs in rj.steps {
+        if rs.kind == "selection" && rs.action_name == local_name { return true }
         if rs.kind == "tap" || rs.kind == "emit" {
             if ir.find_transition(rs.action_name) is .Some(tr) {
                 if tr.set_var == local_name { return true }

@@ -4,6 +4,7 @@ namespace stebe
 
 pub fn fmt_component(mut w: FmtWriter, c: ComponentDecl) {
     w.flush_comments_to(c.name.span.line, 0)
+    if c.is_struct { fmt_view_struct(mut w, c); return }
     let ex = if c.exported { "export " } else { "" }
     let kw = if c.is_sheet { "sheet" } else { "component" }
     let suffix = if c.required_slots.is_empty() { " {" } else { " requires {" }
@@ -153,10 +154,16 @@ pub fn fmt_flow(mut w: FmtWriter, f: FlowDecl) {
         wrote = true
     }
     for vw in f.views {
+        if vw.shared is .Some(v) && vw.state_name.text != v.phases[0] { continue }
         if wrote { w.out.push("\n") }
         w.flush_comments_to(vw.state_name.span.line, 1)
-        w.out.push("    view ${vw.state_name.text} {\n")
-        fmt_view_node(mut w, vw.body, 2)
+        if vw.shared is .Some(group) {
+            w.out.push("    view ${std.text.join(group.phases, ", ")} {\n")
+            fmt_view_node(mut w, group.body, 2)
+        } else {
+            w.out.push("    view ${vw.state_name.text} {\n")
+            fmt_view_node(mut w, vw.body, 2)
+        }
         w.out.push("    }\n")
         wrote = true
     }

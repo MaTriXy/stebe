@@ -1,6 +1,6 @@
 namespace stebe
 
-priv fn Parser.parse_ident_csv(mut p: Parser) -> Vec<Token> fails { Problem } {
+fn Parser.parse_ident_csv(mut p: Parser) -> Vec<Token> fails { Problem } {
     let out = Vec.new<Token>()
     out.push(p.expect_ident()?)
     while p.eat(",") { out.push(p.expect_ident()?) }
@@ -332,11 +332,7 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
                 fails_cases: move fails_cases, arms: move arms,
             })
         } else if kw.text == "view" {
-            let sname = p.expect_ident()?
-            p.expect("{")?
-            let body = p.parse_view_node(0)?
-            p.expect("}")?
-            views.push(StateViewDecl { state_name: move sname, body: move body })
+            p.parse_flow_view(states, mut views)?
         } else {
             fail err(kw.span, "E_PARSE", "unexpected flow declaration '${kw.text}'")
         }

@@ -122,7 +122,8 @@ priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid
     if !vis.is_empty() { out.push("${cur_pad}if (${map_token_expr(vis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
     if !dis.is_empty() { out.push("${cur_pad}if !(${map_token_expr(dis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
     let target_act = fw.ctx.rs.action_name
-    if node.kind == "slot" {
+    if node.kind is "slot" | "block" | "let" {
+        emit_local_value(node, cur_pad, mut out)
         for ch in node.children { emit_flow_walk_node(ch, fw, cur_pad, mut uid, mut out) }
     } else if node.kind == "when" {
         if !node.let_name.is_empty() {

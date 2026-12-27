@@ -27,6 +27,8 @@ priv fn swift_system_color(sys: str) -> str {
     if sys == "system.primary" { return "Color.primary" }
     if sys == "system.secondary" { return "Color.secondary" }
     if sys == "system.tertiary" { return "Color(uiColor: .tertiaryLabel)" }
+    if sys == "system.label" { return "Color(uiColor: .label)" }
+    if sys == "system.secondaryLabel" { return "Color(uiColor: .secondaryLabel)" }
     if sys == "system.tint" { return "Color.accentColor" }
     if sys == "system.background" { return "Color(uiColor: .systemBackground)" }
     if sys == "system.secondaryBackground" { return "Color(uiColor: .secondarySystemBackground)" }
@@ -182,13 +184,15 @@ pub fn emit_tokens_swift(td: TokensDecl, tint: str, mut out: str) {
     out.push("    }\n}\n\n")
 }
 
-pub fn emit_role_swift(r: RoleDecl, mut out: str) {
+pub fn emit_role_swift(r: RoleDecl, modules: Vec<StebeModule>, mut out: str) {
     let vis = if r.exported { "public " } else { "internal " }
     out.push("${vis}struct StebeRole_${r.name.text}: ViewModifier {\n")
+    let leading = emit_line_metrics(r, modules, mut out)
     out.push("    public init() {}\n")
     out.push("    public func body(content: Content) -> some View {\n")
     out.push("        content\n")
     out.push("            .font(StebeType.${swift_ident(r.type_token.text)})\n")
+    if leading { out.push("            .lineSpacing(extraLeading)\n            .padding(.vertical, extraLeading / 2)\n") }
     if r.color_token is .Some(ct) {
         out.push("            .foregroundStyle(StebeColor.${swift_ident(ct.text)})\n")
     }

@@ -40,7 +40,8 @@ priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, loop_item: 
     let ip = if !vis.is_empty() { "$pad    " } else { pad.clone() }
     if !vis.is_empty() { out.push("${pad}if $vis {\n") }
 
-    if node.kind == "slot" {
+    if node.kind is "slot" | "block" | "let" {
+        emit_local_value(node, ip, mut out)
         emit_ex_children(node.children, comps, loop_item, ip, mut out)
     } else if node.kind == "peerChoices" {
         out.push("${ip}acc.texts += 1\n")
@@ -82,7 +83,15 @@ priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, loop_item: 
         }
     } else if node.kind == "view" {
         let nm = node.name.text
-        if nm == "Picker" {
+        if adaptive_text(node) {
+            let choices = Vec.new<str>()
+            for child in node.children {
+                choices.push("stebeTextString(${map_token_expr(child.args[0].expr)})")
+            }
+            out.push("${ip}acc.texts += 1\n${ip}acc.alternatives.append([${std.text.join(choices, ", ")}])\n")
+        } else if adaptive_stack(node) {
+            emit_ex_node(node.children[0], comps, loop_item, ip, mut out)
+        } else if nm == "Picker" {
             out.push("${ip}acc.texts += 1\n")
         } else if nm == "Slider" {
             // On iOS, Slider's label closure is accessibility-only and not rendered visually.
@@ -118,7 +127,7 @@ priv fn emit_ex_node(node: ViewNode, comps: Map<str, ComponentDecl>, loop_item: 
                 }
                 out.push("${ip}expect_comp_${swift_ident(nm)}(${ex_comp_call_args(amap, comp, Vec.new<str>())})\n")
             }
-            emit_ex_children(node.children, comps, loop_item, ip, mut out)
+            if nm != "Menu" { emit_ex_children(node.children, comps, loop_item, ip, mut out) }
             for cl in node.extra_closures { emit_ex_children(cl.children, comps, loop_item, ip, mut out) }
         }
         for md in node.mods {
@@ -285,9 +294,9 @@ pub fn emit_expectation_runtime_helpers(
     let modules = project.modules
     let all_irs = project.flow_irs
     let comps = Map.new<str, ComponentDecl>()
-    for m in modules { for c in m.components { comps.insert(c.name.text.clone(), c.clone()) } }
-    out.push("    struct StebeExpectAcc {\n        var texts: UInt32 = 0\n        var comps: [String] = []\n        var compRecords: [String] = []\n        var expTexts: [String] = []\n        var unavailable: [String] = []\n        var navTitle: String = \"\"\n        mutating func addText(_ s: String) {\n            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)\n            if !t.isEmpty && !expTexts.contains(t) { expTexts.append(t) }\n        }\n        mutating func setNavTitle(_ s: String) {\n            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)\n            if !t.isEmpty { navTitle = t }\n        }\n    }\n\n")
-    out.push("    struct StebeResolvedScreenExpectation: Encodable {\n        let screen_site_id: String\n        let state_id: String\n        let expected_text_count: UInt32\n        let expected_components: [String]\n        let expected_component_records: [String]\n        let expected_texts: [String]\n        let nav_title: String\n        let unavailable: [String]\n    }\n\n")
+    for m in modules { for c in m.components { if !c.button_style { comps.insert(c.name.text.clone(), c.clone()) } } }
+    out.push("    struct StebeExpectAcc {\n        var texts: UInt32 = 0\n        var comps: [String] = []\n        var compRecords: [String] = []\n        var expTexts: [String] = []\n        var alternatives: [[String]] = []\n        var unavailable: [String] = []\n        var navTitle: String = \"\"\n        mutating func addText(_ s: String) {\n            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)\n            if !t.isEmpty && !expTexts.contains(t) { expTexts.append(t) }\n        }\n        mutating func setNavTitle(_ s: String) {\n            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)\n            if !t.isEmpty { navTitle = t }\n        }\n    }\n\n")
+    out.push("    struct StebeResolvedScreenExpectation: Encodable {\n        let screen_site_id: String\n        let state_id: String\n        let expected_text_count: UInt32\n        let expected_components: [String]\n        let expected_component_records: [String]\n        let expected_texts: [String]\n        let text_alternatives: [[String]]\n        let nav_title: String\n        let unavailable: [String]\n    }\n\n")
     out.push("    struct StebeResolvedJourneyControl: Encodable {\n        let journey_name: String\n        let step_index: Int\n        let control_id: String\n        let human_label: String\n    }\n\n")
     out.push("    @MainActor private static var resolvedExpectations: [StebeResolvedScreenExpectation] = []\n")
     out.push("    @MainActor private static var seenExpectationSites: Set<String> = []\n")
@@ -296,7 +305,7 @@ pub fn emit_expectation_runtime_helpers(
     out.push("        resolvedJourneyControls.append(StebeResolvedJourneyControl(journey_name: journey, step_index: stepIdx, control_id: controlID, human_label: label))\n    }\n\n")
     out.push("    @MainActor private static func recordExpectation(_ siteID: String, _ stateID: String, _ acc: StebeExpectAcc) {\n")
     out.push("        guard seenExpectationSites.insert(\"\\(siteID)|\\(stateID)\").inserted else { return }\n")
-    out.push("        resolvedExpectations.append(StebeResolvedScreenExpectation(screen_site_id: siteID, state_id: stateID, expected_text_count: acc.texts, expected_components: acc.comps, expected_component_records: acc.compRecords, expected_texts: acc.expTexts, nav_title: acc.navTitle, unavailable: acc.unavailable))\n    }\n\n")
+    out.push("        resolvedExpectations.append(StebeResolvedScreenExpectation(screen_site_id: siteID, state_id: stateID, expected_text_count: acc.texts, expected_components: acc.comps, expected_component_records: acc.compRecords, expected_texts: acc.expTexts, text_alternatives: acc.alternatives, nav_title: acc.navTitle, unavailable: acc.unavailable))\n    }\n\n")
     out.push("    @MainActor private static func writeExpectedScreensIfRequested() {\n")
     out.push("        guard let path = ProcessInfo.processInfo.environment[\"STEBE_EXPECTED_SCREENS_OUT\"], !path.isEmpty else { return }\n")
     out.push("        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]\n")
@@ -305,7 +314,7 @@ pub fn emit_expectation_runtime_helpers(
     out.push("        let ctrlURL = expURL.deletingLastPathComponent().appendingPathComponent(\"resolved_journey_controls.json\")\n")
     out.push("        if let cdata = try? enc.encode(resolvedJourneyControls) { try? cdata.write(to: ctrlURL, options: .atomic) }\n    }\n\n")
 
-    for m in modules { for c in m.components { emit_ex_component_fn(c, comps, mut out) } }
+    for m in modules { for c in m.components { if !c.button_style { emit_ex_component_fn(c, comps, mut out) } } }
     for m in modules {
         for f in m.flows {
             if find_flow_ir(all_irs, "${m.name.text}.${f.name.text}") is .Some(ir) { emit_ex_flow_fn(f, ir, project, comps, mut out) }

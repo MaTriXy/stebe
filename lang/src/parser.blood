@@ -103,6 +103,8 @@ priv fn parse_module_inner(file: str, src: str, for_fmt: bool) -> (StebeModule, 
                 "native UI escape hatch ('native view' / 'native component') has been removed",
                 "build the view in pure Stebe using first-class primitives (palette, Slider, Picker, Toggle, DatePicker, ProgressView, SegmentedRing, Circle, Capsule, RoundedRectangle)",
             )
+        } else if kw.text == "struct" {
+            components.push(p.parse_view_struct(exported)?)
         } else if kw.text == "component" {
             components.push(p.parse_component(exported, false)?)
         } else if kw.text == "sheet" {
@@ -148,7 +150,11 @@ pub fn Parser.parse_local_var(mut p: Parser) -> LocalVarDecl fails { Problem } {
     p.expect("=")?
     let t = p.at()
     let init_expr = ""
+    let uses = Vec.new<ViewUse>()
     if t.kind == TokenKind.StringLit {
+        if t.text.contains("\\(") {
+            fail err(t.span, "E_LOCAL_INITIALIZER", "initialise the local from a value instead of Swift interpolation")
+        }
         p.pos += 1
         init_expr = "\"${t.text}\""
     } else if t.kind == TokenKind.Number {
@@ -158,10 +164,12 @@ pub fn Parser.parse_local_var(mut p: Parser) -> LocalVarDecl fails { Problem } {
         p.pos += 1
         init_expr = t.text
     } else {
-        init_expr = p.parse_dotted_path()?.0
+        let path = p.parse_dotted_path()?
+        uses.push(ViewUse { path: path.0.clone(), span: path.2, called: false })
+        init_expr = move path.0
     }
     p.expect_semi()?
-    LocalVarDecl { name: move lname, ty: move ty, init_expr: move init_expr, is_focus: false }
+    LocalVarDecl { name: move lname, ty: move ty, init_expr: move init_expr, is_focus: false, uses: move uses }
 }
 
 priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) -> ComponentDecl fails { Problem } {
@@ -186,7 +194,7 @@ priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) ->
         if p.eat("local") { locals.push(p.parse_local_var()?) }
         else { p.pos += 1; locals.push(p.parse_focus_var()?) }
     }
-    let body = p.parse_view_node(0)?
+    let body = p.parse_view_body()?
     p.expect("}")?
     ComponentDecl {
         exported, is_sheet, name: move name, params: move params,
@@ -218,7 +226,7 @@ priv fn Parser.parse_variant(mut p: Parser, exported: bool) -> VariantDecl fails
             p.expect("view")?
             let sname = p.expect_ident()?
             p.expect("{")?
-            let vbody = p.parse_view_node(0)?
+            let vbody = p.parse_view_body()?
             p.expect("}")?
             fviews.push(StateViewDecl { state_name: move sname, body: move vbody })
         }
@@ -228,7 +236,7 @@ priv fn Parser.parse_variant(mut p: Parser, exported: bool) -> VariantDecl fails
         }
     }
     p.collect_value_refs = true
-    let body = p.parse_view_node(0)?
+    let body = p.parse_view_body()?
     p.expect("}")?
     VariantDecl {
         exported, name: move name, target_name: move target, is_flow_variant: false,

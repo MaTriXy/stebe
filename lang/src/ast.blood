@@ -16,6 +16,7 @@ pub struct ColorPair {
 pub struct TypeToken {
     name: Token,
     point_size: u64,
+    leading: u64 = 0,
     text_style: str, // "" | "largeTitle" | "title" | "title2" | "title3" | "headline" | "subheadline" | "body" | "callout" | "footnote" | "caption" | "caption2"
     weight: Token,
     design: str, // "" | "rounded" | "monospaced" | "condensed"
@@ -94,6 +95,16 @@ pub struct LocalVarDecl {
     ty: str,
     init_expr: str,
     is_focus: bool,
+    uses: Vec<ViewUse> = [],
+}
+
+// Preserve the resolved spelling of each use before emitting an expression.
+// The outermost identifier alone loses calls nested inside formatters.
+pub struct ViewUse {
+    path: str,
+    span: SourceSpan,
+    called: bool,
+    labels: Vec<str> = [],
 }
 
 pub struct ViewArg {
@@ -110,6 +121,8 @@ pub struct ViewArg {
     action_arg: str,
     action_dismiss: bool,
     feedback: Vec<FailureFeedback> = [],
+    uses: Vec<ViewUse> = [],
+    is_handler: bool = false,
 }
 
 pub struct NamedClosure {
@@ -142,18 +155,7 @@ pub struct ViewNode {
     extra_closures: Vec<NamedClosure>,
     mods: Vec<ModifierCall>,
     has_block: bool,
-}
-
-pub struct ComponentDecl {
-    exported: bool,
-    is_sheet: bool,
-    name: Token,
-    params: Vec<ParamDecl>,
-    locals: Vec<LocalVarDecl>,
-    required_slots: Vec<Token>,
-    value_refs: Vec<Token>,
-    commit_fields: Vec<str> = [],
-    body: ViewNode,
+    has_semi: bool = false,
 }
 
 pub struct VariantDecl {
@@ -247,6 +249,7 @@ pub struct RequestDecl {
 }
 
 pub struct StateViewDecl {
+    shared: Option<SharedView> = .None,
     state_name: Token,
     body: ViewNode,
 }

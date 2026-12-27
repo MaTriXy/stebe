@@ -35,7 +35,7 @@ pub fn emit_flow_swift(
             action_motions.insert(act.name.text.clone(), mtok.text.clone())
         }
     }
-    let uses_motion = !action_motions.is_empty()
+    let uses_motion = !action_motions.is_empty() || for vw in views { if uses_motion_environment(vw.body) { break true } } else { false }
     let uses_dismiss = for vw in views { if view_uses_dismiss(vw.body) { break true } } else { false }
 
     out.push("#sourceLocation(file: \"${ir.file_path}\", line: ${ir.line})\n")
@@ -135,15 +135,19 @@ pub fn emit_flow_swift(
     out.push("    @ViewBuilder private var rootPhaseView: some View {\n        switch machine.phase {\n")
     for vw in views {
         if ir.is_route_name(vw.state_name.text) { continue }
-        let pname = state_payload_map.lookup(vw.state_name.text) ?? ""
-        if pname.is_empty() { out.push("        case .${swift_ident(vw.state_name.text)}:\n") }
-        else { out.push("        case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
         let vctx = ViewEmitCtx {
             app_ink: !app_tint(all_modules).is_empty(), in_flow: true, in_toolbar: false, owner_id: "$fname.${vw.state_name.text}", loop_item: "",
             flow_qname: ir.flow_qname.clone(), state_name: vw.state_name.text.clone(),
             comp_names: comp_names.clone(), flow_acts: flow_acts.clone(), push_routes: push_routes.clone(),
             control_map: control_map.clone(), copy_keys: copy_keys.clone(),
         }
+        if vw.shared is .Some(group) {
+            if vw.state_name.text == group.phases[0] { emit_shared_view(group, move vctx, mut out) }
+            continue
+        }
+        let pname = state_payload_map.lookup(vw.state_name.text) ?? ""
+        if pname.is_empty() { out.push("        case .${swift_ident(vw.state_name.text)}:\n") }
+        else { out.push("        case .${swift_ident(vw.state_name.text)}(let $pname):\n") }
         emit_view_swift(vw.body, 3, vctx, mut out)
     }
     out.push("        }\n    }\n")
@@ -220,9 +224,10 @@ pub fn emit_flow_swift(
         for p in ir.phases {
             if p.after_ms == 0 { continue }
             out.push("            if case .${swift_ident(p.name)} = machine.phase {\n")
+            out.push("                let entry = machine.phaseEntry\n")
             out.push("                try? await Task.sleep(for: .milliseconds(${p.after_ms}))\n")
-            out.push("                guard !Task.isCancelled else { return }\n")
-            out.push("                _ = machine.timeout_${p.name}()\n")
+            out.push("                guard !Task.isCancelled, machine.phaseEntry == entry else { return }\n")
+            out.push("                _ = machine.timeout_${p.name}()\n                return\n")
             out.push("            }\n")
         }
         out.push("        }")

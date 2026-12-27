@@ -38,7 +38,8 @@ priv fn emit_edit_walk_node(
     if !vis.is_empty() { out.push("${cur_pad}if (${map_token_expr(vis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
     if !dis.is_empty() { out.push("${cur_pad}if !(${map_token_expr(dis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
 
-    if node.kind == "slot" {
+    if node.kind is "slot" | "block" | "let" {
+        emit_local_value(node, cur_pad, mut out)
         for ch in node.children { emit_edit_walk_node(ch, owner_qname, bparams, comps, edit_comps, cur_pad, mut out) }
     } else if node.kind == "when" {
         if !node.let_name.is_empty() {
@@ -160,7 +161,8 @@ priv struct EditAppendSpec { cid_expr: str, bpath: str, r_expr: str, s_expr: str
 
 priv fn emit_edit_append(pad: str, ctx: SheetOpCtx, sp: EditAppendSpec, mut out: str) {
     let b_esc = escape_swift_str(sp.bpath)
-    out.push("${pad}stebeMatched.append((${sp.cid_expr}, \"Edit ${ctx.rs.action_name}\", \"$b_esc\", {\n")
+    let label = if ctx.rs.kind == "selection" { escape_swift_str(ctx.rs.human_label) } else { "Edit ${ctx.rs.action_name}" }
+    out.push("${pad}stebeMatched.append((${sp.cid_expr}, \"$label\", \"$b_esc\", {\n")
     if ctx.check_guards && (sp.r_expr != "nil" || sp.s_expr != "nil") {
         let val_esc = escape_swift_str(ctx.rs.step_value)
         out.push("${pad}    let stebeR: ClosedRange<Double>? = ${sp.r_expr}\n")
@@ -170,7 +172,10 @@ priv fn emit_edit_append(pad: str, ctx: SheetOpCtx, sp: EditAppendSpec, mut out:
         out.push("${pad}        if let st = stebeS, st > 0 { let base = stebeR?.lowerBound ?? 0; let steps = (stebeVal - base) / st; precondition(abs(steps - steps.rounded()) < 1e-6, \"journey ${ctx.jname}: value $val_esc for '${ctx.rs.action_name}' is not aligned to step\") }\n")
         out.push("${pad}    }\n")
     }
-    if !ctx.state_var.is_empty() {
+    if ctx.rs.kind == "selection" {
+        let suffix = if ctx.mvar == "m_0" { "" } else { ctx.mvar[1..ctx.mvar.len()].clone() }
+        out.push("${pad}    ${swift_ident(sp.bpath)}$suffix = ${ctx.rs.step_value}\n")
+    } else if !ctx.state_var.is_empty() {
         let reset = if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(sheet) { sheet.commit_fields.contains(sp.bpath) } else { false }
         let field = "${ctx.state_var}.${sp.bpath}"
         if reset { out.push("${pad}    let previous = $field\n") }
@@ -238,7 +243,8 @@ priv fn emit_sheet_edit_walk(
     if !vis.is_empty() { out.push("${cur_pad}if (${map_token_expr(vis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
     if !dis.is_empty() { out.push("${cur_pad}if !(${map_token_expr(dis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
     let target = ctx.rs.action_name
-    if node.kind == "slot" {
+    if node.kind is "slot" | "block" | "let" {
+        emit_local_value(node, cur_pad, mut out)
         for ch in node.children { emit_sheet_edit_walk(ch, ctx, comps, edit_comps, cur_pad, mut out) }
     } else if node.kind == "when" {
         if !node.let_name.is_empty() {
@@ -298,7 +304,11 @@ pub fn emit_edit_candidates(pad: str, ctx: SheetOpCtx, mut out: str) {
     out.push("${pad}do {\n")
     if !ctx.state_var.is_empty() { emit_sheet_scope_bindings(ip, ctx.sheet_name, ctx.state_var, ctx.modules, mut out) }
     out.push("${ip}var stebeMatched: [(String, String, String, @MainActor () -> Void)] = []\n")
-    if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
+    if ctx.rs.kind == "selection" {
+        if find_flow_view_body(ctx.modules, ctx.sheet_name, ctx.rs.expected_screen_name) is .Some(body) {
+            emit_sheet_edit_walk(body, ctx, comps, collect_edit_collector_comps(ctx.modules), ip, mut out)
+        }
+    } else if find_sheet_component(ctx.modules, ctx.sheet_name) is .Some(scomp) {
         emit_sheet_edit_walk(scomp.body, ctx, comps, collect_edit_collector_comps(ctx.modules), ip, mut out)
     }
     emit_match_dispatch(ip, MatchDispatchInfo {

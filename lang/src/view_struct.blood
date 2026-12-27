@@ -1,0 +1,205 @@
+namespace stebe
+
+pub struct ComponentDecl {
+    is_struct: bool = false,
+    button_style: bool = false,
+    environment: Vec<(str, Token)> = [],
+    exported: bool,
+    is_sheet: bool,
+    name: Token,
+    params: Vec<ParamDecl>,
+    locals: Vec<LocalVarDecl>,
+    required_slots: Vec<Token>,
+    value_refs: Vec<Token>,
+    commit_fields: Vec<str> = [],
+    body: ViewNode,
+}
+
+// A SwiftUI declaration lowers to the same component, event and binding
+// representation as a collection which declares its own row provenance.
+fn Parser.parse_view_struct(mut p: Parser, exported: bool) -> ComponentDecl fails { Problem } {
+    let name = p.expect_ident()?
+    p.expect(":")?
+    let style = p.eat("ButtonStyle")
+    if !style { p.expect("View")? }
+    let environment = Vec.new<(str, Token)>()
+    p.expect("{")?
+    let params = Vec.new<ParamDecl>()
+    let seen = Set.new<str>()
+    while !(p.at().text == "var" && p.peek(1).text == "body") && !(style && p.at().text == "func") {
+        let binding = p.eat("@")
+        if binding {
+            let attr = p.expect_ident()?
+            if attr.text == "Environment" {
+                p.expect("(")?
+                p.expect("\\")?
+                p.expect(".")?
+                let key = p.expect_ident()?
+                if !(key.text is "displayScale" | "accessibilityReduceMotion") {
+                    fail err(key.span, "E_VIEW_STORAGE", "undeclared environment dependency '${key.text}'")
+                }
+                p.expect(")")?
+                let _ = p.eat("private")
+                p.expect("var")?
+                let field = p.expect_ident()?
+                if !seen.insert(field.text.clone()) { fail err(field.span, "E_CALL_ARGS", "duplicate environment input '${field.text}'") }
+                environment.push((move key.text, move field))
+                p.end_view_statement()?
+                continue
+            }
+            if attr.text != "Binding" {
+                fail err_fix(attr.span, "E_VIEW_STORAGE", "unresolved @${attr.text} in '${name.text}'",
+                    "pass a value, a binding, or an event from its owner")
+            }
+            p.expect("var")?
+        } else { p.expect("let")? }
+        let input = p.expect_ident()?
+        if !seen.insert(input.text.clone()) { fail err(input.span, "E_CALL_ARGS", "duplicate input '${input.text}'") }
+        p.expect(":")?
+        params.push(p.parse_view_input(move input, binding)?)
+        p.end_view_statement()?
+    }
+    if style {
+        for input in params {
+            if input.is_binding || input.is_effect {
+                fail err(input.name.span, "E_STYLE_INPUT", "a button style accepts only presentation values")
+            }
+        }
+        for word in ["func", "makeBody", "(", "configuration", ":", "Configuration", ")", "->"] { p.expect(word)? }
+    } else {
+        p.expect("var")?
+        p.expect("body")?
+        p.expect(":")?
+    }
+    p.expect("some")?
+    p.expect("View")?
+    p.expect("{")?
+    let body = p.parse_view_body()?
+    if style && (body.name.text != "configuration.label" || body.has_block || !body.args.is_empty()) {
+        fail err(body.name.span, "E_STYLE_BODY", "style configuration.label with declarative modifiers")
+    }
+    p.expect("}")?
+    p.expect("}")?
+    ComponentDecl {
+        name: move name, exported, is_sheet: false, is_struct: true, button_style: style, environment: move environment, params: move params,
+        required_slots: [], locals: [], value_refs: [], body: move body,
+    }
+}
+
+fn fmt_view_struct(mut w: FmtWriter, c: ComponentDecl) {
+    let ex = if c.exported { "export " } else { "" }
+    let protocol_name = if c.button_style { "ButtonStyle" } else { "View" }
+    w.out.push("${ex}struct ${c.name.text}: $protocol_name {\n")
+    for p in c.params {
+        w.flush_comments_to(p.name.span.line, 1)
+        let kw = if p.is_binding { "@Binding var" } else { "let" }
+        w.out.push("    $kw ${p.name.text}: ${p.ty}\n")
+    }
+    emit_layout_environment(c, mut w.out)
+    if !c.params.is_empty() || !c.environment.is_empty() { w.out.push("\n") }
+    if c.button_style { w.out.push("    func makeBody(configuration: Configuration) -> some View {\n") }
+    else { w.out.push("    var body: some View {\n") }
+    fmt_view_node(mut w, c.body, 2)
+    w.out.push("    }\n}\n")
+}
+
+fn Parser.end_view_statement(mut p: Parser) fails { Problem } {
+    if !p.eat(";") && p.at().text != "}" && p.at().span.line == p.tokens[p.pos-1].span.line {
+        fail err(p.at().span, "E_VIEW_SEPARATOR", "start the next expression on a new line or separate with ';'")
+    }
+}
+
+fn Parser.parse_view_body(mut p: Parser) -> ViewNode fails { Problem } {
+    let first = p.parse_view_node(0)?
+    if p.at().text == "}" { return move first }
+    let body = empty_node(first.name)
+    body.kind = "block"
+    body.children.push(move first)
+    while p.at().text != "}" { body.children.push(p.parse_view_node(0)?) }
+    move body
+}
+
+fn empty_node(head: Token) -> ViewNode {
+    let dummy = Token { kind: .Ident, text: "", span: head.span.clone() }
+    ViewNode {
+        kind: "view", name: head.clone(), slot_name: "", let_name: "", let_expr: "", loop_item: "", loop_source: "",
+        peer_collection: "", peer_axis: "fillRow", peer_role: dummy.clone(), peer_action: move dummy,
+        args: [], children: [], else_children: [], extra_closures: [], mods: [], has_block: false,
+    }
+}
+
+fn Parser.parse_local_value(mut p: Parser, mut node: ViewNode, depth: u64) fails { Problem } {
+    node.kind = "let"
+    node.let_name = p.expect_ident()?.text
+    p.expect("=")?
+    let rhs = p.parse_view_arg()?
+    node.let_expr = rhs.expr.clone()
+    node.args.push(move rhs)
+    p.end_view_statement()?
+    // The local is in scope through the end of this builder alone.
+    if p.at().text == "}" { fail err(node.name.span, "E_VIEW_VALUE", "expected a view after the binding") }
+    while p.at().text != "}" { node.children.push(p.parse_view_node(depth + 1)?) }
+}
+
+fn Parser.parse_if_condition(mut p: Parser, mut node: ViewNode) fails { Problem } {
+    let cond = p.parse_view_arg()?
+    while p.eat(",") {
+        let next = p.parse_view_arg()?
+        cond.expr = "(${cond.expr}) && (${next.expr})"
+        cond.uses.append_move(move next.uses)
+        cond.is_raw = cond.is_raw || next.is_raw
+        cond.is_string_lit = cond.is_string_lit || next.is_string_lit
+        cond.is_hex_lit = cond.is_hex_lit || next.is_hex_lit
+    }
+    node.args.push(move cond)
+}
+
+fn emit_local_value(node: ViewNode, pad: str, mut out: str) {
+    if node.kind == "let" {
+        out.push("${pad}let ${node.let_name} = ${map_token_expr(node.let_expr)}\n")
+    }
+}
+
+fn Parser.parse_member_chain(mut p: Parser, mut expr: str) fails { Problem } {
+    p.expect(".")?
+    while true {
+        let member = p.expect_ident()?
+        if member.text == "now" || member.text == "random" {
+            fail err(member.span, "E_AMBIENT_SIDE_EFFECT", "pass this value as a typed input")
+        }
+        expr.push(".${member.text}")
+        if p.eat("(") {
+            let args = Vec.new<str>()
+            while !p.eat(")") {
+                let s = p.parse_expression()?
+                let value = if p.for_fmt { s.expr.clone() } else { map_token_expr(s.expr) }
+                args.push(if s.label.is_empty() { move value } else { "${s.label}: $value" })
+                if !p.eat(",") { p.expect(")")?; break }
+            }
+            expr.push("(${std.text.join(args, ", ")})")
+        }
+        if !p.eat(".") { break }
+    }
+}
+
+fn Parser.parse_view_input(mut p: Parser, move input: Token, binding: bool) -> ParamDecl fails { Problem } {
+    let callback = !binding && p.eat("(")
+    let arg = ""
+    let ty = ""
+    if callback {
+        if !p.eat(")") {
+            arg = p.parse_type_name()?
+            p.expect(")")?
+        }
+        p.expect("->")?
+        p.expect("Void")?
+        ty = "($arg) -> Void"
+    } else { ty = p.parse_type_name()? }
+    ParamDecl { name: move input, ty: move ty, is_binding: binding, is_effect: callback, effect_arg_ty: move arg }
+}
+
+fn emit_layout_environment(c: ComponentDecl, mut out: str) {
+    for env in c.environment {
+        out.push("    @Environment(\\.${env.0}) private var ${env.1.text}\n")
+    }
+}

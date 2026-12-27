@@ -419,7 +419,9 @@ public final class SyncUpsStore {
         persistIfConfigured()
     }
 
-    public func deleteMeetingsHandler(for syncUpId: String) -> (IndexSet) -> Void {
+    public typealias MeetingDeletion = (IndexSet) -> Void
+
+    public func deleteMeetingsHandler(for syncUpId: String) -> MeetingDeletion {
         { [weak self] offsets in
             self?.deleteMeetings(for: syncUpId, offsets: offsets)
         }

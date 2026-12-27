@@ -63,6 +63,7 @@ export flow RemindersMainFlow(store: RemindersStore) navigation: stack {
         );
     }
     action openAddList from overview { present AddListSheet(draft: store.beginNewList(), onCreate: store.createList); }
+    action toggleEditing from overview { emit store.toggleEditingLists, stay; }
     action requestClearCompleted from completedList { present dialog confirmClear; }
     action requestDeleteReminder(reminderId: String) from todayList, scheduledList, allList, flaggedList, completedList, customList, overview {
         present alert deleteReminderConfirm(reminderId);
@@ -87,6 +88,7 @@ export flow RemindersMainFlow(store: RemindersStore) navigation: stack {
                     onOpenCustomList: openCustomList,
                     onNewReminder: openNewReminder,
                     onAddList: openAddList,
+                    onToggleEditing: toggleEditing,
                     onDeleteList: store.deleteList,
                 )
                     .searchable(text: $searchQuery, prompt: RemindersCopy.searchPrompt);
@@ -169,11 +171,7 @@ export flow RemindersMainFlow(store: RemindersStore) navigation: stack {
                 onDelete: requestDeleteReminder,
             );
         } else {
-            ContentUnavailableView {
-                Label(RemindersCopy.emptyListTitle, icon: icon.allTray);
-            } description: {
-                Text(RemindersCopy.emptyListBody);
-            }
+            MissingReminderList();
         }
     }
 }

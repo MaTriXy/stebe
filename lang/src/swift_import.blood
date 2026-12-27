@@ -1,0 +1,289 @@
+namespace stebe
+
+// swiftc supplies the declaration boundaries and references. Keep the Swift
+// source at those boundaries, including anything Stebe cannot yet express.
+@derive(Copy, std.Json)
+priv struct SwiftOffsetRange { start: u64, end: u64 }
+
+@derive(Copy, std.Json)
+priv struct SwiftBlock {
+    range: Option<SwiftOffsetRange> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct SwiftGetter { body: SwiftBlock = SwiftBlock {} }
+
+@derive(std.Json)
+priv struct SwiftBaseName { name: str = "" }
+
+@derive(std.Json)
+priv struct SwiftName { base_name: SwiftBaseName = SwiftBaseName {} }
+
+@derive(std.Json)
+priv struct SwiftConstraint { id: str = "" }
+
+@derive(std.Json)
+priv struct SwiftResult {
+    @std.Json(rename: "_kind") kind: str = "",
+    constraint: SwiftConstraint = SwiftConstraint {},
+}
+
+@derive(std.Json)
+priv struct SwiftImportAttribute {
+    @std.Json(rename: "_kind") kind: str,
+    range: Option<SwiftOffsetRange> = .None,
+}
+
+@derive(std.Json)
+priv struct SwiftBuilder {
+    @std.Json(rename: "_kind") kind: str,
+    name: SwiftName = SwiftName {},
+    range: Option<SwiftOffsetRange> = .None,
+    attrs: Vec<SwiftImportAttribute> = [],
+    params: SwiftBlock = SwiftBlock {},
+    body: SwiftBlock = SwiftBlock {},
+    accessors: Vec<SwiftGetter> = [],
+    result: SwiftResult = SwiftResult {},
+}
+
+@derive(std.Json)
+priv struct SwiftOwner {
+    @std.Json(rename: "_kind") kind: str,
+    name: SwiftName = SwiftName {},
+    range: Option<SwiftOffsetRange> = .None,
+    attrs: Vec<SwiftImportAttribute> = [],
+    members: Vec<SwiftBuilder> = [],
+    module_path: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct SwiftImportFile {
+    @std.Json(rename: "_kind") kind: str,
+    items: Vec<SwiftOwner> = [],
+}
+
+priv struct SwiftDraft {
+    name: str,
+    source: str,
+    problems: Vec<Problem> = [],
+}
+
+priv struct SwiftSelection {
+    file: str,
+    target: str,
+}
+
+priv fn source_block(file: str, src: str, block: SwiftBlock, open: u8, close: u8) -> str fails { ProblemList } {
+    let .Some(r) = block.range else {
+        fail swift_failure(file, "E_IMPORT_VIEW", "Swift did not report a complete source range")
+    }
+    if r.start >= r.end || r.end >= src.len() || src.byte(r.start) != open || src.byte(r.end) != close {
+        fail swift_failure(file, "E_IMPORT_VIEW", "Swift source range does not match the selected declaration")
+    }
+    src[r.start..r.end+1].clone()
+}
+
+// A parsed reference is a potential dependency, not proof of name resolution.
+// In particular an argument label or a field of another record isn't a capture.
+priv fn swift_references(node: std.json.Cursor, mut names: Set<str>) fails { std.json.Bad } {
+    let cursor = node
+    match node.kind()? {
+        .Object => {
+            let kind = node.str_or("_kind", "")?
+            if kind == "unresolved_decl_ref_expr" {
+                let _ = names.insert(node.field("name")?.as_str()?)
+                return
+            }
+            if kind == "unresolved_dot_expr" && node.get_field("base")? is .Some(base) &&
+                base.str_or("_kind", "")? == "unresolved_decl_ref_expr" && base.str_or("name", "")? == "self" {
+                let _ = names.insert(node.field("field")?.as_str()?)
+            }
+            while cursor.next_field()? is .Some(field) { swift_references(field.value, mut names)? }
+        }
+        .Array => {
+            while cursor.next_elem()? is .Some(child) { swift_references(child, mut names)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn swift_view_builder(source: str, item: SwiftBuilder) -> bool {
+    if item.kind == "func_decl" {
+        return item.result.kind == "type_opaque_return" && item.result.constraint.id == "View"
+    }
+    if item.kind != "var_decl" || item.accessors.len() != 1 { return false }
+    let .Some(r) = item.range else { return false }
+    let .Some(body) = item.accessors[0].body.range else { return false }
+    if body.start <= r.start || body.start >= source.len() { return false }
+    // The parse dump omits property types. Read the annotation between the
+    // compiler's name and getter offsets, ignoring trivia.
+    let ts = swift_tokens(source[r.start..body.start])
+    if !swift_at(ts, 1, ":") || !swift_at(ts, 2, "some") { return false }
+    let end = if swift_at(ts, 3, "SwiftUI") && swift_at(ts, 4, ".") { 5u64 } else { 3u64 }
+    swift_at(ts, end, "View") && (ts.len() == end+1 ||
+        (ts.len() == end+3 && swift_at(ts, end+1, "{") && swift_at(ts, end+2, "get")))
+}
+
+priv fn swift_view_target(file: str, source: str, target: str, tree: SwiftImportFile) -> (u64, u64) fails { ProblemList } {
+    let parts = target.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        fail swift_failure(file, "E_IMPORT_VIEW", "select Type.body or a Type.member returning some View")
+    }
+    let matches = Vec.new<(u64, u64)>()
+    for i in 0..tree.items.len() {
+        let owner = tree.items[i]
+        if owner.kind != "struct_decl" || owner.name.base_name.name != parts[0] { continue }
+        for j in 0..owner.members.len() {
+            let item = owner.members[j]
+            if item.name.base_name.name == parts[1] && swift_view_builder(source, item) { matches.push((i, j)) }
+        }
+    }
+    if tree.kind != "source_file" || matches.len() != 1 {
+        fail swift_failure(file, "E_IMPORT_VIEW", "expected one SwiftUI builder '$target', found ${matches.len()}")
+    }
+    matches[0]
+}
+
+// A retained helper can itself depend on another member. Follow those
+// references to a fixed point, including cycles, without guessing call names.
+priv fn swift_helper_references(decl: std.json.Cursor, owner: SwiftOwner, selected: u64) -> Set<str> fails { std.json.Bad } {
+    let members = decl.field("members")?
+    let names = Set.new<str>()
+    let seen = Set.new<u64>()
+    let _ = seen.insert(selected)
+    swift_references(members.index(selected)?, mut names)?
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..owner.members.len() {
+            let member = owner.members[i]
+            if seen.contains(i) || !names.contains(member.name.base_name.name) { continue }
+            let _ = seen.insert(i)
+            swift_references(members.index(i)?, mut names)?
+            if member.kind == "var_decl" && i > 0 && owner.members[i-1].kind == "pattern_binding_decl" {
+                swift_references(members.index(i-1)?, mut names)?
+            }
+            changed = true
+        }
+    }
+    move names
+}
+
+priv fn swift_draft(request: SwiftSelection, source: str, data: str) -> SwiftDraft fails { ProblemList, std.json.Bad } {
+    let file = request.file
+    let tree = std.json.decode<SwiftImportFile>(data)?
+    let selected = swift_view_target(file, source, request.target, tree)?
+    let owner = tree.items[selected.0]
+    let item = owner.members[selected.1]
+    let member = item.name.base_name.name
+    let whole = member == "body" && item.kind == "var_decl"
+    let base = if whole { owner.name.base_name.name } else { member }
+    for i in 0..base.len() {
+        if !is_ident_start(base.byte(i)) && !(i > 0 && is_digit(base.byte(i))) {
+            fail swift_failure(file, "E_IMPORT_VIEW", "unsupported identifier '$base'")
+        }
+    }
+    let name = if whole { base.clone() } else { upper_first_ascii(base) }
+    let draft = SwiftDraft { name: name.clone(), source: "module $name;\n" }
+    let refs = Set.new<str>()
+    let decl = std.json.Cursor.new(data).field("items")?.index(selected.0)?
+    if whole { swift_references(decl, mut refs)? }
+    else { refs = swift_helper_references(decl, owner, selected.1)? }
+    for i in 0..tree.items.len() {
+        let sibling = tree.items[i]
+        let dep = sibling.name.base_name.name
+        if sibling.kind == "import_decl" && !sibling.module_path.is_empty() && sibling.module_path[0] != "SwiftUI" {
+            draft.source.push("// Swift import ${std.text.join(sibling.module_path, ".")}\n")
+        }
+        if i != selected.0 && sibling.kind == "struct_decl" && refs.contains(dep) {
+            for field in sibling.members {
+                if field.name.base_name.name == "body" && swift_view_builder(source, field) {
+                    draft.source.push("import $dep;\n")
+                    break
+                }
+            }
+        }
+    }
+    draft.source.push("\n")
+    if whole {
+        // Keep even the original helper declarations, state, closures and
+        // unsupported operations in the editable file. Never emit them as Swift.
+        let raw = source_block(file, source, SwiftBlock { range: owner.range }, 115, 125)?
+        let .Some(r) = owner.range else { fail swift_failure(file, "E_IMPORT_VIEW", "missing struct") }
+        let start = swift_attribute_start(owner.attrs, r.start, true)
+        draft.source.push("export ${source[start..r.start]}$raw\n")
+        explain_swift_members(file, source, owner, mut draft.problems)
+    } else {
+        draft_swift_helper(file, source, owner, selected.1, refs, mut draft)?
+    }
+    move draft
+}
+
+// Check the standalone draft in isolation. An input may name a missing
+// domain type even after the Stebe checks pass. Never compile neighbouring
+// Swift files to make those dependencies appear resolved.
+priv fn check_swift_draft(mut draft: SwiftDraft)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    try {
+        let parsed = parse_module("${draft.name}.stebe", draft.source)?
+        let project = compile_modules_all([move parsed])?
+        if !draft.problems.is_empty() { return }
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$root/swift")?
+        let product = emit_swift_sources(project, root, true)?
+        let _ = build_swift_product(root, root, product.name, true, product.journey_count, .Skipped)?
+    } catch {
+        Problem { at, code, message, fix } => draft.problems.push(Problem { at, code, message, fix })
+        ProblemList { items } => {
+            for i in 0..items.len() {
+                if items[i].code == "E_SWIFT_TOOL" { items[i].at.file = "${draft.name}.stebe" }
+            }
+            draft.problems.append_move(move items)
+        }
+        _ => ?
+    }
+}
+
+priv fn read_swift_draft(file: str, target: str) -> SwiftDraft
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { ProblemList, std.sys.IoError, std.Malformed }
+{
+    let source = std.sys.Fs.read_text(file)?
+    let parse = swift_simulator_command(true)
+    parse.args.append_move(["-dump-parse", "-dump-ast-format", "json", file.clone()])
+    // On a syntax error swiftc still writes the entire recovery tree to
+    // stdout. Keep only the Swift diagnostics, never the incomplete tree.
+    let output = try { std.sys.Process.run(parse)? } catch {
+        std.sys.Nonzero { output } => fail swift_failure(file, "E_SWIFT_TOOL", "parse SwiftUI source failed\n${output.stderr}")
+        _ => ?
+    }
+    if !output.stderr.is_empty() { std.sys.Stdio.eprintln(output.stderr.trim()) }
+    if std.sys.Fs.read_text(file)? != source { fail swift_failure(file, "E_SOURCE_CHANGED", "source changed during import") }
+    try { swift_draft(SwiftSelection { file: file.clone(), target: target.clone() }, source, output.stdout)? } catch {
+        std.json.Bad { at, expected, .. } => fail swift_failure(file, "E_IMPORT_VIEW", "unsupported Swift parse tree at byte $at, expected $expected")
+        _ => ?
+    }
+}
+
+priv fn import_view(file: str, target: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { ProblemList, std.sys.IoError, std.Malformed }
+{
+    read_swift_draft(file, target)?.source
+}
+
+fn run_swift_import(file: str, target: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    fails { ProblemList, std.sys.IoError, std.Malformed }
+{
+    let draft = read_swift_draft(file, target)?
+    std.sys.Stdio.write_out(draft.source)?
+    check_swift_draft(mut draft)?
+    if draft.problems.is_empty() { return 0 }
+    std.sys.Stdio.eprintln("Wrote an incomplete ${draft.name}.stebe draft to stdout.\n${format_problem_list(draft.problems)}")
+    1
+}

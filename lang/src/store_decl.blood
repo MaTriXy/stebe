@@ -133,18 +133,17 @@ pub fn format_store_member(m: StoreMember) -> str {
     move line
 }
 
+fn upper_first_ascii(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(std.text.ascii_upper(s.byte(0)))
+    b.push_str(s[1..s.len()])
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
 pub fn req_error_enum_name(req_name: str) -> str {
     if req_name.is_empty() { return "RequestError" }
-    let c = req_name.byte(0)
-    let upper = if c >= 97 && c <= 122 {
-        let b = std.bytes.Bytes.new()
-        b.push_byte(c - 32)
-        if req_name.len() > 1 { b.push_str(req_name[1..req_name.len()]) }
-        try { b.to_str()? } catch { std.Malformed { .. } => req_name.clone() }
-    } else {
-        req_name.clone()
-    }
-    "${upper}Error"
+    "${upper_first_ascii(req_name)}Error"
 }
 
 pub fn emit_request_error_enum_swift(req_name: str, fails_cases: Vec<str>, vis: str, mut out: str) {

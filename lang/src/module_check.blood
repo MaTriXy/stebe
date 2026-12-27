@@ -183,18 +183,17 @@ fn build_component_allowed_roots(m: StebeModule, modules: Vec<StebeModule>, para
     // Design tokens, copy namespaces, and standard SwiftUI value/shape constructors.
     let builtins = [
         "copy", "color", "space", "radius", "hitTarget", "icon", "true", "false", "nil",
-        "Color", "CGFloat", "Double", "Float", "Int", "Int32", "Int64", "String", "LocalizedStringResource", "Date", "Duration", "Locale", "Angle",
+        "Color", "CGFloat", "Double", "Float", "Int", "Int32", "Int64", "String", "LocalizedStringResource", "Date", "Duration", "Locale", "Angle", "Optional",
         "Capsule", "Circle", "RoundedRectangle", "ConcentricRectangle", "Rectangle", "SegmentedRing",
         "EdgeInsets", "UnitPoint", "Alignment", "HorizontalAlignment", "VerticalAlignment",
         "NavigationLink", "NavigationStack", "LabeledContent", "ContentUnavailableView", "Form", "List", "Section", "ScrollView",
         "VStack", "HStack", "ZStack", "Spacer", "Divider", "Menu", "EmptyView",
         "Picker", "Slider", "Toggle", "TextField", "DatePicker", "ProgressView", "Text", "Label", "Image", "Button",
-        "Stepper", "Photo", "ShareLink", "ViewThatFits",
+        "Stepper", "Photo", "ShareLink", "ViewThatFits", "GridItem", "LinearGradient", "Gradient",
         "ButtonRole", "Visibility", "ToolbarSpacer", "DefaultToolbarItem", "ToolbarOverflowMenu", "GlassEffectContainer", "Tab",
     ]
     for b in builtins { let _ = allowed.insert(b.clone()) }
     for cp in m.copies { let _ = allowed.insert(cp.name.text.clone()) }
-    for st in m.stores { let _ = allowed.insert(st.name.text.clone()) }
     for pal in m.palettes { let _ = allowed.insert(pal.name.text.clone()); let _ = allowed.insert(pal.enum_name.text.clone()) }
     for r in m.roles { let _ = allowed.insert(r.name.text.clone()) }
     for c in m.components { let _ = allowed.insert(c.name.text.clone()) }
@@ -206,7 +205,6 @@ fn build_component_allowed_roots(m: StebeModule, modules: Vec<StebeModule>, para
         for om in modules {
             if om.name.text != imp.text { continue }
             for cp in om.copies { if cp.exported { let _ = allowed.insert(cp.name.text.clone()) } }
-            for st in om.stores { if st.exported { let _ = allowed.insert(st.name.text.clone()) } }
             for pal in om.palettes { if pal.exported { let _ = allowed.insert(pal.name.text.clone()); let _ = allowed.insert(pal.enum_name.text.clone()) } }
             for r in om.roles { if r.exported { let _ = allowed.insert(r.name.text.clone()) } }
             for c in om.components { if c.exported { let _ = allowed.insert(c.name.text.clone()) } }
@@ -230,15 +228,26 @@ pub fn check_module_boundaries(modules: Vec<StebeModule>, idx: SymbolIndex) fail
     check_import_cycles(modules, idx)?
     for m in modules {
         for c in m.components {
-            let allowed = build_component_allowed_roots(m, modules, c.params, c.locals)
-            check_component_scope(c.body, c.name.text, allowed, m, idx)?
+            let scope = view_scope(m, modules, c.params, c.locals)?
+            if c.button_style { let _ = scope.names.insert("configuration") }
+            for env in c.environment { let _ = scope.names.insert(env.1.text.clone()) }
+            check_view_scope(c.body, c.name.text, scope, m, modules, idx)?
             if !c.is_sheet { check_not_shallow_wrapper(c, m, idx)? }
         }
 
+        for f in m.flows { check_flow_scope(f, f.views, m, modules, idx)? }
         for v in m.variants {
             if v.is_flow_variant {
                 let resolved = resolve_visible_symbol(idx, m, v.target_name.text, "flow", v.target_name.span)?
-                if resolved.is_none() {
+                if resolved is .Some(qname) {
+                    for owner in modules {
+                        for f in owner.flows {
+                            if "${owner.name.text}.${f.name.text}" == qname {
+                                check_flow_scope(f, v.flow_views, m, modules, idx)?
+                            }
+                        }
+                    }
+                } else {
                     fail err(v.target_name.span, "E_VARIANT_TARGET",
                         "flow variant '${v.name.text}' targets unknown flow '${v.target_name.text}'")
                 }
@@ -249,8 +258,8 @@ pub fn check_module_boundaries(modules: Vec<StebeModule>, idx: SymbolIndex) fail
                         "variant '${v.name.text}' targets unknown component '${v.target_name.text}'")
                 }
                 let target_params = find_component_params(modules, qcomp)
-                let allowed = build_component_allowed_roots(m, modules, target_params, Vec.new<LocalVarDecl>())
-                check_component_scope(v.body, v.name.text, allowed, m, idx)?
+                let scope = view_scope(m, modules, target_params, Vec.new<LocalVarDecl>())?
+                check_view_scope(v.body, v.name.text, scope, m, modules, idx)?
             }
         }
     }
@@ -263,70 +272,6 @@ fn find_component_params(modules: Vec<StebeModule>, qcomp: str) -> Vec<ParamDecl
         }
     }
     Vec.new<ParamDecl>()
-}
-
-fn check_root_allowed(root: str, full_expr: str, at: SourceSpan, comp_name: str, allowed: Set<str>) fails { Problem } {
-    if root.is_empty() || allowed.contains(root) { return }
-    fail err(at, "E_GLOBAL_STATE",
-        "component '$comp_name' cannot reach into ambient '$full_expr'; pass typed inputs across its boundary")
-}
-
-fn check_component_scope(node: ViewNode, comp_name: str, allowed: Set<str>, m: StebeModule, idx: SymbolIndex) fails { Problem } {
-    if node.kind == "view" {
-        let _ = resolve_visible_symbol(idx, m, node.name.text, "component", node.name.span)?
-    }
-    for a in node.args {
-        if a.is_action {
-            for msg in a.feedback { check_root_allowed(first_ident_segment(msg.copy), msg.copy, a.span, comp_name, allowed)? }
-            if a.action_target != "dismiss" {
-                check_root_allowed(a.root_ident, a.action_target, a.span, comp_name, allowed)?
-            }
-            if !a.action_arg.is_empty() {
-                let first_seg = first_ident_segment(a.action_arg)
-                check_root_allowed(first_seg, a.action_arg, a.span, comp_name, allowed)?
-            }
-        } else if !a.is_raw {
-            check_root_allowed(a.root_ident, a.expr, a.span, comp_name, allowed)?
-        }
-    }
-    if node.kind == "foreach" {
-        let raw_src = if node.loop_source.starts_with("$") { node.loop_source[1..node.loop_source.len()].clone() } else { node.loop_source.clone() }
-        let src_root = first_ident_segment(raw_src)
-        check_root_allowed(src_root, node.loop_source, node.name.span, comp_name, allowed)?
-    }
-    if node.kind == "peerChoices" {
-        let coll_root = first_ident_segment(node.peer_collection)
-        check_root_allowed(coll_root, node.peer_collection, node.name.span, comp_name, allowed)?
-        check_root_allowed(node.peer_action.text, node.peer_action.text, node.peer_action.span, comp_name, allowed)?
-    }
-
-    let child_scope = allowed.clone()
-    if !node.let_name.is_empty() {
-        let _ = child_scope.insert(node.let_name.clone())
-    }
-    if node.kind == "foreach" && !node.loop_item.is_empty() {
-        let clean_item = if node.loop_item.starts_with("$") { node.loop_item[1..node.loop_item.len()].clone() } else { node.loop_item.clone() }
-        let _ = child_scope.insert(move clean_item)
-    }
-    for md in node.mods {
-        for a in md.args {
-            if !a.is_raw && md.name.text != "role" {
-                check_root_allowed(a.root_ident, a.expr, a.span, comp_name, child_scope)?
-            }
-        }
-        for mc in md.children {
-            check_component_scope(mc, comp_name, child_scope, m, idx)?
-        }
-    }
-    for ch in node.children {
-        check_component_scope(ch, comp_name, child_scope, m, idx)?
-    }
-    for ec in node.else_children {
-        check_component_scope(ec, comp_name, child_scope, m, idx)?
-    }
-    for cl in node.extra_closures {
-        for ch in cl.children { check_component_scope(ch, comp_name, child_scope, m, idx)? }
-    }
 }
 
 fn first_ident_segment(path: str) -> str {

@@ -88,6 +88,16 @@ priv fn Parser.parse_motion_curve(mut p: Parser) -> MotionCurve fails { Problem 
     }
     if kw.text == "spring" {
         p.expect("(")?
+        if p.eat("duration") {
+            p.expect(":")?
+            let duration = p.parse_motion_number("spring duration", 10.0)?
+            p.expect(",")?
+            p.expect("bounce")?
+            p.expect(":")?
+            let bounce = p.parse_motion_number("spring bounce", 1.0)?
+            p.expect(")")?
+            return MotionCurve { kind: "durationSpring", param1: move duration, param2: move bounce, span: kw.span }
+        }
         p.expect("response")?
         p.expect(":")?
         let resp = p.parse_motion_number("spring response", 10.0)?
@@ -124,6 +134,7 @@ pub fn Parser.parse_motion(mut p: Parser, exported: bool) -> MotionDecl fails { 
 }
 
 pub fn format_motion_curve(c: MotionCurve) -> str {
+    if c.kind == "durationSpring" { return "spring(duration: ${c.param1}, bounce: ${c.param2})" }
     if c.kind == "spring" { return "spring(response: ${c.param1}, damping: ${c.param2})" }
     if c.kind == "instant" { return "instant" }
     "${c.kind}(${c.param1})"
@@ -136,6 +147,7 @@ pub fn fmt_motion(mut w: FmtWriter, mt: MotionDecl) {
 }
 
 priv fn swift_motion_curve(c: MotionCurve) -> str {
+    if c.kind == "durationSpring" { return "Animation.spring(duration: ${c.param1}, bounce: ${c.param2})" }
     if c.kind == "spring" { return "Animation.spring(response: ${c.param1}, dampingFraction: ${c.param2})" }
     if c.kind == "snappy" { return "Animation.snappy(duration: ${c.param1})" }
     if c.kind == "easeOut" { return "Animation.easeOut(duration: ${c.param1})" }

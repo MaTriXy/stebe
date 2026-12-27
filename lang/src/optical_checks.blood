@@ -96,6 +96,11 @@ priv fn verify(tool: str, png: str)
     single_error(audit(tool, png, "wrong-text",
         expected: r#"[{"screen_site_id":"Home","expected_texts":["Settings"]}]"#)?,
         .Incomplete, "E_MISSING_EXPECTED_TEXT")
+    let alternatives = r#"[{"screen_site_id":"Home","text_alternatives":[["Bread and soup","Bread"]]}]"#
+    assert audit(tool, png, "short-fits", exit: 0, expected: alternatives.clone())?.error_count == 0
+    single_error(audit(tool, png, "neither-fits", expected: alternatives,
+        elements: r#"[{"node_id":"title","rendered_text":"Other","frame_pt":{"x":20,"y":100,"width":120,"height":22}}]"#)?,
+        .Incomplete, "E_MISSING_EXPECTED_TEXT")
 
     missing_capture(audit(tool, png, "missing-screen",
         expected: r#"[{"screen_site_id":"Home"},{"screen_site_id":"Detail"}]"#)?, "Detail", "light")

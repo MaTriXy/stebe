@@ -15,7 +15,12 @@ priv fn emit_component_swift(
     let has_commit = sheet_has_commit(c)
     let uses_dismiss = has_commit || view_uses_dismiss(body)
     out.push("#sourceLocation(file: \"$file_path\", line: ${c.name.span.line})\n")
-    out.push("${vis}struct ${c.name.text}: View {\n")
+    let protocol_name = if c.button_style { "ButtonStyle" } else { "View" }
+    out.push("${vis}struct ${c.name.text}: $protocol_name {\n")
+    emit_layout_environment(c, mut out)
+    if uses_motion_environment(body) {
+        out.push("    @Environment(\\.accessibilityReduceMotion) private var stebeReduceMotion\n")
+    }
     for p in c.params {
         if p.is_binding { out.push("    @Binding public var ${swift_ident(p.name.text)}: ${p.ty}\n") }
         else if !p.event_source.is_empty() { out.push("    private let ${swift_ident(p.name.text)}: ${p.ty}\n") }
@@ -105,7 +110,8 @@ priv fn emit_component_swift(
         }
         out.push("    }\n")
     }
-    out.push("    public var body: some View {\n")
+    if c.button_style { out.push("    public func makeBody(configuration: Configuration) -> some View {\n") }
+    else { out.push("    public var body: some View {\n") }
     let state_lbl = if c.is_sheet { "sheet" } else { "component" }
     let vctx = ViewEmitCtx {
         app_ink, in_flow: false, in_toolbar: false, owner_id: c.name.text.clone(), loop_item: "",
@@ -129,7 +135,7 @@ pub fn emit_module_swift(m: StebeModule, project: CompiledProject, active_varian
     for td in m.tokens_decls { emit_tokens_swift(td, tint, mut out) }
     emit_motions_swift(m, all_modules, mut out)
     for pal in m.palettes { emit_palette_swift(pal, mut out) }
-    for r in m.roles { emit_role_swift(r, mut out) }
+    for r in m.roles { emit_role_swift(r, all_modules, mut out) }
     for cp in m.copies { emit_copy_swift(cp, mut out) }
     for svc in m.services { emit_service_swift(svc, mut out) }
     emit_module_primitive_helpers(m, mut out)

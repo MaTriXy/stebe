@@ -83,6 +83,12 @@ priv fn emit_single_mod_swift(md: ModifierCall, lvl: u64, ctx: ViewEmitCtx, mut 
     let margs = Vec.new<str>()
     for a in md.args {
         let val = map_token_expr(a.expr)
+        if md.name.text == "animation" && a.label.is_empty() && a.expr.starts_with("motion.") {
+            val = "StebeMotion.${swift_ident(a.expr[7..a.expr.len()].clone())}(reduceMotion: stebeReduceMotion)"
+        }
+        if md.name.text == "transition" && a.label.is_empty() && a.expr.starts_with(".") && a.expr != ".opacity" {
+            val = "stebeReduceMotion ? AnyTransition.opacity : $val"
+        }
         if md.name.text == "searchable" && a.label == "prompt" && !val.starts_with("Text(") {
             val = "Text($val)"
         }
@@ -90,7 +96,7 @@ priv fn emit_single_mod_swift(md: ModifierCall, lvl: u64, ctx: ViewEmitCtx, mut 
         else { margs.push("${a.label}: $val") }
     }
     let mod_ctx = ViewEmitCtx {
-        app_ink: ctx.app_ink, in_flow: ctx.in_flow,
+        phases: ctx.phases.clone(), app_ink: ctx.app_ink, in_flow: ctx.in_flow,
         in_toolbar: ctx.in_toolbar || md.name.text == "toolbar",
         owner_id: ctx.owner_id.clone(), loop_item: ctx.loop_item.clone(),
         flow_qname: ctx.flow_qname.clone(), state_name: ctx.state_name.clone(),
@@ -108,4 +114,15 @@ priv fn emit_single_mod_swift(md: ModifierCall, lvl: u64, ctx: ViewEmitCtx, mut 
         for ch in md.children { emit_view_node(ch, lvl + 2, mod_ctx, mut out) }
         out.push("${pad}    }")
     }
+}
+
+fn uses_motion_environment(node: ViewNode) -> bool {
+    for md in node.mods {
+        if md.name.text is "animation" | "transition" { return true }
+        for child in md.children { if uses_motion_environment(child) { return true } }
+    }
+    for child in node.children { if uses_motion_environment(child) { return true } }
+    for child in node.else_children { if uses_motion_environment(child) { return true } }
+    for cl in node.extra_closures { for child in cl.children { if uses_motion_environment(child) { return true } } }
+    false
 }

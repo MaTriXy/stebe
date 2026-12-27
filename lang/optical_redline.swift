@@ -114,6 +114,7 @@ struct ExpectedScreenSpec: Decodable {
     let expected_components: [String]?
     let expected_component_records: [String]?
     let expected_texts: [String]?
+    let text_alternatives: [[String]]?
 }
 
 struct ExpectedScreensEnvelope: Decodable {
@@ -368,6 +369,9 @@ func isNativeFormOrSystemInputChrome(_ el: ElementBox, byId: [String: ElementBox
         || cls.contains("UISlider")
         || cls.contains("UIStepper")
         || cls.contains("UISwitch")
+        // UIKit supplies both the control and private segment layers. Their
+        // intrinsic chrome is 31/32pt and is not an app-sized button.
+        || cls == "UISegmentedControl" || cls == "UISegment"
         || cls.contains("UIKitIconPreferringButton")
     {
         return true
@@ -687,13 +691,20 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
     let expectedTexts = (expectedSpec?.expected_texts ?? [])
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
-    if !expectedTexts.isEmpty {
+    let alternatives = expectedSpec?.text_alternatives ?? []
+    if !expectedTexts.isEmpty || !alternatives.isEmpty {
         let obsLower = Set(trimmedElementTexts.map { $0.lowercased() })
         var missingTexts: [String] = []
         for expT in expectedTexts {
             let low = expT.lowercased()
             if !obsLower.contains(low) && !obsLower.contains(where: { $0.contains(low) }) {
                 missingTexts.append(expT)
+            }
+        }
+        for group in alternatives {
+            let names = group.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !names.contains(where: { obsLower.contains($0.lowercased()) }) {
+                missingTexts.append("one of [" + names.joined(separator: " | ") + "]")
             }
         }
         if !missingTexts.isEmpty {

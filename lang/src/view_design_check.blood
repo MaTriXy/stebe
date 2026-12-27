@@ -66,6 +66,15 @@ priv fn check_token_ref(expr: str, at: SourceSpan, env: TokenCheckEnv) fails { P
     }
 }
 
+priv fn check_arg_tokens(a: ViewArg, env: TokenCheckEnv) fails { Problem } {
+    for use in a.uses {
+        let parts = use.path.split(".")
+        if parts.len() > 1 {
+            check_token_ref("${parts[0]}.${parts[1]}", use.span, env)?
+        }
+    }
+}
+
 priv fn find_dot(s: str) -> u64 {
     let i = 0u64
     while i < s.len() {
@@ -141,7 +150,7 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
             fail err(a.span, "E_RAW_COLOR",
                 "raw hex colour ${a.expr} in '${node.name.text}'; declare a colour token instead")
         }
-        if a.is_number_lit && (a.label == "spacing" || a.label == "cornerRadius") {
+        if a.is_number_lit && a.expr != "0" && (a.label == "spacing" || a.label == "cornerRadius") {
             fail err(a.span, "E_RAW_SPACING",
                 "magic number ${a.expr} for '${a.label}'; use a named space/radius token")
         }
@@ -154,7 +163,7 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
             }
         }
         if !a.is_action {
-            check_token_ref(a.expr, a.span, env)?
+            check_arg_tokens(a, env)?
         }
     }
 
@@ -247,11 +256,13 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
             if a.is_hex_lit {
                 fail err(a.span, "E_RAW_COLOR", "raw hex colour ${a.expr} in .${md.name.text}(...); use a named colour token")
             }
-            if a.is_string_lit {
+            let identifier = md.name.text == "accessibilityIdentifier" && a.expr.starts_with("\"") &&
+                a.expr.ends_with("\"") && !a.expr.contains("\\(") && a.uses.is_empty()
+            if a.is_string_lit && !identifier {
                 fail err(a.span, "E_RAW_COPY", "raw string literal ${a.expr} in .${md.name.text}(...); use typed copy")
             }
             if md.name.text != "role" {
-                check_token_ref(a.expr, a.span, env)?
+                check_arg_tokens(a, env)?
             }
         }
         if md.name.text == "concentricBorder" {

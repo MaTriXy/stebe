@@ -16,6 +16,7 @@ pub struct WiredFieldControl {
     step_expr: str,
     scope_steps: Vec<str>,
     line: u64,
+    choices: Map<str, str> = Map.new<str, str>(),
 }
 
 priv struct FieldWalkCtx {
@@ -147,6 +148,7 @@ priv fn walk_field_node(
                     step_expr: step_ex.clone(),
                     scope_steps: cur_ctx.scope_steps.clone(),
                     line: a.span.line,
+                    choices: picker_choices(node),
                 })
             }
         }
@@ -179,7 +181,10 @@ priv fn walk_field_node(
 
     let then_ctx = cur_ctx.clone()
     let else_ctx = cur_ctx.clone()
-    if node.kind == "when" && !node.let_name.is_empty() {
+    if node.kind == "let" {
+        bind_display_origin(mut then_ctx.display, node.let_name, node.let_expr, "")
+        then_ctx.subst.insert(node.let_name.clone(), subst_guard_params(node.let_expr, cur_ctx.subst))
+    } else if node.kind == "when" && !node.let_name.is_empty() {
         let lex = subst_guard_params(node.let_expr, cur_ctx.subst)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) != nil")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) == nil")

@@ -25,6 +25,18 @@ priv fn has_unlabeled_value_arg(node: ViewNode) -> bool {
     false
 }
 
+// SwiftUI selects one alternative. Share that fact between the structural
+// count and the expectations evaluated on a concrete application state.
+fn adaptive_text(node: ViewNode) -> bool {
+    if node.name.text != "ViewThatFits" || node.children.is_empty() { return false }
+    for child in node.children {
+        if child.name.text != "Text" || child.args.len() != 1 || !child.args[0].label.is_empty() ||
+           child.has_block || !node_visibility_guard(child).is_empty() { return false }
+        for md in child.mods { if md.has_block { return false } }
+    }
+    true
+}
+
 priv fn eval_children_exp(
     children: Vec<ViewNode>,
     is_root: bool,
@@ -47,7 +59,7 @@ priv fn eval_node_exp(
     comps: Map<str, ComponentDecl>,
     visited: Set<str>,
 ) -> (u64, Vec<str>) {
-    if node.kind == "slot" {
+    if node.kind is "slot" | "block" | "let" {
         return eval_children_exp(node.children, is_root, comps, visited)
     }
     if node.kind == "foreach" {
@@ -113,7 +125,10 @@ priv fn eval_node_exp(
                 for c in cr.1 { found.push(c.clone()) }
             }
         }
-        let ch_r = eval_children_exp(node.children, false, comps, visited)
+        let ch_r = if nm == "Menu" { (0u64, Vec.new<str>()) }
+            else if adaptive_text(node) { (1u64, Vec.new<str>()) }
+            else if adaptive_stack(node) { eval_node_exp(node.children[0], false, comps, visited) }
+            else { eval_children_exp(node.children, false, comps, visited) }
         texts += ch_r.0
         for c in ch_r.1 { found.push(c.clone()) }
         for cl in node.extra_closures {
@@ -174,4 +189,44 @@ pub fn compute_screen_expectations(plan: StoryboardScreenPlan, modules: Vec<Steb
         }
     }
     (0u64, Vec.new<str>())
+}
+
+// A horizontal row and its wrapped fallback can present the same data.
+// Collapse them only when their input expressions, controls and conditions
+// agree. Keep the actual alternatives in the AST and in the native view.
+priv fn presentation_children(node: ViewNode) -> Vec<ViewNode> {
+    let children = Vec.new<ViewNode>()
+    for ch in node.children {
+        if ch.name.text == "Spacer" && ch.mods.is_empty() { continue }
+        children.push(ch.clone())
+    }
+    move children
+}
+
+priv fn same_presentation(a: ViewNode, b: ViewNode) -> bool {
+    if a.kind != b.kind || a.let_name != b.let_name || a.let_expr != b.let_expr ||
+        !a.extra_closures.is_empty() || !b.extra_closures.is_empty() ||
+        !a.else_children.is_empty() || !b.else_children.is_empty() { return false }
+    if !(a.kind is "view" | "when" | "unless") { return false }
+    if !(a.name.text is "HStack" | "VStack") || !(b.name.text is "HStack" | "VStack") {
+        if a.name.text != b.name.text || a.args.len() != b.args.len() { return false }
+        for i in 0..a.args.len() {
+            if a.args[i].label != b.args[i].label || a.args[i].expr != b.args[i].expr { return false }
+        }
+    }
+    for md in a.mods { if md.has_block || !(md.name.text is "fixedSize" | "padding" | "role") { return false } }
+    for md in b.mods { if md.has_block || !(md.name.text is "fixedSize" | "padding" | "role") { return false } }
+    let left = presentation_children(a)
+    let right = presentation_children(b)
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() { if !same_presentation(left[i], right[i]) { return false } }
+    true
+}
+
+fn adaptive_stack(node: ViewNode) -> bool {
+    if node.name.text != "ViewThatFits" || node.children.len() < 2 { return false }
+    for ch in node.children {
+        if !(ch.name.text is "HStack" | "VStack") || !same_presentation(node.children[0], ch) { return false }
+    }
+    true
 }

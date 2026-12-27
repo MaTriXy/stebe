@@ -103,7 +103,14 @@ pub fn emit_flow_machine_swift(ir: FlowIR, mut out: str) {
         out.push("    }\n")
     }
 
-    out.push("    public private(set) var phase: Phase\n")
+    if ir.has_after_timers() {
+        // Entering a timed phase a second time must replace the first deadline,
+        // even when the new phase compares equal to the old one.
+        out.push("    public private(set) var phaseEntry: UInt64 = 0\n")
+        out.push("    public private(set) var phase: Phase { didSet { phaseEntry &+= 1 } }\n")
+    } else {
+        out.push("    public private(set) var phase: Phase\n")
+    }
     if has_routes { out.push("    public private(set) var path: [Route]\n") }
     if has_modals {
         out.push("    public private(set) var activeModal: ActiveModal?\n")
@@ -123,6 +130,7 @@ pub fn emit_flow_machine_swift(ir: FlowIR, mut out: str) {
 
     let eq_parts = Vec.new<str>()
     eq_parts.push("lhs.phase == rhs.phase")
+    if ir.has_after_timers() { eq_parts.push("lhs.phaseEntry == rhs.phaseEntry") }
     if has_routes { eq_parts.push("lhs.path == rhs.path") }
     if has_modals { eq_parts.push("lhs.activeModal == rhs.activeModal") }
     eq_parts.push("lhs.activeTicket == rhs.activeTicket")

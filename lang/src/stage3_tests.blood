@@ -4,7 +4,7 @@ namespace stebe
 // canonical `stebe fmt` idempotency & comment preservation, structural E_DUPLICATE_SHEET_CTA,
 // explicit `on fail` enforcement, and E_OLD_SYNTAX on legacy `app { world ... }`.
 
-test "stage3: rejects missing semicolons with E_MISSING_SEMICOLON and actionable stebe fmt fix" {
+test "view builders use Swift separators while declarations and flow actions use semicolons" {
     let missing_mod = "module NoSemi\n"
     let p1 = try { let _ = parse_module("NoSemi.stebe", missing_mod)?; "" } catch {
         Problem { at, code, message, fix } => format_problem(Problem { at, code, message, fix })
@@ -20,7 +20,9 @@ export component BadLeaf(title: String) {
     }
 }
 "#
-    assert compile_error([("DesignSystem.stebe", base_design_module()), ("MissingLeaf.stebe", missing_leaf)]).contains("E_MISSING_SEMICOLON")
+    assert compile_error([("DesignSystem.stebe", base_design_module()), ("MissingLeaf.stebe", missing_leaf.clone())]).is_empty()
+    let adjacent = missing_leaf.replace("Text(title)", "Text(title) Text(title)")
+    assert compile_error([("DesignSystem.stebe", base_design_module()), ("MissingLeaf.stebe", adjacent)]).contains("E_VIEW_SEPARATOR")
 
     let missing_chain = r#"module MissingChain;
 import DesignSystem;
@@ -31,7 +33,7 @@ export component BadChain(title: String) {
     .padding(space.standard)
 }
 "#
-    assert compile_error([("DesignSystem.stebe", base_design_module()), ("MissingChain.stebe", missing_chain)]).contains("E_MISSING_SEMICOLON")
+    assert compile_error([("DesignSystem.stebe", base_design_module()), ("MissingChain.stebe", missing_chain)]).is_empty()
 
     let missing_role = "module MissingRole;\nimport DesignSystem;\nexport role badRole { type: cardTitle }\n"
     assert compile_error([("DesignSystem.stebe", base_design_module()), ("MissingRole.stebe", missing_role)]).contains("E_MISSING_SEMICOLON")
@@ -109,8 +111,8 @@ export component MessyCard(title: String, onSave: effect()) requires {
     assert pass1.contains("    title = \"Hello\";\n")
     assert pass1.contains("    slot header;\n")
     assert pass1.contains("    local count: Int = 0;\n")
-    assert pass1.contains("        .frame(height: hitTarget.touch);\n")
-    assert pass1.contains("    .clipShape(RoundedRectangle(cornerRadius: radius.card, style: .continuous));\n")
+    assert pass1.contains("        .frame(height: hitTarget.touch)\n")
+    assert pass1.contains("    .clipShape(RoundedRectangle(cornerRadius: radius.card, style: .continuous))\n")
     assert !pass1.contains("StebeRadius.")
     assert !pass1.contains("};")
 

@@ -53,11 +53,18 @@ pub fn Parser.parse_tokens(mut p: Parser, exported: bool, span: SourceSpan) -> T
             if p.at().text == "rounded" || p.at().text == "monospaced" || p.at().text == "condensed" {
                 design = p.expect_ident()?.text
             }
+            let leading = 0u64
+            if p.eat("leading") {
+                leading = p.expect_number()?
+                if leading == 0 || text_style.is_empty() {
+                    fail err(name.span, "E_TYPE_LEADING", "a positive line height needs a Dynamic Type style")
+                }
+            }
             let is_custom = p.eat("custom")
             p.expect("rank")?
             let rank = p.expect_number()?
             p.expect_semi()?
-            types.push(TypeToken { name: move name, point_size: pt, text_style: move text_style, weight: move weight, design: move design, is_custom, rank })
+            types.push(TypeToken { name: move name, point_size: pt, text_style: move text_style, leading, weight: move weight, design: move design, is_custom, rank })
         } else if kind.text == "space" {
             let name = p.expect_ident()?
             let val = p.expect_number()?

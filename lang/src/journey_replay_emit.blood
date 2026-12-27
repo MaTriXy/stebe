@@ -57,9 +57,10 @@ pub fn emit_journey_replay_steps(
 
         if rs.kind == "pop" {
             out.push("${pad}precondition($mvar.popRoute(), \"journey ${rj.name}: pop failed\")\n")
-        } else if rs.kind == "edit" {
+        } else if rs.kind is "edit" | "selection" {
+            let owner = if rs.kind == "selection" { cur_ir.flow_qname.clone() } else { cur_sheet_name.clone() }
             emit_edit_candidates(pad, SheetOpCtx {
-                jname: rj.name.clone(), mvar: mvar.clone(), sheet_name: cur_sheet_name.clone(),
+                jname: rj.name.clone(), mvar: mvar.clone(), sheet_name: move owner,
                 state_var: cur_state_var.clone(), sheet_init_args: cur_sheet_init_args.clone(), check_guards: check_guards,
                 record_controls: record_expectations, resolved_step_idx: resolved_seen,
                 rs: rs.clone(), modules: modules.clone(),

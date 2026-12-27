@@ -20,7 +20,7 @@ for f in "$ROOT"/src/*.blood; do
         exit 1
     fi
 done
-for example_dir in "$ROOT"/examples/syncups "$ROOT"/examples/apple_reminders "$ROOT"/examples/flighty; do
+for example_dir in "$ROOT"/examples/*; do
     for f in "$example_dir"/*.stebe; do
         lines=$(wc -l < "$f" | tr -d ' ')
         is_ui=0
@@ -39,7 +39,7 @@ for example_dir in "$ROOT"/examples/syncups "$ROOT"/examples/apple_reminders "$R
         fi
     done
 done
-echo "PASS: all compiler modules <= 350 lines, SyncUps, Apple Reminders & Flighty UI modules <= 180, data modules <= 300"
+echo "PASS: all compiler modules <= 350 lines, example UI modules <= 180, data modules <= 300"
 
 echo "=== 2. Blood checks and tests ==="
 export BLOOD_DB="${BLOOD_DB:-$WORK/db}"
@@ -56,11 +56,11 @@ ln -s "$WORK/package/stebe" "$WORK/stebe"
 # The package must run from outside the checkout.
 cd "$WORK"
 echo "=== 4. Canonical formatter check (stebe fmt --check) ==="
-"$WORK/stebe" fmt --check "$ROOT/examples/syncups"
-"$WORK/stebe" fmt --check "$ROOT/examples/apple_reminders"
-"$WORK/stebe" fmt --check "$ROOT/examples/flighty"
+for example_dir in "$ROOT"/examples/*; do
+    "$WORK/stebe" fmt --check "$example_dir"
+done
 
-echo "=== 5. Full native build & storyboard audit on SyncUps, Apple Reminders, and Flighty ==="
+echo "=== 5. Full native builds and storyboard audits ==="
 "$WORK/stebe" build "$ROOT/examples/syncups" --out "$WORK/gen_syncups"
 test -x "$WORK/gen_syncups/SyncUps.app/SyncUps"
 (cd "$ROOT" && "$BLOOD" run --dev stebe.optical_checks.main -- "$WORK/package/lang/optical_redline" "$WORK/gen_syncups")

@@ -66,7 +66,12 @@ pub fn fmt_params_block(prefix: str, params: Vec<ParamDecl>, suffix: str, indent
     move out
 }
 
+priv fn handler_body(a: ViewArg) -> str {
+    if a.action_dismiss { "${a.expr}; dismiss()" } else { a.expr.clone() }
+}
+
 pub fn fmt_view_arg(a: ViewArg) -> str {
+    if a.is_handler { return "${a.label}: { ${handler_body(a)} }" }
     if a.is_action {
         let body = if a.action_dismiss { "${a.expr}, dismiss" } else { a.expr.clone() }
         if !a.feedback.is_empty() { body.push(", onFailure: ${format_feedback(a.feedback)}") }
@@ -113,7 +118,7 @@ priv fn fmt_single_leaf_inline(node: ViewNode) -> Option<str> {
     if node.kind != "view" || node.has_block { return .None }
     if node.mods.len() > 1 { return .None }
     if node.mods.len() == 1 && node.mods[0].has_block { return .None }
-    let force_parens = !node.name.text.starts_with("Color.")
+    let force_parens = !node.name.text.starts_with("Color.") && node.name.text != "configuration.label"
     let items = Vec.new<str>()
     for a in node.args { items.push(fmt_view_arg(a)) }
     let base = if items.is_empty() {
@@ -127,7 +132,7 @@ priv fn fmt_single_leaf_inline(node: ViewNode) -> Option<str> {
         for a in md.args { mitems.push(fmt_view_arg(a)) }
         base.push(".${md.name.text}(${std.text.join(mitems, ", ")})")
     }
-    .Some("$base;")
+    .Some(if node.has_semi { "$base;" } else { move base })
 }
 
 priv fn fmt_mod_call_inline(md: ModifierCall) -> str {
@@ -137,12 +142,12 @@ priv fn fmt_mod_call_inline(md: ModifierCall) -> str {
     ".${md.name.text}(${std.text.join(items, ", ")})"
 }
 
-priv fn fmt_mod_chain(mut w: FmtWriter, mods: Vec<ModifierCall>, mod_indent: u64) {
+priv fn fmt_mod_chain(mut w: FmtWriter, node: ViewNode, mod_indent: u64) {
     let pad = fmt_pad(mod_indent)
     let i = 0u64
-    let n = mods.len()
+    let n = node.mods.len()
     while i < n {
-        let md = mods[i]
+        let md = node.mods[i]
         let is_last = i + 1 == n
         w.flush_comments_to(md.name.span.line, mod_indent)
         if md.has_block {
@@ -152,7 +157,7 @@ priv fn fmt_mod_chain(mut w: FmtWriter, mods: Vec<ModifierCall>, mod_indent: u64
             w.out.push("$pad}\n")
         } else {
             let head = fmt_arg_list(".${md.name.text}", md.args, true, mod_indent).0
-            let semi = if is_last { ";" } else { "" }
+            let semi = if is_last && node.has_semi { ";" } else { "" }
             w.out.push("$pad$head$semi\n")
         }
         i += 1
@@ -163,16 +168,24 @@ pub fn fmt_view_node(mut w: FmtWriter, node: ViewNode, indent: u64) {
     let pad = fmt_pad(indent)
     w.flush_comments_to(node.name.span.line, indent)
 
+    if node.kind == "let" || node.kind == "block" {
+        if node.kind == "let" { w.out.push("${pad}let ${node.let_name} = ${node.let_expr}\n") }
+        for ch in node.children { fmt_view_node(mut w, ch, indent) }
+        return
+    }
     if node.kind == "slot" {
         w.out.push("${pad}slot ${node.slot_name} {\n")
         for ch in node.children { fmt_view_node(mut w, ch, indent + 1) }
         w.out.push("$pad}\n")
-        if !node.mods.is_empty() { fmt_mod_chain(mut w, node.mods, indent) }
+        if !node.mods.is_empty() { fmt_mod_chain(mut w, node, indent) }
         return
     }
 
     if node.kind == "when" || node.kind == "unless" {
-        if !node.let_name.is_empty() {
+        if node.name.text == "if" {
+            let bind = if node.let_name.is_empty() { "" } else { "let ${node.let_name} = " }
+            w.out.push("${pad}if $bind${node.args[0].expr} {\n")
+        } else if !node.let_name.is_empty() {
             w.out.push("${pad}when(let ${node.let_name} = ${node.let_expr}) {\n")
         } else {
             let hdr = fmt_arg_list(node.kind, node.args, true, indent).0
@@ -184,7 +197,7 @@ pub fn fmt_view_node(mut w: FmtWriter, node: ViewNode, indent: u64) {
             for ec in node.else_children { fmt_view_node(mut w, ec, indent + 1) }
         }
         w.out.push("$pad}\n")
-        if !node.mods.is_empty() { fmt_mod_chain(mut w, node.mods, indent) }
+        if !node.mods.is_empty() { fmt_mod_chain(mut w, node, indent) }
         return
     }
 
@@ -192,15 +205,36 @@ pub fn fmt_view_node(mut w: FmtWriter, node: ViewNode, indent: u64) {
         w.out.push("${pad}ForEach(${node.loop_source}) { ${node.loop_item} in\n")
         for ch in node.children { fmt_view_node(mut w, ch, indent + 1) }
         w.out.push("$pad}\n")
-        if !node.mods.is_empty() { fmt_mod_chain(mut w, node.mods, indent) }
+        if !node.mods.is_empty() { fmt_mod_chain(mut w, node, indent) }
         return
     }
 
     if node.kind == "peerChoices" {
         let axis_part = if node.peer_axis != "fillRow" { ", layout: ${node.peer_axis}" } else { "" }
         let base = "peerChoices(${node.peer_collection}$axis_part, role: ${node.peer_role.text}, action: ${node.peer_action.text})"
-        fmt_leaf_with_mods(mut w, base, false, node.mods, indent)
+        fmt_leaf_with_mods(mut w, base, false, node, indent)
         return
+    }
+
+    if node.name.text == "Button" {
+        let args = Vec.new<ViewArg>()
+        let handler = ""
+        for arg in node.args {
+            if arg.is_handler { handler = handler_body(arg) }
+            else { args.push(arg.clone()) }
+        }
+        if !handler.is_empty() {
+            let hdr = fmt_arg_list("Button", args, false, indent).0
+            w.out.push("$pad$hdr { $handler }")
+            if !node.children.is_empty() {
+                w.out.push(" label: {\n")
+                for ch in node.children { fmt_view_node(mut w, ch, indent + 1) }
+                w.out.push("$pad}")
+            }
+            w.out.push("\n")
+            if !node.mods.is_empty() { fmt_mod_chain(mut w, node, indent) }
+            return
+        }
     }
 
     if node.has_block {
@@ -215,7 +249,7 @@ pub fn fmt_view_node(mut w: FmtWriter, node: ViewNode, indent: u64) {
                     let single = "${hdr_pair.0} { $leaf }"
                     if indent * 4 + single.len() <= 120 {
                         w.out.push("$pad$single\n")
-                        if !node.mods.is_empty() { fmt_mod_chain(mut w, node.mods, indent) }
+                        if !node.mods.is_empty() { fmt_mod_chain(mut w, node, indent) }
                         return
                     }
                 }
@@ -229,28 +263,30 @@ pub fn fmt_view_node(mut w: FmtWriter, node: ViewNode, indent: u64) {
             for ch in cl.children { fmt_view_node(mut w, ch, indent + 1) }
         }
         w.out.push("$pad}\n")
-        if !node.mods.is_empty() { fmt_mod_chain(mut w, node.mods, indent) }
+        if !node.mods.is_empty() { fmt_mod_chain(mut w, node, indent) }
         return
     }
 
-    let force_parens = !node.name.text.starts_with("Color.")
+    let force_parens = !node.name.text.starts_with("Color.") && node.name.text != "configuration.label"
     let base_pair = fmt_arg_list(node.name.text, node.args, force_parens, indent)
-    fmt_leaf_with_mods(mut w, base_pair.0, base_pair.1, node.mods, indent)
+    fmt_leaf_with_mods(mut w, base_pair.0, base_pair.1, node, indent)
 }
 
-priv fn fmt_leaf_with_mods(mut w: FmtWriter, base: str, base_multi: bool, mods: Vec<ModifierCall>, indent: u64) {
+priv fn fmt_leaf_with_mods(mut w: FmtWriter, base: str, base_multi: bool, node: ViewNode, indent: u64) {
+    let mods = node.mods
+    let semi = if node.has_semi { ";" } else { "" }
     let pad = fmt_pad(indent)
     if mods.is_empty() {
-        w.out.push("$pad$base;\n")
+        w.out.push("$pad$base$semi\n")
         return
     }
     if mods.len() == 1 && !mods[0].has_block && !base_multi {
         let mstr = fmt_mod_call_inline(mods[0])
         if indent * 4 + base.len() + mstr.len() + 1 <= 120 {
-            w.out.push("$pad$base$mstr;\n")
+            w.out.push("$pad$base$mstr$semi\n")
             return
         }
     }
     w.out.push("$pad$base\n")
-    fmt_mod_chain(mut w, mods, indent + 1)
+    fmt_mod_chain(mut w, node, indent + 1)
 }

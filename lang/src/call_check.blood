@@ -69,7 +69,9 @@ pub fn check_call_signatures(modules: Vec<StebeModule>, idx: SymbolIndex, mut er
     let sigs = Map.new<str, CallSignature>()
     for m in modules {
         for c in m.components {
-            sigs.insert("${m.name.text}.${c.name.text}", call_signature(c.params))
+            let sig = call_signature(c.params)
+            if c.is_sheet { sig.handlers.insert("dismiss", "") }
+            sigs.insert("${m.name.text}.${c.name.text}", move sig)
         }
         for f in m.flows {
             let sig = call_signature(f.params)
@@ -77,7 +79,10 @@ pub fn check_call_signatures(modules: Vec<StebeModule>, idx: SymbolIndex, mut er
             for act in f.actions {
                 if !act.is_event { sig.handlers.insert(act.name.text.clone(), act.param_ty.clone()) }
             }
-            for req in f.requests { sig.labels.push("run_${req.name.text}") }
+            for req in f.requests {
+                sig.labels.push("run_${req.name.text}")
+                sig.handlers.insert(req.name.text.clone(), req.param_ty.clone())
+            }
             sigs.insert("${m.name.text}.${f.name.text}", move sig)
         }
     }
@@ -118,12 +123,32 @@ priv fn lookup_callee_params(name: str, m: StebeModule, idx: SymbolIndex, sigs: 
 
 priv fn check_node_calls(node: ViewNode, m: StebeModule, idx: SymbolIndex, sigs: Map<str, CallSignature>, owner: CallSignature, mut errors: Vec<Problem>) {
     if node.kind == "view" {
+        let callee = lookup_callee_params(node.name.text, m, idx, sigs)
         for a in node.args {
+            if a.is_handler {
+                let button = node.name.text == "Button" && a.label == "action"
+                let forwarded = callee is .Some(sig) && sig.handlers.lookup(a.label) == .Some("")
+                if !button && !forwarded {
+                    errors.push(err_fix(a.span, "E_HANDLER_SLOT",
+                        "'${node.name.text}.${a.label}' is not an event handler",
+                        "attach the handler to a Button or an effect() parameter of a component"))
+                }
+                if owner.handlers.lookup(a.action_target) is .Some(ty) {
+                    if ty.is_empty() != a.action_arg.is_empty() {
+                        let expected = if ty.is_empty() { "no input" } else { "one $ty" }
+                        errors.push(err(a.span, "E_HANDLER_INPUT", "'${a.action_target}' expects $expected"))
+                    }
+                } else if !owner.events.contains(a.action_target) {
+                    errors.push(err_fix(a.span, "E_UNRESOLVED_ACTION",
+                        "'${a.action_target}' in '${node.name.text}.${a.label}' has no declared action",
+                        "bind it to an action in this flow or declare the component's output"))
+                }
+            }
             if a.is_action && a.label == "emit" && !owner.events.contains(a.action_target) {
                 errors.push(err(a.span, "E_UNKNOWN_EVENT", "no component event named '${a.action_target}'"))
             }
         }
-        if lookup_callee_params(node.name.text, m, idx, sigs) is .Some(expected) {
+        if callee is .Some(expected) {
             let exp_set = Set.new<str>()
             for e in expected.labels { let _ = exp_set.insert(e.clone()) }
             let seen = Set.new<str>()

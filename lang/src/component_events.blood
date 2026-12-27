@@ -82,11 +82,16 @@ priv fn bind_emissions(mut node: ViewNode, scope: EventScope) fails { Problem } 
     check_event_value(scope, node.name.text, node.name.span)?
     for i in 0..node.args.len() {
         let a = node.args[i]
-        if !a.is_action || a.label != "emit" { continue }
+        if !a.is_action || (a.label != "emit" && !a.is_handler) { continue }
         let .Some(source) = scope.sources.lookup(a.action_target) else { continue }
         if source != scope.collection || scope.row == "_" || scope.row.starts_with("$") {
             fail err_fix(a.span, "E_EVENT_ROW", "'${a.action_target}' needs a row from '$source'",
                 "place this Button inside 'ForEach($source) { item in ... }'")
+        }
+        if a.is_handler && a.action_arg != scope.row {
+            fail err_fix(a.span, "E_EVENT_ROW",
+                "'${a.action_target}' must carry '${scope.row}', the displayed row of '$source'",
+                "write '${a.action_target}(${scope.row})' inside this handler")
         }
         node.args[i].action_arg = scope.row.clone()
     }

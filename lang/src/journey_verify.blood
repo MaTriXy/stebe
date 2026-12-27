@@ -58,7 +58,13 @@ pub fn resolve_and_verify_journey(
             let nxt_scr = if !nav.is_empty() { nav[nav.len() - 1].clone() } else { phase.clone() }
             out_steps.push(mk_step(StepBase { kind: "pop", before: before_site, after: "${cur_ir.name}.$nxt_scr", world: wname.clone(), act: "pop", lbl: "Back", exp_scr: nxt_scr.clone(), rec_id: sel_id.clone(), summary: humanize_ident(nxt_scr) }))
         } else if st.kind.text == "edit" {
-            if active_modal.is_empty() || modal_kind != "sheet" {
+            if active_modal.is_empty() {
+                let selected = resolve_selection(cur_ir, st, cur_scr, wname, j.name.text, all_fields, copy_map, local_ints, local_bools, wsample)?
+                if st.value is "true" | "false" { local_bools.insert(st.target.clone(), st.value == "true") }
+                else if parse_opt_i64(st.value) is .Some(value) { local_ints.insert(st.target.clone(), value) }
+                out_steps.push(move selected)
+                continue
+            } else if modal_kind != "sheet" {
                 fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' uses 'edit ${st.target}' when no sheet is active")
             }
             let fcs = pick_wired_fields(all_fields, modal_sheet_q, st.target, local_ints, modal_bools, sel_id, wsample, st.kind.span, j.name.text)?
