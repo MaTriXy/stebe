@@ -279,6 +279,8 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         IphoneSystemColourPalette.activeDisplayScale = CGFloat(profile.pixelScale)
 
         window.frame = CGRect(x: 0, y: 0, width: profile.logicalWidthPt, height: profile.logicalHeightPt)
+        // The window supplies the device insets to the whole hierarchy.
+        // Adding them again on the hosting controller also moves native bars.
         window.simulatedSafeAreaInsets = profile.safeAreaInsetsPt.uiEdgeInsets
         window.traitOverrides.userInterfaceIdiom = .phone
         window.traitOverrides.horizontalSizeClass = .compact
@@ -298,12 +300,6 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
         if let hc = window.rootViewController {
             hc.view.frame = window.bounds
-            hc.additionalSafeAreaInsets = UIEdgeInsets(
-                top: 0,
-                left: 0,
-                bottom: profile.safeAreaInsetsPt.bottom,
-                right: 0
-            )
             propagateAppearanceTraitsRecursively(from: hc, style: job.appearance.uiInterfaceStyle, contentSize: job.dynamicTypePreset.uiContentSizeCategory)
         }
         for otherWindow in window.windowScene?.windows ?? [] where otherWindow !== window && !otherWindow.isHidden {
@@ -427,12 +423,6 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     let hostingController = UIHostingController(rootView: wrappedRoot)
                     hostingController.view.frame = window.bounds
                     hostingController.view.backgroundColor = .clear
-                    hostingController.additionalSafeAreaInsets = UIEdgeInsets(
-                        top: 0,
-                        left: 0,
-                        bottom: job.deviceProfile.safeAreaInsetsPt.bottom,
-                        right: 0
-                    )
                     window.rootViewController = hostingController
                     window.makeKeyAndVisible()
                     settleHierarchyLayout(on: window, duration: job.nativeOnly ? 0.008 : 0.025)
