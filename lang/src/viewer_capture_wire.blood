@@ -211,6 +211,16 @@ fn LayoutAuditReport.encode(m: LayoutAuditReport) -> Vec<u8> {
     w.finish()
 }
 
+fn PresentationWarning.encode(m: PresentationWarning) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, m.code)
+    w.string(2, m.title)
+    w.string(3, m.detail)
+    w.string(4, m.suggested_fix)
+    if m.source_location is .Some(item) { w.message(5, item.encode().view_of()) }
+    w.finish()
+}
+
 fn ApplicationScreenGraph.encode(m: ApplicationScreenGraph) -> Vec<u8> {
     let w = proto.Writer.new()
     w.uint32(1, m.schema_version)
@@ -241,5 +251,6 @@ fn ApplicationScreenGraph.encode(m: ApplicationScreenGraph) -> Vec<u8> {
     for item in m.journeys { w.message(26, item.encode().view_of()) }
     w.string(27, m.layout_audit_pb_path)
     w.string(28, m.entry_screen_site_id)
+    for item in m.presentation_warnings { w.message(29, item.encode().view_of()) }
     w.finish()
 }

@@ -263,11 +263,12 @@ pub fn resolve_and_verify_journey(
             if !active_modal.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot run 'timeout ${st.target}' while modal '$active_modal' is active") }
             if !nav.is_empty() { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' cannot run 'timeout ${st.target}' while on pushed route '$cur_scr'") }
             let mt = ""
-            for p in cur_ir.phases { if p.name == st.target && p.after_ms > 0 { mt = p.after_target.clone(); break } }
+            let delay = 0u64
+            for p in cur_ir.phases { if p.name == st.target && p.after_ms > 0 { mt = p.after_target.clone(); delay = p.after_ms; break } }
             if mt.is_empty() { fail err(st.kind.span, "E_JOURNEY_STEP", "journey '${j.name.text}' calls 'timeout ${st.target}' on a state without an 'after' timer") }
             if phase != st.target { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' calls 'timeout ${st.target}' while in state '$phase'") }
             phase = move mt; nav = Vec.new<str>(); pending_req = ""
-            out_steps.push(mk_step(StepBase { kind: "timeout", before: before_site, after: "${cur_ir.name}.$phase", world: wname.clone(), act: "timeout_${st.target}", lbl: "Timeout", exp_scr: phase.clone(), rec_id: sel_id.clone(), summary: humanize_ident(phase) }))
+            out_steps.push(mk_step(StepBase { kind: "timeout", before: before_site, after: "${cur_ir.name}.$phase", world: wname.clone(), act: "timeout_${st.target}", lbl: "After $delay ms", exp_scr: phase.clone(), rec_id: sel_id.clone(), summary: humanize_ident(phase) }))
         } else if st.kind.text == "confirm" || st.kind.text == "run" {
             let sim = JourneySimMut {
                 phase: phase.clone(), nav: nav.clone(), active_modal: active_modal.clone(),

@@ -86,12 +86,23 @@ export function gallery(model, selected) {
   return html
 }
 
+function programWarnings(warnings) {
+  if (!warnings?.length) return ''
+  return `<section class="programWarnings"><h3>Compiler warnings</h3>` + warnings.map(w => {
+    const loc = w.sourceLocation
+    const at = loc?.relativeFilePath ? `${loc.relativeFilePath} · line ${loc.startLine}` : w.code
+    return `<details><summary>${escape(w.title)}</summary>
+      <p>${escape(w.detail)}</p><p>${escape(w.suggestedFix)}</p><small>${escape(at)}</small></details>`
+  }).join('') + '</section>'
+}
+
 export function redline(model, selected) {
-  if (model.auditError) return `<div class="coverage"><i class="partial"></i> Unverified measurements</div><p>${model.auditError}</p>`
+  let html = programWarnings(model.graph?.presentationWarnings)
+  if (model.auditError) return html + `<div class="coverage"><i class="partial"></i> Unverified measurements</div><p>${escape(model.auditError)}</p>`
   const {issues,incomplete} = model
   const errors = issues.filter(f => f.severity === 'AUDIT_SEVERITY_ERROR').length
   const warnings = issues.filter(f => f.warn).length
-  let html = incomplete.length ? `<div class="coverage"><i class="partial"></i> Unverified measurements on ${count(incomplete.length,'screen')}</div>` : ''
+  if (incomplete.length) html += `<div class="coverage"><i class="partial"></i> Unverified measurements on ${count(incomplete.length,'screen')}</div>`
   if (issues.length || !incomplete.length) html += `<p>In this view · ${count(errors,'error')} · ${count(warnings,'warning')}</p>`
   for (const screen of model.inspections) {
     if (!screen.issues.length && !screen.incomplete) continue

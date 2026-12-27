@@ -192,7 +192,7 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
                 if !a.is_action { continue }
                 let idp = lookup_ctrl_identity(ctx.control_map, ctx.owner_qname, ctx.state_name, a.span, a.action_target)
                 let cid_esc = escape_swift_str(idp.0)
-                let caption = replay_button_label(node)
+                let caption = replay_button_label(node, ctx.comps)
                 if ctx.sample {
                     out.push("${cur_pad}stebeMissing.remove(\"${a.action_target}|$cid_esc\")\n")
                 } else if a.action_target == "dismiss" {
@@ -228,8 +228,8 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
             }
         }
         if tap && !ctx.sample { out.push("${cur_pad}}\n") }
-        for md in node.mods { for mc in md.children { emit_comp_walk_node(mc, ctx, cur_pad, mut uid, mut out) } }
         for ch in node.children { emit_comp_walk_node(ch, ctx, cur_pad, mut uid, mut out) }
+        for md in node.mods { for mc in md.children { emit_comp_walk_node(mc, ctx, cur_pad, mut uid, mut out) } }
         for cl in node.extra_closures { for ch in cl.children { emit_comp_walk_node(ch, ctx, cur_pad, mut uid, mut out) } }
     }
 

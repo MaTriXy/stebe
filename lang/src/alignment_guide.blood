@@ -1,0 +1,48 @@
+namespace stebe
+
+// SwiftUI supplies one ViewDimensions value per layout pass. Its reads
+// live only inside the guide expression. Everything else goes through the
+// same value, scope and design checks as any other view argument.
+fn Parser.read_dimension(mut p: Parser, move label: str, at: SourceSpan) -> ViewArg fails { Problem } {
+    p.expect("0")?
+    let expr = if p.eat("[") {
+        let axis = if p.at().text == "." { "" } else { p.expect_ident()?.text }
+        if !(axis is "" | "VerticalAlignment" | "HorizontalAlignment") {
+            fail err(at, "E_ALIGNMENT_GUIDE", "expected a SwiftUI alignment guide")
+        }
+        p.expect(".")?
+        let member = p.expect_ident()?
+        p.expect("]")?
+        "$$0[$axis.${member.text}]"
+    } else {
+        p.expect(".")?
+        let member = p.expect_ident()?
+        if !(member.text is "width" | "height") {
+            fail err(member.span, "E_ALIGNMENT_GUIDE", "expected a width, height or alignment guide")
+        }
+        "$$0.${member.text}"
+    }
+    ViewArg { label: move label, expr: move expr, root_ident: "", span: at.clone(),
+        is_string_lit: false, is_hex_lit: false, is_number_lit: false, is_raw: false,
+        is_action: false, action_target: "", action_arg: "", action_dismiss: false }
+}
+
+fn Parser.parse_alignment_guide(mut p: Parser, move name: Token) -> ModifierCall fails { Problem } {
+    p.expect("(")?
+    let alignment = p.parse_view_arg()?
+    p.expect(")")?
+    p.expect("{")?
+    p.in_alignment_guide = true
+    let value = p.parse_view_arg()?
+    p.in_alignment_guide = false
+    if !alignment.label.is_empty() || !value.label.is_empty() {
+        fail err(name.span, "E_ALIGNMENT_GUIDE", "expected .alignmentGuide(.leading) { $$0[.trailing] }")
+    }
+    p.expect("}")?
+    ModifierCall { name: move name, args: [move alignment, move value], children: [], has_block: true }
+}
+
+fn ModifierCall.alignment_guide(md: ModifierCall, swift: bool) -> str {
+    let body = if swift { map_token_expr(md.args[1].expr) } else { md.args[1].expr.clone() }
+    ".alignmentGuide(${md.args[0].expr}) { $body }"
+}

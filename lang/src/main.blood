@@ -9,6 +9,7 @@ pub struct CompiledProject {
     sheet_sites: Vec<SheetSite>,
     app: CheckedApp,
     display: Vec<DisplayBinding>,
+    warnings: Vec<Problem> = [],
 }
 
 fn parse_project(dir: str) -> Vec<StebeModule> needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed } {
@@ -102,8 +103,9 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
     let sheet_sites = try { compile_sheet_sites(modules, idx, app)? } catch {
         Problem { at, code, message, fix } => fail ProblemList { items: [Problem { at, code, message, fix }] }
     }
+    let warnings = presentation_warnings(modules, bindings.display, bindings.labels)
     CompiledProject {
-        sheet_sites: move sheet_sites,
+        warnings: move warnings, sheet_sites: move sheet_sites,
         modules: move modules, index: move idx, design: move design, flow_irs: move flow_irs,
         controls: move wired_edges, app: move app, display: move bindings.display,
     }

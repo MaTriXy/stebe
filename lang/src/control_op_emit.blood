@@ -20,8 +20,9 @@ pub struct MatchDispatchInfo { jname: str, what: str, where_lbl: str, record_con
 
 // Evaluate the actual label before dispatch. The same button can offer a
 // different action on the next tap. An absent label falls back to the flow.
-fn replay_button_label(node: ViewNode) -> str {
+fn replay_button_label(node: ViewNode, comps: Map<str, ComponentDecl>) -> str {
     let expr = button_title(node)
+    if expr.is_empty() { expr = nested_button_title(node, comps) }
     if expr.is_empty() { return "\"\"" }
     "stebeTextString(${map_token_expr(expr)})"
 }
@@ -181,7 +182,7 @@ priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid
                 if a.is_action && a.action_target == target_act && fw.ctx.rs.kind == "tap" {
                     let idp = lookup_ctrl_identity(fw.control_map, fw.ctx.cur_ir.flow_qname, fw.ctx.cur_scr, a.span, target_act)
                     out.push("${cur_pad}do {\n")
-                    emit_transition_append("$cur_pad    ", fw.ctx, "\"${escape_swift_str(idp.0)}\"", replay_button_label(node), map_token_expr(a.action_arg), false, mut out)
+                    emit_transition_append("$cur_pad    ", fw.ctx, "\"${escape_swift_str(idp.0)}\"", replay_button_label(node, fw.comps), map_token_expr(a.action_arg), false, mut out)
                     out.push("${cur_pad}}\n")
                 }
             }
@@ -197,8 +198,8 @@ priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid
         } else if fw.active_collectors.contains(node.name.text) {
             if fw.comps.lookup(node.name.text) is .Some(child_comp) { emit_flow_child_call(node, child_comp, fw.ctx, cur_pad, mut out) }
         }
-        for md in node.mods { for mc in md.children { emit_flow_walk_node(mc, fw, cur_pad, mut uid, mut out) } }
         for ch in node.children { emit_flow_walk_node(ch, fw, cur_pad, mut uid, mut out) }
+        for md in node.mods { for mc in md.children { emit_flow_walk_node(mc, fw, cur_pad, mut uid, mut out) } }
         for cl in node.extra_closures { for ch in cl.children { emit_flow_walk_node(ch, fw, cur_pad, mut uid, mut out) } }
     }
     while closes > 0 { closes -= 1; let k = 0u64; let cpad = pad.clone(); while k < closes { cpad.push("    "); k += 1 }; out.push("${cpad}}\n") }

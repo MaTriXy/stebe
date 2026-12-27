@@ -151,6 +151,17 @@ fn viewer_graph(
         locked_appearance: if app.appearance == "system" { "" } else { app.appearance.clone() },
         overall_coverage_status: .DeclaredInSourceCode, render_backend: "stebe_lang_compiled_graph",
     }
+    for issue in proj.warnings {
+        let title = match issue.code {
+            "W_GESTURE_ONLY" => "An action requires a hidden gesture",
+            "W_REVERSED_ACTION_LABEL" => "VoiceOver and a button offer opposite actions",
+            _ => issue.code.clone(),
+        }
+        graph.presentation_warnings.push(PresentationWarning {
+            code: issue.code.clone(), title: move title, detail: issue.message.clone(), suggested_fix: issue.fix.clone(),
+            source_location: source_location(issue.at.file, issue.at.line),
+        })
+    }
     let copies = build_copy_text_map(proj.modules)
     let components = index_components(proj, mut graph)
     for world in scenarios.scenarios { graph.available_scenario_ids.push(world.scenario_id.clone()) }

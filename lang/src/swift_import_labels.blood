@@ -85,16 +85,13 @@ priv fn swift_forward_labels(name: str, decl: SwiftNode, mut uses: SwiftUses) {
 }
 
 priv fn swift_compare_labels(file: str, source: str, labels: Vec<SwiftActionLabel>, mut warnings: Vec<Problem>) {
-    for spoken in labels {
-        if !spoken.spoken { continue }
-        for title in labels {
-            if title.spoken || spoken.action != title.action || spoken.condition != title.condition { continue }
-            if spoken.yes != title.no || spoken.no != title.yes { continue }
-            let visible = swift_offset_span(file, source, title.offset)
-            warnings.push(err_fix(swift_offset_span(file, source, spoken.offset), "W_REVERSED_ACTION_LABEL",
-                "when '${spoken.condition}' is true, the accessibility label for '${spoken.action}' uses '${spoken.yes}' but the button at line ${visible.line} uses '${title.yes}'. The choices reverse when false",
-                "derive both action labels from the same value and expose current state separately"))
-            break
+    let bound = Vec.new<BoundTitle>()
+    for label in labels {
+        let choice = ConditionalValue {
+            condition: label.condition.clone(), yes: label.yes.clone(), no: label.no.clone(),
         }
+        bound.push(BoundTitle { owner: file.clone(), action: label.action.clone(), spoken: label.spoken,
+            choice: move choice, at: swift_offset_span(file, source, label.offset) })
     }
+    compare_titles(bound, mut warnings)
 }

@@ -1,0 +1,64 @@
+namespace stebe
+
+// Resolve a button's label back to values at the call site. A quantity
+// on its own is not the title of a combined row. In a ViewThatFits only
+// text common to every alternative is known before layout.
+priv fn caption_paths(node: ViewNode, comps: Map<str, ComponentDecl>, seen: Set<str>, combine: bool) -> Vec<str> {
+    if node.kind != "view" || !has_visible_label(node) { return [] }
+    let all = combine
+    for md in node.mods {
+        if md.name.text is "hidden" | "privacySensitive" | "redacted" { return [] }
+        if md.name.text == "accessibilityElement" && md.args.len() == 1 && md.args[0].expr == ".combine" { all = true }
+    }
+    if node.name.text is "Text" | "Label" {
+        if node.args.is_empty() { return [] }
+        let value = node.args[0]
+        if value.label.is_empty() && value.uses.len() == 1 && value.uses[0].path == value.expr {
+            return [value.expr.clone()]
+        }
+        return []
+    }
+    let paths = Vec.new<str>()
+    if node.name.text == "ViewThatFits" {
+        for i in 0..node.children.len() {
+            let alternative = caption_paths(node.children[i], comps, seen, all)
+            if i == 0 { paths = move alternative }
+            else { paths = [p.clone() for p in paths if alternative.contains(p)] }
+        }
+        return move paths
+    }
+    if is_layout_container(node.name.text) {
+        for child in node.children {
+            paths.append_move(caption_paths(child, comps, seen, all))
+            if !all && !paths.is_empty() { break }
+        }
+        return move paths
+    }
+    if seen.contains(node.name.text) { return [] }
+    let .Some(child) = comps.lookup(node.name.text) else { return [] }
+    let next = seen.clone()
+    let _ = next.insert(node.name.text.clone())
+    // Never evaluate a component's own local variables in its caller.
+    for path in caption_paths(child.body, comps, next, all) {
+        let input = first_ident_segment(path)
+        for a in node.args {
+            if a.label == input && !a.is_action && a.uses.len() == 1 && a.expr == a.uses[0].path {
+                paths.push("${a.expr}${path[input.len()..path.len()]}")
+                break
+            }
+        }
+    }
+    move paths
+}
+
+fn nested_button_title(node: ViewNode, comps: Map<str, ComponentDecl>) -> str {
+    for ch in node.children {
+        let paths = caption_paths(ch, comps, Set.new<str>(), false)
+        if paths.len() == 1 { return paths[0].clone() }
+        if !paths.is_empty() {
+            let parts = ["stebeTextString($path)" for path in paths]
+            return "[${std.text.join(parts, ", ")}].filter { !$$0.isEmpty }.joined(separator: \" \")"
+        }
+    }
+    ""
+}

@@ -7,6 +7,7 @@ pub struct Parser {
     strict_semi: bool,
     for_fmt: bool,
     collect_value_refs: bool = false,
+    in_alignment_guide: bool = false,
     value_refs: Vec<Token> = [],
     uses: Vec<ViewUse> = [],
     unbound_gestures: Set<str> = Set.new<str>(),
@@ -18,38 +19,6 @@ pub fn make_parser(file: str, move tokens: Vec<Token>) -> Parser {
 
 pub fn make_fmt_parser(file: str, move tokens: Vec<Token>) -> Parser {
     Parser { file: file.clone(), tokens: move tokens, pos: 0, strict_semi: false, for_fmt: true }
-}
-
-fn has_button_action(args: Vec<ViewArg>) -> bool {
-    for arg in args { if arg.is_action { return true } }
-    false
-}
-
-// Event handlers have the spelling of Swift closures but no general-purpose
-// statement body. The event is resolved in the enclosing component or flow.
-fn Parser.parse_handler(mut p: Parser, label: str) -> ViewArg fails { Problem } {
-    p.expect("{")?
-    let target = p.expect_ident()?
-    if !p.eat("(") {
-        fail err_fix(target.span, "E_UNRESOLVED_ACTION",
-            "cannot bind '${target.text}' in the '$label' handler",
-            "declare a typed action in the flow and call it here")
-    }
-    let arg = if p.at().text == ")" { "" } else { p.parse_dotted_path()?.0 }
-    p.expect(")")?
-    let separated = p.eat(";") || p.at().span.line > p.tokens[p.pos-1].span.line
-    let close = separated && p.eat("dismiss")
-    if close { p.expect("(")?; p.expect(")")?; let _ = p.eat(";") }
-    if !p.eat("}") {
-        fail err_fix(p.at().span, "E_HANDLER_BODY", "a control can send one declared event",
-            "move the remaining work into the flow")
-    }
-    ViewArg {
-        label: label.clone(), expr: "${target.text}($arg)", root_ident: target.text.clone(), span: target.span,
-        is_string_lit: false, is_hex_lit: false, is_number_lit: false, is_raw: false,
-        is_action: true, is_handler: true, action_target: move target.text,
-        action_arg: move arg, action_dismiss: close,
-    }
 }
 
 pub fn Parser.expect_semi(mut p: Parser) fails { Problem } {
@@ -328,6 +297,10 @@ pub fn Parser.parse_view_node(mut p: Parser, depth: u64) -> ViewNode fails { Pro
         let mname = p.expect_ident()?
         if mname.text == "onScrollGeometryChange" {
             node.mods.push(p.parse_scroll_observation(move mname)?)
+            ended_with_block = true; continue
+        }
+        if mname.text == "alignmentGuide" {
+            node.mods.push(p.parse_alignment_guide(move mname)?)
             ended_with_block = true; continue
         }
         let margs = if mname.text == "swipe" { p.parse_swipe(node)? } else { p.parse_arg_list()? }

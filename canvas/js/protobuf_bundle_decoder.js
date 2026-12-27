@@ -374,6 +374,14 @@ const LayoutAuditReport = {
   7: ['screens', ScreenLayoutAudit, true],
 }
 
+const PresentationWarning = {
+  1: ['code', 'string'],
+  2: ['title', 'string'],
+  3: ['detail', 'string'],
+  4: ['suggestedFix', 'string'],
+  5: ['sourceLocation', SourceCodeLocation],
+}
+
 const ApplicationScreenGraph = {
   1: ['schemaVersion', 'uint32'],
   2: ['appIdentifier', 'string'],
@@ -403,6 +411,7 @@ const ApplicationScreenGraph = {
   26: ['journeys', CompiledJourneyRecord, true],
   27: ['layoutAuditPbPath', 'string'],
   28: ['entryScreenSiteId', 'string'],
+  29: ['presentationWarnings', PresentationWarning, true],
 }
 
 const utf8 = new TextDecoder('utf-8', { fatal: true })

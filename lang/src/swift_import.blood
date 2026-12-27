@@ -333,26 +333,3 @@ priv fn import_view(file: str, target: str) -> str
 {
     read_swift_draft(file, target)?.source
 }
-
-priv fn report_swift_issue(issue: Problem, kind: str) needs { std.sys.Stdio } {
-    let at = issue.at
-    std.sys.Stdio.eprintln("${at.file}:${at.line}:${at.column}: $kind[${issue.code}]: ${issue.message}")
-    if !issue.fix.is_empty() { std.sys.Stdio.eprintln("  fix: ${issue.fix}") }
-}
-
-fn run_swift_import(file: str, target: str) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
-    fails { ProblemList, std.sys.IoError, std.Malformed }
-{
-    let draft = read_swift_draft(file, target)?
-    std.sys.Stdio.write_out(draft.source)?
-    check_swift_draft(mut draft)?
-    for w in draft.warnings { report_swift_issue(w, "warning") }
-    if draft.unresolved.is_empty() && draft.problems.is_empty() { return 0 }
-    std.sys.Stdio.eprintln("Wrote an incomplete ${draft.name}.stebe draft to stdout.")
-    for issue in draft.unresolved { report_swift_issue(issue, "migration") }
-    if !draft.problems.is_empty() {
-        std.sys.Stdio.eprintln("Standalone Stebe compilation failed\n${format_problem_list(draft.problems)}")
-    }
-    1
-}

@@ -78,6 +78,15 @@ Length and fit are separate questions. The native layout pass can catch clipping
 
 ## 4. First-Class Controls, Shapes, Bindings & Declarative Modifiers
 
+<!-- Alignment and presentation warnings written by AI on 2026.12.27 by model GPT-6.3 Astra. -->
+
+An icon can line up with the first line of a label without changing the icon’s frame. For example, `.alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + space.xs }` reads the centre of the icon and applies a spacing token. The expression can read the view’s dimensions, alignment guides and declared inputs. It cannot dispatch an event.
+
+Stebe reports two kinds of presentation risk during `check`, `build` and `map`. Redline shows these warnings once for the whole program, above the measurements for individual captures.
+
+- `W_GESTURE_ONLY` means the declared buttons for an action that opens a sheet or pushes a screen are tucked inside context menus or row swipe actions. A visible button for the same action removes the warning. A separate action that opens the same editor with different data does not. This checks the source, so a conditional alternative may still be unavailable in a particular state.
+- `W_REVERSED_ACTION_LABEL` means a spoken label and visible title for the same action choose opposite branches for the same condition. This compares expressions. Deciding whether a label should describe the current state or the next action requires judgement.
+
 Declare `tint color.accent;` inside `app` to share a design token across the live root and the captured states. A bordered content button defaults to the large system control size. For prominent buttons using a custom app tint, Stebe derives contrasting ink for each appearance. Explicit styling remains available. A native `.searchable` field defaults to preserving partial terms without autocorrection or capitalisation and allows interactive keyboard dismissal.
 
 `Photo(record.imageName)` displays a local file from `Assets/`. A missing image fails the capture. A fixed-height, flexible-width cover should place the filled photo in an overlay of a sized shape. This lets the row set its own width even when the photo has a very wide aspect ratio.

@@ -79,7 +79,15 @@ priv fn bind_journeys(
         titles.insert(move key, s.nav_title.clone())
         for id in s.unavailable { let _ = unavailable.insert("${s.screen_site_id}|${s.state_id}|$id") }
     }
+    // A caller can forward several buttons to the same action. Describe
+    // the control selected by replay, using its original declaration.
+    let gestures = Map.new<str, str>()
+    for wc in proj.controls {
+        if wc.control_kind == "ContextMenu" { gestures.insert(wc.control_id.clone(), "Long press") }
+        if wc.control_kind == "SwipeAction" { gestures.insert(wc.control_id.clone(), "Swipe") }
+    }
     for edge in mut graph.transition_edges {
+        if gestures.lookup(edge.trigger_node_id) is .Some(how) { edge.human_label = "$how → ${edge.human_label}" }
         let site = capture_key(edge.source_screen_site_id, edge.source_state_id)
         let control = sample_control_key(edge.action_name, edge.trigger_node_id)
         edge.unavailable_in_sample = unavailable.contains("$site|$control")
@@ -116,6 +124,7 @@ priv fn bind_journeys(
                 }
                 if !c.human_label.is_empty() { step.human_label = c.human_label.clone() }
             }
+            if gestures.lookup(step.control_id) is .Some(how) { step.human_label = "$how → ${step.human_label}" }
             if dedicated {
                 let site = "journey.${j.name}.step_$i"
                 let preview: Option<u64> = if record.is_test { .None } else { claim_sheet_preview(rs, j.world_name, graph, mut pending) }

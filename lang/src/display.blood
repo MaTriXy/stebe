@@ -14,6 +14,7 @@ pub struct ViewBindings {
     fields: Vec<WiredFieldControl> = [],
     display: Vec<DisplayBinding> = [],
     problems: Vec<Problem> = [],
+    labels: Vec<BoundTitle> = [],
 }
 
 priv struct DisplayContext {
@@ -72,7 +73,11 @@ priv fn bind_display_origin(mut d: DisplayContext, name: str, expr: str, suffix:
 priv fn child_display_context(d: DisplayContext, node: ViewNode) -> DisplayContext {
     let child = DisplayContext { reveal: d.reveal.clone(), hidden: d.hidden, row: d.row.clone() }
     for a in node.args {
-        if a.label.is_empty() || a.is_action { continue }
+        if a.label.is_empty() { continue }
+        if a.is_action {
+            child.origins.insert(a.label.clone(), subst_guard_params(a.action_target, d.origins))
+            continue
+        }
         if from_row(d, a) { let _ = child.row_inputs.insert(a.label.clone()) }
         child.origins.insert(a.label.clone(), subst_guard_params(strip_dollar(a.expr), d.origins))
     }
@@ -108,7 +113,8 @@ priv fn record_display(node: ViewNode, mut ctx: FieldWalkCtx, mut out: Vec<Displ
     let nm = node.name.text
     for a in node.args {
         if a.is_action {
-            add_display(ctx, a.action_target, "action", mut out)
+            // A callback passed to a child is not itself a visible button.
+            if nm == "Button" { add_display(ctx, a.action_target, "action", mut out) }
         } else if nm == "NavigationLink" && a.label == "to" {
             add_display(ctx, a.root_ident, "action", mut out)
         } else if nm == "LabeledContent" && a.label == "value" {

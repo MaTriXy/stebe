@@ -122,7 +122,8 @@ priv fn default_fix_for_code(code: str) -> str {
 }
 
 pub fn format_problem(p: Problem) -> str {
-    let base = "${p.at.file}:${p.at.line}:${p.at.column}: error[${p.code}]: ${p.message}"
+    let level = if p.code.starts_with("W_") { "warning" } else { "error" }
+    let base = "${p.at.file}:${p.at.line}:${p.at.column}: $level[${p.code}]: ${p.message}"
     if p.fix.is_empty() { return move base }
     "$base\n  fix: ${p.fix}"
 }
