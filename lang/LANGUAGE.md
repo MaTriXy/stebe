@@ -33,6 +33,8 @@ export struct MemberRow: View {
 
 Here the application supplies the record type and copy. A callback is an event input. The button can send it and a parent can forward it. Drawing a label, resolving a modifier or evaluating a condition cannot dispatch a callback or call a store command. The compiler checks nested reads against the declared query surface. A hand-written Swift query implementation remains a trust boundary.
 
+Inside `ForEach(items) { item in … }`, a button that sends a value must take it from a row in scope. For example, `choose(item.id)` works and `choose(store.currentID)` fails with `E_EVENT_ROW`. This check follows direct field projections, local aliases and inputs to child views. A parameterless callback can carry an action already bound by the caller. The check establishes the origin of the argument. A field with the right type can still be the wrong field for a particular operation.
+
 The checked subset includes immutable view inputs, callback inputs with zero or one argument, `@Binding`, local `let` bindings, `if`, `if let`, multiple child views, and view modifiers. A ButtonStyle can style `configuration.label` with its pressed state and read-only inputs. Layout can read `displayScale` and `accessibilityReduceMotion` from the SwiftUI environment. Other environment and state dependencies need an explicit owner. A native control or modifier must also pass Apple's type checker.
 
 ### Import a view
@@ -115,6 +117,8 @@ In the same loop, a row component can accept `onOpen: { pick(member) }`. Blood b
 Two parameterless phases can share one SwiftUI subtree, for example `view browsing, removed { … }`. Inside the builder, `if phase == .removed { … }` exposes controls only in that phase. The compiler checks the two control sets independently and emits one switch case so the scroll position survives. Entering a timed phase again restarts its deadline.
 
 A journey can use `edit listMode = true;` to operate a local picker with a matching enabled `.tag(true)`. The picker can be inside a child view that receives a binding. The compiler resolves the tag and checks the binding against the active view. The runner checks that the control exists and is enabled in the sample before selecting it. Dynamic option lists require a different selection mechanism.
+
+The viewer groups journeys by their provider. A journey using `provide preview` appears in Journeys. A journey using `provide test "validation"` appears in Test cases. Both run during the build. Use a test provider for deliberate invalid input and other regression cases. A passing journey establishes what happened along that sequence in its starting world. The compiler cannot tell whether the sequence is a useful task.
 
 Use `action viewBasket from list { select basket; }` to resume another tab. The selected tab keeps its own route stack and locals. Both tabs see the same application model. A journey can check this by returning to the first tab and continuing from its previous screen.
 
@@ -200,7 +204,7 @@ To use an existing local Swift package, place `SwiftPackage.json` beside the Ste
 - `stebe check <dir>` runs the static checks and Swift typecheck with source locations mapped back to Stebe.
 - `stebe sig <dir>`: print the flat greppable symbol signature index (`app.sig`).
 - `stebe map <dir>` / `stebe impact <dir> <symbol>`: print the compiled screen/control map or symbol blast radius.
-- `stebe compare <baseDir> <candidateDir>` exits 3 on structural regressions, including a display binding removed or moved behind a menu. Fields and actions are derived from the layout through nested components. A normal rebuild reports changes against the last published graph and permits intentional changes. The map includes conditional branches, so an entry does not prove that the user saw it.
+- `stebe compare <baseDir> <candidateDir>` exits 3 on structural changes that require review. It reports lost display bindings, actions moved behind a menu, changed row sources, guards, disabled conditions and changes to the store command or argument emitted by a flow action. It cannot establish visual equivalence or check the meaning of arbitrary Swift methods. A normal rebuild reports presentation changes against the last published graph and permits intentional changes.
 - `stebe build <dir> [--out <outDir>] [--no-render]`: compile SwiftUI modules, run compiled journeys + 500-step `FlowIR` trace check + store contract tests (`E_MISSING_VERIFICATION`), build clean `<Product>.app`, render multi-world native iOS 27 storyboard PNGs, run hard-gating optical layout audit (`E_OPTICAL_REDLINE`, `layout.txt` + `layout.png`), and emit `app_graph.pb`, `map.txt`, and `app.sig`.
 - `stebe serve <dir>` serves the live viewer from `application_screen_graph.pb` and the matching measurements and captures. The viewer groups screens by application tab and lets you switch between compiled sample worlds.
 

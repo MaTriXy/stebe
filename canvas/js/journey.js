@@ -3,10 +3,16 @@ import { device } from './device.js'
 
 export function journeyMenu(model, current) {
   if (!model.journeys.length) return ''
-  const rows = model.journeys.map((j,i) =>
-    `<button class="journeyChoice" data-journey="${i}" aria-pressed="${current===j}">
-      <span>${escape(j.title)}</span><small>${count(j.stops.length,'step')}</small></button>`).join('')
-  return '<div class="journeyList"><div class="outlineTitle">Journeys</div>'+rows+'</div>'
+  const paths = [], tests = []
+  model.journeys.forEach((j,i) => {
+    const rows = j.isTest ? tests : paths
+    rows.push(`<button class="journeyChoice" data-journey="${i}" aria-pressed="${current===j}">
+      <span>${escape(j.title)}</span><small>${count(j.stops.length,'step')}</small></button>`)
+  })
+  const main = paths.length ? '<div class="outlineTitle">Journeys</div>'+paths.join('') : ''
+  const checks = tests.length ? `<details class="testCases"${current?.isTest || !paths.length ? ' open' : ''}>
+    <summary>Test cases (${tests.length})</summary>${tests.join('')}</details>` : ''
+  return '<div class="journeyList">'+main+checks+'</div>'
 }
 
 function stepTitle({title, summary}) {

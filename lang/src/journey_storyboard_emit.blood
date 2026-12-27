@@ -20,7 +20,9 @@ pub fn journey_needs_step_captures(app: AppDecl, rj: ResolvedJourney, all_irs: V
         if rs.kind == "tap" {
             for ir in all_irs {
                 if ir.find_transition(rs.action_name) is .Some(tr) {
-                    if !tr.set_var.is_empty() { return true }
+                    // A zero-argument command can change the whole world even
+                    // when the user stays on the current screen.
+                    if !tr.set_var.is_empty() || !tr.emit_effect.is_empty() { return true }
                 }
             }
         }

@@ -1,5 +1,29 @@
 namespace stebe
 
+test "viewer: a command that clears the list needs a new frame even without an argument" {
+    let src = r#"module Library;
+flow Catalogue(store: LibraryStore) {
+    state books;
+    action clear from books { emit store.clear, stay; }
+    view books { Button(store.title, action: clear); }
+}
+app Books {
+    model LibraryStore;
+    root -> Catalogue(store: model);
+    provide preview {}
+    provide test "validation" {}
+    journey reset using preview { tap clear; }
+    journey validate using validation { tap clear; }
+}"#
+    let project = compile_modules([parse_module("Library.stebe", src)?])?
+    let app = project.modules[0].apps[0]
+    let js = project.app.journeys
+    assert is_preview_world_name(app, js[0].world_name)
+    assert !is_preview_world_name(app, js[1].world_name)
+    assert journey_needs_step_captures(app, js[0], project.flow_irs)
+    assert emit_storyboard_host(app, project).contains("journey.reset.step_0")
+}
+
 test "viewer: session failure opens the declared alert and returns to the actual caller on either stack" {
     let source = r#"module MusicLesson;
 import DesignSystem;

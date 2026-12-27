@@ -186,19 +186,19 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
                 if !a.is_action { continue }
                 let idp = lookup_ctrl_identity(ctx.control_map, ctx.owner_qname, ctx.state_name, a.span, a.action_target)
                 let cid_esc = escape_swift_str(idp.0)
-                let lbl_esc = escape_swift_str(idp.1)
+                let caption = replay_button_label(node)
                 if ctx.sample {
                     out.push("${cur_pad}stebeMissing.remove(\"${a.action_target}|$cid_esc\")\n")
                 } else if a.action_target == "dismiss" {
-                    out.push("${cur_pad}stebeDismiss(\"$cid_esc\", \"$lbl_esc\")\n")
+                    out.push("${cur_pad}stebeDismiss(\"$cid_esc\", $caption)\n")
                 } else if ctx.eff_params.lookup(a.action_target) is .Some(ep) {
                     if ep.is_commit {
-                        out.push("${cur_pad}${swift_ident(ep.name.text)}(\"$cid_esc\", \"$lbl_esc\", ${swift_feedback(a.feedback)}, stebeSt.${a.action_arg})\n")
+                        out.push("${cur_pad}${swift_ident(ep.name.text)}(\"$cid_esc\", $caption, ${swift_feedback(a.feedback)}, stebeSt.${a.action_arg})\n")
                         continue
                     }
                     let dis_s = if a.action_dismiss { "true" } else { "false" }
                     let arg_s = if ep.effect_arg_ty.is_empty() { "" } else { ", ${map_token_expr(a.action_arg)}" }
-                    out.push("${cur_pad}${swift_ident(ep.name.text)}(\"$cid_esc\", \"$lbl_esc\", $dis_s$arg_s)\n")
+                    out.push("${cur_pad}${swift_ident(ep.name.text)}(\"$cid_esc\", $caption, $dis_s$arg_s)\n")
                 }
             }
         } else if node.name.text == "NavigationLink" {

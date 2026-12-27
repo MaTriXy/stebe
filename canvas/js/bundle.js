@@ -179,6 +179,6 @@ export function journeys({graph, screens, asset, appearance, loadScreen}) {
       add(step.targetScreenSiteId, step.targetStateId || j.steps[i + 1]?.stateId,
         step.humanLabel || step.actionName, capture, stepHasCapture, step.stateSummary)
     }
-    return { id: j.journeyId, title: j.displayTitle || j.journeyId, world:j.worldName, stops }
+    return { id: j.journeyId, title: j.displayTitle || j.journeyId, world:j.worldName, isTest:j.isTest, stops }
   })
 }

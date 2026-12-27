@@ -18,6 +18,14 @@ pub struct SheetOpCtx {
 
 pub struct MatchDispatchInfo { jname: str, what: str, where_lbl: str, record_controls: bool, resolved_step_idx: i64 }
 
+// Evaluate the actual label before dispatch. The same button can offer a
+// different action on the next tap. An absent label falls back to the flow.
+fn replay_button_label(node: ViewNode) -> str {
+    let expr = button_title(node)
+    if expr.is_empty() { return "\"\"" }
+    "stebeTextString(${map_token_expr(expr)})"
+}
+
 pub fn emit_match_dispatch(pad: str, info: MatchDispatchInfo, mut out: str) {
     let esc_j = escape_swift_str(info.jname)
     let esc_w = escape_swift_str(info.what)
@@ -173,7 +181,7 @@ priv fn emit_flow_walk_node(node: ViewNode, fw: FlowWalkState, pad: str, mut uid
                 if a.is_action && a.action_target == target_act {
                     let idp = lookup_ctrl_identity(fw.control_map, fw.ctx.cur_ir.flow_qname, fw.ctx.cur_scr, a.span, target_act)
                     out.push("${cur_pad}do {\n")
-                    emit_transition_append("$cur_pad    ", fw.ctx, "\"${escape_swift_str(idp.0)}\"", "\"${escape_swift_str(idp.1)}\"", map_token_expr(a.action_arg), false, mut out)
+                    emit_transition_append("$cur_pad    ", fw.ctx, "\"${escape_swift_str(idp.0)}\"", replay_button_label(node), map_token_expr(a.action_arg), false, mut out)
                     out.push("${cur_pad}}\n")
                 }
             }

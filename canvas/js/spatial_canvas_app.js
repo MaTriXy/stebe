@@ -98,7 +98,14 @@ async function load(params = new URLSearchParams(location.search)) {
     indexInspections(next)
     model = next
     const title = entry?.name || model.graph.appDisplayName || model.graph.appIdentifier
-    $('#appMenu b').textContent = title
+    const name = $('#appMenu b')
+    name.textContent = title
+    const backend = model.graph.renderBackend
+    if (backend === 'stebe_lang_native_catalyst' || backend === 'stebe_lang_native_simulator') {
+      const source = document.createElement('small')
+      source.textContent = backend === 'stebe_lang_native_catalyst' ? 'Mac preview' : 'iOS Simulator'
+      name.append(source)
+    }
     document.title = title + ' · Stebe'
     const night = model.appearance === 'dark'
     document.body.classList.toggle('night',night)

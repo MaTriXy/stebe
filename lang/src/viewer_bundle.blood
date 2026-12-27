@@ -86,6 +86,7 @@ priv fn bind_journeys(
     for j in journeys {
         let record = CompiledJourneyRecord {
             journey_id: j.name.clone(), display_title: j.display_title.clone(),
+            is_test: !is_preview_world_name(app, j.world_name),
             world_name: j.world_name.clone(), start_screen_site_id: j.start_screen_site_id.clone(),
         }
         let ji = graph.journeys.len()
@@ -104,6 +105,14 @@ priv fn bind_journeys(
             let i = record.steps.len()
             if controls.remove("${j.name}|$i") is .Some(c) {
                 if !c.control_id.is_empty() { step.control_id = c.control_id.clone() }
+                // The runner identifies the button actually used. Resolve its
+                // label in this flow, where a child callback has a real action.
+                for candidate in rs.candidates {
+                    if candidate.control_id == c.control_id && !candidate.human_label.is_empty() {
+                        step.human_label = candidate.human_label.clone()
+                        break
+                    }
+                }
                 if !c.human_label.is_empty() { step.human_label = c.human_label.clone() }
             }
             if dedicated {

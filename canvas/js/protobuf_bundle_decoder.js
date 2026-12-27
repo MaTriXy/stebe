@@ -325,6 +325,7 @@ const CompiledJourneyRecord = {
   5: ['steps', CompiledJourneyStepRecord, true],
   6: ['startRenderedPngPath', 'string'],
   7: ['startCaptures', JourneyStepCaptureRef, true],
+  8: ['isTest', 'bool'],
 }
 
 const AlignmentRail = {
