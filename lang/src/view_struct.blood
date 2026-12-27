@@ -15,6 +15,18 @@ pub struct ComponentDecl {
     body: ViewNode,
 }
 
+fn Parser.layout_environment_key(mut p: Parser) -> Token fails { Problem } {
+    p.expect("(")?
+    p.expect("\\")?
+    p.expect(".")?
+    let key = p.expect_ident()?
+    if !(key.text is "displayScale" | "accessibilityReduceMotion") {
+        fail err(key.span, "E_VIEW_STORAGE", "undeclared environment dependency '${key.text}'")
+    }
+    p.expect(")")?
+    move key
+}
+
 // A SwiftUI declaration lowers to the same component, event and binding
 // representation as a collection which declares its own row provenance.
 fn Parser.parse_view_struct(mut p: Parser, exported: bool) -> ComponentDecl fails { Problem } {
@@ -26,19 +38,14 @@ fn Parser.parse_view_struct(mut p: Parser, exported: bool) -> ComponentDecl fail
     p.expect("{")?
     let params = Vec.new<ParamDecl>()
     let seen = Set.new<str>()
-    while !(p.at().text == "var" && p.peek(1).text == "body") && !(style && p.at().text == "func") {
+    while true {
+        let _ = p.eat("public")
+        if (p.at().text == "var" && p.peek(1).text == "body") || (style && p.at().text == "func") { break }
         let binding = p.eat("@")
         if binding {
             let attr = p.expect_ident()?
             if attr.text == "Environment" {
-                p.expect("(")?
-                p.expect("\\")?
-                p.expect(".")?
-                let key = p.expect_ident()?
-                if !(key.text is "displayScale" | "accessibilityReduceMotion") {
-                    fail err(key.span, "E_VIEW_STORAGE", "undeclared environment dependency '${key.text}'")
-                }
-                p.expect(")")?
+                let key = p.layout_environment_key()?
                 let _ = p.eat("private")
                 p.expect("var")?
                 let field = p.expect_ident()?
@@ -51,6 +58,7 @@ fn Parser.parse_view_struct(mut p: Parser, exported: bool) -> ComponentDecl fail
                 fail err_fix(attr.span, "E_VIEW_STORAGE", "unresolved @${attr.text} in '${name.text}'",
                     "pass a value, a binding, or an event from its owner")
             }
+            let _ = p.eat("public")
             p.expect("var")?
         } else { p.expect("let")? }
         let input = p.expect_ident()?

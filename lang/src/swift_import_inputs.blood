@@ -31,6 +31,22 @@ priv fn swift_wrapper(src: str, item: SwiftBuilder) -> str {
     ""
 }
 
+// Read the attribute range Swift supplied with the same parser as the
+// destination. A supported display input does not require a store or an event.
+priv fn layout_input(file: str, src: str, item: SwiftBuilder) -> bool {
+    for attr in item.attrs {
+        if attr.kind != "custom_attr" { continue }
+        let .Some(r) = attr.range else { return false }
+        if r.start >= r.end || r.end >= src.len() { return false }
+        let .Ok(tokens) = try lex_source(file, src[r.start..r.end+1].clone()) else { return false }
+        let p = make_parser(file, move tokens.tokens)
+        if !p.eat("@") || !p.eat("Environment") { return false }
+        let .Ok(_) = try p.layout_environment_key() else { return false }
+        return p.at().kind == .Eof
+    }
+    false
+}
+
 priv fn explain_swift_members(file: str, src: str, owner: SwiftOwner, mut problems: Vec<Problem>) {
     for item in owner.members {
         let member = item.name.base_name.name
@@ -45,6 +61,7 @@ priv fn explain_swift_members(file: str, src: str, owner: SwiftOwner, mut proble
                 "move behaviour to a flow action or expose a typed query"))
         } else if item.kind == "var_decl" {
             let wrapper = swift_wrapper(src, item)
+            if wrapper == "@Environment" && layout_input(file, src, item) { continue }
             if !wrapper.is_empty() && wrapper != "@Binding" {
                 problems.push(err_fix(at, "E_IMPORT_INPUT", "'$target' uses $wrapper",
                     "pass a typed value and move writes or persistence to the flow"))

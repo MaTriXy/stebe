@@ -102,6 +102,14 @@ pub fn lex_source(file: str, src: str) -> LexResult fails { Problem } {
         }
         if c == 35 {
             i += 1
+            let end = i
+            while end < n && is_ident_start(src.byte(end)) { end += 1 }
+            let directive = src[begin..end].clone()
+            if directive is "#if" | "#elseif" | "#else" | "#endif" | "#available" | "#unavailable" {
+                fail err_fix(span_of(file, line, col), "E_SWIFT_DIRECTIVE",
+                    "Stebe cannot resolve Swift directive '$directive' in this target",
+                    "check which branches apply to the target before converting the view")
+            }
             while i < n && is_hex_digit(src.byte(i)) { i += 1 }
             let raw = src[begin..i].clone()
             if raw.len() != 7 {

@@ -1,5 +1,33 @@
 namespace stebe
 
+test "import keeps public layout inputs and diagnoses unsupported branches separately from colours" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/Title.swift"
+        let source = r#"import SwiftUI
+public struct Title: View {
+    public let name: String
+    @Environment(\.displayScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    public var body: some View {
+        Text(name)
+    }
+}
+"#
+        std.sys.write_text(path, source)?
+        let draft = read_swift_draft(path, "Title.body")?
+        check_swift_draft(mut draft)?
+        assert draft.problems.is_empty()
+        std.sys.write_text(path, source.replace("displayScale", "openURL"))?
+        let unsafe = read_swift_draft(path, "Title.body")?
+        assert format_problem_list(unsafe.problems).contains("Title.scale")
+        for directive in ["#if os(iOS)", "#elseif os(macOS)", "#else", "#endif", "#available(iOS 27, *)"] {
+            assert compile_error([("Title.stebe", "module Title; $directive")]).contains("E_SWIFT_DIRECTIVE")
+        }
+    }
+}
+
 test "Swift import keeps a checked struct, binding and destructive context menu as written" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("stebe-import")?
@@ -110,4 +138,10 @@ private struct Accessory: View {
         check_swift_draft(mut unresolved)?
         assert format_problem_list(unresolved.problems).contains("E_RAW_COPY")
     }
+}
+
+test "a system image in a SwiftUI row needs an icon token, never a copy key" {
+    let src = r#"module Artwork;
+struct Badge: View { var body: some View { Image(systemName: "star") } }"#
+    assert compile_error([("Artwork.stebe", src)]).contains("E_RAW_SYMBOL")
 }

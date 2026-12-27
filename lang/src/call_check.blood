@@ -130,8 +130,9 @@ priv fn check_node_calls(node: ViewNode, m: StebeModule, idx: SymbolIndex, sigs:
                 let forwarded = callee is .Some(sig) && sig.handlers.lookup(a.label) == .Some("")
                 if !button && !forwarded {
                     errors.push(err_fix(a.span, "E_HANDLER_SLOT",
-                        "'${node.name.text}.${a.label}' is not an event handler",
-                        "attach the handler to a Button or an effect() parameter of a component"))
+                        "cannot bind a closure to '${node.name.text}.${a.label}' as an event",
+                        "check the component signature. A SwiftUI content builder cannot be used as an action"))
+                    continue
                 }
                 if owner.handlers.lookup(a.action_target) is .Some(ty) {
                     if ty.is_empty() != a.action_arg.is_empty() {
