@@ -256,6 +256,11 @@ struct Preview: View {
 "#
     let m = parse_module("Compact.stebe", src)?
     assert adaptive_stack(m.components[0].body)
+    let row = src.replace("note: String", "note: String?")
+        .replace("Text(note)", "if let amount = note { Text(amount).monospacedDigit() }")
+    assert adaptive_stack(parse_module("Compact.stebe", row)?.components[0].body)
+    let other = row.replace("VStack { Text(title);", "VStack { Text(title).hidden();")
+    assert !adaptive_stack(parse_module("Compact.stebe", other)?.components[0].body)
     let changed = parse_module("Compact.stebe", src.replace("VStack { Text(title); Text(note) }", "VStack { Text(title) }"))?
     assert !adaptive_stack(changed.components[0].body)
 }

@@ -214,13 +214,14 @@ priv fn presentation_children(node: ViewNode) -> Vec<ViewNode> {
     move children
 }
 
-priv fn presentation_style(node: ViewNode) -> Option<str> {
-    let style = ""
+// Compare the remaining modifiers in order. An identical display modifier
+// on both alternatives cannot create a second copy of the label.
+priv fn presentation_style(node: ViewNode) -> Option<Vec<str>> {
+    let style = Vec.new<str>()
     for md in node.mods {
-        if md.has_block { return .None }
+        if md.has_block || md.scroll.is_some() { return .None }
         if md.name.text is "fixedSize" | "padding" | "role" { continue }
-        if md.name.text != "buttonStyle" || md.args.len() != 1 || !style.is_empty() { return .None }
-        style = fmt_view_arg(md.args[0])
+        style.push(fmt_mod_call_inline(md))
     }
     .Some(move style)
 }
