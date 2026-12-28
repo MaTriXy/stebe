@@ -1,0 +1,536 @@
+/// Native stdio JSON-RPC 2.0 MCP server for Stebe (`stebe mcp <project-dir>`).
+/// Reads newline-delimited requests and serves compiler-derived tools through an incremental
+/// `stebe.core.FacetStore` cached across repeated agent tool calls.
+namespace stebe.mcp
+
+@derive(Copy, Eq, std.Show)
+pub enum RpcMethod {
+    Initialize
+    ToolsList
+    ToolsCall
+    Ping
+    NotificationsInitialized
+}
+
+@derive(Copy, Eq, std.Show, std.Json)
+pub enum ToolName {
+    @std.Json(rename: "stebe_check")
+    StebeCheck
+    @std.Json(rename: "stebe_map")
+    StebeMap
+    @std.Json(rename: "stebe_sig")
+    StebeSig
+    @std.Json(rename: "stebe_impact")
+    StebeImpact
+    @std.Json(rename: "stebe_catalog")
+    StebeCatalog
+    @std.Json(rename: "stebe_guide")
+    StebeGuide
+    @std.Json(rename: "stebe_witnesses")
+    StebeWitnesses
+}
+
+@derive(std.Json)
+struct RequestEnvelope {
+    jsonrpc: str
+    id: Option<std.json.Value>
+    method: str
+    @std.Json(omit_empty)
+    params: Option<std.json.Value>
+}
+
+@derive(std.Json)
+struct ToolArguments {
+    @std.Json(omit_empty)
+    symbol: Option<str>
+    @std.Json(omit_empty)
+    topic: Option<str>
+}
+
+@derive(std.Json)
+struct ToolCallParams {
+    name: ToolName
+    @std.Json(omit_empty)
+    arguments: Option<ToolArguments>
+}
+
+@derive(std.Json)
+struct ToolCallRequest {
+    jsonrpc: str
+    id: Option<std.json.Value>
+    method: str
+    params: ToolCallParams
+}
+
+@derive(Copy, std.Json)
+struct EmptyObject {}
+
+@derive(std.Json)
+struct PropertyDescriptor {
+    @std.Json(rename: "type")
+    json_shape: str
+    description: str
+}
+
+@derive(std.Json)
+struct InputSchema {
+    @std.Json(rename: "type")
+    json_shape: str
+    properties: Map<str, PropertyDescriptor>
+    @std.Json(omit_empty)
+    required: Option<Vec<str>>
+}
+
+@derive(std.Json)
+struct ToolDescriptor {
+    name: ToolName
+    description: str
+    @std.Json(rename: "inputSchema")
+    input_schema: InputSchema
+}
+
+@derive(std.Json)
+struct ToolsListResult {
+    tools: Vec<ToolDescriptor>
+}
+
+@derive(Copy, std.Json)
+struct ServerCapabilities {
+    tools: EmptyObject
+}
+
+@derive(std.Json)
+struct ServerInfo {
+    name: str
+    version: str
+}
+
+@derive(std.Json)
+struct InitializeResult {
+    @std.Json(rename: "protocolVersion")
+    protocol_version: str
+    capabilities: ServerCapabilities
+    @std.Json(rename: "serverInfo")
+    server_info: ServerInfo
+}
+
+@derive(std.Json)
+pub struct ToolTextContent {
+    @std.Json(rename: "type")
+    pub content_format: str
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct ToolCallResult {
+    pub content: Vec<ToolTextContent>
+    @std.Json(rename: "isError")
+    pub is_error: bool
+}
+
+@derive(std.Json)
+struct ResultEnvelope<R> {
+    jsonrpc: str
+    id: std.json.Value
+    result: R
+}
+
+@derive(std.Json)
+struct RpcErrorBody {
+    code: i64
+    message: str
+}
+
+@derive(std.Json)
+struct ErrorEnvelope {
+    jsonrpc: str
+    id: std.json.Value
+    error: RpcErrorBody
+}
+
+/// Incremental MCP server state; one `FacetStore` survives across all agent tool calls.
+pub struct StdioServer {
+    priv sources: Vec<stebe.core.SourceFileInput>,
+    priv store: stebe.core.FacetStore,
+    pub last_stats: stebe.core.IncrementalStats,
+    priv last_check_digest: Option<stebe.core.ContentDigest>,
+    priv last_check_json: Option<str>,
+    priv last_witness_digest: Option<stebe.core.ContentDigest>,
+    priv last_witness_json: Option<str>,
+}
+
+pub fn StdioServer.new() -> StdioServer {
+    StdioServer {
+        sources: [],
+        store: stebe.core.FacetStore.new(),
+        last_stats: stebe.core.IncrementalStats {
+            total_modules: 0u64,
+            reparsed_modules: 0u64,
+            rechecked_program: false,
+            cache_hits: 0u64,
+            cache_misses: 0u64,
+        },
+        last_check_digest: .None,
+        last_check_json: .None,
+        last_witness_digest: .None,
+        last_witness_json: .None,
+    }
+}
+
+/// Replace the source snapshot; the next tool call incrementally reuses unchanged facets.
+pub fn StdioServer.set_sources(mut server: StdioServer, files: Vec<stebe.core.SourceFileInput>) {
+    server.sources = files.clone()
+}
+
+fn StdioServer.compile_current(mut server: StdioServer) -> stebe.core.CompileOutput {
+    let files = server.sources.clone()
+    let result = server.store.compile_incremental(files)
+    server.last_stats = result.stats
+    result.output
+}
+
+fn parse_method(raw: str) -> Option<RpcMethod> {
+    if raw == "initialize" { return .Some(RpcMethod.Initialize) }
+    if raw == "tools/list" { return .Some(RpcMethod.ToolsList) }
+    if raw == "tools/call" { return .Some(RpcMethod.ToolsCall) }
+    if raw == "ping" { return .Some(RpcMethod.Ping) }
+    if raw == "notifications/initialized" { return .Some(RpcMethod.NotificationsInitialized) }
+    .None
+}
+
+fn encode_result<R: std.Json>(id: std.json.Value, move result: R) -> str {
+    std.json.encode(ResultEnvelope<R> {
+        jsonrpc: "2.0",
+        id: id.clone(),
+        result: move result,
+    })
+}
+
+fn encode_error(id: std.json.Value, code: i64, message: str) -> str {
+    std.json.encode(ErrorEnvelope {
+        jsonrpc: "2.0",
+        id: id.clone(),
+        error: RpcErrorBody {
+            code: code,
+            message: message.clone(),
+        },
+    })
+}
+
+fn text_result(text: str, is_error: bool) -> ToolCallResult {
+    ToolCallResult {
+        content: [
+            ToolTextContent {
+                content_format: "text",
+                text: text.clone(),
+            },
+        ],
+        is_error: is_error,
+    }
+}
+
+fn empty_input_schema() -> InputSchema {
+    InputSchema {
+        json_shape: "object",
+        properties: Map.new<str, PropertyDescriptor>(),
+        required: .None,
+    }
+}
+
+fn symbol_input_schema() -> InputSchema {
+    let props = Map.new<str, PropertyDescriptor>()
+    props.insert(
+        "symbol",
+        PropertyDescriptor {
+            json_shape: "string",
+            description: "View, screenflow, datastore, copy key, or design token to query.",
+        },
+    )
+    InputSchema {
+        json_shape: "object",
+        properties: props,
+        required: .Some(["symbol"]),
+    }
+}
+
+fn topic_input_schema() -> InputSchema {
+    let props = Map.new<str, PropertyDescriptor>()
+    props.insert(
+        "topic",
+        PropertyDescriptor {
+            json_shape: "string",
+            description: "Offline guide topic: overview, language, keywords, views, screenflows, lift, verification.",
+        },
+    )
+    InputSchema {
+        json_shape: "object",
+        properties: props,
+        required: .None,
+    }
+}
+
+fn tool_descriptor(name: ToolName, description: str, schema: InputSchema) -> ToolDescriptor {
+    ToolDescriptor {
+        name: name,
+        description: description.clone(),
+        input_schema: schema.clone(),
+    }
+}
+
+fn tools_list() -> Vec<ToolDescriptor> {
+    [
+        tool_descriptor(
+            ToolName.StebeCheck,
+            "Run Ring 0 + Ring 1 + Ring 3 compiler diagnostics and return proof verdicts JSON.",
+            empty_input_schema(),
+        ),
+        tool_descriptor(
+            ToolName.StebeMap,
+            "Compile the project incrementally and return the whole-app plain-text screen, flow, and state map.",
+            empty_input_schema(),
+        ),
+        tool_descriptor(
+            ToolName.StebeSig,
+            "Return the compact index of exported Stebe signatures.",
+            empty_input_schema(),
+        ),
+        tool_descriptor(
+            ToolName.StebeImpact,
+            "Return the exact structured blast radius plus a ready-to-inject context payload for a symbol.",
+            symbol_input_schema(),
+        ),
+        tool_descriptor(
+            ToolName.StebeCatalog,
+            "Return the JSON catalog of exported symbols and their /// contract docs.",
+            empty_input_schema(),
+        ),
+        tool_descriptor(
+            ToolName.StebeGuide,
+            "Look up an offline Stebe language, keyword, or verification guide topic.",
+            topic_input_schema(),
+        ),
+        tool_descriptor(
+            ToolName.StebeWitnesses,
+            "Return compiler-derived reachable (flow, state, view, world) witnesses and runtime explorer choices.",
+            empty_input_schema(),
+        ),
+    ]
+}
+
+fn StdioServer.call_check(mut server: StdioServer) -> ToolCallResult {
+    let out = server.compile_current()
+    let digest = out.program.semantic_digest
+    if server.last_check_digest is .Some(prev) {
+        if prev == digest {
+            if server.last_check_json is .Some(cached) {
+                return text_result(cached, false)
+            }
+        }
+    }
+    let (verified, verify_sink) = stebe.verify.verify_program(out.program)
+    let proofs: Vec<ScreenflowProofReport> = []
+    for flow_token in move verified {
+        let report = stebe.verify.VerifiedScreenflow.into_report(move flow_token)
+        proofs.push(screenflow_proof_report(report))
+    }
+    let rules_sink = stebe.rules.check_craft_rules(out.program, stebe.rules.CraftPolicyConfig.default())
+    let all = out.diagnostics
+    for d in verify_sink.items {
+        all.items.push(d.clone())
+    }
+    for d in rules_sink.items {
+        all.items.push(d.clone())
+    }
+    let report = check_report(out.program, all, move proofs)
+    let json_text = std.json.encode(report)
+    server.last_check_digest = .Some(digest)
+    server.last_check_json = .Some(json_text.clone())
+    text_result(json_text, false)
+}
+
+fn StdioServer.call_map(mut server: StdioServer) -> ToolCallResult {
+    let out = server.compile_current()
+    text_result(stebe.core.format_program_map(out.program), false)
+}
+
+fn StdioServer.call_sig(mut server: StdioServer) -> ToolCallResult {
+    let out = server.compile_current()
+    text_result(stebe.core.format_program_sig(out.program), false)
+}
+
+fn StdioServer.call_catalog(mut server: StdioServer) -> ToolCallResult {
+    let out = server.compile_current()
+    text_result(stebe.core.format_catalog_json(out.program), false)
+}
+
+fn guide_result(topic: str) -> ToolCallResult {
+    text_result(stebe.core.render_guide_topic(topic), false)
+}
+
+fn StdioServer.call_impact(mut server: StdioServer, symbol: str) -> ToolCallResult {
+    if symbol.is_empty() {
+        return text_result("missing required argument 'symbol'", true)
+    }
+    let out = server.compile_current()
+    if !impact_symbol_exists(out.program, symbol) {
+        return text_result("unknown symbol '${symbol}'", true)
+    }
+    let report = build_impact_report(out.program, symbol)
+    text_result(std.json.encode(report), false)
+}
+
+fn StdioServer.call_witnesses(mut server: StdioServer) -> ToolCallResult {
+    let out = server.compile_current()
+    let digest = out.program.semantic_digest
+    if server.last_witness_digest is .Some(prev) {
+        if prev == digest {
+            if server.last_witness_json is .Some(cached) {
+                return text_result(cached, false)
+            }
+        }
+    }
+    let report = build_witness_report(out.program)
+    let json_text = std.json.encode(report)
+    server.last_witness_digest = .Some(digest)
+    server.last_witness_json = .Some(json_text.clone())
+    text_result(json_text, false)
+}
+
+fn StdioServer.call_tool(mut server: StdioServer, name: ToolName, symbol: str, topic: str) -> ToolCallResult {
+    match name {
+        ToolName.StebeCheck => server.call_check(),
+        ToolName.StebeMap => server.call_map(),
+        ToolName.StebeSig => server.call_sig(),
+        ToolName.StebeImpact => server.call_impact(symbol),
+        ToolName.StebeCatalog => server.call_catalog(),
+        ToolName.StebeGuide => guide_result(topic),
+        ToolName.StebeWitnesses => server.call_witnesses(),
+    }
+}
+
+/// Handle one line of newline-delimited JSON-RPC 2.0 input.
+/// Returns None for blank lines and notifications; returns one JSON response line otherwise.
+pub fn handle_line(mut server: StdioServer, line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let decoded: Result<RequestEnvelope, std.json.Bad> = try std.json.decode<RequestEnvelope>(trimmed)
+    if decoded is .Err(_) {
+        return .Some(encode_error(std.json.Value.Null, -32700i64, "parse error"))
+    }
+    let req = match decoded {
+        .Ok(r) => r,
+        .Err(_) => RequestEnvelope {
+            jsonrpc: "2.0",
+            id: .None,
+            method: "",
+            params: .None,
+        },
+    }
+    let has_id = req.id.is_some()
+    let id_value = req.id ?? std.json.Value.Null
+    if req.jsonrpc != "2.0" {
+        if !has_id { return .None }
+        return .Some(encode_error(id_value, -32600i64, "invalid request: jsonrpc must be 2.0"))
+    }
+    let method_opt = parse_method(req.method)
+    if method_opt is .None {
+        if !has_id { return .None }
+        return .Some(encode_error(id_value, -32601i64, "method not found"))
+    }
+    let method = method_opt ?? RpcMethod.Ping
+    if method == RpcMethod.NotificationsInitialized {
+        return .None
+    }
+    if !has_id {
+        return .None
+    }
+    match method {
+        RpcMethod.Initialize => {
+            let result = InitializeResult {
+                protocol_version: "2024-11-05",
+                capabilities: ServerCapabilities {
+                    tools: EmptyObject {},
+                },
+                server_info: ServerInfo {
+                    name: "stebe",
+                    version: "0.3.0",
+                },
+            }
+            return .Some(encode_result(id_value, move result))
+        },
+        RpcMethod.Ping => {
+            let result = EmptyObject {}
+            return .Some(encode_result(id_value, move result))
+        },
+        RpcMethod.ToolsList => {
+            let result = ToolsListResult { tools: tools_list() }
+            return .Some(encode_result(id_value, move result))
+        },
+        RpcMethod.ToolsCall => {
+            let tool_decoded: Result<ToolCallRequest, std.json.Bad> = try std.json.decode<ToolCallRequest>(trimmed)
+            if tool_decoded is .Err(_) {
+                return .Some(encode_error(id_value, -32602i64, "invalid params: unknown tool or arguments"))
+            }
+            let tool_req = match tool_decoded {
+                .Ok(r) => r,
+                .Err(_) => ToolCallRequest {
+                    jsonrpc: "2.0",
+                    id: .None,
+                    method: "",
+                    params: ToolCallParams { name: ToolName.StebeCheck, arguments: .None },
+                },
+            }
+            let arguments = tool_req.params.arguments ?? ToolArguments { symbol: .None, topic: .None }
+            let symbol_arg = arguments.symbol ?? ""
+            let topic_arg = if arguments.topic is .Some(t) { t } else { "overview" }
+            let tool_result = server.call_tool(tool_req.params.name, symbol_arg, topic_arg)
+            return .Some(encode_result(id_value, move tool_result))
+        },
+        RpcMethod.NotificationsInitialized => .None,
+    }
+}
+
+fn load_stebe_sources(dir: str) -> Vec<stebe.core.SourceFileInput> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<stebe.core.SourceFileInput> = []
+    if !std.sys.Fs.exists(dir)? {
+        return files
+    }
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".stebe") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let full = std.path.join(dir, name)
+        let text = std.sys.Fs.read_text(full)?
+        files.push(stebe.core.SourceFileInput { path: full, source: text })
+    }
+    files
+}
+
+/// Entry point: `stebe mcp <project-dir>` serving newline-delimited JSON-RPC 2.0 on stdio.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let dir = if args.len() > 0u64 { args[0].clone() } else { "." }
+        let server = StdioServer.new()
+        let reader = std.io.StdinLineReader.new(std.io.Options.default())
+        loop {
+            let next = reader.next_line()?
+            if next is .None {
+                break
+            }
+            let line = next ?? ""
+            server.set_sources(load_stebe_sources(dir)?)
+            if handle_line(mut server, line) is .Some(reply) {
+                std.sys.Stdio.write_out("${reply}\n")?
+            }
+        }
+        0u8
+    }
+}

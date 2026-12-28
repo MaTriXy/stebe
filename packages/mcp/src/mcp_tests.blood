@@ -1,0 +1,379 @@
+/// Pure protocol round-trip, every-tool, FacetStore cache-hit, and malformed-JSON tests for `stebe.mcp`.
+namespace stebe.mcp
+
+@derive(std.Json)
+struct TestToolResult {
+    pub content: Vec<ToolTextContent>
+    @std.Json(rename: "isError")
+    pub is_error: bool
+}
+
+@derive(std.Json)
+struct TestToolResponse {
+    pub jsonrpc: str
+    pub id: std.json.Value
+    pub result: TestToolResult
+}
+
+fn tool_text(reply: Option<str>) -> str {
+    let raw = reply ?? ""
+    let parsed = std.json.decode<TestToolResponse>(raw) ?? TestToolResponse {
+        jsonrpc: "2.0",
+        id: std.json.Value.Null,
+        result: TestToolResult { content: [], is_error: true },
+    }
+    if parsed.result.content.is_empty() {
+        return ""
+    }
+    parsed.result.content[0].text.clone()
+}
+
+fn sample_program_source() -> str {
+    std.text.join([
+        "module FieldTasks;",
+        "/// Design system for FieldTasks.",
+        "export designsystem FieldTaskDesign {",
+        "    color accent #B23A1F #FF9A80;",
+        "    color ink #1A1A1A #F5F5F5;",
+        "    type rowTitle body;",
+        "    space m 16;",
+        "    hitTarget tap 44;",
+        "    motion settle spring(response: 0.28, damping: 0.85) reduced: dissolve(120ms);",
+        "    icon plus \"plus\";",
+        "}",
+        "/// Reusable row title style.",
+        "export viewstyle TaskRowTitleStyle {",
+        "    type: rowTitle;",
+        "    color: ink;",
+        "}",
+        "/// Copy deck for FieldTasks.",
+        "export copydeck FieldTaskCopy {",
+        "    tasksTitle = \"Field Tasks\";",
+        "    newTaskAction = \"New Task\";",
+        "    retryAction = \"Try Again\";",
+        "}",
+        "/// Closed load failure enum.",
+        "export failure LoadTasksFailure {",
+        "    case offline;",
+        "    case timeout;",
+        "}",
+        "/// Observable task datastore.",
+        "export datastore FieldTaskStore {",
+        "    query tasks: [FieldTask];",
+        "    request refresh() fails LoadTasksFailure;",
+        "}",
+        "/// Pure SwiftUI-verbatim task list view.",
+        "export struct FieldTaskListView: View {",
+        "    let tasks: [FieldTask]",
+        "    emits {",
+        "        CreateTask;",
+        "        RefreshTasks;",
+        "    }",
+        "    var body: some View {",
+        "        List {",
+        "            Button(FieldTaskCopy.newTaskAction, emit: CreateTask)",
+        "                .foregroundStyle(FieldTaskDesign.accent)",
+        "            Button(FieldTaskCopy.retryAction, emit: RefreshTasks)",
+        "        }",
+        "        .navigationTitle(FieldTaskCopy.tasksTitle)",
+        "        .padding(FieldTaskDesign.m)",
+        "    }",
+        "}",
+        "/// Error recovery view with direct user actions.",
+        "export struct FieldTaskErrorView: View {",
+        "    emits {",
+        "        ReturnToList;",
+        "    }",
+        "    var body: some View {",
+        "        Button(FieldTaskCopy.retryAction, emit: ReturnToList)",
+        "    }",
+        "}",
+        "/// Root screenflow with explicit initial state and recovery.",
+        "export screenflow FieldTasksRootFlow() needs { FieldTaskStore } {",
+        "    initial state ready;",
+        "    state offlineError;",
+        "    at ready {",
+        "        show FieldTaskListView() {",
+        "            CreateTask -> stay;",
+        "            RefreshTasks -> call FieldTaskStore.refresh() {",
+        "                Ok -> stay;",
+        "                Err(.offline) -> become offlineError;",
+        "                Err(.timeout) -> become offlineError;",
+        "            };",
+        "        }",
+        "    }",
+        "    at offlineError {",
+        "        show FieldTaskErrorView() {",
+        "            ReturnToList -> become ready;",
+        "        }",
+        "    }",
+        "}",
+        "/// Declarative product guarantees.",
+        "export guarantee FieldTasksContracts {",
+        "    at FieldTasksRootFlow.ready offers FieldTaskListView.CreateTask direct;",
+        "}",
+        "/// Application composition root.",
+        "export application FieldTasksApplication {",
+        "    root: FieldTasksRootFlow();",
+        "    appworld live {",
+        "        FieldTaskStore: LiveFieldTaskStore;",
+        "    }",
+        "    appworld preview {",
+        "        FieldTaskStore: InMemoryFieldTaskStore;",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+}
+
+fn call_request(id: u64, tool_name: str, arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool_name)},\"arguments\":${arguments}}}"
+}
+
+fn new_sample_server() -> StdioServer {
+    let server = StdioServer.new()
+    server.set_sources([
+        stebe.core.SourceFileInput {
+            path: "FieldTasks.stebe",
+            source: sample_program_source(),
+        },
+    ])
+    server
+}
+
+test "initialize, ping, notifications, and tools/list expose the compiler-derived tool set" {
+    let server = new_sample_server()
+    let init_reply = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    assert init_reply.is_some()
+    let init_text = init_reply ?? ""
+    assert init_text.contains("\"protocolVersion\":\"2024-11-05\"")
+    assert init_text.contains("\"serverInfo\":{\"name\":\"stebe\",\"version\":\"0.3.0\"}")
+    assert init_text.contains("\"capabilities\":{\"tools\":{}}")
+    assert init_text.contains("\"id\":1")
+
+    assert handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+    assert handle_line(mut server, "   ") is .None
+
+    let ping_reply = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}")
+    assert ping_reply.is_some()
+    let ping_text = ping_reply ?? ""
+    assert ping_text.contains("\"id\":\"p1\"")
+    assert ping_text.contains("\"result\":{}")
+
+    let list_reply = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    assert list_reply.is_some()
+    let list_text = list_reply ?? ""
+    assert list_text.contains("\"name\":\"stebe_check\"")
+    assert list_text.contains("\"name\":\"stebe_map\"")
+    assert list_text.contains("\"name\":\"stebe_sig\"")
+    assert list_text.contains("\"name\":\"stebe_impact\"")
+    assert list_text.contains("\"name\":\"stebe_catalog\"")
+    assert list_text.contains("\"name\":\"stebe_guide\"")
+    assert list_text.contains("\"name\":\"stebe_witnesses\"")
+    assert list_text.contains("\"required\":[\"symbol\"]")
+}
+
+test "every compiler-derived tool answers on real Stebe source" {
+    let server = new_sample_server()
+
+    let check_reply = handle_line(mut server, call_request(10u64, "stebe_check", "{}"))
+    assert check_reply.is_some()
+    let check_text = tool_text(check_reply)
+    assert check_text.contains("\"ok\":true")
+    assert check_text.contains("\"errors\":0")
+    assert check_text.contains("\"verdict\":\"Proved\"")
+    assert check_text.contains("\"atl_recovery\"")
+    assert check_text.contains("\"modal_safety\"")
+    assert check_text.contains("\"semantic_digest\"")
+
+    let map_reply = handle_line(mut server, call_request(11u64, "stebe_map", "{}"))
+    assert map_reply.is_some()
+    let map_text = tool_text(map_reply)
+    assert map_text.contains("# Stebe Program Map")
+    assert map_text.contains("screenflow FieldTasksRootFlow")
+    assert map_text.contains("state [initial] ready")
+    assert map_text.contains("application FieldTasksApplication")
+
+    let sig_reply = handle_line(mut server, call_request(12u64, "stebe_sig", "{}"))
+    assert sig_reply.is_some()
+    let sig_text = tool_text(sig_reply)
+    assert sig_text.contains("view FieldTasks.FieldTaskListView")
+    assert sig_text.contains("screenflow FieldTasks.FieldTasksRootFlow")
+    assert sig_text.contains("copydeck FieldTasks.FieldTaskCopy")
+
+    let catalog_reply = handle_line(mut server, call_request(13u64, "stebe_catalog", "{}"))
+    assert catalog_reply.is_some()
+    let catalog_text = tool_text(catalog_reply)
+    assert catalog_text.contains("\"schema_version\":1")
+    assert catalog_text.contains("\"name\":\"FieldTaskListView\"")
+    assert catalog_text.contains("Pure SwiftUI-verbatim task list view.")
+
+    let guide_reply = handle_line(mut server, call_request(14u64, "stebe_guide", "{\"topic\":\"keywords\"}"))
+    assert guide_reply.is_some()
+    let guide_text = tool_text(guide_reply)
+    assert guide_text.contains("screenflow")
+    assert guide_text.contains("copydeck")
+
+    let verify_guide_reply = handle_line(mut server, call_request(15u64, "stebe_guide", "{\"topic\":\"verification\"}"))
+    assert verify_guide_reply.is_some()
+    let verify_guide_text = tool_text(verify_guide_reply)
+    assert verify_guide_text.contains("Proved")
+    assert verify_guide_text.contains("Violated")
+
+    let witness_reply = handle_line(mut server, call_request(16u64, "stebe_witnesses", "{}"))
+    assert witness_reply.is_some()
+    let witness_text = tool_text(witness_reply)
+    assert witness_text.contains("\"flow_name\":\"FieldTasksRootFlow\"")
+    assert witness_text.contains("\"state_name\":\"ready\"")
+    assert witness_text.contains("\"view_name\":\"FieldTaskListView\"")
+    assert witness_text.contains("\"world_name\":\"preview\"")
+    assert witness_text.contains("\"event_name\":\"CreateTask\"")
+    assert witness_text.contains("\"is_user_controlled\":true")
+}
+
+test "stebe_impact returns structured affected views, screenflows, guarantees, copy/token dependents, and injection payload" {
+    let server = new_sample_server()
+    let reply = handle_line(mut server, call_request(20u64, "stebe_impact", "{\"symbol\":\"FieldTaskDesign.accent\"}"))
+    assert reply.is_some()
+    let text = tool_text(reply)
+    assert text.contains("\"symbol\":\"FieldTaskDesign.accent\"")
+    assert text.contains("\"affected_views\":[{\"module\":\"FieldTasks\",\"view\":\"FieldTaskListView\"}]")
+    assert text.contains("\"screenflow\":\"FieldTasksRootFlow\"")
+    assert text.contains("\"guarantee\":\"FieldTasksContracts\"")
+    assert text.contains("\"obligation\":\"offers\"")
+    assert text.contains("\"deck\":\"FieldTaskCopy\"")
+    assert text.contains("\"entry\":\"tasksTitle\"")
+    assert text.contains("\"design_system\":\"FieldTaskDesign\"")
+    assert text.contains("\"token\":\"accent\"")
+    assert text.contains("\"injection_payload\":\"# Blast radius for `FieldTaskDesign.accent`")
+    assert text.contains("Inject before editing `FieldTaskDesign.accent`")
+
+    let view_reply = handle_line(mut server, call_request(21u64, "stebe_impact", "{\"symbol\":\"FieldTaskListView\"}"))
+    assert view_reply.is_some()
+    let view_text = tool_text(view_reply)
+    assert view_text.contains("\"view\":\"FieldTaskListView\"")
+    assert view_text.contains("\"screenflow\":\"FieldTasksRootFlow\"")
+    assert view_text.contains("\"copy_dependents\"")
+
+    let missing_reply = handle_line(mut server, call_request(22u64, "stebe_impact", "{}"))
+    assert missing_reply.is_some()
+    let missing_text = tool_text(missing_reply)
+    let missing_raw = missing_reply ?? ""
+    assert missing_raw.contains("\"isError\":true")
+    assert missing_text.contains("missing required argument 'symbol'")
+
+    let unknown_reply = handle_line(mut server, call_request(23u64, "stebe_impact", "{\"symbol\":\"NoSuchSymbol\"}"))
+    assert unknown_reply.is_some()
+    let unknown_text = tool_text(unknown_reply)
+    let unknown_raw = unknown_reply ?? ""
+    assert unknown_raw.contains("\"isError\":true")
+    assert unknown_text.contains("unknown symbol 'NoSuchSymbol'")
+}
+
+test "FacetStore cache hits across repeated tool calls and invalidates cleanly on semantic edits" {
+    let server = new_sample_server()
+    let first = handle_line(mut server, call_request(30u64, "stebe_map", "{}"))
+    assert first.is_some()
+    let s1 = server.last_stats
+    assert s1.total_modules == 1u64
+    assert s1.rechecked_program
+    assert s1.cache_misses >= 1u64
+
+    let second = handle_line(mut server, call_request(31u64, "stebe_map", "{}"))
+    assert second.is_some()
+    let s2 = server.last_stats
+    assert !s2.rechecked_program
+    assert s2.reparsed_modules == 0u64
+    assert s2.cache_hits >= 2u64
+    assert s2.cache_misses == 0u64
+
+    let check1 = handle_line(mut server, call_request(32u64, "stebe_check", "{}"))
+    assert check1.is_some()
+    let check2 = handle_line(mut server, call_request(33u64, "stebe_check", "{}"))
+    assert check2.is_some()
+    let c2_text = tool_text(check2)
+    assert c2_text.contains("\"ok\":true")
+    let s3 = server.last_stats
+    assert !s3.rechecked_program
+    assert s3.cache_hits >= 2u64
+
+    let edited = sample_program_source().replace("tasksTitle = \"Field Tasks\";", "tasksTitle = \"My Tasks\";")
+    server.set_sources([stebe.core.SourceFileInput {
+        path: "FieldTasks.stebe",
+        source: edited,
+    }])
+    let after_edit = handle_line(mut server, call_request(34u64, "stebe_check", "{}"))
+    assert after_edit.is_some()
+    let s4 = server.last_stats
+    assert s4.rechecked_program
+    assert s4.cache_misses >= 1u64
+
+    let repeat_edit = handle_line(mut server, call_request(35u64, "stebe_check", "{}"))
+    assert repeat_edit.is_some()
+    let s5 = server.last_stats
+    assert !s5.rechecked_program
+    assert s5.cache_hits >= 2u64
+}
+
+test "malformed JSON, invalid methods, unknown tools, and missing params produce JSON-RPC errors" {
+    let server = new_sample_server()
+    let malformed = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1")
+    assert malformed.is_some()
+    let malformed_text = malformed ?? ""
+    assert malformed_text.contains("\"code\":-32700")
+    assert malformed_text.contains("\"id\":null")
+    assert malformed_text.contains("parse error")
+
+    let unknown_method = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"does/not/exist\"}")
+    assert unknown_method.is_some()
+    let method_text = unknown_method ?? ""
+    assert method_text.contains("\"code\":-32601")
+    assert method_text.contains("method not found")
+
+    let unknown_tool = handle_line(mut server, call_request(3u64, "stebe_nonexistent", "{}"))
+    assert unknown_tool.is_some()
+    let tool_text = unknown_tool ?? ""
+    assert tool_text.contains("\"code\":-32602")
+    assert tool_text.contains("invalid params")
+
+    let bad_rpc = handle_line(mut server, "{\"jsonrpc\":\"1.0\",\"id\":4,\"method\":\"ping\"}")
+    assert bad_rpc.is_some()
+    let bad_text = bad_rpc ?? ""
+    assert bad_text.contains("\"code\":-32600")
+
+}
+
+test "tools/call without arguments defaults to empty typed arguments" {
+    let server = new_sample_server()
+    let reply = handle_line(mut server, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"stebe_map\"}}")
+    assert reply.is_some()
+    let text = tool_text(reply)
+    assert text.contains("Stebe Program Map")
+}
+
+test "load_stebe_sources reads sorted .stebe files from the filesystem" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/B.stebe", "module B;")?
+        std.sys.write_text("/proj/A.stebe", "module A;")?
+        std.sys.write_text("/proj/notes.txt", "ignored")?
+        let files = load_stebe_sources("/proj")?
+        assert files.len() == 2u64
+        assert files[0].path.ends_with("A.stebe")
+        assert files[1].path.ends_with("B.stebe")
+    }
+}
+
+/// Benchmark cached incremental `stebe_map` tool calls across repeated agent requests.
+pub fn bench_mcp_cached_map(mut b: std.perf.Bencher) -> u64 {
+    let server = new_sample_server()
+    let request = call_request(99u64, "stebe_map", "{}")
+    let acc: u64 = 0u64
+    while b.step() {
+        let reply = handle_line(mut server, request)
+        if reply.is_some() {
+            acc = acc.wrapping_add(server.last_stats.cache_hits)
+        }
+    }
+    acc
+}

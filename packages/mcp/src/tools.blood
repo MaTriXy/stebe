@@ -1,0 +1,737 @@
+/// Compiler-derived MCP query projections: check report, structured blast-radius injection,
+/// reachable witnesses, and explorer choices. Strictly consumes `stebe.core`/`stebe.verify`/`stebe.rules`.
+namespace stebe.mcp
+
+@derive(Copy, Eq, std.Show, std.Json)
+pub enum DiagnosticSeverity {
+    @std.Json(rename: "error")
+    Error
+    @std.Json(rename: "warning")
+    Warning
+}
+
+@derive(Copy, Eq, std.Show, std.Json)
+pub enum ProofStatus {
+    Unrepresentable
+    Proved
+    Bounded
+    Sampled
+    Observed
+    Violated
+    Unknown
+}
+
+@derive(std.Json)
+pub struct DiagnosticReport {
+    pub code: str
+    pub severity: DiagnosticSeverity
+    pub file: str
+    pub line: u64
+    pub column: u64
+    pub message: str
+    pub fix: str
+}
+
+@derive(std.Json)
+pub struct ProofVerdictReport {
+    pub verdict: ProofStatus
+    @std.Json(omit_empty)
+    pub states: Option<u64>
+    @std.Json(omit_empty)
+    pub edges: Option<u64>
+    @std.Json(omit_empty)
+    pub max_states: Option<u64>
+    @std.Json(omit_empty)
+    pub trials: Option<u64>
+}
+
+@derive(std.Json)
+pub struct ScreenflowProofReport {
+    pub flow_name: str
+    pub reachability: ProofVerdictReport
+    pub atl_recovery: ProofVerdictReport
+    pub modal_safety: ProofVerdictReport
+    pub reachable_state_count: u64
+}
+
+@derive(std.Json)
+pub struct CheckReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub errors: u64
+    pub warnings: u64
+    pub semantic_digest: str
+    pub diagnostics: Vec<DiagnosticReport>
+    pub proofs: Vec<ScreenflowProofReport>
+}
+
+@derive(std.Json)
+pub struct ViewHit {
+    pub module: str
+    pub view: str
+}
+
+@derive(std.Json)
+pub struct ScreenflowHit {
+    pub module: str
+    pub screenflow: str
+    pub states: Vec<str>
+}
+
+@derive(std.Json)
+pub struct GuaranteeHit {
+    pub module: str
+    pub guarantee: str
+    pub obligation: str
+    pub scope_flow: str
+    pub scope_state: Option<str>
+    pub subject: str
+}
+
+@derive(std.Json)
+pub struct CopyDependent {
+    pub deck: str
+    pub entry: str
+    pub template: str
+    pub used_by_views: Vec<str>
+}
+
+@derive(std.Json)
+pub struct TokenDependent {
+    pub design_system: str
+    pub token: str
+    pub category: str
+    pub value: str
+    pub used_by_views: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ImpactReport {
+    pub symbol: str
+    pub affected_views: Vec<ViewHit>
+    pub affected_screenflows: Vec<ScreenflowHit>
+    pub affected_guarantees: Vec<GuaranteeHit>
+    pub copy_dependents: Vec<CopyDependent>
+    pub token_dependents: Vec<TokenDependent>
+    pub injection_payload: str
+}
+
+@derive(std.Json)
+pub struct WitnessEntry {
+    pub flow_name: str
+    pub state_name: str
+    pub view_name: Option<str>
+    pub world_name: str
+    pub is_covered: bool
+}
+
+@derive(std.Json)
+pub struct ChoiceEntry {
+    pub flow_name: str
+    pub state_name: str
+    pub event_name: str
+    pub is_user_controlled: bool
+}
+
+@derive(std.Json)
+pub struct WitnessReport {
+    pub witnesses: Vec<WitnessEntry>
+    pub choices: Vec<ChoiceEntry>
+}
+
+priv struct ViewSymbolInfo {
+    module_name: str
+    view_name: str
+    refs: Vec<str>
+}
+
+/// Convert an honest ProofVerdict into its typed JSON report (never relabels Bounded/Sampled as Proved).
+pub fn proof_verdict_report(verdict: stebe.verify.ProofVerdict) -> ProofVerdictReport {
+    let status = ProofStatus.Unknown
+    let states: Option<u64> = .None
+    let edges: Option<u64> = .None
+    let max_states: Option<u64> = .None
+    let trials: Option<u64> = .None
+    match verdict {
+        stebe.verify.ProofVerdict.Unrepresentable => { status = ProofStatus.Unrepresentable },
+        stebe.verify.ProofVerdict.Proved { states: s, edges: e } => {
+            status = ProofStatus.Proved
+            states = .Some(s)
+            edges = .Some(e)
+        },
+        stebe.verify.ProofVerdict.Bounded { states: s, max_states: cap } => {
+            status = ProofStatus.Bounded
+            states = .Some(s)
+            max_states = .Some(cap)
+        },
+        stebe.verify.ProofVerdict.Sampled { trials: t } => {
+            status = ProofStatus.Sampled
+            trials = .Some(t)
+        },
+        stebe.verify.ProofVerdict.Observed => { status = ProofStatus.Observed },
+        stebe.verify.ProofVerdict.Violated => { status = ProofStatus.Violated },
+        stebe.verify.ProofVerdict.Unknown => { status = ProofStatus.Unknown },
+    }
+    ProofVerdictReport {
+        verdict: status,
+        states: states,
+        edges: edges,
+        max_states: max_states,
+        trials: trials,
+    }
+}
+
+/// Project one verified screenflow report into the typed MCP proof verdict shape.
+pub fn screenflow_proof_report(report: stebe.verify.ScreenflowProofReport) -> ScreenflowProofReport {
+    ScreenflowProofReport {
+        flow_name: report.flow_name.clone(),
+        reachability: proof_verdict_report(report.reachability),
+        atl_recovery: proof_verdict_report(report.atl_recovery),
+        modal_safety: proof_verdict_report(report.modal_safety),
+        reachable_state_count: report.reachable_state_count,
+    }
+}
+
+fn severity_report(severity: stebe.core.Severity) -> DiagnosticSeverity {
+    match severity {
+        stebe.core.Severity.Error => DiagnosticSeverity.Error,
+        stebe.core.Severity.Warning => DiagnosticSeverity.Warning,
+    }
+}
+
+/// Build the full Ring 0 + Ring 1 + Ring 3 diagnostics JSON report with honest proof verdicts.
+pub fn check_report(program: stebe.core.Program, sink: stebe.core.DiagnosticSink, move proofs: Vec<ScreenflowProofReport>) -> CheckReport {
+    let diagnostics: Vec<DiagnosticReport> = []
+    for item in sink.items {
+        let meta = stebe.core.diagnostic_meta(item.code)
+        let fidx = item.span.file.raw.to_u64()
+        let path = if fidx < program.file_paths.len() { program.file_paths[fidx].clone() } else { "<unknown>" }
+        let line_col = if fidx < program.line_indices.len() {
+            program.line_indices[fidx].line_col(item.span.start)
+        } else {
+            stebe.core.LineCol { line: 1u32, column: 1u32 }
+        }
+        diagnostics.push(DiagnosticReport {
+            code: meta.id.clone(),
+            severity: severity_report(meta.severity),
+            file: path,
+            line: line_col.line.to_u64(),
+            column: line_col.column.to_u64(),
+            message: item.message.clone(),
+            fix: item.fix.clone(),
+        })
+    }
+    CheckReport {
+        schema_version: 1u64,
+        ok: !sink.has_errors(),
+        errors: sink.error_count(),
+        warnings: sink.warning_count(),
+        semantic_digest: program.semantic_digest.to_hex(),
+        diagnostics: diagnostics,
+        proofs: proofs,
+    }
+}
+
+fn append_value_refs(value: stebe.core.ViewValueExpr, mut out: Vec<str>) {
+    match value {
+        stebe.core.ViewValueExpr.Ident { name, .. } => { out.push(name.clone()) },
+        stebe.core.ViewValueExpr.MemberPath { segments, .. } => {
+            out.push(std.text.join(segments, "."))
+        },
+        stebe.core.ViewValueExpr.DotShorthand { name, .. } => { out.push(name.clone()) },
+        stebe.core.ViewValueExpr.BindingPath { segments, .. } => {
+            out.push(std.text.join(segments, "."))
+        },
+        stebe.core.ViewValueExpr.Call { callee, args, .. } => {
+            out.push(std.text.join(callee, "."))
+            for arg in args {
+                append_value_refs(arg.value, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn append_node_refs(node: stebe.core.ViewExpr, mut out: Vec<str>) {
+    match node {
+        stebe.core.ViewExpr.Control { name, args, modifiers, .. } => {
+            out.push(name.clone())
+            for arg in args {
+                append_value_refs(arg.value, mut out)
+            }
+            for modifier in modifiers {
+                for arg in modifier.args {
+                    append_value_refs(arg.value, mut out)
+                }
+            }
+        },
+        stebe.core.ViewExpr.If { condition, .. } => {
+            append_value_refs(condition, mut out)
+        },
+        stebe.core.ViewExpr.Switch { subject, .. } => {
+            append_value_refs(subject, mut out)
+        },
+        stebe.core.ViewExpr.ForEach { collection, id_keypath, .. } => {
+            append_value_refs(collection, mut out)
+            if id_keypath is .Some(kp) {
+                append_value_refs(kp, mut out)
+            }
+        },
+        stebe.core.ViewExpr.Hole { .. } => {},
+    }
+}
+
+fn collect_view_refs(view: stebe.core.ViewDecl) -> Vec<str> {
+    let refs: Vec<str> = []
+    for node in view.body {
+        stebe.core.walk_view_expr(node, |n| { append_node_refs(n, mut refs) })
+    }
+    refs
+}
+
+fn ref_matches(candidate: str, symbol: str) -> bool {
+    if symbol.is_empty() { return false }
+    if candidate == symbol { return true }
+    if candidate.ends_with(".${symbol}") { return true }
+    if symbol.ends_with(".${candidate}") { return true }
+    if candidate.starts_with("${symbol}.") { return true }
+    if symbol.starts_with("${candidate}.") { return true }
+    false
+}
+
+fn symbol_matches_decl(module_name: str, decl_name: str, symbol: str) -> bool {
+    if symbol.is_empty() { return false }
+    if symbol == decl_name { return true }
+    if symbol == "${module_name}.${decl_name}" { return true }
+    if symbol.ends_with(".${decl_name}") { return true }
+    if decl_name.ends_with(".${symbol}") { return true }
+    if decl_name.starts_with("${symbol}.") { return true }
+    false
+}
+
+fn list_contains_match(items: Vec<str>, symbol: str) -> bool {
+    for item in items {
+        if ref_matches(item, symbol) { return true }
+    }
+    false
+}
+
+fn token_category_label(category: stebe.core.TokenCategory) -> str {
+    match category {
+        stebe.core.TokenCategory.Color => "color",
+        stebe.core.TokenCategory.Surface => "surface",
+        stebe.core.TokenCategory.TypeStyle => "type",
+        stebe.core.TokenCategory.Space => "space",
+        stebe.core.TokenCategory.Radius => "radius",
+        stebe.core.TokenCategory.Stroke => "stroke",
+        stebe.core.TokenCategory.HitTarget => "hitTarget",
+        stebe.core.TokenCategory.Motion => "motion",
+        stebe.core.TokenCategory.Icon => "icon",
+    }
+}
+
+fn obligation_label(kind: stebe.core.GuaranteeKind) -> str {
+    match kind {
+        stebe.core.GuaranteeKind.Offers => "offers",
+        stebe.core.GuaranteeKind.Shows => "shows",
+        stebe.core.GuaranteeKind.Preserves => "preserves",
+        stebe.core.GuaranteeKind.Enters => "enters",
+    }
+}
+
+fn view_uses_ref(info: ViewSymbolInfo, target: str) -> bool {
+    for r in info.refs {
+        if ref_matches(r, target) { return true }
+    }
+    false
+}
+
+fn transition_effects_flow(effect: stebe.core.TransitionEffect, flows: Set<str>) -> bool {
+    match effect {
+        stebe.core.TransitionEffect.Push { child_flow } => flows.contains(child_flow),
+        stebe.core.TransitionEffect.Present { child_flow, .. } => flows.contains(child_flow),
+        stebe.core.TransitionEffect.Notify { child_flow } => flows.contains(child_flow),
+        _ => false,
+    }
+}
+
+fn transition_matches_symbol(effect: stebe.core.TransitionEffect, symbol: str) -> bool {
+    match effect {
+        stebe.core.TransitionEffect.Push { child_flow } => ref_matches(child_flow, symbol),
+        stebe.core.TransitionEffect.Present { child_flow, .. } => ref_matches(child_flow, symbol),
+        stebe.core.TransitionEffect.Notify { child_flow } => ref_matches(child_flow, symbol),
+        stebe.core.TransitionEffect.Become { target_state } => ref_matches(target_state, symbol),
+        stebe.core.TransitionEffect.Call { store_name, operation_name, ok_target, .. } => {
+            ref_matches(store_name, symbol)
+                || ref_matches(operation_name, symbol)
+                || ref_matches("${store_name}.${operation_name}", symbol)
+                || ref_matches(ok_target, symbol)
+        },
+        stebe.core.TransitionEffect.DiscardDraft { draft_name, next_state } => {
+            ref_matches(draft_name, symbol)
+                || (if next_state is .Some(ns) { ref_matches(ns, symbol) } else { false })
+        },
+        _ => false,
+    }
+}
+
+fn symbol_declared(program: stebe.core.Program, symbol: str) -> bool {
+    for m in program.modules {
+        for v in m.views {
+            if symbol_matches_decl(m.name, v.name, symbol) { return true }
+        }
+        for sf in m.screenflows {
+            if symbol_matches_decl(m.name, sf.name, symbol) { return true }
+            if list_contains_match(sf.needs_interfaces, symbol) { return true }
+        }
+        for ds in m.data_stores {
+            if symbol_matches_decl(m.name, ds.name, symbol) { return true }
+            for mem in ds.members {
+                if symbol_matches_decl(m.name, "${ds.name}.${mem.name}", symbol) { return true }
+            }
+        }
+        for cap in m.capabilities {
+            if symbol_matches_decl(m.name, cap.name, symbol) { return true }
+        }
+        for design in m.design_systems {
+            if symbol_matches_decl(m.name, design.name, symbol) { return true }
+            for entry in design.entries {
+                if symbol_matches_decl(m.name, "${design.name}.${entry.name}", symbol) { return true }
+            }
+        }
+        for vs in m.view_styles {
+            if symbol_matches_decl(m.name, vs.name, symbol) { return true }
+        }
+        for cd in m.copy_decks {
+            if symbol_matches_decl(m.name, cd.name, symbol) { return true }
+            for entry in cd.entries {
+                if symbol_matches_decl(m.name, "${cd.name}.${entry.key}", symbol) { return true }
+            }
+        }
+        for f in m.failures {
+            if symbol_matches_decl(m.name, f.name, symbol) { return true }
+        }
+        for g in m.guarantees {
+            if symbol_matches_decl(m.name, g.name, symbol) { return true }
+        }
+        for app in m.applications {
+            if symbol_matches_decl(m.name, app.name, symbol) { return true }
+        }
+    }
+    false
+}
+
+fn append_csv(mut out: std.bytes.Bytes, items: Vec<str>) {
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        if idx > 0u64 { out.push_str(", ") }
+        out.push_str(items[idx])
+        idx = idx + 1u64
+    }
+}
+
+fn build_injection_payload(
+    symbol: str,
+    views: Vec<ViewHit>,
+    flows: Vec<ScreenflowHit>,
+    guarantees: Vec<GuaranteeHit>,
+    copies: Vec<CopyDependent>,
+    tokens: Vec<TokenDependent>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Blast radius for `${symbol}`\n")
+    out.push_str("Inject before editing `${symbol}`; re-run stebe_check afterwards.\n")
+    out.push_str("affected_views: ")
+    out.push_u64(views.len())
+    out.push_byte(10u8)
+    for hit in views {
+        out.push_str("- ${hit.module}.${hit.view}\n")
+    }
+    out.push_str("affected_screenflows: ")
+    out.push_u64(flows.len())
+    out.push_byte(10u8)
+    for hit in flows {
+        out.push_str("- ${hit.module}.${hit.screenflow}")
+        if !hit.states.is_empty() {
+            out.push_str(" [states: ")
+            append_csv(mut out, hit.states)
+            out.push_byte(93u8)
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("affected_guarantees: ")
+    out.push_u64(guarantees.len())
+    out.push_byte(10u8)
+    for hit in guarantees {
+        out.push_str("- ${hit.module}.${hit.guarantee}: ${hit.obligation} ${hit.subject} in ${hit.scope_flow}")
+        if hit.scope_state is .Some(st) {
+            out.push_str(".${st}")
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("copy_dependents: ")
+    out.push_u64(copies.len())
+    out.push_byte(10u8)
+    for hit in copies {
+        out.push_str("- ${hit.deck}.${hit.entry} = \"${hit.template}\"")
+        if !hit.used_by_views.is_empty() {
+            out.push_str(" used_by [")
+            append_csv(mut out, hit.used_by_views)
+            out.push_byte(93u8)
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("token_dependents: ")
+    out.push_u64(tokens.len())
+    out.push_byte(10u8)
+    for hit in tokens {
+        out.push_str("- ${hit.design_system}.${hit.token} (${hit.category} ${hit.value})")
+        if !hit.used_by_views.is_empty() {
+            out.push_str(" used_by [")
+            append_csv(mut out, hit.used_by_views)
+            out.push_byte(93u8)
+        }
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+/// Exact structured blast-radius query plus ready-to-inject context summary for an editing agent.
+pub fn build_impact_report(program: stebe.core.Program, symbol: str) -> ImpactReport {
+    let all_views: Vec<ViewSymbolInfo> = []
+    for m in program.modules {
+        for v in m.views {
+            all_views.push(ViewSymbolInfo {
+                module_name: m.name.clone(),
+                view_name: v.name.clone(),
+                refs: collect_view_refs(v),
+            })
+        }
+    }
+
+    let affected_view_names = Set.new<str>()
+    let affected_views: Vec<ViewHit> = []
+    for info in all_views {
+        let direct = symbol_matches_decl(info.module_name, info.view_name, symbol)
+        let ref_hit = false
+        for r in info.refs {
+            if ref_matches(r, symbol) {
+                ref_hit = true
+            }
+        }
+        if direct || ref_hit {
+            affected_view_names.insert(info.view_name.clone())
+            affected_views.push(ViewHit {
+                module: info.module_name.clone(),
+                view: info.view_name.clone(),
+            })
+        }
+    }
+
+    // Phase 1: direct screenflow/state hits.
+    let affected_flow_names = Set.new<str>()
+    let flow_states = Map.new<str, Vec<str>>()
+    for m in program.modules {
+        for sf in m.screenflows {
+            let direct_flow = symbol_matches_decl(m.name, sf.name, symbol)
+            let needs_hit = list_contains_match(sf.needs_interfaces, symbol)
+            let hit_states: Vec<str> = []
+            let flow_hit = direct_flow || needs_hit
+            for st in sf.states {
+                let rv_hit = if st.rendered_view is .Some(rv) {
+                    affected_view_names.contains(rv) || ref_matches(rv, symbol)
+                } else {
+                    false
+                }
+                let tr_hit = false
+                for tr in st.transitions {
+                    if transition_matches_symbol(tr.effect, symbol) {
+                        tr_hit = true
+                    }
+                }
+                if direct_flow || needs_hit || rv_hit || tr_hit {
+                    flow_hit = true
+                    hit_states.push(st.name.clone())
+                }
+            }
+            if flow_hit {
+                affected_flow_names.insert(sf.name.clone())
+                flow_states.insert(sf.name.clone(), hit_states)
+            }
+        }
+    }
+
+    // Phase 2: propagate through push/present/notify flow edges to fixed point.
+    let changed = true
+    while changed {
+        changed = false
+        for m in program.modules {
+            for sf in m.screenflows {
+                if affected_flow_names.contains(sf.name) { continue }
+                let hit_states: Vec<str> = []
+                for st in sf.states {
+                    let edge_hit = false
+                    for tr in st.transitions {
+                        if transition_effects_flow(tr.effect, affected_flow_names) {
+                            edge_hit = true
+                        }
+                    }
+                    if edge_hit {
+                        hit_states.push(st.name.clone())
+                    }
+                }
+                if !hit_states.is_empty() {
+                    affected_flow_names.insert(sf.name.clone())
+                    flow_states.insert(sf.name.clone(), hit_states)
+                    changed = true
+                }
+            }
+        }
+    }
+
+    let affected_screenflows: Vec<ScreenflowHit> = []
+    for m in program.modules {
+        for sf in m.screenflows {
+            if affected_flow_names.contains(sf.name) {
+                let states = flow_states.lookup(sf.name) ?? []
+                affected_screenflows.push(ScreenflowHit {
+                    module: m.name.clone(),
+                    screenflow: sf.name.clone(),
+                    states: states,
+                })
+            }
+        }
+    }
+
+    let affected_guarantees: Vec<GuaranteeHit> = []
+    for m in program.modules {
+        for g in m.guarantees {
+            let direct_guarantee = symbol_matches_decl(m.name, g.name, symbol)
+            for clause in g.clauses {
+                let clause_hit = direct_guarantee
+                    || ref_matches(clause.subject, symbol)
+                    || affected_flow_names.contains(clause.scope_flow)
+                    || symbol_matches_decl(m.name, clause.scope_flow, symbol)
+                if clause_hit {
+                    affected_guarantees.push(GuaranteeHit {
+                        module: m.name.clone(),
+                        guarantee: g.name.clone(),
+                        obligation: obligation_label(clause.kind),
+                        scope_flow: clause.scope_flow.clone(),
+                        scope_state: clause.scope_state.clone(),
+                        subject: clause.subject.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    let copy_dependents: Vec<CopyDependent> = []
+    for m in program.modules {
+        for cd in m.copy_decks {
+            for entry in cd.entries {
+                let full_ref = "${cd.name}.${entry.key}"
+                let used_by: Vec<str> = []
+                for info in all_views {
+                    if affected_view_names.contains(info.view_name) && view_uses_ref(info, full_ref) {
+                        if !used_by.contains(info.view_name) {
+                            used_by.push(info.view_name.clone())
+                        }
+                    }
+                }
+                if symbol_matches_decl(m.name, full_ref, symbol) || !used_by.is_empty() {
+                    copy_dependents.push(CopyDependent {
+                        deck: cd.name.clone(),
+                        entry: entry.key.clone(),
+                        template: entry.template.clone(),
+                        used_by_views: used_by,
+                    })
+                }
+            }
+        }
+    }
+
+    let token_dependents: Vec<TokenDependent> = []
+    for m in program.modules {
+        for design in m.design_systems {
+            for entry in design.entries {
+                let full_ref = "${design.name}.${entry.name}"
+                let used_by: Vec<str> = []
+                for info in all_views {
+                    if affected_view_names.contains(info.view_name) && view_uses_ref(info, full_ref) {
+                        if !used_by.contains(info.view_name) {
+                            used_by.push(info.view_name.clone())
+                        }
+                    }
+                }
+                if symbol_matches_decl(m.name, full_ref, symbol) || !used_by.is_empty() {
+                    token_dependents.push(TokenDependent {
+                        design_system: design.name.clone(),
+                        token: entry.name.clone(),
+                        category: token_category_label(entry.category).clone(),
+                        value: entry.primary_value.clone(),
+                        used_by_views: used_by,
+                    })
+                }
+            }
+        }
+    }
+
+    let injection_payload = build_injection_payload(
+        symbol,
+        affected_views,
+        affected_screenflows,
+        affected_guarantees,
+        copy_dependents,
+        token_dependents,
+    )
+    ImpactReport {
+        symbol: symbol.clone(),
+        affected_views: affected_views,
+        affected_screenflows: affected_screenflows,
+        affected_guarantees: affected_guarantees,
+        copy_dependents: copy_dependents,
+        token_dependents: token_dependents,
+        injection_payload: injection_payload,
+    }
+}
+
+/// Check whether a symbol has no matching declaration or dependents anywhere in the compiled app.
+pub fn impact_symbol_exists(program: stebe.core.Program, symbol: str) -> bool {
+    symbol_declared(program, symbol)
+}
+
+fn witness_entry(w: stebe.verify.ReachableWitness) -> WitnessEntry {
+    WitnessEntry {
+        flow_name: w.flow_name.clone(),
+        state_name: w.state_name.clone(),
+        view_name: w.view_name.clone(),
+        world_name: w.world_name.clone(),
+        is_covered: w.is_covered,
+    }
+}
+
+fn choice_entry(c: stebe.verify.DerivedExplorerChoice) -> ChoiceEntry {
+    ChoiceEntry {
+        flow_name: c.flow_name.clone(),
+        state_name: c.state_name.clone(),
+        event_name: c.event_name.clone(),
+        is_user_controlled: c.is_user_controlled,
+    }
+}
+
+/// Compiler-derived reachable (flow, state, view, world) witnesses and runtime explorer choices.
+pub fn build_witness_report(program: stebe.core.Program) -> WitnessReport {
+    let witnesses: Vec<WitnessEntry> = []
+    for w in stebe.verify.derive_reachable_witnesses(program) {
+        witnesses.push(witness_entry(w))
+    }
+    let choices: Vec<ChoiceEntry> = []
+    for c in stebe.verify.derive_explorer_choices(program) {
+        choices.push(choice_entry(c))
+    }
+    WitnessReport {
+        witnesses: witnesses,
+        choices: choices,
+    }
+}
