@@ -319,6 +319,12 @@ message JourneyStepCaptureRef {
   string screen_site_id = 5;
 }
 
+// A named capture on a journey, including its initial state.
+message JourneyCheckpoint {
+  string key = 1;
+  string title = 2;
+}
+
 message CompiledJourneyStepRecord {
   string screen_site_id = 1;
   string state_id = 2;
@@ -338,6 +344,7 @@ message CompiledJourneyStepRecord {
   // Equivalent enabled controls for the same operation and record. SwiftUI
   // can mount a different branch of ViewThatFits at another text size.
   repeated string alternative_control_ids = 15;
+  JourneyCheckpoint checkpoint = 16;
 }
 
 message CompiledJourneyRecord {
@@ -351,6 +358,7 @@ message CompiledJourneyRecord {
   // The compiler resolved this journey against a test provider.
   bool is_test = 8;
   repeated string initial_conditions = 9;
+  JourneyCheckpoint initial_checkpoint = 10;
 }
 
 enum AuditSeverity {
@@ -446,10 +454,11 @@ message ComparedPath {
   string world = 3;
   string kind = 4;
   repeated ComparedStep steps = 5;
-  // The actual final destinations remain comparable when a route changes.
-  ComparedStep outcome = 6;
+  reserved 6;
   string before_summary = 7;
   string after_summary = 8;
+  // Why these routes cannot be shown as matched visits.
+  string reason = 9;
 }
 
 message BuildComparison {

@@ -313,6 +313,11 @@ export const JourneyStepCaptureRef = {
   5: ['screenSiteId', 'string'],
 }
 
+export const JourneyCheckpoint = {
+  1: ['key', 'string'],
+  2: ['title', 'string'],
+}
+
 export const CompiledJourneyStepRecord = {
   1: ['screenSiteId', 'string'],
   2: ['stateId', 'string'],
@@ -329,6 +334,7 @@ export const CompiledJourneyStepRecord = {
   13: ['interaction', 'string'],
   14: ['verifiedConditions', 'string', true],
   15: ['alternativeControlIds', 'string', true],
+  16: ['checkpoint', JourneyCheckpoint],
 }
 
 export const CompiledJourneyRecord = {
@@ -341,6 +347,7 @@ export const CompiledJourneyRecord = {
   7: ['startCaptures', JourneyStepCaptureRef, true],
   8: ['isTest', 'bool'],
   9: ['initialConditions', 'string', true],
+  10: ['initialCheckpoint', JourneyCheckpoint],
 }
 
 export const AlignmentRail = {
@@ -420,9 +427,9 @@ export const ComparedPath = {
   3: ['world', 'string'],
   4: ['kind', 'string'],
   5: ['steps', ComparedStep, true],
-  6: ['outcome', ComparedStep],
   7: ['beforeSummary', 'string'],
   8: ['afterSummary', 'string'],
+  9: ['reason', 'string'],
 }
 
 export const BuildComparison = {

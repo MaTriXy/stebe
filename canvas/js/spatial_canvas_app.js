@@ -2,14 +2,15 @@ import { locationState, restore } from './navigation.js'
 import { $, button, count, escape, icon, mobile } from './ui.js'
 import { discoverApps, journeys, loadBundle } from './bundle.js'
 import { storyboard } from './storyboard.js'
-import { context, outlineRows } from './overview.js'
+import { context, outlineRows, renderAppHeader } from './overview.js'
 import { gallery, indexInspections, redline } from './inspection.js'
-import { journeyMenu, stepList, visits } from './journey.js'
+import { journeyMenu, journeyPosition, stepList, visits } from './journey.js'
 import { clearCanvas, drawCanvas, camera, trace, zoomBy } from './viewport.js'
 import { loadComparison, renderComparison } from './comparison.js'
 import { observePreviews } from './device.js'
 
 const app = $('#app'), panel = $('#panel'), outline = $('#outline'), notice = $('#notice')
+const profile = $('#profile')
 const query = new URLSearchParams(location.search)
 let catalog, model, pending, events, live
 let railOpen = true, preference = query.get('theme') || 'light'
@@ -42,7 +43,9 @@ function watch() {
     events.addEventListener(name, event => {
       live = JSON.parse(event.data)
       showBuildStatus()
-      if (live.buildId && live.buildId !== model?.graph.buildId) load()
+      // The build stream follows the project, even when viewing another device.
+      const buildId = catalog?.profiles?.[0]?.buildId || model?.graph.buildId
+      if (live.buildId && live.buildId !== buildId) start().catch(fail)
     })
   }
 }
@@ -51,37 +54,26 @@ async function load(params = new URLSearchParams(location.search)) {
   pending?.abort()
   const controller = pending = new AbortController()
   const entry = catalog?.apps.find(a => a.id === app.value)
+  const selected = catalog?.profiles?.find(p => p.id === profile.value)
   notice.hidden = false
   notice.textContent = 'Loading screens…'
-  $('#appMenu b').textContent = entry?.name || ''
+  if (!selected) $('#appMenu b').textContent = entry?.name || ''
   try {
-    const next = await loadBundle(entry?.basePath,preference,controller.signal,params,catalog?.live)
+    const next = await loadBundle(selected?.basePath || entry?.basePath,preference,controller.signal,params,catalog?.live)
     if (controller.signal.aborted) return
+    if (selected && next.graph.buildId !== selected.buildId) throw Error('Profile changed. Reload the preview.')
+    next.profile = selected
     next.tree = storyboard(next)
     next.order = next.tree.order
     next.journeys = journeys(next)
     indexInspections(next)
-    next.comparison = await loadComparison(next,params,controller.signal)
+    next.comparison = loadComparison(next)
     if (controller.signal.aborted) return
     model = next
     previous = null
+    renderAppHeader(model, entry)
     $('#compare').hidden = !model.comparison?.available
     showBuildStatus()
-    const title = entry?.name || model.graph.appDisplayName || model.graph.appIdentifier
-    const name = $('#appMenu b')
-    name.textContent = title
-    const backend = model.graph.renderBackend
-    if (backend === 'stebe_lang_native_catalyst' || backend === 'stebe_lang_native_simulator') {
-      const source = document.createElement('small')
-      source.textContent = backend === 'stebe_lang_native_catalyst' ? 'Mac preview' : 'iOS Simulator'
-      name.append(source)
-    }
-    document.title = title + ' · Stebe'
-    const night = model.appearance === 'dark'
-    document.body.classList.toggle('night',night)
-    $('#appearance span').textContent = night ? 'Dark' : 'Light'
-    $('#appearance').disabled = model.locked
-    $('#appearance').title = model.locked ? 'Single appearance' : 'Change app appearance (D)'
     notice.hidden = true
     state = initial()
     restore(params,model,state,focusInspection)
@@ -99,7 +91,7 @@ function renderOutline() {
   if (outline.hidden) return outline.replaceChildren()
   const scroll = outline.scrollTop
   const open = [...outline.querySelectorAll('details[open]')].map(el => el.dataset.root)
-  outline.innerHTML = stepList(state) + journeyMenu(model,state.journey) +
+  outline.innerHTML = stepList(state) + journeyMenu(model,state) +
     '<div class="outlineTitle">Screens</div>' + outlineRows(model,state)
   for (const el of outline.querySelectorAll('details')) {
     if (open.includes(el.dataset.root)) el.open = true
@@ -129,7 +121,7 @@ function renderPanel() {
       ${mode ? button(sheet?'down':'up','Toggle inspector','inspector') : ''}</div>`
   } else html = `<div class="panelTitle"><strong>${title}</strong>${button('close','Close','close')}</div>`
   if (sheet || !mobile()) {
-    const body = sheet === 'journeys' ? stepList(state)+journeyMenu(model,journey) :
+    const body = sheet === 'journeys' ? stepList(state)+journeyMenu(model,state) :
       sheet === 'screens' ? outlineRows(model,state) : audit ? redline(model,selected,focus) : gallery(model,component)
     html += '<div class="contents">'+body+'</div>'
   }
@@ -242,10 +234,7 @@ function toggle(mode) {
       const path = model.comparison.paths.find(p=>p.name===journey.id && p.world===journey.world)
       let n = 0
       const step = path?.steps.findIndex(s=>s.after && n++===state.step)
-      if (step>=0) {
-        compareParams.set('compareStep',step)
-        if (path.outcome && path.steps.some(p=>!p.after || !p.before)) compareParams.set('compareAll','1')
-      }
+      if (step>=0) compareParams.set('compareStep',step)
     } else if (site) {
       compareParams.set('comparePath',site)
       compareParams.set('compareWorld',model.world)
@@ -284,8 +273,7 @@ function selectScreen(screen) {
 function cycle(delta) {
   const {journey, focus, component} = state
   if (journey) {
-    const steps = visits(state)
-    const index = steps.findIndex(s => s.index === state.step)
+    const {steps, index} = journeyPosition(state)
     return visit(steps[(index+delta+steps.length)%steps.length].index)
   }
   const order = component ? model.order.filter(s => component.instances.has(s) || component.sites.has(s.site.screenSiteId)) :
@@ -300,7 +288,7 @@ function openJourney(journey) {
     return load(new URLSearchParams({journey:journey.id}))
   }
   if (!state.journey) previous = {...state,camera:camera(),sheet:'',expanded:new Set(state.expanded)}
-  state = {...initial(),journey}
+  state = {...initial(),journey,timing:state.journey===journey && state.timing}
   state.step = visits(state)[0].index
   if (mobile()) state.focus = journey.stops[state.step].frame
   draw()
@@ -318,6 +306,13 @@ document.querySelector('main').onclick = event => {
   const target = event.target.closest('[data-issue],[data-do],button,.phone')
   if (!target) return
   const d = target.dataset
+  if (d.sample && state.focus) {
+    const params = new URLSearchParams(location.search)
+    params.set('sample',d.sample)
+    params.delete('state')
+    params.delete('issue')
+    return load(params)
+  }
   if (d.do === 'fit') return $('#fit').click()
   if (state.mode === 'compare') return
   if (d.do === 'home') return reset()
@@ -353,7 +348,10 @@ document.querySelector('main').onclick = event => {
   else if (d.do === 'path') state.path = !state.path
   else if (d.do === 'timing') {
     state.timing = !state.timing
-    return visit(visits(state).find(s => s.index >= state.step).index)
+    const step = visits(state).find(s => s.index >= state.step)
+    state.step = step.index
+    if (state.focus) state.focus = step.frame
+    state.selected = null
   } else if (d.do === 'closeJourney') return closeJourney()
   else if (d.do === 'close') return toggle(state.mode)
   else if (d.do) state.sheet = state.sheet === d.do ? '' : d.do
@@ -384,14 +382,18 @@ $('#compare').onclick = () => toggle('compare')
 $('#audit').onclick = () => toggle('redline')
 $('#gallery').onclick = () => toggle('components')
 $('#desk').onclick = () => { desk(!document.documentElement.classList.contains('dark')); if (model) locationState(model,state,app) }
-$('#appearance').onclick = () => {
-  if (!model) return
-  preference = model.appearance === 'dark' ? 'light' : 'dark'
+function reloadPresentation() {
   const params = new URLSearchParams(location.search)
   params.delete('issue')
   load(params)
 }
+$('#appearance').onclick = () => {
+  if (!model) return
+  preference = model.appearance === 'dark' ? 'light' : 'dark'
+  reloadPresentation()
+}
 app.onchange = () => load(new URLSearchParams())
+profile.onchange = reloadPresentation
 $('#context').onchange = e => {
   if (state.mode === 'compare') return
   if (e.target.id === 'routes' || e.target.id === 'uses') return selectScreen(model.screens[e.target.value])
@@ -466,14 +468,18 @@ document.addEventListener('error', event => {
 }, true)
 
 async function start() {
-  desk(query.get('desk') === 'dark')
+  const params = new URLSearchParams(location.search)
   catalog = await discoverApps()
   app.disabled = !catalog || catalog.apps.length < 2
   if (catalog) {
     app.replaceChildren(...catalog.apps.map(a => new Option(a.name,a.id)))
-    const id = query.get('app') || catalog.defaultAppId
+    const id = params.get('app') || catalog.defaultAppId
     if (catalog.apps.some(a => a.id === id)) app.value = id
+    const profiles = catalog.profiles || []
+    profile.replaceChildren(...profiles.map(p => new Option(p.device+' · '+p.textSize,p.id)))
+    if (profiles.some(p => p.id === params.get('profile'))) profile.value = params.get('profile')
   }
-  await load(query)
+  await load(params)
 }
+desk(query.get('desk') === 'dark')
 start().catch(fail)

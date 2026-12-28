@@ -1,9 +1,10 @@
 import { mobile } from './ui.js'
-import { visits } from './journey.js'
+import { journeyPosition, visits } from './journey.js'
 
 export function locationState(model,state,app) {
   const params = new URLSearchParams()
   if (app.value) params.set('app',app.value)
+  if (model.profile) params.set('profile',model.profile.id)
   if (model.world && model.world !== model.worlds[0]) params.set('sample',model.world)
   if (state.branch) params.set('tab',state.branch.site.screenSiteId)
   if (state.region) params.set('states',state.region.site.screenSiteId)
@@ -13,15 +14,15 @@ export function locationState(model,state,app) {
     params.set('journey',state.journey.id)
     if (state.path) params.set('path','1')
     if (state.timing) params.set('timing','1')
+    if (state.focus || state.fit) params.set('step',journeyPosition(state).index + 1)
   }
   if (state.mode === 'compare') {
     for (const [k,v] of state.compareParams) params.set(k,v)
     params.set('compare','1')
   }
-  if (state.focus) {
+  if (state.focus && !state.journey) {
     params.set('screen',state.focus.site.screenSiteId)
     if (state.focus.ref.stateId) params.set('state',state.focus.ref.stateId)
-    if (state.journey) params.set('step',state.step)
   }
   if (state.mode && state.mode !== 'compare') params.set('view',state.mode)
   if (state.selected) params.set('issue',state.selected.number)
@@ -55,10 +56,15 @@ export function restore(params,model,state,focusInspection) {
     state.journey = journey
     state.path = params.has('path')
     state.timing = params.has('timing')
-    const index = Number(params.get('step'))
-    state.step = journey.stops[index] ? index : visits(state)[0].index
-    if (!visits(state).some(s => s.index === state.step)) state.timing = true
-    state.focus = params.has('step') || mobile() ? journey.stops[state.step].frame : null
+    const steps = visits(state)
+    const number = Number(params.get('step'))
+    // Older copied URLs paired a zero-based capture index with its screen ID.
+    const capture = params.has('step') && journey.stops[number]
+    if (capture && params.get('screen') === capture.frame.site.screenSiteId) {
+      state.step = capture.index
+      if (!steps.some(s => s.index === state.step)) state.timing = true
+    } else state.step = (steps[number-1] || steps[0]).index
+    state.focus = !state.fit && (params.has('step') || mobile()) ? journey.stops[state.step].frame : null
   }
   if (params.get('view') === 'components') {
     state.journey = null

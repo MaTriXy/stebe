@@ -129,10 +129,15 @@ priv fn warning_summary(w: PresentationWarning) -> str {
 
 priv fn path_report(path: ComparedPath) -> str {
     let line = "${path.title} [${path.world}]"
-    if !path.before_summary.is_empty() && !path.after_summary.is_empty() {
-        line.push("\n    Outcome: ${path.before_summary} → ${path.after_summary}")
+    if !path.reason.is_empty() {
+        line.push("\n    Unpaired: ${path.reason}")
+    } else if !path.before_summary.is_empty() && !path.after_summary.is_empty() {
+        line.push("\n    Route: ${path.before_summary} → ${path.after_summary}")
     }
     for pair in path.steps {
+        if pair.before.is_some() && pair.after is .Some(after) && after.checkpoint is .Some(now) {
+            line.push("\n    ${now.title}")
+        }
         let a = if pair.before is .Some(step) { step.human_label.clone() } else { "—" }
         let b = if pair.after is .Some(step) { step.human_label.clone() } else { "—" }
         if pair.before.is_none() { line.push("\n    Added: $b") }

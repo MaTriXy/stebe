@@ -21,7 +21,7 @@ macOS on Apple Silicon (`arm64`) · Xcode (iPhoneOS SDK / iOS 27) · MIT licence
 
 An action can require a visible route for every eligible record. The compiler follows callbacks through child views and checks the conditions at each entrance. A task can exercise each offered choice or interrupt a sequence on another tab, then resume it with its existing local state. A failed task reports the actions and records that led to the failure.
 
-A rendered build includes a comparison against the previous publication. Use `--before <bundle>` to pin a baseline across iterations. In Compare, select a journey to see its native captures and final destinations together. Changes shows differences in controls, tasks and measurements. See the [language reference](lang/LANGUAGE.md) for executable tasks, shared selections, view switches, wrapping and gesture decisions.
+A rendered build compares against the previous publication. Use `--before <bundle>` to pin a baseline across iterations. In Compare, choose a task to see matching visits side by side. Full journey shows the steps each version took. Details shows what the compiler checked. See the [language reference](lang/LANGUAGE.md) for shared selections, sheet commands and comparisons.
 
 ## Language at a glance
 

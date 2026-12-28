@@ -18,6 +18,13 @@ export function storyboard({ graph, screens, world }) {
     const uses = definitions.get(name)
     uses.push(screen)
     Object.assign(screen, {index, uses, incoming: [], outgoing: [], children: []})
+    if (!screen.image) {
+      // Offer the captured sample explicitly. Never show another sample's
+      // picture or controls as if this visit had a measurement.
+      screen.samples = entry.site.stackedStates.filter(state => state.scenarioId !== world &&
+        graph.renderedFragments.some(f => f.screenSiteId === screen.site.screenSiteId &&
+          f.scenarioId === state.scenarioId && f.appearance === screen.ref.appearance && f.referencePngPath))
+    }
   }
   function endpoint(id, stateId) {
     return resolveScreen(screens, id, stateId, world) || screens.find(s => s.site.screenSiteId === id && !s.image)

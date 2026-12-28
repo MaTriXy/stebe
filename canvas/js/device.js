@@ -218,7 +218,10 @@ export function actionTarget(screen, step) {
   // Sibling components can share a record (text, trailing action, divider).
   // Their extent identifies the record, never a button.
   if (!instances.length) return
-  const {scrollStepIndex} = instances[0]
+  // A small accessory can be clear of the tab bar a full screen before
+  // the card it belongs to. Prefer the largest unobscured observation.
+  const area = i => i.framePt.width * i.framePt.height
+  const {scrollStepIndex} = instances.reduce((best,i) => area(i)>area(best) ? i : best)
   const frames = instances.filter(i => i.scrollStepIndex === scrollStepIndex).map(i => i.framePt)
   const x = Math.min(...frames.map(r => r.x)), y = Math.min(...frames.map(r => r.y))
   const width = Math.max(...frames.map(r => r.x+r.width)) - x

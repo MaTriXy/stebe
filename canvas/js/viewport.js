@@ -79,9 +79,10 @@ function phone(node, current, entry, path, state) {
     if (!frame.image && !visit) {
       const gap = el.querySelector('.missing')
       const example = s.uses.find(use => use.image && use.link?.actionName === s.link?.actionName)
-      const status = s.unvisited ? 'Not visited' : 'No preview'
+      const status = s.samples?.length ? 'In another sample' : s.unvisited ? 'Not visited' : 'No preview'
       const reason = s.unvisited?.reason || 'This state has no preview in the selected sample.'
       gap.innerHTML = current ? `<strong>${status}</strong><span>${escape(reason)}</span>
+        ${(s.samples || []).map(v=>`<button data-sample="${escape(v.scenarioId)}">View with ${escape(v.displayTitle)} →</button>`).join('')}
         ${example ? `<button data-screen="${example.index}">See ${escape(example.path)} →</button>` : ''}` : status
     }
   }
@@ -127,7 +128,7 @@ function phone(node, current, entry, path, state) {
   el.querySelector('.unvisited')?.remove()
   if (node.folded) el.insertAdjacentHTML('beforeend',`<button class="unvisited"
     data-branch="${s.root.index}" title="${escape(s.children.map(c => c.title).join(', '))}">
-    ${s.children.length} unvisited</button>`)
+    ${count(s.children.length,'route')} ›</button>`)
   el.querySelector('.callouts').replaceChildren()
   return el
 }

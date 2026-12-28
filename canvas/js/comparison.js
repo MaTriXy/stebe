@@ -1,145 +1,174 @@
 import { $, escape, icon, mobile } from './ui.js'
 import { device, inspect } from './device.js'
-import { fitBounds } from './viewport.js'
+import { fitBounds, move } from './viewport.js'
+import { visits } from './journey.js'
+
+const sides = ['before', 'after']
+const sideName = side => side === 'before' ? 'Before' : 'After'
+const paired = step => step.before && step.after
+const named = step => paired(step) && step.after.checkpoint
+const visible = (s, appearance) => s?.captures.some(c => c.appearance === appearance)
+const visitName = s => s.checkpoint?.title || (s.interaction === 'edit' ? s.stateSummary : s.humanLabel) || s.stateSummary
 
 export function loadComparison(model) {
   const diff = model.graph.comparison
   if (!diff?.paths.length) return null
-  return { ...diff, available:true }
+  const paths = diff.paths.map(p => {
+    const matches = p.steps.filter(s => paired(s) && sides.every(side => visible(s[side],model.appearance)))
+    const keyframes = matches.filter(named)
+    const stops = keyframes.length ? keyframes : matches.filter(s => !s.after.delayMs && !s.before.delayMs)
+    const reason = p.reason || (!matches.length ? !p.beforeSummary && !p.steps.some(s => s.before) ? 'Added in this revision' :
+      !p.steps.some(s => s.after) ? 'Removed in this revision' : 'No matching views in this appearance' : '')
+    const sample = model.tree.entry.site.stackedStates.find(s => s.scenarioId === p.world)?.displayTitle
+    return {...p, stops, reason, keyframes, sample:sample || p.world}
+  })
+  const featured = paths.filter(p => p.kind === 'journey' && p.keyframes.length)
+  return {...diff, paths, featured, available:true}
 }
 
-const kinds = [['journey','Journeys'], ['screen','Screens'], ['test','Test cases']]
-const sides = ['before','after']
-
-function pathMenu(paths, selected, all) {
-  return kinds.map(([kind,label]) => {
-    const options = paths.map((p,i) => {
-      if (p.kind !== kind || (!all && p !== selected && p.kind !== 'journey')) return ''
-      const world = p.world !== 'preview' ? ' · ' + p.world : ''
-      return `<option value="${i}" ${p === selected?'selected':''}>${escape(p.title + world)}</option>`
-    }).join('')
-    return options && `<optgroup label="${label}">${options}</optgroup>`
-  }).join('') + `<option value="more">${all?'Show journeys':'All screens and tests'}…</option>`
+function pathMenu(diff, active) {
+  const groups = new Map()
+  for (const [i,p] of diff.paths.entries()) {
+    const group = p.kind === 'test' ? 'Test cases' : p.reason ? 'Separate routes' :
+      p.kind === 'screen' ? 'Screens' : p.keyframes.length ? 'Review' : 'Other journeys'
+    if (!groups.has(group)) groups.set(group, [])
+    const suffix = p.world !== 'preview' ? ' · ' + p.sample : ''
+    groups.get(group).push(new Option(p.title + suffix, i, p === active).outerHTML)
+  }
+  return ['Review','Other journeys','Screens','Separate routes','Test cases'].map(g => groups.has(g)
+    ? '<optgroup label="'+g+'">'+groups.get(g).join('')+'</optgroup>' : '').join('')
 }
 
-function comparedVisits(view) {
-  const path = view.path
-  if (view.allVisits || !path.outcome || !path.steps.some(p => !p.before || !p.after)) return path.steps
-  const aligned = path.steps.filter(p => p.before && p.after)
-  if (aligned.at(-1) !== path.steps.at(-1)) aligned.push(path.outcome)
-  return aligned
+// The compiler pairs visits. The two routes retain their own intervening
+// actions, including visits that have no equivalent on the other side.
+function route(path,side) {
+  const steps = path.steps.filter(p => p[side])
+  // Use the same settled frame as the journey player after a timed transition.
+  const stops = steps.map(pair => ({pair,delayMs:pair[side].delayMs,label:pair[side].humanLabel}))
+  return visits({journey:{stops}})
 }
 
-function showChanges(diff, path, view, set) {
+// Shared stops line up across both routes. A skipped action leaves a
+// longer connecting arrow instead of shifting every later comparison.
+function columnsFor(path,rows) {
+  const next = {before:0,after:0}
+  const columns = new Map()
+  for (const pair of path.steps) {
+    const here = rows.filter(r => r.steps.some(step => step.pair === pair))
+    if (!here.length) continue
+    const col = Math.max(...here.map(r => next[r.side]))
+    columns.set(pair,col)
+    for (const row of here) next[row.side] = col+1
+  }
+  return columns
+}
+
+function focusVisit(path,pair,side) {
+  if (path.kind === 'screen') return {}
+  const shot = pair[side]
+  const steps = path.steps.filter(p => p[side])
+  const at = steps.indexOf(pair)
+  const next = steps[at+1]?.[side]
+  if (named(pair)) {
+    // At a result, keep the same record in view on both devices, even
+    // when it is below the fold. A record outline is never a tap target.
+    const previous = steps.slice(0,at+1).reverse().find(p => p[side].recordId)?.[side]
+    if (!next || shot.recordId && shot.screenSiteId === shot.targetScreenSiteId) {
+      return {summary:next ? shot.humanLabel : path[side+'Summary'],
+        action:previous && {recordId:previous.recordId,result:true}}
+    }
+    // Describe the actions up to the subject of the edit, not an
+    // unrelated subsequent action on another record.
+    const actions = []
+    for (const p of steps.slice(at+1)) {
+      const step = p[side]
+      if (step.delayMs || step.interaction === 'tab') break
+      actions.push(step.humanLabel)
+      if (step.recordId || named(p) || actions.length === 2) break
+    }
+    return {summary:actions.join(' → ') || next.humanLabel,action:next}
+  }
+  const action = next?.controlId || next?.recordId ? next :
+    shot.recordId && shot.screenSiteId === shot.targetScreenSiteId ? {recordId:shot.recordId,result:true} : null
+  return {summary:next?.humanLabel || path[side+'Summary'],action}
+}
+
+function controls(model,view,set) {
+  const {path, pair, side, overview, playing} = view
+  const diff = model.comparison
+  const container = $('#context')
+  const visit = pair?.after || pair?.before
+  const current = path.stops.indexOf(pair)
+  const heading = overview ? path.title :
+    path.kind === 'screen' ? path.title : visitName(visit)
+  const canCompare = path.stops.length > 0
+  const hasRoute = path.kind !== 'screen' && (!overview || canCompare)
+  const showSteps = current >= 0 && path.stops.length > 1 && !overview
+  const destination = step => model.screens.find(s => s.site.screenSiteId === step.after.targetScreenSiteId)?.title
+  const two = path.keyframes.length === 2 && showSteps
+  const adjacent = two && destination(path.stops[1-current])
+  const featured = !mobile() && container.clientWidth > 960 && diff.featured.length <= 3 ? diff.featured : []
+  const focus = container.contains(document.activeElement) && document.activeElement.id
+  const buttons = adjacent ? `
+    <div class="compareSteps">
+      <button id="compareJump">${current ? icon('back') : ''}${escape(adjacent)}${current ? '' : icon('next')}</button>
+    </div>` : showSteps ? `
+    <div class="compareSteps">
+      <button id="comparePrev" aria-label="Previous view" ${current <= 0 ? 'disabled' : ''}>${icon('back')}</button>
+      <label class="choice"><b>${current+1} of ${path.stops.length}</b>
+        <select id="compareVisit" aria-label="View">${path.stops.map((p,i) =>
+          new Option(visitName(p.after), i, p === pair).outerHTML).join('')}</select>
+      </label>
+      <button id="compareNext" aria-label="Next view" ${current === path.stops.length-1 ? 'disabled' : ''}>${icon('next')}</button>
+      <button id="comparePlay">${playing?'Pause':'Play'}</button>
+    </div>` : ''
+  container.innerHTML = `<div class="compareControls">
+    ${featured.map(p => `<button data-review="${diff.paths.indexOf(p)}" aria-pressed="${p===path}">${escape(p.title)}</button>`).join('')}
+    <label class="choice"><b>${featured.includes(path)?'More':escape(path.title)}</b>
+      <select id="comparePath" aria-label="Choose a journey or screen">${pathMenu(diff,path)}</select>
+    </label>
+    ${!path.reason ? '<span class="compareScope">Same sample and device</span>' : ''}
+    ${hasRoute ? `<button id="routeMode" aria-pressed="${overview}">${overview?'Compare views':'Full journey'}</button>` : ''}
+    <button id="compareInfo" aria-expanded="${!!view.info}">Details</button>
+    </div>
+    <div class="comparisonHeading"><h2>${escape(heading)}</h2>
+      ${path.reason ? `<span>${escape(path.reason)}</span>` : ''}
+      ${buttons}
+      ${!overview && paired(pair) && mobile() ? `<div class="compareSides">${['Both','Before','After'].map((name,i) =>
+        `<button data-side="${i}" aria-pressed="${side===i}">${name}</button>`).join('')}</div>` : ''}
+    </div>`
+  const choose = index => set({path:diff.paths[index],pair:null,overview:false,side:0,info:false})
+  $('#comparePath').onchange = e => choose(e.target.value)
+  for (const b of container.querySelectorAll('[data-review]')) b.onclick = () => choose(b.dataset.review)
+  if ($('#routeMode')) $('#routeMode').onclick = () => set({overview:!overview, pair:overview && current < 0 ? path.stops[0] : pair})
+  if ($('#compareJump')) $('#compareJump').onclick = () => view.cycle(current ? -1 : 1)
+  for (const b of container.querySelectorAll('[data-side]')) b.onclick = () => set({side:Number(b.dataset.side)})
+  $('#compareInfo').onclick = () => set({info:!view.info})
+  if ($('#compareNext')) {
+    $('#comparePrev').onclick = () => view.cycle(-1)
+    $('#compareNext').onclick = () => view.cycle(1)
+    $('#compareVisit').onchange = e => set({pair:path.stops[e.target.value]})
+    $('#comparePlay').onclick = () => set({playing:!playing,pair:current===path.stops.length-1 ? path.stops[0] : pair})
+  }
+  if (focus) document.getElementById(focus)?.focus({preventScroll:true})
   const panel = $('#panel')
   panel.classList.add('compareNotes')
   panel.hidden = !view.info
   if (!view.info) return
-  const rows = path.steps.filter(p => p.before && p.after && p.before.humanLabel !== p.after.humanLabel)
-  // Keep each assertion on the visit where the runner checked it. In
-  // particular "remove" and "undo" can both be true in the same journey.
-  const checks = path.steps.map((pair,index) => {
-    const groups = sides.map(side => {
-      const step = pair[side]
-      if (!step?.verifiedConditions.length) return ''
-      return `<div class="visitChecks"><small>${side === 'before' ? 'Before' : 'After'}</small>
-        ${step.verifiedConditions.map(check => `<code>${escape(check)}</code>`).join('')}</div>`
-    }).join('')
-    if (!groups) return ''
-    return `<div class="visitEvidence"><button data-check="${index}">${escape(titleOf(pair))} ${icon('next')}</button>${groups}</div>`
+  const checks = path.steps.map((p,i) => {
+    const rows = sides.map(k => p[k]?.verifiedConditions.length ? `
+      <b>${sideName(k)}</b>${p[k].verifiedConditions.map(c => '<code>'+escape(c)+'</code>').join('')}` : '').join('')
+    return rows ? `<div class="visitEvidence"><button data-check="${i}">${escape(visitName(p.after||p.before))}${icon('next')}</button>${rows}</div>` : ''
   }).join('')
-  const outcome = path.beforeSummary || path.afterSummary ? `
-    <div class="compareResult"><b>Before</b>${escape(path.beforeSummary || 'No earlier journey')}</div>
-    <div class="compareResult"><b>After</b>${escape(path.afterSummary || 'No longer captured')}</div>` : ''
   panel.innerHTML = `<div class="compareHeading"><b>${escape(path.title)}</b>
-    <button aria-label="Close changes">${icon('close')}</button></div>
-    <div class="compareBody">
-      ${outcome}
-      ${rows.map(p=>`<p>${escape(p.before.humanLabel)} <span>→</span> <b>${escape(p.after.humanLabel)}</b></p>`).join('')}
-      <p class="comparisonScope">${escape(diff.inputs)}</p>
-      ${checks?`<details class="checkedVisits"><summary>What the build verified</summary>${checks}</details>`:''}
-      <h3>Across the app</h3>
-      ${diff.changes.map(c => `<p>${escape(c)}</p>`).join('')}
-      <p class="comparisonScope">Task results cover compiled actions on sample data. Physical taps need separate verification.</p>
+    <button aria-label="Close details">${icon('close')}</button></div><div class="compareBody">
+    <p>${escape(diff.inputs)}</p>
+    ${checks ? '<h3>Checked on this route</h3>'+checks : ''}
+    <details><summary>Build diagnostics</summary>${diff.changes.map(c => '<p>'+escape(c)+'</p>').join('')}</details>
     </div>`
   panel.querySelector('button').onclick = () => set({info:false})
-  for (const link of panel.querySelectorAll('[data-check]')) link.onclick = () => {
-    const index = Number(link.dataset.check)
-    const paired = comparedVisits(view).indexOf(path.steps[index])
-    set(paired < 0 ? {allVisits:true, index, info:false} : {index:paired, info:false})
-  }
-}
-
-// The compiler pairs visits. A missing side is a change to the path, not
-// permission to borrow the picture from a neighbouring visit.
-function pairAt(path, index, side) {
-  if (index === -1) return {step:path.outcome[side]}
-  const step = path.steps[index][side]
-  const following = path.steps.slice(index + 1).find(p => p[side])
-  const next = following?.[side]
-  // Position both views on the same recorded subject when the older
-  // bundle has geometry but no input identity. Never fabricate a button.
-  const subject = next && !next.interaction && following.after?.recordId
-    ? following.after.recordId
-    : !next?.controlId && step?.screenSiteId === step?.targetScreenSiteId && step?.recordId
-  const context = subject ? {recordId:subject} : null
-  return {step, next, context}
-}
-
-function titleOf(pair) {
-  const a = pair.before?.humanLabel, b = pair.after?.humanLabel
-  if (!a) return b + ' · After only'
-  if (!b) return a + ' · Before only'
-  return a === b ? b : a + ' → ' + b
-}
-
-function controls(model, path, index, view, set) {
-  const container = $('#context')
-  const diff = model.comparison
-  const visits = comparedVisits(view)
-  const sequence = visits.length > 1
-  const options = visits.map((p,i) =>
-    `<option value="${i}" ${i === index?'selected':''}>${i+1} · ${escape(p === path.outcome ? 'Outcome' : titleOf(p))}</option>`).join('')
-  const end = index === visits.length - 1
-  const hasDetours = path.outcome && path.steps.some(p=>!p.before || !p.after)
-  const controls = `<div class="compareControls">
-    <label class="choice"><b>${escape(path.title)}</b>
-      <select aria-label="Compare journey or screen" id="comparePath">${pathMenu(diff.paths,path,view.allPaths)}</select>
-    </label>
-    ${sequence?`<div class="compareSteps">
-      <button id="comparePrev" aria-label="Previous step" ${index?'':'disabled'}>${icon('back')}</button>
-      <label class="choice"><b>${index + 1} of ${visits.length}</b>
-        <select id="compareVisit" aria-label="Step">${options}</select>
-      </label>
-      <button id="compareNext" aria-label="Next step" ${end?'disabled':''}>${icon('next')}</button>
-      <button id="comparePlay" aria-label="${view.playing?'Pause':'Play'} journey">${view.playing?'Pause':'Play'}</button>
-    </div>`:''}
-    ${hasDetours?`<button id="compareDetours">${view.allVisits?'Paired steps':'All steps'}</button>`:''}
-    <span class="compareScope">${escape(diff.inputs)}</span>
-    <button id="compareInfo" aria-expanded="${!!view.info}">Changes</button>
-    ${mobile()?`<div class="compareSides">${['Both','Before','After'].map((s,i) =>
-      `<button data-side="${i}" aria-pressed="${i === view.side}">${s}</button>`).join('')}</div>`:''}
-  </div>`
-  const focused = container.contains(document.activeElement) ? document.activeElement.id : ''
-  container.innerHTML = controls
-  $('#comparePath').onchange = e => {
-    if (e.target.value !== 'more') return set({path:diff.paths[e.target.value], index:0, allVisits:false})
-    set({allPaths:!view.allPaths})
-    try { $('#comparePath').showPicker() } catch { $('#comparePath').focus() }
-  }
-  if (hasDetours) $('#compareDetours').onclick = () => set({allVisits:!view.allVisits,index:0})
-  showChanges(diff,path,view,set)
-  $('#compareInfo').onclick = () => set({info:!view.info})
-  for (const btn of container.querySelectorAll('[data-side]')) {
-    btn.onclick = () => set({side:Number(btn.dataset.side)})
-  }
-  if (sequence) {
-    $('#comparePrev').onclick = () => set({index:index-1})
-    $('#compareNext').onclick = () => set({index:index+1})
-    $('#compareVisit').onchange = e => set({index:Number(e.target.value)})
-    $('#comparePlay').onclick = () => set({playing:!view.playing, index:end?0:index})
-  }
-  if (focused) document.getElementById(focused)?.focus({preventScroll:true})
+  for (const b of panel.querySelectorAll('[data-check]')) b.onclick = () =>
+    set({pair:path.steps[b.dataset.check],side:0,info:false,overview:false})
 }
 
 function frame(model, path, step, side) {
@@ -159,101 +188,146 @@ function frame(model, path, step, side) {
   }
 }
 
-function present(model, path, index, side) {
-  const {step,next,context} = pairAt(path,index,side)
+
+function phone(model,path,pair,side) {
+  const shot = pair[side]
+  const {summary='',action} = focusVisit(path,pair,side)
   const el = document.createElement('article')
   el.className = 'phone current comparisonPhone ' + side
-  const screen = step && frame(model,path,step,side)
-  const title = side === 'before' ? 'Before' : 'After'
-  const action = index === -1 ? path[side+'Summary'] : path.kind === 'screen' ? path.title : !step ? '' :
-    next ? 'Next · ' + next.humanLabel : 'End of journey'
-  el.setAttribute('aria-label', [title,action].filter(Boolean).join(' · '))
-  el.innerHTML = `<div class="revision"><b>${title}</b><span>${escape(action)}</span></div>
-    <div class="pairDevice"></div>`
+  const screen = frame(model,path,shot,side)
+  const title = sideName(side)
+  el.setAttribute('aria-label', [title,summary].filter(Boolean).join(' · '))
+  el.innerHTML = `<div class="revision"><b>${title}</b><span>${escape(summary)}</span></div><div class="pairDevice"></div>`
   const slot = el.querySelector('.pairDevice')
-  const paint = () => {
-    // Older builds don't carry the previous hardware profile. Preserve the
-    // measured aspect ratio and don't draw a different model's cutout.
-    if (screen.boxes?.deviceProfileId && screen.boxes.deviceProfileId !== screen.device?.profileId) {
-      screen.device = model.graph.deviceProfiles.find(p => p.profileId === screen.boxes.deviceProfileId)
-    }
-    slot.innerHTML = device(screen,true)
+  if (!screen) {
+    slot.innerHTML = `<div class="missing">No ${escape(model.appearance)} capture</div>`
+    return el
+  }
+  slot.innerHTML = device(screen,true)
+  if (screen.ref.elementBoxesPbPath) model.loadScreen(screen,true).then(() => {
+    if (!el.isConnected) return
     const profile = model.graph.deviceProfiles[0]
+    if (screen.boxes?.deviceProfileId && screen.boxes.deviceProfileId !== profile?.profileId) screen.device = null
+    slot.innerHTML = device(screen,true)
     if (profile && (screen.width !== profile.logicalWidthPt || screen.height !== profile.logicalHeightPt)) {
       const ratio = Math.min((profile.logicalWidthPt+20)/(screen.width+20), (profile.logicalHeightPt+20)/(screen.height+20))
       const rendered = slot.querySelector('.device')
-      if (rendered) {
-        rendered.style.transformOrigin = 'top left'
-        rendered.style.transform = `scale(${ratio})`
-      }
+      rendered.style.transformOrigin = 'top left'
+      rendered.style.transform = 'scale('+ratio+')'
     }
-    if (screen) inspect(el,screen,{current:true, action:context || next})
-  }
-  if (!screen) {
-    slot.innerHTML = `<div class="missing">No ${escape(model.appearance || '')} capture</div>`
-  } else {
-    paint()
-    if (screen?.ref.elementBoxesPbPath) model.loadScreen(screen,true).then(() => {
-      if (el.isConnected) paint()
-    }).catch(error => {
-      if (error.name !== 'AbortError' && el.isConnected) el.querySelector('.revision span').textContent = 'Geometry unavailable'
-    })
-  }
+    inspect(el,screen,{current:true, action})
+  }).catch(error => {
+    if (error.name !== 'AbortError' && el.isConnected) el.querySelector('.revision span').textContent = 'Geometry unavailable'
+  })
   return el
 }
 
+function routeSheet(model,path,set,width,height) {
+  const rows = sides.map(side => ({side,steps:route(path,side)})).filter(r=>r.steps.length)
+  const portrait = mobile(), pitch = width+(portrait?48:146), nodes = []
+  const columns = columnsFor(path,rows)
+  const length = Math.max(...columns.values())+1
+  const zoom = Math.min(.72,($('#stage').clientWidth-84)/(length*pitch-146))
+  const rowHeight = height+(portrait ? 225 : Math.max(305,92/Math.max(.02,zoom)))
+  for (const [row,{side,steps}] of rows.entries()) {
+    const heading = document.createElement('div')
+    heading.className = 'routeHeading'
+    heading.style.cssText = portrait ? `left:${row*pitch}px` : `top:${row*rowHeight}px`
+    heading.innerHTML = `<b>${sideName(side)}</b><span>${escape(path[side+'Summary'])}</span>`
+    nodes.push(heading)
+    for (const [i,{pair,label}] of steps.entries()) {
+      const shot = pair[side], screen = frame(model,path,shot,side)
+      const title = label || shot.stateSummary
+      const col = columns.get(pair)
+      const el = document.createElement('article')
+      el.className = 'phone routePhone ' + side
+      el.style.cssText = `left:${(portrait?row:col)*pitch}px;top:${(portrait?col:row)*rowHeight}px;width:${width}px;height:${height}px;--size:1`
+      el.innerHTML = device(screen) + `<span class="routeCaption">${i+1} · ${escape(title)}</span>`
+      if (i) {
+        const distance = col-columns.get(steps[i-1].pair)
+        const size = portrait ? 'height:'+(rowHeight*distance-height-138) : 'width:'+(pitch*distance-width-54)
+        el.insertAdjacentHTML('beforeend', `<span class="${portrait?'routeDown':'routeArrow'}" style="${size}px"></span>`)
+      }
+      el.tabIndex = 0
+      el.setAttribute('role','button')
+      el.setAttribute('aria-label',sideName(side)+' · '+title)
+      el.onclick = () => set({overview:false,pair,side:0})
+      nodes.push(el)
+    }
+  }
+  $('#phones').replaceChildren(...nodes)
+  if (portrait) {
+    const scale = Math.min(.65,($('#stage').clientWidth-24)/(rows.length*pitch-48))
+    move(($('#stage').clientWidth-(rows.length*pitch-48)*scale)/2,66,scale)
+  } else fitBounds({left:0,top:0,right:length*pitch-146,bottom:(rows.length-1)*rowHeight+height},
+    {padding:42,header:54,maxZoom:.72})
+}
+
+function initialPair(path,q) {
+  const capture = q.get('compareCapture')
+  if (capture) return path.stops.find(s => s.after.checkpoint?.key === capture)
+  if (q.has('compareStep')) {
+    const pair = path.steps[Number(q.get('compareStep'))]
+    // Old links used ordinal positions across different builds. Only
+    // restore one if it still identifies a comparable moment.
+    if (q.has('compareWorld') || path.stops.includes(pair)) return pair
+  }
+  return path.stops[0]
+}
+
 export function renderComparison(model,state,draw) {
-  const diff = model.comparison, query = state.compareParams
-  const path = diff.paths.find(p => p.name === query.get('comparePath') &&
-    (!query.has('compareWorld') || p.world === query.get('compareWorld'))) ||
-    diff.paths.find(p => p.kind === 'journey' && p.steps.some(s => s.difference === 'Label changed')) ||
-    diff.paths.find(p => p.kind === 'journey') || diff.paths[0]
-  const view = state.compare ||= {path, index:Number(query.get('compareStep')), side:0, playing:false,allVisits:query.has('compareAll')}
-  const visits = comparedVisits(view)
-  const index = Number.isInteger(view.index) && view.index >= 0 && view.index < visits.length ? view.index : 0
-  query.set('comparePath', view.path.name)
-  query.set('compareWorld', view.path.world)
-  query.set('compareStep', index)
-  if (view.allVisits) query.set('compareAll','1')
-  else query.delete('compareAll')
+  const diff = model.comparison, q = state.compareParams
+  const selected = diff.paths.find(p=>p.name===q.get('comparePath') && (!q.has('compareWorld') || p.world===q.get('compareWorld')))
+  const first = selected || diff.featured[0] || diff.paths.find(p=>p.stops.length) || diff.paths[0]
+  const view = state.compare ||= {path:first,pair:initialPair(first,q),side:Number(q.get('compareSide'))||0,
+    overview:q.has('compareAll'),playing:false}
+  const {path} = view
+  const pair = view.pair ||= path.stops[0] || path.steps[0]
+  const index = path.stops.indexOf(pair)
+  if (!path.stops.length && !q.has('compareStep') && path.kind !== 'screen') view.overview = true
   const set = patch => {
-    Object.assign(view, {playing:false}, patch)
+    Object.assign(view,{playing:false},patch)
+    if (patch.pair && !patch.overview) q.set('compareStep',view.path.steps.indexOf(patch.pair))
+    if (patch.path) q.delete('compareStep')
     draw()
   }
+  view.cycle = n => {
+    const next = path.stops[index+n]
+    if (next) set({pair:next,overview:false})
+  }
   clearTimeout(view.timer)
-  controls(model,view.path,index,view,set)
-  const current = visits[index]
-  const available = sides.filter(side => current[side])
-  const shown = mobile() && view.side && current[sides[view.side-1]] ? [sides[view.side-1]] : available
-  const phones = $('#phones')
+  controls(model,view,set)
+  for (const k of [...q.keys()]) if (k.startsWith('compare')) q.delete(k)
+  q.set('compare','1')
+  q.set('comparePath',path.name)
+  q.set('compareWorld',path.world)
+  if (view.overview) q.set('compareAll','1')
+  else if (named(pair)) q.set('compareCapture',pair.after.checkpoint.key)
+  else q.set('compareStep',path.steps.indexOf(pair))
+  if (view.side) q.set('compareSide',view.side)
   const profile = model.graph.deviceProfiles[0]
-  const width = (profile?.logicalWidthPt || 402) + 20
-  const height = (profile?.logicalHeightPt || 874) + 20
-  const gap = mobile() ? 30 : 76
-  phones.replaceChildren(...shown.map((side,i) => {
-    const el = present(model,view.path,view.path.steps.indexOf(current),side)
+  const width = (profile?.logicalWidthPt || 402)+20
+  const height = (profile?.logicalHeightPt || 874)+20
+  if (view.overview) return routeSheet(model,path,set,width,height)
+  const available = sides.filter(side => pair[side])
+  const shown = mobile() && view.side && pair[sides[view.side-1]] ? [sides[view.side-1]] : available
+  const gap = mobile() ? 32 : 82
+  const phones = shown.map((side,i) => {
+    const el = phone(model,path,pair,side)
+    if (mobile() && available.length === 2 && !view.side) {
+      el.onclick = () => set({side:sides.indexOf(side)+1})
+    }
     el.style.cssText = `left:${i*(width+gap)}px;top:0;width:${width}px;height:${height}px;--size:1`
     return el
-  }))
-  const bounds = {left:0,top:0,right:(width+gap)*shown.length-gap,bottom:height}
-  fitBounds(bounds, {padding:mobile()?12:28, header:mobile()?78:80, maxZoom:1.15})
-  const control = $('#comparePlay')
-  if (view.playing && index+1 < visits.length) {
-    const next = visits[index+1]
-    const duration = next.after?.delayMs || next.before?.delayMs || 1800
+  })
+  $('#phones').replaceChildren(...phones)
+  fitBounds({left:0,top:0,right:(width+gap)*shown.length-gap,bottom:height},
+    {padding:mobile()?12:24,header:mobile()?74:82,maxZoom:1.15})
+  if (view.playing && index+1<path.stops.length) {
+    const control = $('#comparePlay')
     view.timer = setTimeout(() => {
-      if (control?.isConnected && !document.hidden) set({index:index+1,playing:index+2<visits.length})
+      if (control?.isConnected && !document.hidden) set({pair:path.stops[index+1],playing:index+2<path.stops.length})
       else view.playing = false
-    },duration)
-  }
-  view.cycle = n => {
-    if (index+n >= 0 && index+n < visits.length) set({index:index+n})
-  }
-  const delta = current.difference
-  if (delta && delta !== 'Earlier input unverified') {
-    const note = document.createElement('span')
-    note.className = 'stepDelta'
-    note.textContent = delta
-    $('.compareControls').append(note)
+    },2400)
   }
 }

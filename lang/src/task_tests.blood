@@ -123,6 +123,42 @@ test "an inserted trip to details preserves comparison by action and record acro
     assert pairs[2].difference.contains("Tap")
 }
 
+test "a saved list can become the first screen without changing the question under review" {
+    let saved = JourneyCheckpoint { key: "saved", title: "Saved books" }
+    let opened = CompiledJourneyStepRecord {
+        screen_site_id: "Shelf", action_name: "list", target_screen_site_id: "Shelf", checkpoint: .Some(saved.clone()),
+    }
+    let start = CompiledJourneyStepRecord {
+        screen_site_id: "Shelf", action_name: "", target_screen_site_id: "Shelf", checkpoint: .Some(saved.clone()),
+    }
+    let matches = align_visits([opened.clone()], [start.clone()])
+    assert matches.len() == 1
+    let unrelated = start.clone()
+    unrelated.target_screen_site_id = "Search"
+    assert align_visits([opened.clone()], [unrelated]).len() == 2
+    let another = start.clone()
+    another.record_id = "other"
+    assert align_visits([opened], [another]).len() == 2
+}
+
+test "two versions of a journey must use the same sample and records" {
+    let first = CompiledJourneyStepRecord {
+        target_screen_site_id: "Shelf", screen_site_id: "Search", record_id: "a", interaction: "tap", action_name: "add",
+    }
+    let base = ApplicationScreenGraph { sample_hash: "books", journeys: [CompiledJourneyRecord {
+        journey_id: "save", start_screen_site_id: "Search", world_name: "preview", steps: [first],
+    }] }
+    let next = base.clone()
+    next.journeys[0].steps[0].record_id = "b"
+    let changed = comparison_paths(base, next)
+    assert changed[0].reason == "Different records"
+    for visit in changed[0].steps { assert visit.before.is_none() || visit.after.is_none() }
+    next.sample_hash = ""
+    assert comparison_paths(base, next)[0].reason == "Sample data unverified"
+    next.sample_hash = "more books"
+    assert comparison_paths(base, next)[0].reason == "Different sample data"
+}
+
 test "a small icon may have a full hit shape, but an explicitly tiny rectangle is rejected" {
     let source = r#"module RowActions;
 tokens { space iconSize 26; hitTarget minimum 44; icon add "plus"; }

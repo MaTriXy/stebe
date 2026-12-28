@@ -77,6 +77,7 @@ priv fn bind_journeys(
         }
     }
     let pending = pending_sheet_previews(graph)
+    let copies = build_copy_text_map(proj.modules)
     let journeys = proj.app.journeys
     if journeys.len() != app.journeys.len() {
         fail bundle_error(m.file_path, "unable to resolve every checked journey")
@@ -130,7 +131,14 @@ priv fn bind_journeys(
             expect_capture(mut targets, "journey.${j.name}.start", j.world_name, .JourneyStart(ji))?
         }
         for rs in j.steps {
-            if rs.kind == "capture" { continue }
+            if rs.kind == "capture" {
+                let key = rs.action_name
+                let point = JourneyCheckpoint { key: key.clone(), title: copies.lookup(key) ?? rs.human_label.clone() }
+                let count = record.steps.len()
+                if count == 0 { record.initial_checkpoint = .Some(move point) }
+                else { record.steps[count-1].checkpoint = .Some(move point) }
+                continue
+            }
             // This bundle is emitted only after the compiled runner succeeded.
             // Preserve when a fact was checked. A later input can reverse it.
             if rs.kind == "assert" {

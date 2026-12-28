@@ -1,5 +1,28 @@
-import { visits } from './journey.js'
+import { journeyPosition } from './journey.js'
 import { $, button, count, escape, icon, mobile } from './ui.js'
+
+export function renderAppHeader({graph, profile, appearance, locked}, entry) {
+  $('#profileMenu').hidden = !profile
+  if (profile) {
+    $('#profileMenu span').textContent = profile.device
+    $('#profileMenu small').textContent = profile.textSize
+  }
+  const title = entry?.name || graph.appDisplayName || graph.appIdentifier
+  const name = $('#appMenu b')
+  name.textContent = title
+  const backend = graph.renderBackend
+  if (backend === 'stebe_lang_native_catalyst' || backend === 'stebe_lang_native_simulator') {
+    const source = document.createElement('small')
+    source.textContent = backend === 'stebe_lang_native_catalyst' ? 'Mac preview' : 'iOS Simulator'
+    name.append(source)
+  }
+  document.title = title + ' · Stebe'
+  const night = appearance === 'dark'
+  document.body.classList.toggle('night',night)
+  $('#appearance span').textContent = night ? 'Dark' : 'Light'
+  $('#appearance').disabled = locked
+  $('#appearance').title = locked ? 'Single appearance' : 'Change app appearance (D)'
+}
 
 function choice(id, title, label, options) {
   return `<label class="choice"><b>${escape(label)}</b>
@@ -10,7 +33,7 @@ function samplePicker(model, journey) {
   const {device:profile, ref} = model.tree.entry
   const size = model.graph.dynamicTypePresets.find(p => p.presetId === ref.dynamicTypeSize)
   const detail = [profile?.displayName, size?.presetId !== 'default' && size?.displayName].filter(Boolean)
-  const device = `<span class="profile">${escape(detail.join(' · '))}</span>`
+  const device = model.profile ? '' : `<span class="profile">${escape(detail.join(' · '))}</span>`
   if (journey) return device
   if (model.worlds.length < 2) return device
   const worldLabel = id => model.tree.entry.site.stackedStates.find(s => s.scenarioId === id)?.displayTitle || id
@@ -36,16 +59,15 @@ function routes(screen) {
 }
 
 export function context(model, state) {
-  const {focus, branch, journey, step, component} = state
+  const {focus, branch, journey, component} = state
   const root = focus?.root || branch || state.region?.root
   let label = ''
   if (journey) {
-    const stops = visits(state)
-    const index = stops.findIndex(s => s.index === step)
-    const options = stops.map((s,i) => new Option(`${i+1} · ${s.label} → ${s.title}`, s.index, i === index).outerHTML)
+    const {steps, index} = journeyPosition(state)
+    const options = steps.map((s,i) => new Option(`${i+1} · ${s.label} → ${s.title}`, s.index, i === index).outerHTML)
     label = `<button data-do="closeJourney" aria-label="Close journey">${icon('close')}</button>
       <strong>${escape(journey.title)}</strong>
-      ${choice('visit','Journey step',`${index+1} / ${stops.length}`, options.join(''))}
+      ${choice('visit','Journey step',`${index+1} / ${steps.length}`, options.join(''))}
       ${journey.stops.some(s => s.delayMs) ? `<button data-do="timing" aria-pressed="${!!state.timing}">Timing</button>` : ''}
       <button data-do="path">${state.path?'Steps':'In tree'}</button>`
   } else if (component) {

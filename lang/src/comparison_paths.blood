@@ -1,21 +1,24 @@
 namespace stebe
 
-// A journey is an ordered sequence, not a bag of screen IDs. Align the
-// actions that brought the user here. Never use copy, filenames or pixels
-// as identifiers. Equal-looking rows can have different consequences.
+// Prefer explicit checkpoints over incidental matches such as two back
+// buttons. Different routes can reach the same question on the same screen.
 priv fn same_visit(a: CompiledJourneyStepRecord, b: CompiledJourneyStepRecord) -> bool {
-    if a.screen_site_id != b.screen_site_id || a.action_name != b.action_name { return false }
-    if a.interaction.is_empty() || b.interaction.is_empty() { return true }
-    a.record_id == b.record_id
+    if a.target_screen_site_id != b.target_screen_site_id || a.target_state_id != b.target_state_id ||
+        a.record_id != b.record_id { return false }
+    if a.checkpoint is .Some(left) {
+        let .Some(right) = b.checkpoint else { return false }
+        return left.key == right.key
+    }
+    if b.checkpoint.is_some() || a.interaction.is_empty() || b.interaction.is_empty() { return false }
+    a.screen_site_id == b.screen_site_id && a.action_name == b.action_name
 }
 
 priv fn step_change(a: CompiledJourneyStepRecord, b: CompiledJourneyStepRecord) -> str {
-    if a.target_screen_site_id != b.target_screen_site_id { return "Destination changed" }
+    if a.checkpoint.is_some() && b.checkpoint.is_some() { return "" }
     if !a.interaction.is_empty() && !b.interaction.is_empty() && a.interaction != b.interaction {
         return "${humanize_ident(a.interaction)} → ${humanize_ident(b.interaction)}"
     }
     if a.human_label != b.human_label { return "Label changed" }
-    if a.interaction.is_empty() || b.interaction.is_empty() { return "Earlier input unverified" }
     if a.delay_ms != b.delay_ms { return "Timing changed" }
     if a.state_summary != b.state_summary { return "State changed" }
     ""
@@ -31,9 +34,12 @@ fn align_visits(before: Vec<CompiledJourneyStepRecord>, after: Vec<CompiledJourn
         for y in 0..m {
             let j = m - y - 1
             let k = i * stride + j
-            if same_visit(before[i], after[j]) { scores[k] = scores[k + stride + 1] + 1 }
-            else if scores[k + stride] > scores[k + 1] { scores[k] = scores[k + stride] }
-            else { scores[k] = scores[k + 1] }
+            scores[k] = if scores[k + stride] > scores[k + 1] { scores[k + stride] } else { scores[k + 1] }
+            if same_visit(before[i], after[j]) {
+                let weight = if before[i].checkpoint.is_some() { n + m + 1 } else { 1u64 }
+                let paired = scores[k + stride + 1] + weight
+                if paired > scores[k] { scores[k] = paired }
+            }
         }
     }
     let visits = Vec.new<ComparedStep>()
@@ -41,7 +47,8 @@ fn align_visits(before: Vec<CompiledJourneyStepRecord>, after: Vec<CompiledJourn
     let j = 0u64
     while i < n || j < m {
         let k = i * stride + j
-        if i < n && j < m && same_visit(before[i], after[j]) {
+        let weight = if i < n && before[i].checkpoint.is_some() { n + m + 1 } else { 1u64 }
+        if i < n && j < m && same_visit(before[i], after[j]) && scores[k] == scores[k + stride + 1] + weight {
             visits.push(ComparedStep { before: .Some(before[i].clone()), after: .Some(after[j].clone()),
                 difference: step_change(before[i], after[j]) })
             i += 1
@@ -81,6 +88,7 @@ priv fn journey_visits(graph: ApplicationScreenGraph, j: CompiledJourneyRecord) 
     if first.is_empty() { first = captures_for(graph, j.start_screen_site_id, j.world_name) }
     let visits = Vec.new<CompiledJourneyStepRecord>()
     let start = opening(j.start_screen_site_id, j.world_name, move first)
+    start.checkpoint = j.initial_checkpoint.clone()
     start.verified_conditions = j.initial_conditions.clone()
     visits.push(move start)
     let dedicated = for step in j.steps { if !step.captures.is_empty() { break true } } else { false }
@@ -148,7 +156,26 @@ priv fn visits(p: ComparedPath) -> Vec<CompiledJourneyStepRecord> {
     move sequence
 }
 
+priv fn comparison_gap(before: ApplicationScreenGraph, after: ApplicationScreenGraph) -> str {
+    if before.sample_hash.is_empty() || after.sample_hash.is_empty() { return "Sample data unverified" }
+    if before.sample_hash != after.sample_hash { return "Different sample data" }
+    if before.render_backend != after.render_backend { return "Different renderers" }
+    if std.json.encode(before.device_profiles) != std.json.encode(after.device_profiles) { return "Different devices" }
+    if std.json.encode(before.dynamic_type_presets) != std.json.encode(after.dynamic_type_presets) { return "Different text sizes" }
+    ""
+}
+
+priv fn subjects(steps: Vec<CompiledJourneyStepRecord>) -> Vec<str> {
+    let ids = Vec.new<str>()
+    for step in steps {
+        if !step.record_id.is_empty() { push_unique_str(mut ids, step.record_id) }
+    }
+    ids.sort()
+    move ids
+}
+
 fn comparison_paths(before: ApplicationScreenGraph, after: ApplicationScreenGraph) -> Vec<ComparedPath> {
+    let gap = comparison_gap(before, after)
     let base = collect_paths(before)
     let old = Map.new<str, u64>()
     for i in 0..base.len() { old.insert(path_key(base[i]), i) }
@@ -161,10 +188,14 @@ fn comparison_paths(before: ApplicationScreenGraph, after: ApplicationScreenGrap
         let left = visits(base[i])
         let right = visits(p)
         p.before_summary = base[i].after_summary.clone()
-        p.steps = align_visits(left, right)
-        if p.kind != "screen" && !left.is_empty() && !right.is_empty() {
-            p.outcome = .Some(ComparedStep { before: .Some(left[left.len()-1].clone()),
-                after: .Some(right[right.len()-1].clone()), difference: "Outcome" })
+        p.reason = if !gap.is_empty() { gap.clone() }
+            else if subjects(left) != subjects(right) { "Different records" }
+            else { "" }
+        if p.reason.is_empty() {
+            p.steps = align_visits(left, right)
+        } else {
+            p.steps = align_visits(left, [])
+            p.steps.append_move(align_visits([], right))
         }
     }
     for p in base {

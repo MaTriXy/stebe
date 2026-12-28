@@ -320,7 +320,28 @@ In the app, mount `Inbox(store: model, account: model.personal)` as a tab or roo
 
 The map names the commands that receive a selection and the direct calls that omit it. `W_TASK_SELECTION` flags a task action or interruption that calls a store command without any selection parameter from a flow that has one. It also checks other actions in that flow with the same declared title and payload type, such as a swipe and a button. This is advisory. Some operations act independently of the current selection. A passing sample alone cannot establish where an opaque store command writes.
 
-For a sheet callback, leave the record argument open. In `present Details(message: message, save: store.file(_, account: account))`, the first argument comes from the sheet’s `save` effect when tapped. The remaining arguments must be selections. Stebe captures their values when the sheet opens. A child sheet can forward that callback with `save: save`. If the underlying account changes, the store can reject a stale save using the supplied account.
+### Binding a shared sheet to its store
+
+<!-- Written by AI on 2026.12.28 by model GPT-6.3 Astra. -->
+
+When every entrance to a sheet performs the same operation, bind it once on the sheet.
+
+```stebe
+sheet Details(
+    message: Message,
+    store: MailStore,
+    account: selection(Account),
+    save: effect(Message) = store.file(_, account: account),
+) {
+    Button(Words.save) { save(message); dismiss() }
+}
+```
+
+Every presenter writes `present Details(message: item, store: store, account: account);`. Stebe checks the store type, the command signature and the named selection. The sheet captures the account when it opens. The underscore receives the message when the user taps Save. Even if the current account changes, the operation still receives the original account. A child sheet can receive that same selection.
+
+The equals sign fixes the binding. Supplying `save:` at any call site is an error. For a command without selections use a reference such as `archive: effect(Message) = store.archive`. A flow can also present an editor with a fixed `onSave: commit(TaskDraft) = store.saveTask` and the usual failure handling.
+
+When the operation genuinely varies by caller, declare `save: effect(Message)` and pass `save: store.file(_, account: account)` at presentation. The first argument comes from the sheet. The remaining arguments must be selections. A child sheet can forward the callback with `save: save`.
 
 `stebe impact <project> model.personal` shows the connected flows and direct commands. The map and compiled graph record the bindings. Comparison reports a switch from one property to another.
 
@@ -362,12 +383,16 @@ For eligible painted text in the first viewport, a contrast range below 2∶1 pr
 
 ### Compare a change
 
-<!-- Written by AI on 2026.12.27 by GPT-6.3 Astra. -->
+<!-- Written by AI on 2026.12.28 by GPT-6.3 Astra. -->
 
-A rendered build compares against the previous publication at the same output. Pin a saved build with `stebe build Project --out Candidate --before Baseline`. The compiler includes the aligned journeys and original native captures in the output, plus `comparison.txt` for agents. The viewer can play the paired visits, and lets you choose a single screen or a whole journey. It shows a gap for a visit on just one side.
+A rendered build compares against the previous publication at the same output. Pin a saved build with `stebe build Project --out Candidate --before Baseline`. Stebe includes the original native captures and the aligned journeys in the build. Agents can read the same comparison in `comparison.txt`.
 
-Stebe matches journeys by name and provider and aligns actions by source site, action and record. A changed input method stays visible at the same decision. An older bundle may lack record IDs or a sample fingerprint. In that case the correspondence is provisional. Compare results on the same renderer, device, text size and appearance. Layout counts include repeated observations and can change when measurement improves.
+Stebe matches journeys by name and sample. It checks the sample fingerprint, renderer, device, text size and set of selected record IDs before pairing visits. A missing fingerprint or a mismatch keeps the routes separate. Matching sample files do not establish that business logic interprets those files identically.
 
-Open Changes to see the conditions each build checked and jump to the visit that established them. A condition belongs to the point where it ran. For example, removing a book and undoing that removal produce different checks on different visits. Older bundles may lack this detail. A recorded assertion describes execution against the chosen sample, without proving physical touch or keyboard behaviour.
+By default, the compiler aligns actions by source, action, destination and record. A changed gesture stays visible at the same decision. To name a particular moment, such as a saved list that opens directly in one version and takes a tap in the other, use `capture savedBooks;` in each journey. A declared copy key such as `capture Words.savedBooks;` gives the moment a readable title. The names must identify the same destination, state and record. A capture neither performs an action nor supplies its own image.
+
+In Compare, Full journey shows both routes, including visits unique to either revision. Details links each assertion to the visit where it ran. Removing a book and undoing the removal can produce opposite results on the same screen. These checks cover execution on the selected sample. Physical taps and keyboard behaviour still need separate verification.
+
+To switch devices without losing your place, pass a second rendered output with `stebe serve Project --out Candidate --before Baseline --profile Small`. Build each profile against its own matching baseline. The server requires the same project and source revision and retires the device picker when a build changes. Restart it with the updated profiles to compare them again.
 
 Use `stebe compare OriginalProject CandidateProject` for the structural check on two source trees. It reports dropped requirements even if the remaining controls compile.

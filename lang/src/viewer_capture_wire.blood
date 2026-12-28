@@ -134,6 +134,13 @@ fn JourneyStepCaptureRef.encode(m: JourneyStepCaptureRef) -> Vec<u8> {
     w.finish()
 }
 
+fn JourneyCheckpoint.encode(m: JourneyCheckpoint) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, m.key)
+    w.string(2, m.title)
+    w.finish()
+}
+
 fn CompiledJourneyStepRecord.encode(m: CompiledJourneyStepRecord) -> Vec<u8> {
     let w = proto.Writer.new()
     w.string(1, m.screen_site_id)
@@ -151,6 +158,7 @@ fn CompiledJourneyStepRecord.encode(m: CompiledJourneyStepRecord) -> Vec<u8> {
     w.string(13, m.interaction)
     for item in m.verified_conditions { w.present_string(14, item) }
     for item in m.alternative_control_ids { w.present_string(15, item) }
+    if m.checkpoint is .Some(item) { w.message(16, item.encode().view_of()) }
     w.finish()
 }
 
@@ -165,6 +173,7 @@ fn CompiledJourneyRecord.encode(m: CompiledJourneyRecord) -> Vec<u8> {
     for item in m.start_captures { w.message(7, item.encode().view_of()) }
     w.bool(8, m.is_test)
     for item in m.initial_conditions { w.present_string(9, item) }
+    if m.initial_checkpoint is .Some(item) { w.message(10, item.encode().view_of()) }
     w.finish()
 }
 
@@ -260,9 +269,9 @@ fn ComparedPath.encode(m: ComparedPath) -> Vec<u8> {
     w.string(3, m.world)
     w.string(4, m.kind)
     for item in m.steps { w.message(5, item.encode().view_of()) }
-    if m.outcome is .Some(item) { w.message(6, item.encode().view_of()) }
     w.string(7, m.before_summary)
     w.string(8, m.after_summary)
+    w.string(9, m.reason)
     w.finish()
 }
 
