@@ -87,21 +87,53 @@ pub struct ViewStructIr {
     pub body: Vec<NodeIr>
 }
 
+@derive(Eq, Show)
+pub enum MachineEffectIr {
+    Stay
+    Become { target: str }
+    Push { child_flow: str }
+    Pop
+    ResetToRoot
+    Return
+    Present { style: stebe.core.PresentationStyle, child_flow: str }
+    Call { store_name: str, operation_name: str, ok_target: str }
+    Notify { child_flow: str }
+    DiscardDraft { draft_name: str, next_state: Option<str> }
+}
+
+pub struct MachineTransitionIr {
+    pub event: str
+    pub is_user_controlled: bool
+    pub effect: MachineEffectIr
+}
+
 pub struct MachineStateIr {
     pub name: str
     pub is_initial: bool
-    pub transitions: Vec<(str, str)>
+    pub rendered_view: Option<str> = .None
+    pub transitions: Vec<MachineTransitionIr> = []
+}
+
+pub struct MachineLocalIr {
+    pub name: str
+    pub type_name: str
+    pub is_draft: bool
 }
 
 pub struct MachineIr {
     pub name: str
     pub states: Vec<MachineStateIr>
+    pub locals: Vec<MachineLocalIr> = []
+    pub needs_interfaces: Vec<str> = []
 }
 
 pub struct CopyEntryIr {
     pub key: str
     pub params: Vec<str>
     pub template: str
+    pub param_types: Vec<str> = []
+    pub plural_one: Option<str> = .None
+    pub plural_other: Option<str> = .None
 }
 
 pub struct CopyDeckIr {
@@ -114,6 +146,49 @@ pub struct TokenIr {
     pub name: str
     pub primary_value: str
     pub dark_value: Option<str>
+    pub design_system: str = ""
+    pub reduced_motion: Option<str> = .None
+    pub numeric_value: Option<i64> = .None
+}
+
+pub struct ViewStyleIr {
+    pub name: str
+    pub type_token: Option<str> = .None
+    pub color_token: Option<str> = .None
+    pub fill_token: Option<str> = .None
+    pub radius_token: Option<str> = .None
+    pub min_hit_token: Option<str> = .None
+}
+
+pub struct FailureIr {
+    pub name: str
+    pub cases: Vec<str> = []
+}
+
+pub struct ParamIr {
+    pub name: str
+    pub type_name: str
+    pub is_commit: bool = false
+}
+
+pub struct InterfaceMemberIr {
+    pub kind: stebe.core.StoreMemberKind
+    pub name: str
+    pub params: Vec<ParamIr> = []
+    pub return_type: Option<str> = .None
+    pub failure_types: Vec<str> = []
+    pub failure_type_name: Option<str> = .None
+}
+
+pub struct InterfaceIr {
+    pub name: str
+    pub members: Vec<InterfaceMemberIr> = []
+}
+
+pub struct ViewSignatureIr {
+    pub name: str
+    pub inputs: Vec<PropertyIr> = []
+    pub emits: Vec<str> = []
 }
 
 pub struct FileIr {
@@ -125,4 +200,13 @@ pub struct FileIr {
     pub views: Vec<ViewStructIr>
     pub machines: Vec<MachineIr>
     pub preserved_comments: Vec<str>
+    pub view_styles: Vec<ViewStyleIr> = []
+    pub failures: Vec<FailureIr> = []
+    pub extra_failures: Vec<FailureIr> = []
+    pub data_stores: Vec<InterfaceIr> = []
+    pub capabilities: Vec<InterfaceIr> = []
+    pub view_signatures: Vec<ViewSignatureIr> = []
+    pub known_copy_decks: Vec<str> = []
+    pub token_owners: Vec<(str, str)> = []
+    pub machine_needs: Vec<(str, Vec<str>)> = []
 }

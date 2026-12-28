@@ -130,3 +130,138 @@ test "clean verified Stebe emits idiomatic SwiftUI with compiler semantic anchor
     assert lifted_back.stebe_source.contains("export struct WelcomeCardView: View")
     assert !lifted_back.stebe_source.contains("stebeSemanticAnchor")
 }
+
+test "emitted Swift contains real design tokens, viewstyles, Observable copy, protocols, machine, models and @main Application" {
+    let src = std.text.join([
+        "module EmitterDemo;",
+        "/// Design system.",
+        "export designsystem DemoDesign {",
+        "    color ink #1A1A1A #F5F5F5;",
+        "    type titleStyle title2;",
+        "    space m 16;",
+        "    radius card 12;",
+        "    stroke hairline 1;",
+        "    hitTarget tap 44;",
+        "    motion settle spring(response: 0.3, damping: 0.85) reduced: dissolve(120ms);",
+        "    icon plus \"plus\";",
+        "}",
+        "/// Row style.",
+        "export viewstyle DemoRowStyle {",
+        "    type: titleStyle;",
+        "    color: ink;",
+        "}",
+        "/// Copy deck.",
+        "export copydeck DemoCopy {",
+        "    title = \"Items\";",
+        "    openCount(count: Int) = {",
+        "        one: \"{count} item\";",
+        "        other: \"{count} items\";",
+        "    };",
+        "}",
+        "/// Failure enum.",
+        "export failure SaveDemoFailure {",
+        "    case offline;",
+        "    case storageFull;",
+        "}",
+        "/// Clock capability.",
+        "export capability DemoClock {",
+        "    query nowEpochSeconds: Int;",
+        "}",
+        "/// Store protocol.",
+        "export datastore DemoStore needs { DemoClock } {",
+        "    query items: [DemoItem];",
+        "    request refresh() fails { offline, timeout };",
+        "    command save(commit draft: Draft<DemoItem>) fails SaveDemoFailure;",
+        "}",
+        "/// List view.",
+        "export struct DemoListView: View {",
+        "    let items: [DemoItem]",
+        "    emits {",
+        "        Refresh;",
+        "    }",
+        "    var body: some View {",
+        "        List {",
+        "            ForEach(items, id: \\.id) { item in",
+        "                Text(item.title)",
+        "                .viewstyle(DemoRowStyle)",
+        "            }",
+        "        }",
+        "        .navigationTitle(DemoCopy.title)",
+        "    }",
+        "}",
+        "/// Root flow.",
+        "export screenflow DemoRootFlow() needs { DemoStore } {",
+        "    initial state ready;",
+        "    at ready {",
+        "        show DemoListView() {",
+        "            Refresh -> call DemoStore.refresh() {",
+        "                Ok -> stay;",
+        "                Err(.offline) -> stay;",
+        "                Err(.timeout) -> stay;",
+        "            };",
+        "        }",
+        "    }",
+        "}",
+        "/// App root.",
+        "export application DemoApplication {",
+        "    root: DemoRootFlow();",
+        "    appworld live {",
+        "        DemoStore: LiveDemoStore;",
+        "        DemoClock: LiveDemoClock;",
+        "    }",
+        "    appworld preview {",
+        "        DemoStore: InMemoryDemoStore;",
+        "        DemoClock: FixedDemoClock;",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "EmitterDemo.stebe", source: src }])
+    assert !compiled.diagnostics.has_errors()
+    let (verified, vsink) = stebe.verify.verify_program(compiled.program)
+    assert !vsink.has_errors()
+    let emitted = emit_verified_program(compiled.program, move verified)
+    assert emitted.blocked_by_holes == 0u64
+    assert emitted.files.len() == 3u64
+    let module_src = emitted_file_contents(emitted.files, "EmitterDemo.swift")
+    let models_src = emitted_file_contents(emitted.files, "StebeModels.swift")
+    let app_src = emitted_file_contents(emitted.files, "Application.swift")
+    assert module_src.contains("public enum DemoDesign")
+    assert module_src.contains("Color(uiColor: UIColor")
+    assert module_src.contains("stebeColor(light: 0x1A1A1A, dark: 0xF5F5F5)")
+    assert module_src.contains("UIAccessibility.isReduceMotionEnabled")
+    assert module_src.contains("public static let titleStyle: Font = .title2")
+    assert module_src.contains("public static let tap: CGFloat = 44")
+    assert module_src.contains("public struct DemoRowStyle: ViewModifier")
+    assert module_src.contains("func viewstyle<Style: ViewModifier>")
+    assert module_src.contains("@Observable")
+    assert module_src.contains("public final class DemoCopy")
+    assert module_src.contains("applyCatalog")
+    assert module_src.contains("count == 1 ? \"{count} item\" : \"{count} items\"")
+    assert module_src.contains("public enum SaveDemoFailure: Error, Sendable, Equatable")
+    assert module_src.contains("public enum DemoStoreRefreshFailure: Error, Sendable, Equatable")
+    assert module_src.contains("public protocol DemoStore: AnyObject, Sendable")
+    assert module_src.contains("throws(SaveDemoFailure)")
+    assert module_src.contains("public protocol DemoClock: AnyObject, Sendable")
+    assert module_src.contains("public struct DemoRootFlowMachine: Sendable, Equatable")
+    assert module_src.contains("public private(set) var activeTicket: UInt64 = 0")
+    assert module_src.contains("beginRequest")
+    assert module_src.contains("completeRequest")
+    assert module_src.contains("extension DemoRootFlowHost: View")
+    assert module_src.contains("onEmit: { event in")
+    assert module_src.contains(".stebeSemanticAnchor(")
+    assert models_src.contains("public struct DemoItem: Identifiable, Sendable, Equatable")
+    assert models_src.contains("public struct Draft<Value: Sendable>")
+    assert app_src.contains("@main")
+    assert app_src.contains("DemoRootFlowHost(demoStore:")
+    assert app_src.contains("LiveDemoStore()")
+    assert app_src.contains("public final class LiveDemoClock: DemoClock")
+}
+
+
+fn emitted_file_contents(files: Vec<EmittedSwiftFile>, name: str) -> str {
+    for f in files {
+        if f.file_name == name { return f.contents.clone() }
+    }
+    ""
+}

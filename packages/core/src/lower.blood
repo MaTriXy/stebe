@@ -49,6 +49,19 @@ pub fn compile_program(files: [SourceFileInput]) -> CompileOutput {
     CompileOutput { program: program, diagnostics: sink, trees: trees }
 }
 
+/// Compile Stebe modules and validate in-memory `.proto` + `.textproto` contracts in the same pure pass.
+pub fn compile_program_with_contracts(
+    files: [SourceFileInput],
+    contracts: [ProtoContractInput],
+) -> CompileOutput {
+    let out = compile_program(files)
+    let contract_sink = validate_proto_contracts(contracts)
+    for item in contract_sink.items {
+        out.diagnostics.items.push(item.clone())
+    }
+    out
+}
+
 fn check_module_graph(modules: [ModuleHir], mut sink: DiagnosticSink) {
     let mod_index = Map.new<str, u64>()
     let i: u64 = 0u64
@@ -154,6 +167,47 @@ fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: Diagnosti
     }
 
     for m in modules {
+        // Proto/sampledata declaration hygiene (content validation runs when proto sources are provided)
+        for proto_path in m.proto_imports {
+            if !proto_path.ends_with(".proto") {
+                sink.push(
+                    DiagnosticCode.InvalidProtoContract,
+                    SourceSpan { file: m.file, start: 0u32, end: 0u32 },
+                    "Module `${m.name}` proto import `${proto_path}` must reference a `.proto` file.",
+                )
+            }
+        }
+        let sample_names = Set.new<str>()
+        for sample in m.sample_data {
+            if !sample_names.insert(sample.name.clone()) {
+                sink.push(
+                    DiagnosticCode.DuplicateSymbol,
+                    spans.get(sample.span),
+                    "Duplicate sampledata `${sample.name}` in module `${m.name}`.",
+                )
+            }
+            if m.proto_imports.is_empty() {
+                sink.push(
+                    DiagnosticCode.InvalidProtoContract,
+                    spans.get(sample.span),
+                    "`sampledata ${sample.name}` requires an imported `import proto \"...\";` schema.",
+                )
+            }
+            if !sample.file_path.ends_with(".textproto") {
+                sink.push(
+                    DiagnosticCode.InvalidProtoContract,
+                    spans.get(sample.span),
+                    "`sampledata ${sample.name}` source `${sample.file_path}` must be a `.textproto` file.",
+                )
+            }
+            if sample.proto_message.is_empty() {
+                sink.push(
+                    DiagnosticCode.InvalidProtoContract,
+                    spans.get(sample.span),
+                    "`sampledata ${sample.name}` must name its root proto message.",
+                )
+            }
+        }
         for ds in m.design_systems {
             check_designsystem(ds, spans, mut sink)
         }

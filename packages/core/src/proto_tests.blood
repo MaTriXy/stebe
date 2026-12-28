@@ -1,0 +1,237 @@
+/// Pure Blood tests for the `.proto` schema and `.textproto` fixture validator.
+namespace stebe.core
+
+fn sample_proto_schema_source() -> str {
+    std.text.join([
+        "syntax = \"proto3\";",
+        "package field.v1;",
+        "enum TaskPriority {",
+        "  TASK_PRIORITY_UNSPECIFIED = 0;",
+        "  TASK_PRIORITY_LOW = 1;",
+        "  TASK_PRIORITY_HIGH = 2;",
+        "}",
+        "message Task {",
+        "  string id = 1;",
+        "  string title = 2 [(buf.validate.field).required = true, (buf.validate.field).string = {min_len: 1, max_len: 20}];",
+        "  int32 days = 3 [(buf.validate.field).int32 = {gte: 1, lte: 30}];",
+        "  bool flagged = 4;",
+        "  TaskPriority priority = 5;",
+        "  repeated string labels = 6 [(buf.validate.field).repeated.max_items = 3];",
+        "}",
+        "message TaskCatalog {",
+        "  repeated Task tasks = 1;",
+        "  Id<Task> featured_task = 2;",
+        "}",
+        "",
+    ], "\n")
+}
+
+fn sample_proto_fixture_source() -> str {
+    std.text.join([
+        "# Valid fixture for field.v1.TaskCatalog",
+        "featured_task: \"task-1\"",
+        "tasks {",
+        "  id: \"task-1\"",
+        "  title: \"Ship Stebe\"",
+        "  days: 5",
+        "  flagged: true",
+        "  priority: TASK_PRIORITY_HIGH",
+        "  labels: [\"ship\", \"now\"]",
+        "}",
+        "tasks {",
+        "  id: \"task-2\"",
+        "  title: \"Write tests\"",
+        "  days: 2",
+        "  flagged: false",
+        "  priority: TASK_PRIORITY_LOW",
+        "}",
+        "",
+    ], "\n")
+}
+
+test "proto schema parses messages, enums, nominal IDs and constraints" {
+    let sink = DiagnosticSink.new()
+    let schema = parse_proto_schema(sample_proto_schema_source(), mut sink, FileId { raw: 0u32 })
+    assert !sink.has_errors()
+    assert schema.package_name == "field.v1"
+    assert schema.enums.len() == 1u64
+    assert schema.messages.len() == 2u64
+    let task = proto_find_message(schema, "Task") ?? ProtoMessage { name: "Task", fields: [] }
+    assert task.fields.len() == 6u64
+    let title = proto_find_field(task, "title") ?? ProtoField { name: "title", number: 2u64, cardinality: ProtoFieldCardinality.Singular, field_type: ProtoFieldType.Scalar { scalar: ProtoScalar.String } }
+    assert title.required
+    assert title.min_len is .Some(1)
+    assert title.max_len is .Some(20)
+    let catalog = proto_find_message(schema, "TaskCatalog") ?? ProtoMessage { name: "TaskCatalog", fields: [] }
+    let featured = proto_find_field(catalog, "featured_task") ?? ProtoField { name: "featured_task", number: 2u64, cardinality: ProtoFieldCardinality.Singular, field_type: ProtoFieldType.Scalar { scalar: ProtoScalar.String } }
+    assert featured.id_target is .Some("Task")
+}
+
+test "valid textproto fixture passes schema, constraint, enum and ID checks" {
+    let sink = DiagnosticSink.new()
+    let schema = parse_proto_schema(sample_proto_schema_source(), mut sink, FileId { raw: 0u32 })
+    assert !sink.has_errors()
+    let summary = validate_textproto_sample(schema, "TaskCatalog", sample_proto_fixture_source(), mut sink, FileId { raw: 1u32 })
+    assert !sink.has_errors()
+    assert summary.id_count == 2u64
+}
+
+test "textproto rejects missing required, unknown fields and type mismatches" {
+    let schema_sink = DiagnosticSink.new()
+    let schema = parse_proto_schema(sample_proto_schema_source(), mut schema_sink, FileId { raw: 0u32 })
+    assert !schema_sink.has_errors()
+
+    let missing_required = std.text.join([
+        "tasks { id: \"task-1\" days: 5 flagged: true priority: TASK_PRIORITY_HIGH }",
+        "",
+    ], "\n")
+    let missing_sink = DiagnosticSink.new()
+    let _ = validate_textproto_sample(schema, "TaskCatalog", missing_required, mut missing_sink, FileId { raw: 1u32 })
+    assert missing_sink.contains_code(DiagnosticCode.InvalidProtoContract)
+
+    let unknown_field = "tasks { id: \"task-1\" title: \"Ok\" mystery: true }"
+    let unknown_sink = DiagnosticSink.new()
+    let _ = validate_textproto_sample(schema, "TaskCatalog", unknown_field, mut unknown_sink, FileId { raw: 1u32 })
+    assert unknown_sink.contains_code(DiagnosticCode.InvalidProtoContract)
+
+    let bad_type = "tasks { id: 42 title: \"Ok\" days: \"five\" flagged: maybe priority: TASK_PRIORITY_HIGH }"
+    let type_sink = DiagnosticSink.new()
+    let _ = validate_textproto_sample(schema, "TaskCatalog", bad_type, mut type_sink, FileId { raw: 1u32 })
+    assert type_sink.contains_code(DiagnosticCode.InvalidProtoContract)
+
+    let bad_enum = "tasks { id: \"task-1\" title: \"Ok\" priority: TASK_PRIORITY_NOPE }"
+    let enum_sink = DiagnosticSink.new()
+    let _ = validate_textproto_sample(schema, "TaskCatalog", bad_enum, mut enum_sink, FileId { raw: 1u32 })
+    assert enum_sink.contains_code(DiagnosticCode.InvalidProtoContract)
+
+    let too_long = "tasks { id: \"task-1\" title: \"This title is much longer than twenty bytes\" }"
+    let long_sink = DiagnosticSink.new()
+    let _ = validate_textproto_sample(schema, "TaskCatalog", too_long, mut long_sink, FileId { raw: 1u32 })
+    assert long_sink.contains_code(DiagnosticCode.InvalidProtoContract)
+}
+
+test "textproto rejects duplicate record IDs and dangling ID references" {
+    let sink = DiagnosticSink.new()
+    let schema = parse_proto_schema(sample_proto_schema_source(), mut sink, FileId { raw: 0u32 })
+    assert !sink.has_errors()
+    let dup = std.text.join([
+        "featured_task: \"task-1\"",
+        "tasks { id: \"task-1\" title: \"First\" }",
+        "tasks { id: \"task-1\" title: \"Second\" }",
+        "",
+    ], "\n")
+    let dup_sink = DiagnosticSink.new()
+    let _ = validate_textproto_sample(schema, "TaskCatalog", dup, mut dup_sink, FileId { raw: 1u32 })
+    assert dup_sink.contains_code(DiagnosticCode.DanglingSampleReference)
+
+    let dangling = std.text.join([
+        "featured_task: \"missing-task\"",
+        "tasks { id: \"task-1\" title: \"First\" }",
+        "",
+    ], "\n")
+    let dangling_sink = DiagnosticSink.new()
+    let _ = validate_textproto_sample(schema, "TaskCatalog", dangling, mut dangling_sink, FileId { raw: 1u32 })
+    assert dangling_sink.contains_code(DiagnosticCode.DanglingSampleReference)
+}
+
+test "contract batch validator aggregates schema and fixture checks purely in memory" {
+    let input = ProtoContractInput {
+        proto_path: "tasks.proto",
+        proto_source: sample_proto_schema_source(),
+        sample_path: "tasks.textproto",
+        sample_source: sample_proto_fixture_source(),
+        message_name: "TaskCatalog",
+    }
+    let ok_sink = validate_proto_contracts([input])
+    assert !ok_sink.has_errors()
+
+    let bad = ProtoContractInput {
+        proto_path: "tasks.proto",
+        proto_source: sample_proto_schema_source(),
+        sample_path: "bad.textproto",
+        sample_source: "tasks { id: \"a\" title: \"Ok\" mystery: 1 }",
+        message_name: "TaskCatalog",
+    }
+    let bad_sink = validate_proto_contracts([bad])
+    assert bad_sink.contains_code(DiagnosticCode.InvalidProtoContract)
+}
+
+test "module compilation validates sampledata declarations against proto imports" {
+    let no_import = std.text.join([
+        "module MissingProto;",
+        "export sampledata previewData: TaskCatalog from \"tasks.textproto\";",
+        "",
+    ], "\n")
+    let out_bad = compile_program([SourceFileInput { path: "MissingProto.stebe", source: no_import }])
+    assert out_bad.diagnostics.contains_code(DiagnosticCode.InvalidProtoContract)
+
+    let with_import = std.text.join([
+        "module WithProto;",
+        "import proto \"tasks.proto\";",
+        "export sampledata previewData: TaskCatalog from \"tasks.textproto\";",
+        "",
+    ], "\n")
+    let out_ok = compile_program([SourceFileInput { path: "WithProto.stebe", source: with_import }])
+    assert !out_ok.diagnostics.has_errors()
+}
+
+test "nested repeated records, doubles, negative integers and list syntax validate cleanly" {
+    let schema = std.text.join([
+        "syntax = \"proto3\";",
+        "package flights.v1;",
+        "enum FlightStatus { FLIGHT_STATUS_UNSPECIFIED = 0; FLIGHT_STATUS_LANDED = 1; }",
+        "message Flight {",
+        "  string id = 1;",
+        "  double progress = 2;",
+        "  int32 delay_minutes = 3;",
+        "  FlightStatus status = 4;",
+        "  repeated string tags = 5 [(buf.validate.field).repeated = {max_items: 3}];",
+        "}",
+        "message FlightCatalog { repeated Flight flights = 1; }",
+        "",
+    ], "\n")
+    let sample = std.text.join([
+        "flights: [",
+        "  { id: \"a\" progress: 0.42 delay_minutes: -11 status: FLIGHT_STATUS_LANDED tags: [\"x\", \"y\"] },",
+        "  { id: \"b\" progress: 1.0 delay_minutes: 0 status: FLIGHT_STATUS_LANDED }",
+        "]",
+        "",
+    ], "\n")
+    let input = ProtoContractInput {
+        proto_path: "flights.proto",
+        proto_source: schema,
+        sample_path: "flights.textproto",
+        sample_source: sample,
+        message_name: "FlightCatalog",
+    }
+    let sink = validate_proto_contracts([input])
+    assert !sink.has_errors()
+}
+
+test "compile_program_with_contracts appends pure proto diagnostics to compilation" {
+    let stebe_src = std.text.join([
+        "module ContractDemo;",
+        "import proto \"tasks.proto\";",
+        "export sampledata previewData: TaskCatalog from \"tasks.textproto\";",
+        "",
+    ], "\n")
+    let good = ProtoContractInput {
+        proto_path: "tasks.proto",
+        proto_source: sample_proto_schema_source(),
+        sample_path: "tasks.textproto",
+        sample_source: sample_proto_fixture_source(),
+        message_name: "TaskCatalog",
+    }
+    let ok_out = compile_program_with_contracts([SourceFileInput { path: "ContractDemo.stebe", source: stebe_src.clone() }], [good])
+    assert !ok_out.diagnostics.has_errors()
+
+    let bad = ProtoContractInput {
+        proto_path: "tasks.proto",
+        proto_source: sample_proto_schema_source(),
+        sample_path: "bad.textproto",
+        sample_source: "tasks { id: \"task-1\" title: \"Ok\" unknown: 1 }",
+        message_name: "TaskCatalog",
+    }
+    let bad_out = compile_program_with_contracts([SourceFileInput { path: "ContractDemo.stebe", source: stebe_src }], [bad])
+    assert bad_out.diagnostics.contains_code(DiagnosticCode.InvalidProtoContract)
+}

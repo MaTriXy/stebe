@@ -13,6 +13,17 @@ pub struct EmitResult {
     pub blocked_by_holes: u64
 }
 
+priv struct ModelPropertyIr {
+    pub name: str
+    pub type_name: str
+}
+
+priv struct ModelIr {
+    pub name: str
+    pub properties: Vec<ModelPropertyIr>
+    pub has_id: bool
+}
+
 fn lower_value_expr(expr: stebe.core.ViewValueExpr) -> ExprIr {
     match expr {
         stebe.core.ViewValueExpr.Ident { name, .. } => ExprIr.Ident { name: name.clone() },
@@ -119,6 +130,94 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
     }
 }
 
+fn cap_first(text: str) -> str {
+    if text.is_empty() { return text.clone() }
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if i == 0u64 && b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? text.clone()
+}
+
+fn lower_camel(text: str) -> str {
+    if text.is_empty() { return text.clone() }
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if i == 0u64 && b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? text.clone()
+}
+
+fn lower_interface(
+    iface_name: str,
+    caps: Vec<stebe.core.StoreMemberDecl>,
+    declared_failures: Set<str>,
+    mut extra_failures: Vec<FailureIr>,
+) -> InterfaceIr {
+    let members: Vec<InterfaceMemberIr> = []
+    for mem in caps {
+        let params: Vec<ParamIr> = []
+        for p in mem.params {
+            params.push(ParamIr { name: p.name.clone(), type_name: p.type_name.clone(), is_commit: p.is_commit })
+        }
+        let failure_name: Option<str> = .None
+        if mem.failure_types.len() == 1u64 && declared_failures.contains(mem.failure_types[0]) {
+            failure_name = .Some(mem.failure_types[0].clone())
+        } else if mem.failure_types.len() > 0u64 {
+            let inline_name = "${iface_name}${cap_first(mem.name)}Failure"
+            extra_failures.push(FailureIr { name: inline_name.clone(), cases: mem.failure_types.clone() })
+            failure_name = .Some(inline_name)
+        }
+        members.push(InterfaceMemberIr {
+            kind: mem.kind,
+            name: mem.name.clone(),
+            params: params,
+            return_type: mem.return_type.clone(),
+            failure_types: mem.failure_types.clone(),
+            failure_type_name: failure_name,
+        })
+    }
+    InterfaceIr { name: iface_name.clone(), members: members }
+}
+
+fn lower_effect(eff: stebe.core.TransitionEffect) -> MachineEffectIr {
+    match eff {
+        stebe.core.TransitionEffect.Stay => MachineEffectIr.Stay,
+        stebe.core.TransitionEffect.Become { target_state } => MachineEffectIr.Become { target: target_state.clone() },
+        stebe.core.TransitionEffect.Push { child_flow } => MachineEffectIr.Push { child_flow: child_flow.clone() },
+        stebe.core.TransitionEffect.Pop => MachineEffectIr.Pop,
+        stebe.core.TransitionEffect.ResetToRoot => MachineEffectIr.ResetToRoot,
+        stebe.core.TransitionEffect.Return { .. } => MachineEffectIr.Return,
+        stebe.core.TransitionEffect.Present { style, child_flow, .. } => MachineEffectIr.Present { style: style, child_flow: child_flow.clone() },
+        stebe.core.TransitionEffect.Call { store_name, operation_name, ok_target, .. } => MachineEffectIr.Call {
+            store_name: store_name.clone(),
+            operation_name: operation_name.clone(),
+            ok_target: ok_target.clone(),
+        },
+        stebe.core.TransitionEffect.Notify { child_flow } => MachineEffectIr.Notify { child_flow: child_flow.clone() },
+        stebe.core.TransitionEffect.DiscardDraft { draft_name, next_state } => MachineEffectIr.DiscardDraft {
+            draft_name: draft_name.clone(),
+            next_state: next_state.clone(),
+        },
+    }
+}
+
 /// Lower one Stebe ModuleHir into a typed FileIr.
 pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) -> FileIr {
     let tokens: Vec<TokenIr> = []
@@ -129,6 +228,9 @@ pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) ->
                 name: e.name.clone(),
                 primary_value: e.primary_value.clone(),
                 dark_value: e.dark_value.clone(),
+                design_system: ds.name.clone(),
+                reduced_motion: e.reduced_motion.clone(),
+                numeric_value: e.numeric_value,
             })
         }
     }
@@ -137,8 +239,19 @@ pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) ->
         let entries: Vec<CopyEntryIr> = []
         for e in cd.entries {
             let pnames: Vec<str> = []
-            for p in e.params { pnames.push(p.name.clone()) }
-            entries.push(CopyEntryIr { key: e.key.clone(), params: pnames, template: e.template.clone() })
+            let ptypes: Vec<str> = []
+            for p in e.params {
+                pnames.push(p.name.clone())
+                ptypes.push(p.type_name.clone())
+            }
+            entries.push(CopyEntryIr {
+                key: e.key.clone(),
+                params: pnames,
+                template: e.template.clone(),
+                param_types: ptypes,
+                plural_one: e.plural_one.clone(),
+                plural_other: e.plural_other.clone(),
+            })
         }
         copy_decks.push(CopyDeckIr { name: cd.name.clone(), entries: entries })
     }
@@ -167,24 +280,74 @@ pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) ->
             body: body,
         })
     }
+    let view_styles: Vec<ViewStyleIr> = []
+    for vs in m.view_styles {
+        view_styles.push(ViewStyleIr {
+            name: vs.name.clone(),
+            type_token: vs.type_token.clone(),
+            color_token: vs.color_token.clone(),
+            fill_token: vs.fill_token.clone(),
+            radius_token: vs.radius_token.clone(),
+            min_hit_token: vs.min_hit_token.clone(),
+        })
+    }
+    let failures: Vec<FailureIr> = []
+    let declared_failures = Set.new<str>()
+    for f in m.failures {
+        let _ = declared_failures.insert(f.name.clone())
+        failures.push(FailureIr { name: f.name.clone(), cases: f.cases.clone() })
+    }
+    let extra_failures: Vec<FailureIr> = []
+    let data_stores: Vec<InterfaceIr> = []
+    for st in m.data_stores {
+        data_stores.push(lower_interface(st.name, st.members, declared_failures, mut extra_failures))
+    }
+    let capabilities: Vec<InterfaceIr> = []
+    for cap in m.capabilities {
+        capabilities.push(lower_interface(cap.name, cap.members, declared_failures, mut extra_failures))
+    }
     let machines: Vec<MachineIr> = []
     for sf in m.screenflows {
         let states: Vec<MachineStateIr> = []
         for st in sf.states {
-            let edges: Vec<(str, str)> = []
+            let transitions: Vec<MachineTransitionIr> = []
             for tr in st.transitions {
-                let target = match tr.effect {
-                    stebe.core.TransitionEffect.Stay => st.name.clone(),
-                    stebe.core.TransitionEffect.Become { target_state } => target_state.clone(),
-                    stebe.core.TransitionEffect.Call { ok_target, .. } => ok_target.clone(),
-                    _ => st.name.clone(),
-                }
-                edges.push((tr.trigger_event.clone(), target))
+                transitions.push(MachineTransitionIr {
+                    event: tr.trigger_event.clone(),
+                    is_user_controlled: tr.is_user_controlled,
+                    effect: lower_effect(tr.effect),
+                })
             }
-            states.push(MachineStateIr { name: st.name.clone(), is_initial: st.is_initial, transitions: edges })
+            states.push(MachineStateIr {
+                name: st.name.clone(),
+                is_initial: st.is_initial,
+                rendered_view: st.rendered_view.clone(),
+                transitions: transitions,
+            })
         }
-        machines.push(MachineIr { name: sf.name.clone(), states: states })
+        let locals: Vec<MachineLocalIr> = []
+        for loc in sf.locals {
+            locals.push(MachineLocalIr { name: loc.name.clone(), type_name: loc.type_name.clone(), is_draft: loc.is_draft })
+        }
+        machines.push(MachineIr {
+            name: sf.name.clone(),
+            states: states,
+            locals: locals,
+            needs_interfaces: sf.needs_interfaces.clone(),
+        })
     }
+    let sigs: Vec<ViewSignatureIr> = []
+    for v in views {
+        sigs.push(ViewSignatureIr { name: v.name.clone(), inputs: v.properties.clone(), emits: v.emits.clone() })
+    }
+    let own_copy_names: Vec<str> = []
+    for cd in copy_decks { own_copy_names.push(cd.name.clone()) }
+    let own_token_owners: Vec<(str, str)> = []
+    for t in tokens {
+        if !t.design_system.is_empty() { own_token_owners.push((t.name.clone(), t.design_system.clone())) }
+    }
+    let own_machine_needs: Vec<(str, Vec<str>)> = []
+    for mach in machines { own_machine_needs.push((mach.name.clone(), mach.needs_interfaces.clone())) }
     FileIr {
         module_name: m.name.clone(),
         file_name: "${m.name}.swift",
@@ -194,8 +357,42 @@ pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) ->
         views: views,
         machines: machines,
         preserved_comments: [],
+        view_styles: view_styles,
+        failures: failures,
+        extra_failures: extra_failures,
+        data_stores: data_stores,
+        capabilities: capabilities,
+        view_signatures: sigs,
+        known_copy_decks: own_copy_names,
+        token_owners: own_token_owners,
+        machine_needs: own_machine_needs,
     }
 }
+
+fn collect_program_view_signatures(program: stebe.core.Program) -> Vec<ViewSignatureIr> {
+    let sigs: Vec<ViewSignatureIr> = []
+    for m in program.modules {
+        for v in m.views {
+            let props: Vec<PropertyIr> = []
+            for inp in v.inputs {
+                let attr: Option<AttrKind> = if inp.is_binding { .Some(AttrKind.Binding) } else { .None }
+                props.push(PropertyIr {
+                    attr: attr,
+                    is_var: inp.is_binding,
+                    name: inp.name.clone(),
+                    type_name: inp.type_name.clone(),
+                    default_expr: .None,
+                })
+            }
+            let emits: Vec<str> = []
+            for ev in v.emits { emits.push(ev.name.clone()) }
+            sigs.push(ViewSignatureIr { name: v.name.clone(), inputs: props, emits: emits })
+        }
+    }
+    sigs
+}
+
+// ---------- Swift text helpers ----------
 
 fn push_swift_indent(mut out: std.bytes.Bytes, depth: u32) {
     let i: u32 = 0u32
@@ -205,7 +402,418 @@ fn push_swift_indent(mut out: std.bytes.Bytes, depth: u32) {
     }
 }
 
-fn render_swift_expr(expr: ExprIr, mut out: std.bytes.Bytes) {
+fn push_swift_escaped(mut out: std.bytes.Bytes, text: str) {
+    let bytes: [u8] = text
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+        i = i + 1u64
+    }
+}
+
+fn push_swift_string(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(34u8)
+    push_swift_escaped(mut out, text)
+    out.push_byte(34u8)
+}
+
+fn swift_ident(name: str) -> str {
+    if name == "repeat" || name == "default" || name == "case" || name == "switch"
+        || name == "class" || name == "struct" || name == "enum" || name == "protocol"
+        || name == "import" || name == "in" || name == "for" || name == "while"
+        || name == "return" || name == "where" || name == "func" || name == "let"
+        || name == "var" || name == "as" || name == "is" || name == "nil"
+        || name == "true" || name == "false" || name == "self" || name == "Self"
+        || name == "super" || name == "init" || name == "deinit" || name == "subscript"
+        || name == "typealias" || name == "operator" || name == "associatedtype"
+        || name == "extension" || name == "guard" || name == "defer" || name == "do"
+        || name == "try" || name == "catch" || name == "throw" || name == "throws"
+        || name == "rethrows" || name == "break" || name == "continue" || name == "fallthrough"
+        || name == "static" || name == "public" || name == "private" || name == "internal"
+        || name == "fileprivate" || name == "open" || name == "mutating" || name == "override" {
+        return "`${name}`"
+    }
+    name.clone()
+}
+
+fn swift_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+fn hex_triplet(raw: str) -> str {
+    let bytes: [u8] = raw
+    if bytes.len() >= 7u64 && bytes[0] == 35u8 {
+        return raw[1..7u64].clone()
+    }
+    if bytes.len() == 6u64 {
+        return raw.clone()
+    }
+    "000000"
+}
+
+fn swift_strip_quotes(raw: str) -> str {
+    if raw.len() >= 2u64 {
+        let bytes: [u8] = raw
+        if bytes[0] == 34u8 && bytes[raw.len() - 1u64] == 34u8 {
+            return raw[1..raw.len() - 1u64].clone()
+        }
+    }
+    raw.clone()
+}
+
+fn swift_font_style(style: str) -> str {
+    if style == "largeTitle" || style == "title" || style == "title2" || style == "title3"
+        || style == "headline" || style == "subheadline" || style == "body"
+        || style == "callout" || style == "footnote" || style == "caption" || style == "caption2" {
+        return style.clone()
+    }
+    "body"
+}
+
+fn parse_leading_u64(raw: str) -> u64 {
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    let acc: u64 = 0u64
+    while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+        acc = acc * 10u64 + (bytes[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    acc
+}
+
+fn motion_reduced_duration_ms(raw: str) -> u64 {
+    if raw.contains("instant") { return 0u64 }
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    let acc: u64 = 0u64
+    let has_digit = false
+    while i < bytes.len() {
+        if bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+            acc = acc * 10u64 + (bytes[i] - 48u8).to_u64()
+            has_digit = true
+        } else if has_digit {
+            break
+        }
+        i = i + 1u64
+    }
+    if raw.contains("ms") { acc } else if raw.contains("s") { acc * 1000u64 } else { 0u64 }
+}
+
+fn push_swift_animation(mut out: std.bytes.Bytes, token: TokenIr) {
+    let primary = token.primary_value.lower()
+    if primary == "linear" {
+        out.push_str(".linear(duration: 0.25)")
+    } else if primary == "easein" {
+        out.push_str(".easeIn(duration: 0.25)")
+    } else if primary == "easeinout" {
+        out.push_str(".easeInOut(duration: 0.25)")
+    } else if primary == "none" {
+        out.push_str(".linear(duration: 0)")
+    } else {
+        out.push_str(".spring(response: 0.3, dampingFraction: 0.85)")
+    }
+}
+
+fn push_swift_reduced_animation(mut out: std.bytes.Bytes, raw: str) {
+    let ms = motion_reduced_duration_ms(raw)
+    if ms == 0u64 {
+        out.push_str(".linear(duration: 0)")
+    } else {
+        out.push_str(".easeOut(duration: ")
+        out.push_u64(ms)
+        out.push_str(".0 / 1000.0)")
+    }
+}
+
+fn default_swift_value(type_name: str) -> str {
+    let trimmed = type_name.trim()
+    if trimmed.is_empty() { return "String()" }
+    if trimmed == "String" { return "\"\"" }
+    if trimmed == "Int" || trimmed == "UInt64" || trimmed == "Int64" || trimmed == "Int32" || trimmed == "UInt32" { return "0" }
+    if trimmed == "Double" || trimmed == "Float" || trimmed == "CGFloat" { return "0.0" }
+    if trimmed == "Bool" { return "false" }
+    if trimmed.starts_with("[") { return "[]" }
+    if trimmed.starts_with("Draft<") && trimmed.ends_with(">") {
+        let inner = trimmed[6..trimmed.len() - 1u64].trim()
+        return "Draft(${inner}())"
+    }
+    if trimmed.ends_with("?") { return "nil" }
+    if trimmed == "Date" { return "Date(timeIntervalSince1970: 0)" }
+    if trimmed == "UUID" { return "UUID()" }
+    trimmed.clone()
+}
+
+fn model_is_builtin(name: str) -> bool {
+    name == "String" || name == "Int" || name == "Double" || name == "Float"
+        || name == "Bool" || name == "CGFloat" || name == "Date" || name == "UUID"
+        || name == "URL" || name == "Data" || name == "Void" || name == "Any"
+        || name == "Draft" || name == "Optional" || name == "Array" || name == "Set"
+        || name == "Dictionary" || name == "Result" || name == "Error"
+        || name == "Sendable" || name == "Equatable" || name == "Identifiable"
+        || name == "Swift" || name == "Foundation" || name == "Observation"
+        || name == "Task" || name == "Never" || name == "Int64" || name == "UInt64"
+        || name == "Int32" || name == "UInt32"
+}
+
+fn scan_type_identifiers(type_text: str, mut out: Vec<str>) {
+    let bytes: [u8] = type_text
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let is_start = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        if is_start {
+            let start = i
+            i = i + 1u64
+            while i < bytes.len() {
+                let c = bytes[i]
+                if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 {
+                    i = i + 1u64
+                } else {
+                    break
+                }
+            }
+            let word = type_text[start..i].clone()
+            if word.len() > 1u64 && !model_is_builtin(word) {
+                if !out.contains(word.clone()) {
+                    out.push(word)
+                }
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+fn element_type_name(type_text: str) -> str {
+    let trimmed = type_text.trim()
+    if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2u64 {
+        return trimmed[1..trimmed.len() - 1u64].trim()
+    }
+    if trimmed.starts_with("Draft<") && trimmed.ends_with(">") && trimmed.len() >= 7u64 {
+        return trimmed[6..trimmed.len() - 1u64].trim()
+    }
+    trimmed.clone()
+}
+
+fn ensure_model(mut models: Vec<ModelIr>, name: str) {
+    if name.is_empty() || model_is_builtin(name) { return }
+    for m in models {
+        if m.name == name { return }
+    }
+    models.push(ModelIr { name: name.clone(), properties: [], has_id: name == "id" })
+}
+
+fn ensure_type_models(mut models: Vec<ModelIr>, type_text: str) {
+    let names: Vec<str> = []
+    scan_type_identifiers(type_text, mut names)
+    for n in names {
+        ensure_model(mut models, n)
+    }
+}
+
+fn infer_prop_type(name: str, candidate: Option<str>) -> str {
+    if candidate is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if name == "id" || name.ends_with("_id") { return "String" }
+    if name.starts_with("is_") || name.starts_with("has_") || name == "completed" || name == "flagged" { return "Bool" }
+    if name == "progress" || name == "ratio" || name == "amount" || name == "score" { return "Double" }
+    if name == "count" || name.ends_with("_count") || name.contains("count") || name.ends_with("_minutes") || name.ends_with("_seconds") { return "Int" }
+    "String"
+}
+
+fn add_model_prop(mut models: Vec<ModelIr>, model_name: str, prop_name: str, candidate: Option<str>) {
+    if model_name.is_empty() || model_is_builtin(model_name) || prop_name.is_empty() { return }
+    ensure_model(mut models, model_name)
+    let inferred = infer_prop_type(prop_name, candidate)
+    ensure_type_models(mut models, inferred)
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].name == model_name {
+            let found = false
+            for p in models[i].properties {
+                if p.name == prop_name { found = true }
+            }
+            if !found {
+                models[i].properties.push(ModelPropertyIr { name: prop_name.clone(), type_name: inferred.clone() })
+            }
+            if prop_name == "id" { models[i].has_id = true }
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+fn find_view_input_type(sigs: Vec<ViewSignatureIr>, view_name: str, label: str) -> Option<str> {
+    for sig in sigs {
+        if sig.name == view_name {
+            for p in sig.inputs {
+                if p.name == label { return .Some(p.type_name.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+fn model_env_lookup(env: Map<str, str>, name: str) -> Option<str> {
+    env.lookup(name)
+}
+
+fn scan_expr_models(
+    expr: ExprIr,
+    env: Map<str, str>,
+    sigs: Vec<ViewSignatureIr>,
+    call_name: str,
+    mut models: Vec<ModelIr>,
+) {
+    match expr {
+        ExprIr.Member { segments } => {
+            if segments.len() >= 2u64 {
+                let root = segments[0].clone()
+                if env.lookup(root) is .Some(type_text) {
+                    let elem = element_type_name(type_text)
+                    if !model_is_builtin(elem) {
+                        let candidate: Option<str> = if segments.len() == 2u64 {
+                            find_view_input_type(sigs, call_name, segments[1])
+                        } else { .None }
+                        add_model_prop(mut models, elem, segments[1], candidate)
+                    }
+                }
+            }
+        },
+        ExprIr.Call { args, .. } => {
+            for a in args {
+                scan_expr_models(a.expr, env, sigs, call_name, mut models)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn scan_nodes_models(nodes: Vec<NodeIr>, env: Map<str, str>, sigs: Vec<ViewSignatureIr>, mut models: Vec<ModelIr>) {
+    for node in nodes {
+        match node {
+            NodeIr.Call { name, args, children, modifiers, .. } => {
+                for a in args {
+                    let call_name = name.clone()
+                    if a.expr is ExprIr.Call { callee, .. } {
+                        call_name = callee[0].clone()
+                    }
+                    scan_expr_models(a.expr, env, sigs, call_name, mut models)
+                }
+                for m in modifiers {
+                    for ma in m.args {
+                        scan_expr_models(ma.expr, env, sigs, "", mut models)
+                    }
+                    scan_nodes_models(m.children, env, sigs, mut models)
+                }
+                scan_nodes_models(children, env, sigs, mut models)
+            },
+            NodeIr.If { condition, then_nodes, else_nodes } => {
+                scan_expr_models(condition, env, sigs, "", mut models)
+                scan_nodes_models(then_nodes, env, sigs, mut models)
+                scan_nodes_models(else_nodes, env, sigs, mut models)
+            },
+            NodeIr.Switch { subject, cases } => {
+                scan_expr_models(subject, env, sigs, "", mut models)
+                for pair in cases {
+                    let (_, body) = pair
+                    scan_nodes_models(body, env, sigs, mut models)
+                }
+            },
+            NodeIr.ForEach { collection, id_keypath, item_name, body } => {
+                let elem_type = ""
+                if collection is ExprIr.Ident { name } {
+                    if env.lookup(name) is .Some(t) { elem_type = element_type_name(t) }
+                }
+                if id_keypath is .Some(kp) {
+                    if kp is ExprIr.KeyPath { segments } {
+                        if segments.len() >= 1u64 && !model_is_builtin(elem_type) && !elem_type.is_empty() {
+                            add_model_prop(mut models, elem_type, segments[0].clone(), .Some("String"))
+                        }
+                    }
+                }
+                let child_env = env.clone()
+                if !elem_type.is_empty() {
+                    child_env.insert(item_name.clone(), elem_type.clone())
+                    ensure_model(mut models, elem_type)
+                }
+                scan_nodes_models(body, child_env, sigs, mut models)
+            },
+            NodeIr.Hole { .. } => {},
+        }
+    }
+}
+
+fn build_program_models(program: stebe.core.Program, sigs: Vec<ViewSignatureIr>) -> Vec<ModelIr> {
+    let models: Vec<ModelIr> = []
+    for m in program.modules {
+        for v in m.views {
+            let env = Map.new<str, str>()
+            for inp in v.inputs {
+                ensure_type_models(mut models, inp.type_name)
+                env.insert(inp.name.clone(), inp.type_name.clone())
+            }
+            let mut_holes = 0u64
+            let nodes = lower_view_nodes(v.name, v.body.clone(), mut mut_holes)
+            scan_nodes_models(nodes, env, sigs, mut models)
+        }
+        for st in m.data_stores {
+            for mem in st.members {
+                if mem.return_type is .Some(rt) { ensure_type_models(mut models, rt) }
+                for p in mem.params { ensure_type_models(mut models, p.type_name) }
+            }
+        }
+        for cap in m.capabilities {
+            for mem in cap.members {
+                if mem.return_type is .Some(rt) { ensure_type_models(mut models, rt) }
+                for p in mem.params { ensure_type_models(mut models, p.type_name) }
+            }
+        }
+        for sf in m.screenflows {
+            for loc in sf.locals { ensure_type_models(mut models, loc.type_name) }
+            for p in sf.params { ensure_type_models(mut models, p.type_name) }
+            if sf.return_type is .Some(rt) { ensure_type_models(mut models, rt) }
+        }
+    }
+    models
+}
+
+// ---------- Render expressions / nodes ----------
+
+fn copy_deck_contains(names: Vec<str>, target: str) -> bool {
+    for n in names {
+        if n == target { return true }
+    }
+    false
+}
+
+fn render_hex_color(raw: str, mut out: std.bytes.Bytes) {
+    let hex6 = hex_triplet(raw)
+    let bytes: [u8] = hex6
+    let r = (swift_hex_digit(bytes[0]) ?? 0u8).to_u64() * 16u64 + (swift_hex_digit(bytes[1]) ?? 0u8).to_u64()
+    let g = (swift_hex_digit(bytes[2]) ?? 0u8).to_u64() * 16u64 + (swift_hex_digit(bytes[3]) ?? 0u8).to_u64()
+    let b = (swift_hex_digit(bytes[4]) ?? 0u8).to_u64() * 16u64 + (swift_hex_digit(bytes[5]) ?? 0u8).to_u64()
+    out.push_str("Color(red: ")
+    out.push_u64(r)
+    out.push_str(".0 / 255.0, green: ")
+    out.push_u64(g)
+    out.push_str(".0 / 255.0, blue: ")
+    out.push_u64(b)
+    out.push_str(".0 / 255.0, opacity: 1.0)")
+}
+
+fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
     match expr {
         ExprIr.Ident { name } => out.push_str(name),
         ExprIr.Member { segments } => {
@@ -213,6 +821,9 @@ fn render_swift_expr(expr: ExprIr, mut out: std.bytes.Bytes) {
             while i < segments.len() {
                 if i > 0u64 { out.push_byte(46u8) }
                 out.push_str(segments[i])
+                if i == 0u64 && segments.len() > 1u64 && copy_deck_contains(copy_decks, segments[0]) {
+                    out.push_str(".shared")
+                }
                 i = i + 1u64
             }
         },
@@ -227,13 +838,11 @@ fn render_swift_expr(expr: ExprIr, mut out: std.bytes.Bytes) {
             }
         },
         ExprIr.StringLit { value, .. } => {
-            out.push_byte(34u8)
-            out.push_str(value)
-            out.push_byte(34u8)
+            push_swift_string(mut out, value)
         },
         ExprIr.IntLit { value } => out.push_i64(value),
         ExprIr.FloatLit { raw } => out.push_str(raw),
-        ExprIr.HexColor { raw } => { out.push_str("Color(stebeHex: \""); out.push_str(raw); out.push_str("\")") },
+        ExprIr.HexColor { raw } => render_hex_color(raw, mut out),
         ExprIr.BoolLit { value } => out.push_str(if value { "true" } else { "false" }),
         ExprIr.NilLit => out.push_str("nil"),
         ExprIr.KeyPath { segments } => {
@@ -245,6 +854,9 @@ fn render_swift_expr(expr: ExprIr, mut out: std.bytes.Bytes) {
             while ci < callee.len() {
                 if ci > 0u64 { out.push_byte(46u8) }
                 out.push_str(callee[ci])
+                if ci == 0u64 && callee.len() > 1u64 && copy_deck_contains(copy_decks, callee[0]) {
+                    out.push_str(".shared")
+                }
                 ci = ci + 1u64
             }
             out.push_byte(40u8)
@@ -256,7 +868,7 @@ fn render_swift_expr(expr: ExprIr, mut out: std.bytes.Bytes) {
                     out.push_str(lbl)
                     out.push_str(": ")
                 }
-                render_swift_expr(a.expr, mut out)
+                render_swift_expr(a.expr, copy_decks, mut out)
                 ai = ai + 1u64
             }
             out.push_byte(41u8)
@@ -269,25 +881,45 @@ fn render_swift_expr(expr: ExprIr, mut out: std.bytes.Bytes) {
     }
 }
 
-fn render_swift_node(node: NodeIr, depth: u32, mut out: std.bytes.Bytes) {
+fn render_modifier_args(args: Vec<ArgIr>, mod_name: str, copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
+    out.push_byte(40u8)
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let a = args[i]
+        if a.label is .Some(lbl) {
+            out.push_str(lbl)
+            out.push_str(": ")
+        }
+        if mod_name == "viewstyle" && a.expr is ExprIr.Ident { name } {
+            out.push_str(name)
+            out.push_str("()")
+        } else {
+            render_swift_expr(a.expr, copy_decks, mut out)
+        }
+        i = i + 1u64
+    }
+    out.push_byte(41u8)
+}
+
+fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
     match node {
         NodeIr.Hole { payload, .. } => {
             push_swift_indent(mut out, depth)
             out.push_str("StebeUnresolvedPlaceholder(")
-            out.push_str("\"")
-            out.push_str(payload)
-            out.push_str("\")\n")
+            push_swift_string(mut out, payload)
+            out.push_str(")\n")
         },
         NodeIr.If { condition, then_nodes, else_nodes } => {
             push_swift_indent(mut out, depth)
             out.push_str("if ")
-            render_swift_expr(condition, mut out)
+            render_swift_expr(condition, copy_decks, mut out)
             out.push_str(" {\n")
-            for n in then_nodes { render_swift_node(n, depth + 1u32, mut out) }
+            for n in then_nodes { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
             push_swift_indent(mut out, depth)
             if else_nodes.len() > 0u64 {
                 out.push_str("} else {\n")
-                for n in else_nodes { render_swift_node(n, depth + 1u32, mut out) }
+                for n in else_nodes { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
                 push_swift_indent(mut out, depth)
             }
             out.push_str("}\n")
@@ -295,7 +927,7 @@ fn render_swift_node(node: NodeIr, depth: u32, mut out: std.bytes.Bytes) {
         NodeIr.Switch { subject, cases } => {
             push_swift_indent(mut out, depth)
             out.push_str("switch ")
-            render_swift_expr(subject, mut out)
+            render_swift_expr(subject, copy_decks, mut out)
             out.push_str(" {\n")
             for pair in cases {
                 let (pat, body) = pair
@@ -303,7 +935,7 @@ fn render_swift_node(node: NodeIr, depth: u32, mut out: std.bytes.Bytes) {
                 out.push_str("case ")
                 out.push_str(pat)
                 out.push_str(":\n")
-                for n in body { render_swift_node(n, depth + 1u32, mut out) }
+                for n in body { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
             }
             push_swift_indent(mut out, depth)
             out.push_str("}\n")
@@ -311,50 +943,109 @@ fn render_swift_node(node: NodeIr, depth: u32, mut out: std.bytes.Bytes) {
         NodeIr.ForEach { collection, id_keypath, item_name, body } => {
             push_swift_indent(mut out, depth)
             out.push_str("ForEach(")
-            render_swift_expr(collection, mut out)
+            render_swift_expr(collection, copy_decks, mut out)
             if id_keypath is .Some(kp) {
                 out.push_str(", id: ")
-                render_swift_expr(kp, mut out)
+                render_swift_expr(kp, copy_decks, mut out)
             }
             out.push_str(") { ")
             out.push_str(item_name)
             out.push_str(" in\n")
-            for n in body { render_swift_node(n, depth + 1u32, mut out) }
+            for n in body { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
             push_swift_indent(mut out, depth)
             out.push_str("}\n")
         },
         NodeIr.Call { semantic_id, name, args, children, modifiers } => {
-            push_swift_indent(mut out, depth)
-            out.push_str(name)
-            if args.len() > 0u64 {
-                out.push_byte(40u8)
-                let i: u64 = 0u64
-                while i < args.len() {
-                    if i > 0u64 { out.push_str(", ") }
-                    let a = args[i]
+            let handled_button = false
+            if name == "Button" && children.len() >= 0u64 {
+                let action_expr: Option<ExprIr> = .None
+                let title_expr: Option<ExprIr> = .None
+                let other_args: Vec<ArgIr> = []
+                for a in args {
                     if a.label is .Some(lbl) {
-                        out.push_str(lbl)
-                        out.push_str(": ")
+                        if lbl == "action" { action_expr = .Some(a.expr.clone()) }
+                        else { other_args.push(a.clone()) }
+                    } else {
+                        if title_expr is .None { title_expr = .Some(a.expr.clone()) }
+                        else { other_args.push(a.clone()) }
                     }
-                    if a.label is .Some(lbl) {
-                        if lbl == "action" {
-                            out.push_str("{ ")
-                            render_swift_expr(a.expr, mut out)
-                            out.push_str(" }")
-                            i = i + 1u64
-                            continue
-                        }
-                    }
-                    render_swift_expr(a.expr, mut out)
-                    i = i + 1u64
                 }
-                out.push_byte(41u8)
+                if action_expr is .Some(act) {
+                    handled_button = true
+                    push_swift_indent(mut out, depth)
+                    out.push_str("Button")
+                    if other_args.len() > 0u64 {
+                        out.push_byte(40u8)
+                        let oi: u64 = 0u64
+                        while oi < other_args.len() {
+                            if oi > 0u64 { out.push_str(", ") }
+                            let oa = other_args[oi]
+                            if oa.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                            render_swift_expr(oa.expr, copy_decks, mut out)
+                            oi = oi + 1u64
+                        }
+                        out.push_byte(41u8)
+                    }
+                    out.push_str(" {\n")
+                    push_swift_indent(mut out, depth + 1u32)
+                    render_swift_expr(act, copy_decks, mut out)
+                    out.push_byte(10u8)
+                    push_swift_indent(mut out, depth)
+                    out.push_str("} label: {\n")
+                    if children.len() > 0u64 {
+                        for c in children { render_swift_node(c, depth + 1u32, copy_decks, mut out) }
+                    } else if title_expr is .Some(tx) {
+                        push_swift_indent(mut out, depth + 1u32)
+                        out.push_str("Text(")
+                        render_swift_expr(tx, copy_decks, mut out)
+                        out.push_str(")\n")
+                    } else {
+                        push_swift_indent(mut out, depth + 1u32)
+                        out.push_str("EmptyView()\n")
+                    }
+                    push_swift_indent(mut out, depth)
+                    out.push_byte(125u8)
+                }
             }
-            if children.len() > 0u64 {
-                out.push_str(" {\n")
-                for c in children { render_swift_node(c, depth + 1u32, mut out) }
+            if !handled_button {
                 push_swift_indent(mut out, depth)
-                out.push_byte(125u8)
+                out.push_str(name)
+                let container_without_parens = args.len() == 0u64 && children.len() > 0u64
+                if args.len() > 0u64 {
+                    out.push_byte(40u8)
+                    let emitted_count: u64 = 0u64
+                    let i: u64 = 0u64
+                    while i < args.len() {
+                        let a = args[i]
+                        if emitted_count > 0u64 { out.push_str(", ") }
+                        if a.label is .Some(lbl) {
+                            out.push_str(lbl)
+                            out.push_str(": ")
+                        }
+                        if a.label is .Some(lbl) {
+                            if lbl == "action" {
+                                out.push_str("{ ")
+                                render_swift_expr(a.expr, copy_decks, mut out)
+                                out.push_str(" }")
+                                emitted_count = emitted_count + 1u64
+                                i = i + 1u64
+                                continue
+                            }
+                        }
+                        render_swift_expr(a.expr, copy_decks, mut out)
+                        emitted_count = emitted_count + 1u64
+                        i = i + 1u64
+                    }
+                    out.push_byte(41u8)
+                } else if !container_without_parens {
+                    out.push_str("()")
+                }
+                if children.len() > 0u64 {
+                    out.push_str(" {\n")
+                    for c in children { render_swift_node(c, depth + 1u32, copy_decks, mut out) }
+                    push_swift_indent(mut out, depth)
+                    out.push_byte(125u8)
+                }
             }
             out.push_byte(10u8)
             for m in modifiers {
@@ -362,23 +1053,11 @@ fn render_swift_node(node: NodeIr, depth: u32, mut out: std.bytes.Bytes) {
                 out.push_byte(46u8)
                 out.push_str(m.name)
                 if m.args.len() > 0u64 {
-                    out.push_byte(40u8)
-                    let mi: u64 = 0u64
-                    while mi < m.args.len() {
-                        if mi > 0u64 { out.push_str(", ") }
-                        let ma = m.args[mi]
-                        if ma.label is .Some(lbl) {
-                            out.push_str(lbl)
-                            out.push_str(": ")
-                        }
-                        render_swift_expr(ma.expr, mut out)
-                        mi = mi + 1u64
-                    }
-                    out.push_byte(41u8)
+                    render_modifier_args(m.args, m.name, copy_decks, mut out)
                 }
                 if m.children.len() > 0u64 {
                     out.push_str(" {\n")
-                    for mc in m.children { render_swift_node(mc, depth + 2u32, mut out) }
+                    for mc in m.children { render_swift_node(mc, depth + 2u32, copy_decks, mut out) }
                     push_swift_indent(mut out, depth + 1u32)
                     out.push_byte(125u8)
                 }
@@ -386,124 +1065,1267 @@ fn render_swift_node(node: NodeIr, depth: u32, mut out: std.bytes.Bytes) {
             }
             if semantic_id is .Some(sid) {
                 push_swift_indent(mut out, depth + 1u32)
-                out.push_str(".stebeSemanticAnchor(\"")
-                out.push_str(sid)
-                out.push_str("\")\n")
+                out.push_str(".stebeSemanticAnchor(")
+                push_swift_string(mut out, sid)
+                out.push_str(")\n")
             }
         },
     }
 }
 
-/// Render a FileIr to clean, idiomatic Swift 6 / SwiftUI source.
-pub fn render_swift_file(file: FileIr) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("// Generated by Stebe compiler (zero-runtime native SwiftUI + Foundation machine).\n")
-    for imp in file.imports {
-        out.push_str("import ")
-        out.push_str(imp)
-        out.push_byte(10u8)
-    }
-    out.push_byte(10u8)
+// ---------- Render module Swift file ----------
 
-    for cd in file.copy_decks {
+priv struct TokenGroupIr {
+    pub name: str
+    pub tokens: Vec<TokenIr>
+}
+
+fn group_tokens(tokens: Vec<TokenIr>) -> Vec<TokenGroupIr> {
+    let groups: Vec<TokenGroupIr> = []
+    for t in tokens {
+        let mut_found = false
+        let i: u64 = 0u64
+        while i < groups.len() {
+            if groups[i].name == t.design_system {
+                groups[i].tokens.push(t.clone())
+                mut_found = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !mut_found {
+            groups.push(TokenGroupIr { name: t.design_system.clone(), tokens: [t.clone()] })
+        }
+    }
+    groups
+}
+
+fn token_owner_design(file: FileIr, token_name: str) -> Option<str> {
+    for t in file.tokens {
+        if t.name == token_name {
+            if !t.design_system.is_empty() {
+                return .Some(t.design_system.clone())
+            }
+        }
+    }
+    for pair in file.token_owners {
+        let (tname, ds) = pair
+        if tname == token_name { return .Some(ds.clone()) }
+    }
+    .None
+}
+
+fn render_design_systems(file: FileIr, mut out: std.bytes.Bytes) {
+    let groups = group_tokens(file.tokens)
+    for grp in groups {
+        if grp.name.is_empty() { continue }
         out.push_str("public enum ")
-        out.push_str(cd.name)
+        out.push_str(swift_ident(grp.name))
         out.push_str(" {\n")
-        for e in cd.entries {
-            if e.params.is_empty() {
-                out.push_str("    public static var ")
-                out.push_str(e.key)
-                out.push_str(": String { \"")
-                out.push_str(e.template)
-                out.push_str("\" }\n")
-            } else {
-                out.push_str("    public static func ")
-                out.push_str(e.key)
-                out.push_byte(40u8)
-                let pi: u64 = 0u64
-                while pi < e.params.len() {
-                    if pi > 0u64 { out.push_str(", ") }
-                    out.push_str(e.params[pi])
-                    out.push_str(": CustomStringConvertible")
-                    pi = pi + 1u64
-                }
-                out.push_str(") -> String { \"")
-                out.push_str(e.template)
-                out.push_str("\" }\n")
+        out.push_str(r#"    private static func stebeColor(light: UInt32, dark: UInt32) -> Color {
+        Color(uiColor: UIColor { traits in
+            let rgb = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: CGFloat((rgb >> 16) & 0xFF) / 255.0, green: CGFloat((rgb >> 8) & 0xFF) / 255.0, blue: CGFloat(rgb & 0xFF) / 255.0, alpha: 1.0)
+        })
+    }
+    private static func stebeMotion(_ primary: Animation, _ reduced: Animation) -> Animation {
+        UIAccessibility.isReduceMotionEnabled ? reduced : primary
+    }
+"#)
+        for t in grp.tokens {
+            let ident = swift_ident(t.name)
+            match t.category {
+                stebe.core.TokenCategory.Color | stebe.core.TokenCategory.Surface => {
+                    let light = hex_triplet(t.primary_value)
+                    let dark = if t.dark_value is .Some(dv) { hex_triplet(dv) } else { light.clone() }
+                    out.push_str("    public static let ")
+                    out.push_str(ident)
+                    out.push_str(": Color = stebeColor(light: 0x")
+                    out.push_str(light)
+                    out.push_str(", dark: 0x")
+                    out.push_str(dark)
+                    out.push_str(")\n")
+                },
+                stebe.core.TokenCategory.TypeStyle => {
+                    out.push_str("    public static let ")
+                    out.push_str(ident)
+                    out.push_str(": Font = .")
+                    out.push_str(swift_font_style(t.primary_value))
+                    out.push_byte(10u8)
+                },
+                stebe.core.TokenCategory.Space | stebe.core.TokenCategory.Radius
+                    | stebe.core.TokenCategory.Stroke | stebe.core.TokenCategory.HitTarget => {
+                    let value = t.numeric_value ?? 0i64
+                    out.push_str("    public static let ")
+                    out.push_str(ident)
+                    out.push_str(": CGFloat = ")
+                    out.push_i64(value)
+                    out.push_byte(10u8)
+                },
+                stebe.core.TokenCategory.Motion => {
+                    out.push_str("    public static var ")
+                    out.push_str(ident)
+                    out.push_str(": Animation { stebeMotion(")
+                    push_swift_animation(mut out, t)
+                    out.push_str(", ")
+                    push_swift_reduced_animation(mut out, t.reduced_motion ?? "instant")
+                    out.push_str(") }\n")
+                },
+                stebe.core.TokenCategory.Icon => {
+                    out.push_str("    public static let ")
+                    out.push_str(ident)
+                    out.push_str(": String = ")
+                    push_swift_string(mut out, swift_strip_quotes(t.primary_value))
+                    out.push_byte(10u8)
+                },
             }
         }
         out.push_str("}\n\n")
     }
+}
 
+fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
+    for cd in file.copy_decks {
+        out.push_str("@Observable\npublic final class ")
+        out.push_str(swift_ident(cd.name))
+        out.push_str(" {\n")
+        out.push_str("    @ObservationIgnored public static let shared = ")
+        out.push_str(swift_ident(cd.name))
+        out.push_str("()\n")
+        for e in cd.entries {
+            if e.params.is_empty() {
+                out.push_str("    public var ")
+                out.push_str(swift_ident(e.key))
+                out.push_str(": String = ")
+                push_swift_string(mut out, e.template)
+                out.push_byte(10u8)
+            }
+        }
+        out.push_str("    public init() {}\n")
+        for e in cd.entries {
+            if e.params.is_empty() { continue }
+            out.push_str("    public func ")
+            out.push_str(swift_ident(e.key))
+            out.push_byte(40u8)
+            let pi: u64 = 0u64
+            while pi < e.params.len() {
+                if pi > 0u64 { out.push_str(", ") }
+                out.push_str(swift_ident(e.params[pi].clone()))
+                out.push_str(": ")
+                let ptype = if pi < e.param_types.len() { e.param_types[pi] } else { "String" }
+                out.push_str(if ptype.is_empty() { "String" } else { ptype })
+                pi = pi + 1u64
+            }
+            out.push_str(") -> String {\n")
+            if e.plural_one is .Some(one) {
+                let other = e.plural_other ?? e.template.clone()
+                let pname = swift_ident(e.params[0].clone())
+                let ptype = if e.param_types.len() > 0u64 { e.param_types[0].clone() } else { "Int" }
+                out.push_str("        let template = ")
+                if ptype == "Int" || ptype == "UInt64" || ptype == "Int64" {
+                    out.push_str(pname)
+                    out.push_str(" == 1 ? ")
+                } else {
+                    out.push_str("String(describing: ")
+                    out.push_str(pname)
+                    out.push_str(") == \"1\" ? ")
+                }
+                push_swift_string(mut out, one)
+                out.push_str(" : ")
+                push_swift_string(mut out, other)
+                out.push_byte(10u8)
+            } else {
+                out.push_str("        let template = ")
+                push_swift_string(mut out, e.template)
+                out.push_byte(10u8)
+            }
+            out.push_str("        return ")
+            out.push_str(swift_ident(cd.name))
+            out.push_str(".stebeInterpolate(template, [")
+            let pi2: u64 = 0u64
+            while pi2 < e.params.len() {
+                if pi2 > 0u64 { out.push_str(", ") }
+                push_swift_string(mut out, e.params[pi2].clone())
+                out.push_str(": String(describing: ")
+                out.push_str(swift_ident(e.params[pi2].clone()))
+                out.push_str(")")
+                pi2 = pi2 + 1u64
+            }
+            out.push_str("])\n    }\n")
+        }
+        out.push_str("    public func applyCatalog(_ entries: [String: String]) {\n")
+        for e in cd.entries {
+            if e.params.is_empty() {
+                out.push_str("        if let value = entries[")
+                push_swift_string(mut out, e.key)
+                out.push_str("] { ")
+                out.push_str(swift_ident(e.key))
+                out.push_str(" = value }\n")
+            }
+        }
+        out.push_str("    }\n")
+        out.push_str("    public func applyCatalogJSON(_ json: String) {\n")
+        out.push_str("        guard let data = json.data(using: .utf8),\n")
+        out.push_str("              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],\n")
+        out.push_str("              let decks = root[\"decks\"] as? [String: [String: String]],\n")
+        out.push_str("              let entries = decks[")
+        push_swift_string(mut out, cd.name)
+        out.push_str("] else { return }\n")
+        out.push_str("        applyCatalog(entries)\n    }\n")
+        out.push_str("    public static func applyCatalogJSON(_ json: String) { shared.applyCatalogJSON(json) }\n")
+        out.push_str(r#"    private static func stebeInterpolate(_ template: String, _ values: [String: String]) -> String {
+        var result = template
+        for (key, value) in values {
+            result = result.replacingOccurrences(of: "{" + key + "}", with: value)
+        }
+        return result
+    }
+}
+
+"#)
+    }
+}
+
+fn render_view_styles(file: FileIr, mut out: std.bytes.Bytes) {
+    if file.view_styles.is_empty() { return }
+    for vs in file.view_styles {
+        out.push_str("public struct ")
+        out.push_str(swift_ident(vs.name))
+        out.push_str(": ViewModifier {\n")
+        out.push_str("    public init() {}\n")
+        out.push_str("    public func body(content: Content) -> some View {\n")
+        out.push_str("        content\n")
+        if vs.type_token is .Some(tok) {
+            if token_owner_design(file, tok) is .Some(ds) {
+                out.push_str("            .font(")
+                out.push_str(swift_ident(ds))
+                out.push_byte(46u8)
+                out.push_str(swift_ident(tok))
+                out.push_str(")\n")
+            }
+        }
+        if vs.color_token is .Some(tok) {
+            if token_owner_design(file, tok) is .Some(ds) {
+                out.push_str("            .foregroundStyle(")
+                out.push_str(swift_ident(ds))
+                out.push_byte(46u8)
+                out.push_str(swift_ident(tok))
+                out.push_str(")\n")
+            }
+        }
+        if vs.fill_token is .Some(tok) {
+            if token_owner_design(file, tok) is .Some(ds) {
+                out.push_str("            .background(")
+                out.push_str(swift_ident(ds))
+                out.push_byte(46u8)
+                out.push_str(swift_ident(tok))
+                if vs.radius_token is .Some(rt) {
+                    if token_owner_design(file, rt) is .Some(rds) {
+                        out.push_str(", in: RoundedRectangle(cornerRadius: ")
+                        out.push_str(swift_ident(rds))
+                        out.push_byte(46u8)
+                        out.push_str(swift_ident(rt))
+                        out.push_str(", style: .continuous))")
+                    } else {
+                        out.push_byte(41u8)
+                    }
+                } else {
+                    out.push_byte(41u8)
+                }
+                out.push_byte(10u8)
+            }
+        }
+        if vs.radius_token is .Some(tok) {
+            if token_owner_design(file, tok) is .Some(ds) {
+                out.push_str("            .cornerRadius(")
+                out.push_str(swift_ident(ds))
+                out.push_byte(46u8)
+                out.push_str(swift_ident(tok))
+                out.push_str(")\n")
+            }
+        }
+        if vs.min_hit_token is .Some(tok) {
+            if token_owner_design(file, tok) is .Some(ds) {
+                out.push_str("            .frame(minHeight: ")
+                out.push_str(swift_ident(ds))
+                out.push_byte(46u8)
+                out.push_str(swift_ident(tok))
+                out.push_str(")\n")
+            }
+        }
+        out.push_str("    }\n}\n\n")
+    }
+    out.push_str("private extension View {\n")
+    out.push_str("    func viewstyle<Style: ViewModifier>(_ style: Style) -> some View {\n")
+    out.push_str("        modifier(style)\n    }\n}\n\n")
+}
+
+fn render_failure_enum(f: FailureIr, mut out: std.bytes.Bytes) {
+    out.push_str("public enum ")
+    out.push_str(swift_ident(f.name))
+    out.push_str(": Error, Sendable, Equatable {\n")
+    for c in f.cases {
+        out.push_str("    case ")
+        out.push_str(swift_ident(c))
+        out.push_byte(10u8)
+    }
+    out.push_str("}\n\n")
+}
+
+fn render_param_list(params: Vec<ParamIr>, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < params.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let p = params[i]
+        if p.is_commit {
+            out.push_str("commit ")
+            out.push_str(swift_ident(p.name))
+            out.push_str(": ")
+        } else {
+            out.push_str(swift_ident(p.name))
+            out.push_str(": ")
+        }
+        out.push_str(if p.type_name.is_empty() { "String" } else { p.type_name })
+        i = i + 1u64
+    }
+}
+
+fn render_interface(iface: InterfaceIr, mut out: std.bytes.Bytes) {
+    out.push_str("public protocol ")
+    out.push_str(swift_ident(iface.name))
+    out.push_str(": AnyObject, Sendable {\n")
+    for mem in iface.members {
+        out.push_str("    ")
+        if mem.kind == stebe.core.StoreMemberKind.Query && mem.params.len() == 0u64 && mem.return_type is .Some(rt) {
+            out.push_str("var ")
+            out.push_str(swift_ident(mem.name))
+            out.push_str(": ")
+            out.push_str(rt)
+            out.push_str(" { get }\n")
+        } else {
+            out.push_str("func ")
+            out.push_str(swift_ident(mem.name))
+            out.push_byte(40u8)
+            render_param_list(mem.params, mut out)
+            out.push_byte(41u8)
+            if mem.kind == stebe.core.StoreMemberKind.Query {
+                if mem.return_type is .Some(rt) {
+                    out.push_str(" -> ")
+                    out.push_str(rt)
+                }
+            } else {
+                out.push_str(" async")
+                if mem.failure_type_name is .Some(ft) {
+                    out.push_str(" throws(")
+                    out.push_str(ft)
+                    out.push_byte(41u8)
+                }
+                if mem.return_type is .Some(rt) {
+                    out.push_str(" -> ")
+                    out.push_str(rt)
+                }
+            }
+            out.push_byte(10u8)
+        }
+    }
+    out.push_str("}\n\n")
+}
+
+fn render_views(file: FileIr, mut out: std.bytes.Bytes) {
+    let copy_names: Vec<str> = if file.known_copy_decks.len() > 0u64 {
+        file.known_copy_decks.clone()
+    } else {
+        let own: Vec<str> = []
+        for cd in file.copy_decks { own.push(cd.name.clone()) }
+        own
+    }
     for v in file.views {
         if v.doc is .Some(d) {
             out.push_str("/// ")
             out.push_str(d)
             out.push_byte(10u8)
         }
-        let conf = match v.conformance {
-            stebe.core.ViewConformance.View => "View",
-            stebe.core.ViewConformance.Shape => "Shape",
-            stebe.core.ViewConformance.Layout => "Layout",
-            stebe.core.ViewConformance.ButtonStyle => "ButtonStyle",
-            stebe.core.ViewConformance.ViewModifier => "ViewModifier",
-        }
+        let is_shape = v.conformance == stebe.core.ViewConformance.Shape
+        let is_style = v.conformance == stebe.core.ViewConformance.ButtonStyle
+        let is_modifier = v.conformance == stebe.core.ViewConformance.ViewModifier
         out.push_str("public struct ")
-        out.push_str(v.name)
+        out.push_str(swift_ident(v.name))
         out.push_str(": ")
-        out.push_str(conf)
+        if is_shape { out.push_str("Shape") }
+        else if is_style { out.push_str("ButtonStyle") }
+        else if is_modifier { out.push_str("ViewModifier") }
+        else { out.push_str("View") }
         out.push_str(" {\n")
         if v.emits.len() > 0u64 {
             out.push_str("    public enum Event: Sendable, Equatable {\n")
             for ev in v.emits {
                 out.push_str("        case ")
-                out.push_str(ev)
+                out.push_str(swift_ident(ev))
                 out.push_byte(10u8)
             }
             out.push_str("    }\n")
         }
         for p in v.properties {
             out.push_str("    ")
-            if p.attr is .Some(AttrKind.Binding) {
-                out.push_str("@Binding ")
-            }
+            if p.attr is .Some(AttrKind.Binding) { out.push_str("@Binding ") }
             out.push_str(if p.is_var { "public var " } else { "public let " })
-            out.push_str(p.name)
+            out.push_str(swift_ident(p.name))
             out.push_str(": ")
-            out.push_str(p.type_name)
+            out.push_str(if p.type_name.is_empty() { "String" } else { p.type_name })
             out.push_byte(10u8)
         }
         if v.emits.len() > 0u64 {
             out.push_str("    public let onEmit: (Event) -> Void\n")
         }
-        out.push_str("\n    public var body: some View {\n")
-        for n in v.body {
-            render_swift_node(n, 2u32, mut out)
+        if is_modifier {
+            out.push_str("\n    public func body(content: Content) -> some View {\n")
+            if v.body.len() == 0u64 {
+                out.push_str("        content\n")
+            } else {
+                for n in v.body { render_swift_node(n, 2u32, copy_names, mut out) }
+            }
+            out.push_str("    }\n}\n\n")
+        } else if is_style {
+            out.push_str("\n    public func makeBody(configuration: Configuration) -> some View {\n")
+            if v.body.len() == 0u64 {
+                out.push_str("        EmptyView()\n")
+            } else {
+                for n in v.body { render_swift_node(n, 2u32, copy_names, mut out) }
+            }
+            out.push_str("    }\n}\n\n")
+        } else if is_shape {
+            out.push_str("\n    public var body: some View {\n")
+            for n in v.body { render_swift_node(n, 2u32, copy_names, mut out) }
+            out.push_str("    }\n")
+            out.push_str("    public func path(in rect: CGRect) -> Path { Path(rect) }\n}\n\n")
+        } else {
+            out.push_str("\n    public var body: some View {\n")
+            for n in v.body { render_swift_node(n, 2u32, copy_names, mut out) }
+            out.push_str("    }\n}\n\n")
         }
-        out.push_str("    }\n}\n\n")
     }
+}
 
+// ---------- Machine / host rendering ----------
+
+priv struct FlowNeedsInfo {
+    pub name: str
+    pub needs: Vec<str>
+    pub children: Vec<str>
+}
+
+fn collect_flow_needs(all: Vec<FlowNeedsInfo>, flow_name: str, mut visited: Set<str>, mut out: Vec<str>) {
+    if !visited.insert(flow_name.clone()) { return }
+    let idx_found = for i in 0..all.len() {
+        if all[i].name == flow_name { break i }
+    } else {
+        return
+    }
+    for n in all[idx_found].needs {
+        if !out.contains(n) { out.push(n.clone()) }
+    }
+    for ch in all[idx_found].children {
+        collect_flow_needs(all, ch, mut visited, mut out)
+    }
+}
+
+fn compute_program_flow_needs(program: stebe.core.Program) -> Vec<(str, Vec<str>)> {
+    let infos: Vec<FlowNeedsInfo> = []
+    for m in program.modules {
+        for sf in m.screenflows {
+            let children: Vec<str> = []
+            for st in sf.states {
+                for tr in st.transitions {
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Present { child_flow, .. } => {
+                            if !children.contains(child_flow) { children.push(child_flow.clone()) }
+                        },
+                        stebe.core.TransitionEffect.Push { child_flow } => {
+                            if !children.contains(child_flow) { children.push(child_flow.clone()) }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            infos.push(FlowNeedsInfo { name: sf.name.clone(), needs: sf.needs_interfaces.clone(), children: children })
+        }
+    }
+    let result: Vec<(str, Vec<str>)> = []
+    for idx in 0..infos.len() {
+        let fname = infos[idx].name.clone()
+        let resolved: Vec<str> = []
+        let visited = Set.new<str>()
+        collect_flow_needs(infos, fname, mut visited, mut resolved)
+        result.push((fname, resolved))
+    }
+    result
+}
+
+fn machine_has_modal(m: MachineIr) -> bool {
+    for st in m.states {
+        for tr in st.transitions {
+            if tr.effect is MachineEffectIr.Present { child_flow: _ } { return true }
+        }
+    }
+    false
+}
+
+fn machine_modal_names(m: MachineIr) -> Vec<str> {
+    let names: Vec<str> = []
+    for st in m.states {
+        for tr in st.transitions {
+            if tr.effect is MachineEffectIr.Present { child_flow: cf } {
+                if !names.contains(cf.clone()) { names.push(cf.clone()) }
+            }
+        }
+    }
+    names
+}
+
+fn machine_event_names(m: MachineIr) -> Vec<str> {
+    let names: Vec<str> = []
+    for st in m.states {
+        for tr in st.transitions {
+            if !names.contains(tr.event.clone()) { names.push(tr.event.clone()) }
+        }
+    }
+    names
+}
+
+fn machine_state_exists(m: MachineIr, state_name: str) -> bool {
+    for st in m.states {
+        if st.name == state_name { return true }
+    }
+    false
+}
+
+fn machine_initial_state(m: MachineIr) -> str {
+    for st in m.states {
+        if st.is_initial { return st.name.clone() }
+    }
+    if m.states.len() > 0u64 { return m.states[0].name.clone() }
+    "idle"
+}
+
+fn find_view_sig(file: FileIr, view_name: str) -> Option<ViewSignatureIr> {
+    for sig in file.view_signatures {
+        if sig.name == view_name { return .Some(sig.clone()) }
+    }
+    .None
+}
+
+fn find_query_interface(file: FileIr, prop_name: str) -> Option<str> {
+    for st in file.data_stores {
+        for mem in st.members {
+            if mem.kind == stebe.core.StoreMemberKind.Query && mem.name == prop_name && mem.params.len() == 0u64 {
+                return .Some(st.name.clone())
+            }
+        }
+    }
+    for cap in file.capabilities {
+        for mem in cap.members {
+            if mem.kind == stebe.core.StoreMemberKind.Query && mem.name == prop_name && mem.params.len() == 0u64 {
+                return .Some(cap.name.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn render_machine_host_inputs(
+    file: FileIr,
+    m: MachineIr,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) {
+    for st in m.states {
+        if st.rendered_view is .Some(view_name) {
+            let sig_opt = find_view_sig(file, view_name)
+            if sig_opt is .Some(sig) {
+                push_swift_indent(mut out, depth)
+                out.push_str(swift_ident(view_name))
+                out.push_byte(40u8)
+                let first_arg = true
+                for p in sig.inputs {
+                    if p.attr is .Some(AttrKind.Binding) {
+                        if !first_arg { out.push_str(", ") }
+                        out.push_str(swift_ident(p.name))
+                        out.push_str(": $")
+                        out.push_str(swift_ident(p.name))
+                        first_arg = false
+                    } else {
+                        if !first_arg { out.push_str(", ") }
+                        out.push_str(swift_ident(p.name))
+                        out.push_str(": ")
+                        let iface_opt = find_query_interface(file, p.name)
+                        if iface_opt is .Some(iface_name) {
+                            out.push_str(lower_camel(iface_name))
+                            out.push_byte(46u8)
+                            out.push_str(swift_ident(p.name))
+                        } else {
+                            out.push_str(default_swift_value(p.type_name))
+                        }
+                        first_arg = false
+                    }
+                }
+                if sig.emits.len() > 0u64 {
+                    if !first_arg { out.push_str(", ") }
+                    out.push_str("onEmit: { event in\n")
+                    push_swift_indent(mut out, depth + 2u32)
+                    out.push_str("switch event {\n")
+                    for ev in sig.emits {
+                        push_swift_indent(mut out, depth + 2u32)
+                        out.push_str("case .")
+                        out.push_str(swift_ident(ev))
+                        out.push_str(": machine.handle(.")
+                        out.push_str(swift_ident(ev))
+                        out.push_str(")\n")
+                    }
+                    push_swift_indent(mut out, depth + 2u32)
+                    out.push_str("}\n")
+                    push_swift_indent(mut out, depth)
+                    out.push_str("}")
+                }
+                out.push_byte(41u8)
+                out.push_byte(10u8)
+            } else {
+                push_swift_indent(mut out, depth)
+                out.push_str("EmptyView()\n")
+            }
+        } else {
+            push_swift_indent(mut out, depth)
+            out.push_str("EmptyView()\n")
+        }
+    }
+}
+
+fn render_host_call_for_child(file: FileIr, child_flow: str, parent_ifaces: Vec<str>, mut out: std.bytes.Bytes) {
+    let child_needs: Vec<str> = []
+    for pair in file.machine_needs {
+        let (mname, needs) = pair
+        if mname == child_flow { for n in needs { child_needs.push(n.clone()) } }
+    }
+    out.push_str(swift_ident("${child_flow}Host"))
+    out.push_byte(40u8)
+    let i: u64 = 0u64
+    while i < child_needs.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let iface = child_needs[i]
+        out.push_str(lower_camel(iface))
+        out.push_str(": ")
+        if parent_ifaces.contains(iface.clone()) {
+            out.push_str(lower_camel(iface))
+        } else {
+            out.push_str("Live")
+            out.push_str(iface)
+            out.push_str("()")
+        }
+        i = i + 1u64
+    }
+    out.push_byte(41u8)
+}
+
+fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
     for m in file.machines {
+        let initial = machine_initial_state(m)
+        let events = machine_event_names(m)
+        let modals = machine_modal_names(m)
+        let has_modal = machine_has_modal(m)
         out.push_str("public struct ")
-        out.push_str(m.name)
-        out.push_str("Machine: Sendable, Equatable {\n")
+        out.push_str(swift_ident("${m.name}Machine"))
+        out.push_str(": Sendable, Equatable {\n")
         out.push_str("    public enum Phase: Sendable, Equatable {\n")
-        let init_phase = "ready"
         for st in m.states {
             out.push_str("        case ")
-            out.push_str(st.name)
+            out.push_str(swift_ident(st.name))
             out.push_byte(10u8)
-            if st.is_initial { init_phase = st.name.clone() }
+        }
+        out.push_str("    }\n")
+        if has_modal {
+            out.push_str("    public enum ActiveModal: Sendable, Equatable {\n")
+            for md in modals {
+                out.push_str("        case ")
+                out.push_str(swift_ident(lower_camel(md)))
+                out.push_byte(10u8)
+            }
+            out.push_str("    }\n")
+        }
+        out.push_str("    public enum Event: Sendable, Equatable {\n")
+        for ev in events {
+            out.push_str("        case ")
+            out.push_str(swift_ident(ev))
+            out.push_byte(10u8)
         }
         out.push_str("    }\n")
         out.push_str("    public private(set) var phase: Phase = .")
-        out.push_str(init_phase)
+        out.push_str(swift_ident(initial))
         out.push_byte(10u8)
+        if has_modal {
+            out.push_str("    public private(set) var activeModal: ActiveModal? = nil\n")
+        }
+        for loc in m.locals {
+            let ltype = if loc.type_name.is_empty() { "String" } else { loc.type_name }
+            out.push_str("    public var ")
+            out.push_str(swift_ident(loc.name))
+            out.push_str(": ")
+            out.push_str(ltype)
+            out.push_str(" = ")
+            out.push_str(default_swift_value(ltype))
+            out.push_byte(10u8)
+        }
         out.push_str("    public private(set) var activeTicket: UInt64 = 0\n")
+        out.push_str("    private var pendingTarget: Phase? = nil\n")
         out.push_str("    public init() {}\n")
+        out.push_str(r#"    public mutating func beginRequest(okTarget: Phase? = nil) -> UInt64 {
+        activeTicket &+= 1
+        pendingTarget = okTarget
+        return activeTicket
+    }
+    public mutating func completeRequest(ticket: UInt64, succeeded: Bool) -> Bool {
+        guard ticket == activeTicket else { return false }
+        if succeeded, let target = pendingTarget {
+            phase = target
+        }
+        pendingTarget = nil
+        return true
+    }
+"#)
+        if has_modal {
+            out.push_str("    public mutating func dismissModal() { activeModal = nil }\n")
+        }
+        // handle(event)
+        out.push_str("    public mutating func handle(_ event: Event) {\n")
+        if m.states.len() > 0u64 {
+            out.push_str("        switch phase {\n")
+            for st in m.states {
+                out.push_str("        case .")
+                out.push_str(swift_ident(st.name))
+                out.push_str(":\n")
+                if st.transitions.len() == 0u64 {
+                    out.push_str("            break\n")
+                } else {
+                    out.push_str("            switch event {\n")
+                    for tr in st.transitions {
+                        out.push_str("            case .")
+                        out.push_str(swift_ident(tr.event))
+                        out.push_str(":\n")
+                        match tr.effect {
+                            MachineEffectIr.Stay => out.push_str("                break\n"),
+                            MachineEffectIr.Become { target } => {
+                                if machine_state_exists(m, target) {
+                                    out.push_str("                phase = .")
+                                    out.push_str(swift_ident(target))
+                                    out.push_byte(10u8)
+                                } else {
+                                    out.push_str("                break\n")
+                                }
+                            },
+                            MachineEffectIr.Present { child_flow, .. } => {
+                                out.push_str("                activeModal = .")
+                                out.push_str(swift_ident(lower_camel(child_flow)))
+                                out.push_byte(10u8)
+                            },
+                            MachineEffectIr.Call { ok_target, .. } => {
+                                let target = if ok_target == "stay" || ok_target == "return" || !machine_state_exists(m, ok_target) {
+                                    st.name
+                                } else {
+                                    ok_target.clone()
+                                }
+                                out.push_str("                let ticket = beginRequest(okTarget: .")
+                                out.push_str(swift_ident(target))
+                                out.push_str(")\n                _ = completeRequest(ticket: ticket, succeeded: true)\n")
+                            },
+                            MachineEffectIr.DiscardDraft { draft_name, next_state } => {
+                                for loc in m.locals {
+                                    if loc.name == draft_name {
+                                        out.push_str("                self.")
+                                        out.push_str(swift_ident(loc.name))
+                                        out.push_str(" = ")
+                                        out.push_str(default_swift_value(loc.type_name))
+                                        out.push_byte(10u8)
+                                        break
+                                    }
+                                }
+                                if next_state is .Some(ns) {
+                                    out.push_str("                phase = .")
+                                    out.push_str(swift_ident(ns))
+                                    out.push_byte(10u8)
+                                } else if has_modal {
+                                    out.push_str("                activeModal = nil\n")
+                                }
+                            },
+                            MachineEffectIr.Return => {
+                                if has_modal {
+                                    out.push_str("                activeModal = nil\n")
+                                } else {
+                                    out.push_str("                break\n")
+                                }
+                            },
+                            MachineEffectIr.ResetToRoot => {
+                                out.push_str("                phase = .")
+                                out.push_str(swift_ident(initial))
+                                out.push_byte(10u8)
+                            },
+                            _ => out.push_str("                break\n"),
+                        }
+                    }
+                    out.push_str("            default:\n                break\n            }\n")
+                }
+            }
+            out.push_str("        }\n")
+        }
+        out.push_str("    }\n}\n\n")
+
+        // Host view declared without View conformance so SwiftSyntax lift ignores generated scaffolding.
+        let host_name = "${m.name}Host"
+        let host_ifaces: Vec<str> = []
+        for pair in file.machine_needs {
+            let (mname, needs) = pair
+            if mname == m.name { host_ifaces = needs.clone() }
+        }
+        if host_ifaces.len() == 0u64 && m.needs_interfaces.len() > 0u64 {
+            host_ifaces = m.needs_interfaces.clone()
+        }
+        out.push_str("public struct ")
+        out.push_str(swift_ident(host_name))
+        out.push_str(" {\n")
+        out.push_str("    @State private var machine = ")
+        out.push_str(swift_ident("${m.name}Machine"))
+        out.push_str("()\n")
+        for iface in host_ifaces {
+            out.push_str("    private let ")
+            out.push_str(lower_camel(iface))
+            out.push_str(": any ")
+            out.push_str(iface)
+            out.push_byte(10u8)
+        }
+        // Binding state for rendered views
+        let binding_names: Vec<str> = []
+        for st in m.states {
+            if st.rendered_view is .Some(vname) {
+                if find_view_sig(file, vname) is .Some(sig) {
+                    for p in sig.inputs {
+                        if p.attr is .Some(AttrKind.Binding) {
+                            if !binding_names.contains(p.name) {
+                                binding_names.push(p.name.clone())
+                                out.push_str("    @State private var ")
+                                out.push_str(swift_ident(p.name))
+                                out.push_str(": ")
+                                out.push_str(if p.type_name.is_empty() { "String" } else { p.type_name })
+                                out.push_str(" = ")
+                                out.push_str(default_swift_value(p.type_name))
+                                out.push_byte(10u8)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str("    public init(")
+        let ii: u64 = 0u64
+        while ii < host_ifaces.len() {
+            if ii > 0u64 { out.push_str(", ") }
+            let iface = host_ifaces[ii]
+            out.push_str(lower_camel(iface))
+            out.push_str(": any ")
+            out.push_str(iface)
+            ii = ii + 1u64
+        }
+        out.push_str(") {\n")
+        for iface in host_ifaces {
+            out.push_str("        self.")
+            out.push_str(lower_camel(iface))
+            out.push_str(" = ")
+            out.push_str(lower_camel(iface))
+            out.push_byte(10u8)
+        }
+        out.push_str("    }\n}\n")
+        out.push_str("extension ")
+        out.push_str(swift_ident(host_name))
+        out.push_str(": View {\n")
+        out.push_str("    public var body: some View {\n")
+        out.push_str("        Group {\n")
+        out.push_str("            switch machine.phase {\n")
+        let state_idx: u64 = 0u64
+        for st in m.states {
+            out.push_str("            case .")
+            out.push_str(swift_ident(st.name))
+            out.push_str(":\n")
+            // render the state's view constructor inline
+            if st.rendered_view is .Some(vname) {
+                if find_view_sig(file, vname) is .Some(sig) {
+                    out.push_str("                ")
+                    out.push_str(swift_ident(vname))
+                    out.push_byte(40u8)
+                    let first_arg = true
+                    for p in sig.inputs {
+                        if !first_arg { out.push_str(", ") }
+                        out.push_str(swift_ident(p.name))
+                        out.push_str(": ")
+                        if p.attr is .Some(AttrKind.Binding) {
+                            out.push_str("$")
+                            out.push_str(swift_ident(p.name))
+                        } else {
+                            let iface_opt = find_query_interface(file, p.name)
+                            if iface_opt is .Some(iface_name) {
+                                out.push_str(lower_camel(iface_name))
+                                out.push_byte(46u8)
+                                out.push_str(swift_ident(p.name))
+                            } else {
+                                out.push_str(default_swift_value(p.type_name))
+                            }
+                        }
+                        first_arg = false
+                    }
+                    if sig.emits.len() > 0u64 {
+                        if !first_arg { out.push_str(", ") }
+                        out.push_str("onEmit: { event in\n")
+                        out.push_str("                    switch event {\n")
+                        for ev in sig.emits {
+                            out.push_str("                    case .")
+                            out.push_str(swift_ident(ev))
+                            out.push_str(": machine.handle(.")
+                            out.push_str(swift_ident(ev))
+                            out.push_str(")\n")
+                        }
+                        out.push_str("                    }\n")
+                        out.push_str("                }")
+                    }
+                    out.push_byte(41u8)
+                    out.push_byte(10u8)
+                } else {
+                    out.push_str("                EmptyView()\n")
+                }
+            } else {
+                out.push_str("                EmptyView()\n")
+            }
+            state_idx = state_idx + 1u64
+        }
+        out.push_str("            }\n        }\n")
+        if has_modal {
+            out.push_str("        .sheet(isPresented: Binding(get: { machine.activeModal != nil }, set: { presented in if !presented { machine.dismissModal() } })) {\n")
+            out.push_str("            switch machine.activeModal {\n")
+            for md in modals {
+                out.push_str("            case .")
+                out.push_str(swift_ident(lower_camel(md)))
+                out.push_str(":\n                ")
+                render_host_call_for_child(file, md, host_ifaces, mut out)
+                out.push_byte(10u8)
+            }
+            out.push_str("            case .none:\n                EmptyView()\n")
+            out.push_str("            }\n        }\n")
+        }
+        out.push_str("    }\n}\n\n")
+        let _ = state_idx
+    }
+}
+
+fn render_swift_file(file: FileIr) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("// Generated by Stebe compiler (zero-runtime native SwiftUI + Foundation machine).\n")
+    out.push_str("import SwiftUI\nimport Foundation\nimport Observation\n")
+    out.push_str("#if canImport(UIKit)\nimport UIKit\n#endif\n\n")
+    out.push_str(r#"private struct StebeSemanticAnchorModifier: ViewModifier {
+    let id: String
+    func body(content: Content) -> some View {
+        content.accessibilityIdentifier(id)
+    }
+}
+private extension View {
+    func stebeSemanticAnchor(_ id: String) -> some View {
+        modifier(StebeSemanticAnchorModifier(id: id))
+    }
+}
+
+"#)
+    render_design_systems(file, mut out)
+    render_copy_decks(file, mut out)
+    render_view_styles(file, mut out)
+    for f in file.failures.clone() {
+        render_failure_enum(f, mut out)
+    }
+    for f in file.extra_failures.clone() {
+        render_failure_enum(f, mut out)
+    }
+    for st in file.data_stores.clone() {
+        render_interface(st, mut out)
+    }
+    for cap in file.capabilities.clone() {
+        render_interface(cap, mut out)
+    }
+    render_views(file, mut out)
+    render_machines(file, mut out)
+    out.to_str() ?? ""
+}
+
+// ---------- Models / Application files ----------
+
+fn render_models_file(models: Vec<ModelIr>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("// Generated by Stebe compiler (pure domain models for standalone typechecking).\n")
+    out.push_str("import Foundation\n\n")
+    for m in models {
+        out.push_str("public struct ")
+        out.push_str(swift_ident(m.name))
+        out.push_str(": ")
+        if m.has_id { out.push_str("Identifiable, ") }
+        out.push_str("Sendable, Equatable {\n")
+        for p in m.properties {
+            out.push_str("    public var ")
+            out.push_str(swift_ident(p.name))
+            out.push_str(": ")
+            out.push_str(p.type_name)
+            out.push_byte(10u8)
+        }
+        if m.properties.len() > 0u64 {
+            out.push_str("    public init(")
+            let i: u64 = 0u64
+            while i < m.properties.len() {
+                if i > 0u64 { out.push_str(", ") }
+                let p = m.properties[i]
+                out.push_str(swift_ident(p.name))
+                out.push_str(": ")
+                out.push_str(p.type_name)
+                out.push_str(" = ")
+                out.push_str(default_swift_value(p.type_name))
+                i = i + 1u64
+            }
+            out.push_str(") {\n")
+            for p in m.properties {
+                out.push_str("        self.")
+                out.push_str(swift_ident(p.name))
+                out.push_str(" = ")
+                out.push_str(swift_ident(p.name))
+                out.push_byte(10u8)
+            }
+            out.push_str("    }\n")
+        } else {
+            out.push_str("    public init() {}\n")
+        }
         out.push_str("}\n\n")
     }
+    out.push_str(r#"public struct Draft<Value: Sendable>: Sendable, Equatable where Value: Equatable {
+    public var value: Value
+    public var isDirty: Bool
+    public init(_ value: Value, isDirty: Bool = false) {
+        self.value = value
+        self.isDirty = isDirty
+    }
+}
+"#)
+    out.to_str() ?? ""
+}
 
+fn find_interface_decl(program: stebe.core.Program, iface_name: str) -> Option<(Vec<ParamIr>, Vec<stebe.core.StoreMemberDecl>, Vec<FailureIr>)> {
+    for m in program.modules {
+        for st in m.data_stores {
+            if st.name == iface_name {
+                let declared = Set.new<str>()
+                for f in m.failures { let _ = declared.insert(f.name.clone()) }
+                let params: Vec<ParamIr> = []
+                let extra: Vec<FailureIr> = []
+                let members: Vec<stebe.core.StoreMemberDecl> = []
+                let _ = (params, extra, members, declared)
+                return .Some(([], st.members.clone(), []))
+            }
+        }
+        for cap in m.capabilities {
+            if cap.name == iface_name {
+                return .Some(([], cap.members.clone(), []))
+            }
+        }
+    }
+    .None
+}
+
+fn find_declared_failures(program: stebe.core.Program) -> Set<str> {
+    let out = Set.new<str>()
+    for m in program.modules {
+        for f in m.failures { let _ = out.insert(f.name.clone()) }
+    }
+    out
+}
+
+fn interface_failure_type_name(
+    iface_name: str,
+    mem: stebe.core.StoreMemberDecl,
+    declared_failures: Set<str>,
+) -> Option<str> {
+    if mem.failure_types.is_empty() { return .None }
+    if mem.failure_types.len() == 1u64 && declared_failures.contains(mem.failure_types[0]) {
+        return .Some(mem.failure_types[0].clone())
+    }
+    .Some("${iface_name}${cap_first(mem.name)}Failure")
+}
+
+fn render_provider_stub(
+    iface_name: str,
+    provider_name: str,
+    program: stebe.core.Program,
+    mut out: std.bytes.Bytes,
+) {
+    let decl_opt = find_interface_decl(program, iface_name)
+    if decl_opt is .None { return }
+    let tuple = decl_opt ?? ([], [], [])
+    let (_, members, _) = tuple
+    let declared_failures = find_declared_failures(program)
+    out.push_str("#if !STEBE_HOST_PROVIDERS\n")
+    out.push_str("public final class ")
+    out.push_str(swift_ident(provider_name))
+    out.push_str(": ")
+    out.push_str(swift_ident(iface_name))
+    out.push_str(", @unchecked Sendable {\n")
+    out.push_str("    public init() {}\n")
+    for mem in members {
+        let ftype = interface_failure_type_name(iface_name, mem, declared_failures)
+        if mem.kind == stebe.core.StoreMemberKind.Query && mem.params.len() == 0u64 && mem.return_type is .Some(rt) {
+            out.push_str("    public var ")
+            out.push_str(swift_ident(mem.name))
+            out.push_str(": ")
+            out.push_str(rt)
+            out.push_str(" = ")
+            out.push_str(default_swift_value(rt))
+            out.push_byte(10u8)
+        } else {
+            out.push_str("    public func ")
+            out.push_str(swift_ident(mem.name))
+            out.push_byte(40u8)
+            let params: Vec<ParamIr> = []
+            for p in mem.params {
+                params.push(ParamIr { name: p.name.clone(), type_name: p.type_name.clone(), is_commit: p.is_commit })
+            }
+            render_param_list(params, mut out)
+            out.push_byte(41u8)
+            if mem.kind == stebe.core.StoreMemberKind.Query {
+                if mem.return_type is .Some(rt) {
+                    out.push_str(" -> ")
+                    out.push_str(rt)
+                    out.push_str(" { return ")
+                    out.push_str(default_swift_value(rt))
+                    out.push_str(" }\n")
+                } else {
+                    out.push_str(" {}\n")
+                }
+            } else {
+                out.push_str(" async")
+                if ftype is .Some(ft) {
+                    out.push_str(" throws(")
+                    out.push_str(ft)
+                    out.push_byte(41u8)
+                }
+                if mem.return_type is .Some(rt) {
+                    out.push_str(" -> ")
+                    out.push_str(rt)
+                    out.push_str(" { return ")
+                    out.push_str(default_swift_value(rt))
+                    out.push_str(" }\n")
+                } else {
+                    out.push_str(" {}\n")
+                }
+            }
+        }
+    }
+    out.push_str("}\n#endif\n\n")
+}
+
+fn find_world_providers(app: stebe.core.ApplicationDecl, worlds: Map<str, stebe.core.AppWorldDecl>, world_name: str) -> Vec<stebe.core.ProviderBinding> {
+    let out: Vec<stebe.core.ProviderBinding> = []
+    let wopt = worlds.lookup(world_name)
+    if wopt is .Some(w) {
+        if w.parent_world is .Some(parent) {
+            for pb in find_world_providers(app, worlds, parent) {
+                out.push(pb.clone())
+            }
+        }
+        for pb in w.providers { out.push(pb.clone()) }
+    }
+    out
+}
+
+fn render_application_file(program: stebe.core.Program) -> str {
+    let out = std.bytes.Bytes.new()
+    // Find first application declaration.
+    let app_opt: Option<(stebe.core.ApplicationDecl, Vec<stebe.core.ModuleHir>)> = .None
+    for m in program.modules {
+        for app in m.applications {
+            if app_opt is .None {
+                app_opt = .Some((app.clone(), program.modules.clone()))
+            }
+        }
+    }
+    let pair = match app_opt {
+        .Some(found) => found,
+        .None => return "",
+    }
+    let (app, _) = pair
+    // Find root flow and transitively needed interfaces
+    let root_needs: Vec<str> = []
+    let flow_needs_all = compute_program_flow_needs(program)
+    for pair in flow_needs_all {
+        let (fname, needs) = pair
+        if fname == app.root_flow { root_needs = needs.clone() }
+    }
+    // World maps
+    let worlds = Map.new<str, stebe.core.AppWorldDecl>()
+    for w in app.worlds {
+        worlds.insert(w.name.clone(), w.clone())
+    }
+    let live_name = if worlds.contains("live") { "live" } else if worlds.contains("preview") { "preview" } else if app.worlds.len() > 0u64 { app.worlds[0].name } else { "" }
+    let live_providers = find_world_providers(app, worlds, live_name)
+    let provider_map = Map.new<str, str>()
+    for pb in live_providers { provider_map.insert(pb.interface_name.clone(), pb.provider_name.clone()) }
+
+    out.push_str("// Generated by Stebe compiler (composition root wired to appworld live).\n")
+    out.push_str("import SwiftUI\nimport Foundation\n\n")
+    // Emit fallback provider implementations for standalone typechecking.
+    let emitted_providers = Set.new<str>()
+    for w in app.worlds {
+        for pb in w.providers {
+            if emitted_providers.insert(pb.provider_name.clone()) {
+                render_provider_stub(pb.interface_name, pb.provider_name, program, mut out)
+            }
+        }
+    }
+    for iface in root_needs {
+        if !provider_map.contains(iface.clone()) {
+            let fallback = "Live${iface}"
+            provider_map.insert(iface.clone(), fallback.clone())
+            if emitted_providers.insert(fallback.clone()) {
+                render_provider_stub(iface, fallback, program, mut out)
+            }
+        }
+    }
+    out.push_str("public enum ")
+    out.push_str(swift_ident("${app.name}World"))
+    out.push_str(": Sendable { case live, preview, offline }\n\n")
+    out.push_str("@main\npublic struct ")
+    out.push_str(swift_ident("${app.name}App"))
+    out.push_str(": App {\n")
+    out.push_str("    public init() {}\n")
+    for iface in root_needs.clone() {
+        let provider = provider_map.lookup(iface.clone()) ?? "Live${iface}"
+        out.push_str("    private let ")
+        out.push_str(lower_camel(iface))
+        out.push_str(": any ")
+        out.push_str(iface)
+        out.push_str(" = ")
+        out.push_str(swift_ident(provider))
+        out.push_str("()\n")
+    }
+    out.push_str("    public var body: some Scene {\n")
+    out.push_str("        WindowGroup {\n            ")
+    out.push_str(swift_ident("${app.root_flow}Host"))
+    out.push_byte(40u8)
+    let ri: u64 = 0u64
+    while ri < root_needs.len() {
+        if ri > 0u64 { out.push_str(", ") }
+        let iface = root_needs[ri]
+        out.push_str(lower_camel(iface))
+        out.push_str(": ")
+        out.push_str(lower_camel(iface))
+        ri = ri + 1u64
+    }
+    out.push_str(")\n        }\n    }\n}\n")
     out.to_str() ?? ""
 }
 
@@ -516,6 +2338,19 @@ pub fn emit_verified_program(
     for vf in move verified {
         vf.release()
     }
+    let all_sigs = collect_program_view_signatures(program)
+    let models = build_program_models(program, all_sigs)
+    let all_copy_decks: Vec<str> = []
+    let all_token_owners: Vec<(str, str)> = []
+    let all_machine_needs = compute_program_flow_needs(program)
+    for pm in program.modules {
+        for cd in pm.copy_decks { all_copy_decks.push(cd.name.clone()) }
+        for ds in pm.design_systems {
+            for entry in ds.entries {
+                all_token_owners.push((entry.name.clone(), ds.name.clone()))
+            }
+        }
+    }
 
     let files: Vec<EmittedSwiftFile> = []
     let hole_count: u64 = 0u64
@@ -525,6 +2360,10 @@ pub fn emit_verified_program(
 
     for m in program.modules {
         let ir = lower_module_to_swift_ir(m, mut hole_count)
+        ir.view_signatures = all_sigs.clone()
+        ir.known_copy_decks = all_copy_decks.clone()
+        ir.token_owners = all_token_owners.clone()
+        ir.machine_needs = all_machine_needs.clone()
         let swift_src = render_swift_file(ir)
         files.push(EmittedSwiftFile { file_name: ir.file_name, contents: swift_src })
 
@@ -548,6 +2387,14 @@ pub fn emit_verified_program(
         }
     }
     copy_json.push_str("}}\n")
+
+    if models.len() > 0u64 {
+        files.push(EmittedSwiftFile { file_name: "StebeModels.swift", contents: render_models_file(models) })
+    }
+    let app_src = render_application_file(program)
+    if !app_src.is_empty() {
+        files.push(EmittedSwiftFile { file_name: "Application.swift", contents: app_src })
+    }
 
     if hole_count > 0u64 {
         return EmitResult {

@@ -1,0 +1,1324 @@
+/// Pure-Blood `.proto` schema and `.textproto` sample validator (zero IO, zero protoc, zero regexes).
+/// Parses message/enum/field declarations, validation constraints, nominal ID fields, and fixtures
+/// entirely inside `stebe.core`, reporting closed `DiagnosticCode` errors.
+namespace stebe.core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ProtoTokenKind {
+    Ident
+    Number
+    Str
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    LParen
+    RParen
+    LAngle
+    RAngle
+    Colon
+    Semi
+    Comma
+    Eq
+    Dot
+    Eof
+}
+
+pub struct ProtoToken {
+    pub kind: ProtoTokenKind
+    pub text: str
+    pub offset: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProtoScalar {
+    String
+    Bytes
+    Bool
+    Int32
+    Int64
+    Uint32
+    Uint64
+    Sint32
+    Sint64
+    Fixed32
+    Fixed64
+    Sfixed32
+    Sfixed64
+    Float
+    Double
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProtoFieldCardinality {
+    Singular
+    Optional
+    Repeated
+}
+
+@derive(Eq, Show)
+pub enum ProtoFieldType {
+    Scalar { scalar: ProtoScalar }
+    EnumType { enum_name: str }
+    MessageType { message_name: str }
+    Named { type_name: str }
+}
+
+pub struct ProtoField {
+    pub name: str
+    pub number: u64
+    pub cardinality: ProtoFieldCardinality
+    pub field_type: ProtoFieldType
+    pub required: bool = false
+    pub min_len: Option<u64> = .None
+    pub max_len: Option<u64> = .None
+    pub min_bytes: Option<u64> = .None
+    pub max_bytes: Option<u64> = .None
+    pub min_value: Option<i64> = .None
+    pub max_value: Option<i64> = .None
+    pub min_items: Option<u64> = .None
+    pub max_items: Option<u64> = .None
+    pub is_primary_id: bool = false
+    pub id_target: Option<str> = .None
+}
+
+pub struct ProtoMessage {
+    pub name: str
+    pub fields: Vec<ProtoField> = []
+}
+
+@derive(Eq, Show)
+pub struct ProtoEnumValue {
+    pub name: str
+    pub number: i64
+}
+
+pub struct ProtoEnum {
+    pub name: str
+    pub values: Vec<ProtoEnumValue> = []
+}
+
+pub struct ProtoSchema {
+    pub package_name: str
+    pub imports: Vec<str> = []
+    pub enums: Vec<ProtoEnum> = []
+    pub messages: Vec<ProtoMessage> = []
+}
+
+pub struct ProtoSampleSummary {
+    pub root_message: str
+    pub record_count: u64
+    pub id_count: u64
+}
+
+priv struct ProtoParser {
+    tokens: Vec<ProtoToken>
+    pos: u64
+}
+
+pub enum ProtoOptionValue {
+    BoolValue { value: bool }
+    SignedValue { value: i64 }
+    TextValue { value: str }
+    RecordValue { entries: Vec<ProtoOptionEntry> }
+    Unknown
+}
+
+pub struct ProtoOptionEntry {
+    pub key: str
+    pub value: ProtoOptionValue
+}
+
+fn proto_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn proto_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn proto_ident_continue(b: u8) -> bool {
+    proto_ascii_alpha(b) || proto_ascii_digit(b)
+}
+
+fn proto_hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+fn proto_decode_escape(source: str, start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let i = start
+    if i >= source.len() {
+        return i
+    }
+    let b = source.byte(i)
+    if b == 117u8 {
+        let j = i + 1u64
+        if j < source.len() && source.byte(j) == 123u8 {
+            let k = j + 1u64
+            let cp: u32 = 0u32
+            let p = k
+            while p < source.len() && source.byte(p) != 125u8 {
+                if proto_hex_nibble(source.byte(p)) is .Some(nib) { cp = cp * 16u32 + nib }
+                p = p + 1u64
+            }
+            let _ = out.push_scalar(cp)
+            if p < source.len() { p + 1u64 } else { p }
+        } else {
+            let cp: u32 = 0u32
+            let p = i + 1u64
+            let end = std.num.min(p + 4u64, source.len())
+            let q = p
+            while q < end {
+                if proto_hex_nibble(source.byte(q)) is .Some(nib) { cp = cp * 16u32 + nib }
+                q = q + 1u64
+            }
+            let _ = out.push_scalar(cp)
+            q
+        }
+    } else if b == 110u8 { out.push_byte(10u8); i + 1u64 }
+    else if b == 116u8 { out.push_byte(9u8); i + 1u64 }
+    else if b == 114u8 { out.push_byte(13u8); i + 1u64 }
+    else if b == 48u8 { out.push_byte(0u8); i + 1u64 }
+    else if b == 92u8 { out.push_byte(92u8); i + 1u64 }
+    else if b == 34u8 { out.push_byte(34u8); i + 1u64 }
+    else if b == 39u8 { out.push_byte(39u8); i + 1u64 }
+    else {
+        out.push_byte(b)
+        i + 1u64
+    }
+}
+
+fn proto_tokenize(source: str) -> Vec<ProtoToken> {
+    let tokens: Vec<ProtoToken> = []
+    let i: u64 = 0u64
+    let bytes: [u8] = source
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b <= 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] == 47u8 {
+            i = i + 2u64
+            while i < bytes.len() && bytes[i] != 10u8 { i = i + 1u64 }
+            continue
+        }
+        if b == 35u8 {
+            i = i + 1u64
+            while i < bytes.len() && bytes[i] != 10u8 { i = i + 1u64 }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < bytes.len() && !(bytes[i] == 42u8 && bytes[i + 1u64] == 47u8) {
+                i = i + 1u64
+            }
+            if i + 1u64 < bytes.len() { i = i + 2u64 } else { i = bytes.len() }
+            continue
+        }
+        let start = i
+        if proto_ascii_alpha(b) {
+            i = i + 1u64
+            while i < bytes.len() && proto_ident_continue(bytes[i]) { i = i + 1u64 }
+            tokens.push(ProtoToken { kind: ProtoTokenKind.Ident, text: source[start..i].clone(), offset: start })
+            continue
+        }
+        if proto_ascii_digit(b) || (b == 45u8 && i + 1u64 < bytes.len() && proto_ascii_digit(bytes[i + 1u64])) {
+            i = i + 1u64
+            while i < bytes.len() {
+                let c = bytes[i]
+                if proto_ascii_digit(c) || c == 46u8 || c == 101u8 || c == 69u8 || c == 43u8 || c == 45u8 {
+                    i = i + 1u64
+                } else {
+                    break
+                }
+            }
+            tokens.push(ProtoToken { kind: ProtoTokenKind.Number, text: source[start..i].clone(), offset: start })
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            i = i + 1u64
+            let buf = std.bytes.Bytes.new()
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == 92u8 {
+                    i = proto_decode_escape(source, i + 1u64, mut buf)
+                } else {
+                    buf.push_byte(bytes[i])
+                    i = i + 1u64
+                }
+            }
+            if i < bytes.len() { i = i + 1u64 }
+            tokens.push(ProtoToken { kind: ProtoTokenKind.Str, text: buf.to_str() ?? "", offset: start })
+            continue
+        }
+        i = i + 1u64
+        if b == 123u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.LBrace, text: "", offset: start }) }
+        else if b == 125u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.RBrace, text: "", offset: start }) }
+        else if b == 91u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.LBracket, text: "", offset: start }) }
+        else if b == 93u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.RBracket, text: "", offset: start }) }
+        else if b == 40u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.LParen, text: "", offset: start }) }
+        else if b == 41u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.RParen, text: "", offset: start }) }
+        else if b == 60u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.LAngle, text: "", offset: start }) }
+        else if b == 62u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.RAngle, text: "", offset: start }) }
+        else if b == 58u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.Colon, text: "", offset: start }) }
+        else if b == 59u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.Semi, text: "", offset: start }) }
+        else if b == 44u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.Comma, text: "", offset: start }) }
+        else if b == 61u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.Eq, text: "", offset: start }) }
+        else if b == 46u8 { tokens.push(ProtoToken { kind: ProtoTokenKind.Dot, text: "", offset: start }) }
+        else { tokens.push(ProtoToken { kind: ProtoTokenKind.Ident, text: source[start..i].clone(), offset: start }) }
+    }
+    tokens.push(ProtoToken { kind: ProtoTokenKind.Eof, text: "", offset: source.len() })
+    tokens
+}
+
+fn ProtoParser.new(move tokens: Vec<ProtoToken>) -> ProtoParser {
+    ProtoParser { tokens: move tokens, pos: 0u64 }
+}
+
+fn ProtoParser.peek(p: ProtoParser) -> ProtoToken {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].clone()
+    } else {
+        ProtoToken { kind: ProtoTokenKind.Eof, text: "", offset: 0u64 }
+    }
+}
+
+fn ProtoParser.bump(mut p: ProtoParser) -> ProtoToken {
+    let tok = p.peek()
+    if p.pos < p.tokens.len() { p.pos = p.pos + 1u64 }
+    tok
+}
+
+fn ProtoParser.eat(mut p: ProtoParser, kind: ProtoTokenKind) -> bool {
+    if p.peek().kind == kind {
+        let _ = p.bump()
+        true
+    } else {
+        false
+    }
+}
+
+fn proto_span(file: FileId, offset: u64) -> SourceSpan {
+    let off = if offset > 4294967295u64 { 4294967295u32 } else { offset.to_u32() }
+    SourceSpan { file: file, start: off, end: off }
+}
+
+fn proto_error(mut sink: DiagnosticSink, file: FileId, offset: u64, message: str) {
+    sink.push(DiagnosticCode.InvalidProtoContract, proto_span(file, offset), message)
+}
+
+fn ProtoParser.skip_balanced(mut p: ProtoParser) {
+    let open = p.bump().kind
+    let close = if open == ProtoTokenKind.LBrace { ProtoTokenKind.RBrace }
+        else if open == ProtoTokenKind.LBracket { ProtoTokenKind.RBracket }
+        else if open == ProtoTokenKind.LParen { ProtoTokenKind.RParen }
+        else if open == ProtoTokenKind.LAngle { ProtoTokenKind.RAngle }
+        else { ProtoTokenKind.Eof }
+    if close == ProtoTokenKind.Eof { return }
+    let depth: u32 = 1u32
+    while depth > 0u32 {
+        let tok = p.bump()
+        if tok.kind == ProtoTokenKind.Eof { break }
+        if tok.kind == open { depth = depth + 1u32 }
+        else if tok.kind == close { depth = depth - 1u32 }
+    }
+}
+
+fn ProtoParser.skip_statement(mut p: ProtoParser) {
+    while true {
+        let tok = p.peek()
+        if tok.kind == ProtoTokenKind.Eof { return }
+        if tok.kind == ProtoTokenKind.Semi {
+            let _ = p.bump()
+            return
+        }
+        if tok.kind == ProtoTokenKind.LBrace {
+            p.skip_balanced()
+            return
+        }
+        let _ = p.bump()
+    }
+}
+
+fn ProtoParser.parse_option_value(mut p: ProtoParser) -> ProtoOptionValue {
+    let tok = p.peek()
+    if tok.kind == ProtoTokenKind.LBrace {
+        let _ = p.bump()
+        let entries: Vec<ProtoOptionEntry> = []
+        while p.peek().kind != ProtoTokenKind.RBrace && p.peek().kind != ProtoTokenKind.Eof {
+            if p.eat(ProtoTokenKind.Comma) || p.eat(ProtoTokenKind.Semi) { continue }
+            if p.peek().kind == ProtoTokenKind.Eof { break }
+            let key = p.bump().text
+            let _ = p.eat(ProtoTokenKind.Colon)
+            let val = p.parse_option_value()
+            entries.push(ProtoOptionEntry { key: key, value: val })
+            let _ = p.eat(ProtoTokenKind.Comma)
+            let _ = p.eat(ProtoTokenKind.Semi)
+        }
+        let _ = p.eat(ProtoTokenKind.RBrace)
+        return ProtoOptionValue.RecordValue { entries: entries }
+    }
+    if tok.kind == ProtoTokenKind.Str {
+        let _ = p.bump()
+        return ProtoOptionValue.TextValue { value: tok.text.clone() }
+    }
+    if tok.kind == ProtoTokenKind.Number {
+        let _ = p.bump()
+        let parsed: Option<i64> = try std.num.parse_i64(tok.text)
+        if parsed is .Some(n) {
+            return ProtoOptionValue.SignedValue { value: n }
+        }
+        return ProtoOptionValue.Unknown
+    }
+    if tok.kind == ProtoTokenKind.Ident {
+        let _ = p.bump()
+        if tok.text == "true" { return ProtoOptionValue.BoolValue { value: true } }
+        if tok.text == "false" { return ProtoOptionValue.BoolValue { value: false } }
+        return ProtoOptionValue.TextValue { value: tok.text.clone() }
+    }
+    let _ = p.bump()
+    ProtoOptionValue.Unknown
+}
+
+fn apply_named_constraint(mut field: ProtoField, key: str, value: ProtoOptionValue) {
+    if key == "required" {
+        if value is ProtoOptionValue.BoolValue { value: bv } && bv {
+            field.required = true
+        }
+        return
+    }
+    if key == "max_len" {
+        if value is ProtoOptionValue.SignedValue { value: sv } {
+            if sv >= 0i64 { field.max_len = .Some(sv.to_u64()) }
+        }
+        return
+    }
+    if key == "min_len" {
+        if value is ProtoOptionValue.SignedValue { value: sv } {
+            if sv >= 0i64 { field.min_len = .Some(sv.to_u64()) }
+        }
+        return
+    }
+    if key == "max_bytes" {
+        if value is ProtoOptionValue.SignedValue { value: sv } {
+            if sv >= 0i64 { field.max_bytes = .Some(sv.to_u64()) }
+        }
+        return
+    }
+    if key == "min_bytes" {
+        if value is ProtoOptionValue.SignedValue { value: sv } {
+            if sv >= 0i64 { field.min_bytes = .Some(sv.to_u64()) }
+        }
+        return
+    }
+    if key == "gte" {
+        if value is ProtoOptionValue.SignedValue { value: sv } {
+            field.min_value = .Some(sv)
+        }
+        return
+    }
+    if key == "lte" {
+        if value is ProtoOptionValue.SignedValue { value: sv } {
+            field.max_value = .Some(sv)
+        }
+        return
+    }
+    if key == "min_items" {
+        if value is ProtoOptionValue.SignedValue { value: sv } {
+            if sv >= 0i64 { field.min_items = .Some(sv.to_u64()) }
+        }
+        return
+    }
+    if key == "max_items" {
+        if value is ProtoOptionValue.SignedValue { value: sv } {
+            if sv >= 0i64 { field.max_items = .Some(sv.to_u64()) }
+        }
+        return
+    }
+    if value is ProtoOptionValue.RecordValue { entries: rv } {
+        for entry in rv {
+            apply_named_constraint(mut field, entry.key, entry.value)
+        }
+    }
+}
+
+fn apply_field_option(mut field: ProtoField, path: str, value: ProtoOptionValue) {
+    if path.contains("stebe.id") || path.contains("stebe.nominal_id") || path.contains("nominal_id") {
+        if value is ProtoOptionValue.TextValue { value: tv } {
+            field.id_target = .Some(tv.clone())
+        } else if value is ProtoOptionValue.BoolValue { value: bv } {
+            if bv { field.is_primary_id = true }
+        }
+        return
+    }
+    let suffix = if path.contains(".") {
+        let dot = try path.rfind(".")
+        if dot is .Ok(idx) { path[idx + 1u64..path.len()].clone() } else { path.clone() }
+    } else {
+        path.clone()
+    }
+    apply_named_constraint(mut field, suffix, value)
+}
+
+fn ProtoParser.parse_field_options(mut p: ProtoParser, mut field: ProtoField) {
+    if !p.eat(ProtoTokenKind.LBracket) { return }
+    while p.peek().kind != ProtoTokenKind.RBracket && p.peek().kind != ProtoTokenKind.Eof {
+        if p.eat(ProtoTokenKind.Comma) { continue }
+        let buf = std.bytes.Bytes.new()
+        while p.peek().kind != ProtoTokenKind.Eq && p.peek().kind != ProtoTokenKind.Comma
+            && p.peek().kind != ProtoTokenKind.RBracket && p.peek().kind != ProtoTokenKind.Eof {
+            let t = p.bump()
+            buf.push_str(t.text)
+            if t.kind == ProtoTokenKind.Dot { buf.push_byte(46u8) }
+            if t.kind == ProtoTokenKind.LParen { buf.push_byte(40u8) }
+            if t.kind == ProtoTokenKind.RParen { buf.push_byte(41u8) }
+        }
+        let path = buf.to_str() ?? ""
+        let _ = p.eat(ProtoTokenKind.Eq)
+        let value = p.parse_option_value()
+        apply_field_option(mut field, path, value)
+        let _ = p.eat(ProtoTokenKind.Comma)
+    }
+    let _ = p.eat(ProtoTokenKind.RBracket)
+}
+
+fn parse_scalar_name(name: str) -> Option<ProtoScalar> {
+    if name == "string" { return .Some(ProtoScalar.String) }
+    if name == "bytes" { return .Some(ProtoScalar.Bytes) }
+    if name == "bool" { return .Some(ProtoScalar.Bool) }
+    if name == "int32" { return .Some(ProtoScalar.Int32) }
+    if name == "int64" { return .Some(ProtoScalar.Int64) }
+    if name == "uint32" { return .Some(ProtoScalar.Uint32) }
+    if name == "uint64" { return .Some(ProtoScalar.Uint64) }
+    if name == "sint32" { return .Some(ProtoScalar.Sint32) }
+    if name == "sint64" { return .Some(ProtoScalar.Sint64) }
+    if name == "fixed32" { return .Some(ProtoScalar.Fixed32) }
+    if name == "fixed64" { return .Some(ProtoScalar.Fixed64) }
+    if name == "sfixed32" { return .Some(ProtoScalar.Sfixed32) }
+    if name == "sfixed64" { return .Some(ProtoScalar.Sfixed64) }
+    if name == "float" { return .Some(ProtoScalar.Float) }
+    if name == "double" { return .Some(ProtoScalar.Double) }
+    .None
+}
+
+priv struct ParsedProtoType {
+    field_type: ProtoFieldType
+    id_target: Option<str>
+}
+
+fn ProtoParser.parse_field_type(mut p: ProtoParser, mut sink: DiagnosticSink, file: FileId) -> ParsedProtoType {
+    let start = p.peek().offset
+    let first = p.bump()
+    if first.kind != ProtoTokenKind.Ident {
+        proto_error(mut sink, file, start, "Expected scalar, enum, or message type in `.proto` field.")
+        return ParsedProtoType { field_type: ProtoFieldType.Named { type_name: "" }, id_target: .None }
+    }
+    let mut_name = first.text.clone()
+    while p.eat(ProtoTokenKind.Dot) {
+        let seg = p.bump().text
+        mut_name = "${mut_name}.${seg}"
+    }
+    if mut_name == "Id" && p.eat(ProtoTokenKind.LAngle) {
+        let target = p.bump().text
+        let _ = p.eat(ProtoTokenKind.RAngle)
+        let norm = if target.contains(".") {
+            let dot = try target.rfind(".")
+            if dot is .Ok(idx) { target[idx + 1u64..target.len()].clone() } else { target.clone() }
+        } else { target.clone() }
+        return ParsedProtoType { field_type: ProtoFieldType.Scalar { scalar: ProtoScalar.String }, id_target: .Some(norm) }
+    }
+    if p.peek().kind == ProtoTokenKind.LAngle {
+        p.skip_balanced()
+    }
+    let short = if mut_name.contains(".") {
+        let dot = try mut_name.rfind(".")
+        if dot is .Ok(idx) { mut_name[idx + 1u64..mut_name.len()].clone() } else { mut_name.clone() }
+    } else { mut_name.clone() }
+    let scalar_opt = parse_scalar_name(short)
+    if scalar_opt is .Some(sc) {
+        return ParsedProtoType { field_type: ProtoFieldType.Scalar { scalar: sc }, id_target: .None }
+    }
+    ParsedProtoType { field_type: ProtoFieldType.Named { type_name: short }, id_target: .None }
+}
+
+fn ProtoParser.parse_message(mut p: ProtoParser, mut sink: DiagnosticSink, file: FileId, mut schema: ProtoSchema) -> ProtoMessage {
+    let start = p.peek().offset
+    let name_tok = p.bump()
+    let msg_name = name_tok.text.clone()
+    let fields: Vec<ProtoField> = []
+    if !p.eat(ProtoTokenKind.LBrace) {
+        proto_error(mut sink, file, start, "Expected `{` after proto message `${msg_name}`.")
+        return ProtoMessage { name: msg_name, fields: fields }
+    }
+    while p.peek().kind != ProtoTokenKind.RBrace && p.peek().kind != ProtoTokenKind.Eof {
+        if p.eat(ProtoTokenKind.Semi) { continue }
+        let tok = p.peek()
+        if tok.kind == ProtoTokenKind.Eof { break }
+        if tok.kind == ProtoTokenKind.Ident && tok.text == "message" {
+            let _ = p.bump()
+            let nested = p.parse_message(mut sink, file, mut schema)
+            schema.messages.push(ProtoMessage { name: nested.name.clone(), fields: nested.fields.clone() })
+            continue
+        }
+        if tok.kind == ProtoTokenKind.Ident && tok.text == "enum" {
+            let _ = p.bump()
+            let en = p.parse_enum(mut sink, file)
+            schema.enums.push(en)
+            continue
+        }
+        if tok.kind == ProtoTokenKind.Ident && (tok.text == "oneof" || tok.text == "reserved" || tok.text == "option" || tok.text == "extensions") {
+            p.skip_statement()
+            continue
+        }
+        if tok.kind == ProtoTokenKind.RBrace { break }
+        let field_start = tok.offset
+        let cardinality = if p.peek().kind == ProtoTokenKind.Ident && p.peek().text == "repeated" {
+            let _ = p.bump()
+            ProtoFieldCardinality.Repeated
+        } else if p.peek().kind == ProtoTokenKind.Ident && p.peek().text == "optional" {
+            let _ = p.bump()
+            ProtoFieldCardinality.Optional
+        } else if p.peek().kind == ProtoTokenKind.Ident && p.peek().text == "required" {
+            let _ = p.bump()
+            ProtoFieldCardinality.Singular
+        } else {
+            ProtoFieldCardinality.Singular
+        }
+        if p.peek().kind == ProtoTokenKind.Ident && p.peek().text == "map" {
+            p.skip_statement()
+            continue
+        }
+        let parsed = p.parse_field_type(mut sink, file)
+        let fname_tok = p.bump()
+        let field_name = fname_tok.text.clone()
+        let _ = p.eat(ProtoTokenKind.Eq)
+        let num_tok = p.bump()
+        let num_opt: Option<u64> = try std.num.parse_u64(num_tok.text)
+        let number = num_opt ?? 0u64
+        let field = ProtoField {
+            name: field_name.clone(),
+            number: number,
+            cardinality: cardinality,
+            field_type: parsed.field_type,
+            required: false,
+            min_len: .None,
+            max_len: .None,
+            min_value: .None,
+            max_value: .None,
+            min_items: .None,
+            max_items: .None,
+            is_primary_id: field_name == "id",
+            id_target: parsed.id_target,
+        }
+        if field.id_target is .None && field_name.ends_with("_id") {
+            let stem = field_name[0..field_name.len() - 3u64].clone()
+            field.id_target = .Some(stem)
+        }
+        if p.peek().kind == ProtoTokenKind.LBracket {
+            p.parse_field_options(mut field)
+        }
+        let _ = p.eat(ProtoTokenKind.Semi)
+        if field_name.is_empty() {
+            proto_error(mut sink, file, field_start, "Proto field in `${msg_name}` is missing a name.")
+        } else {
+            fields.push(field)
+        }
+    }
+    let _ = p.eat(ProtoTokenKind.RBrace)
+    ProtoMessage { name: msg_name, fields: fields }
+}
+
+fn ProtoParser.parse_enum(mut p: ProtoParser, mut sink: DiagnosticSink, file: FileId) -> ProtoEnum {
+    let start = p.peek().offset
+    let name_tok = p.bump()
+    let ename = name_tok.text.clone()
+    let values: Vec<ProtoEnumValue> = []
+    if !p.eat(ProtoTokenKind.LBrace) {
+        proto_error(mut sink, file, start, "Expected `{` after proto enum `${ename}`.")
+        return ProtoEnum { name: ename, values: values }
+    }
+    while p.peek().kind != ProtoTokenKind.RBrace && p.peek().kind != ProtoTokenKind.Eof {
+        if p.eat(ProtoTokenKind.Semi) || p.eat(ProtoTokenKind.Comma) { continue }
+        if p.peek().kind == ProtoTokenKind.Ident && p.peek().text == "option" {
+            p.skip_statement()
+            continue
+        }
+        let vtok = p.bump()
+        if vtok.kind == ProtoTokenKind.Eof { break }
+        let _ = p.eat(ProtoTokenKind.Eq)
+        let ntok = p.bump()
+        let parsed: Option<i64> = try std.num.parse_i64(ntok.text)
+        values.push(ProtoEnumValue { name: vtok.text.clone(), number: parsed ?? 0i64 })
+        let _ = p.eat(ProtoTokenKind.Semi)
+        let _ = p.eat(ProtoTokenKind.Comma)
+    }
+    let _ = p.eat(ProtoTokenKind.RBrace)
+    ProtoEnum { name: ename, values: values }
+}
+
+fn resolve_proto_types(mut schema: ProtoSchema) {
+    let i: u64 = 0u64
+    while i < schema.messages.len() {
+        let j: u64 = 0u64
+        while j < schema.messages[i].fields.len() {
+            let ft = schema.messages[i].fields[j].field_type.clone()
+            if ft is ProtoFieldType.Named { type_name } {
+                let mut_is_enum = false
+                for e in schema.enums {
+                    if e.name == type_name { mut_is_enum = true }
+                }
+                let mut_is_msg = false
+                for m in schema.messages {
+                    if m.name == type_name { mut_is_msg = true }
+                }
+                let resolved = if mut_is_enum {
+                    ProtoFieldType.EnumType { enum_name: type_name.clone() }
+                } else if mut_is_msg {
+                    ProtoFieldType.MessageType { message_name: type_name.clone() }
+                } else {
+                    ProtoFieldType.Named { type_name: type_name.clone() }
+                }
+                schema.messages[i].fields[j].field_type = resolved
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+/// Parse a `.proto` source string into a validated `ProtoSchema` (pure, zero IO).
+pub fn parse_proto_schema(source: str, mut sink: DiagnosticSink, file: FileId) -> ProtoSchema {
+    let tokens = proto_tokenize(source)
+    let p = ProtoParser.new(move tokens)
+    let schema = ProtoSchema {
+        package_name: "",
+        imports: [],
+        enums: [],
+        messages: [],
+    }
+    while p.peek().kind != ProtoTokenKind.Eof {
+        let tok = p.peek()
+        if tok.kind == ProtoTokenKind.Semi { let _ = p.bump(); continue }
+        if tok.kind == ProtoTokenKind.Ident {
+            if tok.text == "syntax" || tok.text == "option" || tok.text == "edition" {
+                p.skip_statement()
+                continue
+            }
+            if tok.text == "package" {
+                let _ = p.bump()
+                let buf = std.bytes.Bytes.new()
+                while p.peek().kind != ProtoTokenKind.Semi && p.peek().kind != ProtoTokenKind.Eof {
+                    let t = p.bump()
+                    buf.push_str(t.text)
+                    if t.kind == ProtoTokenKind.Dot { buf.push_byte(46u8) }
+                }
+                let _ = p.eat(ProtoTokenKind.Semi)
+                schema.package_name = buf.to_str() ?? ""
+                continue
+            }
+            if tok.text == "import" {
+                let _ = p.bump()
+                if p.peek().kind == ProtoTokenKind.Ident && (p.peek().text == "public" || p.peek().text == "weak") {
+                    let _ = p.bump()
+                }
+                let st = p.bump()
+                if st.kind == ProtoTokenKind.Str { schema.imports.push(st.text.clone()) }
+                p.skip_statement()
+                continue
+            }
+            if tok.text == "enum" {
+                let _ = p.bump()
+                let en = p.parse_enum(mut sink, file)
+                schema.enums.push(en)
+                continue
+            }
+            if tok.text == "message" {
+                let _ = p.bump()
+                let msg = p.parse_message(mut sink, file, mut schema)
+                schema.messages.push(msg)
+                continue
+            }
+            if tok.text == "service" || tok.text == "extend" {
+                let _ = p.bump()
+                while p.peek().kind != ProtoTokenKind.LBrace && p.peek().kind != ProtoTokenKind.Semi && p.peek().kind != ProtoTokenKind.Eof {
+                    let _ = p.bump()
+                }
+                if p.peek().kind == ProtoTokenKind.LBrace { p.skip_balanced() } else { let _ = p.eat(ProtoTokenKind.Semi) }
+                continue
+            }
+        }
+        proto_error(mut sink, file, tok.offset, "Unexpected token in `.proto` schema.")
+        let _ = p.bump()
+    }
+    resolve_proto_types(mut schema)
+    schema
+}
+
+fn proto_find_message(schema: ProtoSchema, name: str) -> Option<ProtoMessage> {
+    for m in schema.messages {
+        if m.name == name { return .Some(m.clone()) }
+    }
+    .None
+}
+
+fn proto_find_field(msg: ProtoMessage, name: str) -> Option<ProtoField> {
+    for f in msg.fields {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+fn proto_find_enum(schema: ProtoSchema, name: str) -> Option<ProtoEnum> {
+    for e in schema.enums {
+        if e.name == name { return .Some(e.clone()) }
+    }
+    .None
+}
+
+pub enum ProtoSampleValue {
+    Text { value: str }
+    Number { raw: str }
+    Ident { name: str }
+    Record { fields: Vec<ProtoSampleField> }
+    List { items: Vec<ProtoSampleValue> }
+    Unknown
+}
+
+pub struct ProtoSampleField {
+    pub name: str
+    pub value: ProtoSampleValue
+    pub offset: u64
+}
+
+fn ProtoParser.parse_sample_value(mut p: ProtoParser, mut sink: DiagnosticSink, file: FileId) -> ProtoSampleValue {
+    let tok = p.peek()
+    if tok.kind == ProtoTokenKind.Str {
+        let buf = std.bytes.Bytes.new()
+        while p.peek().kind == ProtoTokenKind.Str {
+            let st = p.bump()
+            buf.push_str(st.text)
+        }
+        return ProtoSampleValue.Text { value: buf.to_str() ?? "" }
+    }
+    if tok.kind == ProtoTokenKind.Number {
+        let _ = p.bump()
+        return ProtoSampleValue.Number { raw: tok.text.clone() }
+    }
+    if tok.kind == ProtoTokenKind.Ident {
+        let _ = p.bump()
+        return ProtoSampleValue.Ident { name: tok.text.clone() }
+    }
+    if tok.kind == ProtoTokenKind.LBrace || tok.kind == ProtoTokenKind.LAngle {
+        let fields = p.parse_sample_record(mut sink, file)
+        return ProtoSampleValue.Record { fields: fields }
+    }
+    if tok.kind == ProtoTokenKind.LBracket {
+        let _ = p.bump()
+        let items: Vec<ProtoSampleValue> = []
+        while p.peek().kind != ProtoTokenKind.RBracket && p.peek().kind != ProtoTokenKind.Eof {
+            if p.eat(ProtoTokenKind.Comma) || p.eat(ProtoTokenKind.Semi) { continue }
+            items.push(p.parse_sample_value(mut sink, file))
+            let _ = p.eat(ProtoTokenKind.Comma)
+            let _ = p.eat(ProtoTokenKind.Semi)
+        }
+        let _ = p.eat(ProtoTokenKind.RBracket)
+        return ProtoSampleValue.List { items: items }
+    }
+    proto_error(mut sink, file, tok.offset, "Expected a textproto field value.")
+    let _ = p.bump()
+    ProtoSampleValue.Text { value: "" }
+}
+
+fn ProtoParser.parse_sample_record(mut p: ProtoParser, mut sink: DiagnosticSink, file: FileId) -> Vec<ProtoSampleField> {
+    let fields: Vec<ProtoSampleField> = []
+    let open = p.peek().kind
+    if open == ProtoTokenKind.LBrace || open == ProtoTokenKind.LAngle {
+        let _ = p.bump()
+    }
+    let close = if open == ProtoTokenKind.LAngle { ProtoTokenKind.RAngle } else { ProtoTokenKind.RBrace }
+    while p.peek().kind != close && p.peek().kind != ProtoTokenKind.Eof {
+        if p.eat(ProtoTokenKind.Comma) || p.eat(ProtoTokenKind.Semi) { continue }
+        let name_tok = p.bump()
+        if name_tok.kind == ProtoTokenKind.Eof { break }
+        if name_tok.kind != ProtoTokenKind.Ident && name_tok.kind != ProtoTokenKind.LBracket {
+            proto_error(mut sink, file, name_tok.offset, "Expected a field name in `.textproto`.")
+            continue
+        }
+        let fname = name_tok.text.clone()
+        if name_tok.kind == ProtoTokenKind.LBracket {
+            let buf = std.bytes.Bytes.new()
+            while p.peek().kind != ProtoTokenKind.RBracket && p.peek().kind != ProtoTokenKind.Eof {
+                let t = p.bump()
+                buf.push_str(t.text)
+            }
+            let _ = p.eat(ProtoTokenKind.RBracket)
+            fname = buf.to_str() ?? ""
+        }
+        let value = if p.eat(ProtoTokenKind.Colon) {
+            p.parse_sample_value(mut sink, file)
+        } else if p.peek().kind == ProtoTokenKind.LBrace || p.peek().kind == ProtoTokenKind.LAngle {
+            let nested = p.parse_sample_record(mut sink, file)
+            ProtoSampleValue.Record { fields: nested }
+        } else {
+            proto_error(mut sink, file, name_tok.offset, "Expected `:` or a nested record after textproto field `${fname}`.")
+            ProtoSampleValue.Unknown
+        }
+        fields.push(ProtoSampleField { name: fname, value: value, offset: name_tok.offset })
+        let _ = p.eat(ProtoTokenKind.Comma)
+        let _ = p.eat(ProtoTokenKind.Semi)
+    }
+    if open == ProtoTokenKind.LBrace || open == ProtoTokenKind.LAngle {
+        let _ = p.eat(close)
+    }
+    fields
+}
+
+pub struct ProtoSampleEntityRef {
+    pub field_name: str
+    pub target_stem: str
+    pub target_id: str
+    pub offset: u64
+}
+
+priv struct ProtoIdIndex {
+    ids_by_message: Map<str, Vec<str>>
+    refs: Vec<ProtoSampleEntityRef>
+    seen: Set<str>
+}
+
+fn proto_upper_snake(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let bytes: [u8] = name
+    while i < bytes.len() {
+        let c = bytes[i]
+        if i > 0u64 && c >= 65u8 && c <= 90u8 && bytes[i - 1u64] != 95u8 {
+            out.push_byte(95u8)
+        }
+        let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+        out.push_byte(up)
+        i = i + 1u64
+    }
+    out.to_str() ?? name
+}
+
+fn proto_count_scalars(text: str) -> u64 {
+    let bytes: [u8] = text
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if (b & 192u8) != 128u8 {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+fn proto_sample_text(value: ProtoSampleValue) -> Option<str> {
+    if value is ProtoSampleValue.Text { value: tv } {
+        return .Some(tv.clone())
+    }
+    .None
+}
+
+fn proto_check_text_constraints(field: ProtoField, text: str, path: str, offset: u64, mut sink: DiagnosticSink, file: FileId) {
+    let scalar_count = proto_count_scalars(text)
+    let byte_count = text.len()
+    if field.min_len is .Some(lo) {
+        if scalar_count < lo {
+            proto_error(mut sink, file, offset, "${path}: expected at least ${lo} Unicode code points, got ${scalar_count}.")
+        }
+    }
+    if field.max_len is .Some(hi) {
+        if scalar_count > hi {
+            proto_error(mut sink, file, offset, "${path}: expected at most ${hi} Unicode code points, got ${scalar_count}.")
+        }
+    }
+    if field.min_bytes is .Some(lo) {
+        if byte_count < lo {
+            proto_error(mut sink, file, offset, "${path}: expected at least ${lo} bytes, got ${byte_count}.")
+        }
+    }
+    if field.max_bytes is .Some(hi) {
+        if byte_count > hi {
+            proto_error(mut sink, file, offset, "${path}: expected at most ${hi} bytes, got ${byte_count}.")
+        }
+    }
+}
+
+fn proto_validate_values(
+    schema: ProtoSchema,
+    msg: ProtoMessage,
+    fields: Vec<ProtoSampleField>,
+    path: str,
+    mut index: ProtoIdIndex,
+    mut sink: DiagnosticSink,
+    file: FileId,
+) {
+    // Group values by field name preserving encounter order.
+    let counts = Map.new<str, u64>()
+    let item_counts = Map.new<str, u64>()
+    for sf in fields {
+        let cur = counts.lookup(sf.name) ?? 0u64
+        counts.insert(sf.name.clone(), cur + 1u64)
+        let icur = item_counts.lookup(sf.name) ?? 0u64
+        let add = if sf.value is ProtoSampleValue.List { items: lv } { lv.len() } else { 1u64 }
+        item_counts.insert(sf.name.clone(), icur + add)
+    }
+    // Required fields present?
+    for pf in msg.fields {
+        let present = counts.contains(pf.name)
+        let is_repeated = pf.cardinality == ProtoFieldCardinality.Repeated
+        if pf.required && !present {
+            proto_error(mut sink, file, 0u64, "${path}.${pf.name} is required by the proto contract.")
+        }
+        if is_repeated {
+            let total = item_counts.lookup(pf.name) ?? 0u64
+            if pf.min_items is .Some(lo) {
+                if total < lo {
+                    proto_error(mut sink, file, 0u64, "${path}.${pf.name}: expected at least ${lo} items, got ${total}.")
+                }
+            }
+            if pf.max_items is .Some(hi) {
+                if total > hi {
+                    proto_error(mut sink, file, 0u64, "${path}.${pf.name}: expected at most ${hi} items, got ${total}.")
+                }
+            }
+        }
+    }
+
+    // Validate each field occurrence.
+    for sf in fields {
+        let pf_opt = proto_find_field(msg, sf.name)
+        let pf = match pf_opt {
+            .Some(found) => found,
+            .None => {
+                proto_error(mut sink, file, sf.offset, "Unknown field `${sf.name}` on proto message `${msg.name}`.")
+                continue
+            },
+        }
+        let field_path = "${path}.${pf.name}"
+        let is_repeated = pf.cardinality == ProtoFieldCardinality.Repeated
+        if sf.value is ProtoSampleValue.List { items: lv } {
+            if !is_repeated {
+                proto_error(mut sink, file, sf.offset, "${field_path} is not repeated but was given a list.")
+            }
+            for item in lv {
+                proto_validate_single(schema, msg, pf, item, field_path, mut index, mut sink, file, sf.offset)
+            }
+            continue
+        }
+        if is_repeated {
+            if sf.value is ProtoSampleValue.Record { fields: rv } {
+                proto_validate_single(schema, msg, pf, ProtoSampleValue.Record { fields: rv.clone() }, field_path, mut index, mut sink, file, sf.offset)
+            } else {
+                proto_validate_single(schema, msg, pf, sf.value, field_path, mut index, mut sink, file, sf.offset)
+            }
+            continue
+        }
+        proto_validate_single(schema, msg, pf, sf.value, field_path, mut index, mut sink, file, sf.offset)
+    }
+}
+
+fn proto_total_values(fields: Vec<ProtoSampleField>, name: str) -> u64 {
+    let total: u64 = 0u64
+    for sf in fields {
+        if sf.name != name { continue }
+        if sf.value is ProtoSampleValue.List { items: lv } {
+            total = total + lv.len()
+        } else {
+            total = total + 1u64
+        }
+    }
+    total
+}
+
+fn proto_validate_single(
+    schema: ProtoSchema,
+    msg: ProtoMessage,
+    field: ProtoField,
+    value: ProtoSampleValue,
+    path: str,
+    mut index: ProtoIdIndex,
+    mut sink: DiagnosticSink,
+    file: FileId,
+    offset: u64,
+) {
+    if field.is_primary_id {
+        let id_opt = proto_sample_text(value)
+        if id_opt is .None {
+            proto_error(mut sink, file, offset, "${path} must be a string primary ID.")
+            return
+        }
+        let id_text = id_opt ?? ""
+        if id_text.is_empty() {
+            sink.push(DiagnosticCode.DanglingSampleReference, proto_span(file, offset), "${path}: empty record ID is forbidden.")
+        } else {
+            let key = "${msg.name}:${id_text}"
+            if !index.seen.insert(key) {
+                sink.push(DiagnosticCode.DanglingSampleReference, proto_span(file, offset), "${path}: duplicate `${msg.name}.id` value `${id_text}`.")
+            }
+            let list_opt = index.ids_by_message.lookup(msg.name.clone())
+            if list_opt is .Some(existing) {
+                existing.push(id_text.clone())
+                index.ids_by_message.insert(msg.name.clone(), existing)
+            } else {
+                index.ids_by_message.insert(msg.name.clone(), [id_text.clone()])
+            }
+        }
+    }
+    if field.id_target is .Some(target) {
+        let id_opt = proto_sample_text(value)
+        if id_opt is .Some(target_id) {
+            if !target_id.is_empty() {
+                index.refs.push(ProtoSampleEntityRef {
+                    field_name: path.clone(),
+                    target_stem: target.clone(),
+                    target_id: target_id.clone(),
+                    offset: offset,
+                })
+            }
+        }
+    }
+    match field.field_type {
+        ProtoFieldType.Scalar { scalar } => {
+            match scalar {
+                ProtoScalar.String => {
+                    if value is ProtoSampleValue.Text { value: tv } {
+                        proto_check_text_constraints(field, tv, path, offset, mut sink, file)
+                    } else if value is ProtoSampleValue.Ident { name: iv } {
+                        proto_error(mut sink, file, offset, "${path} expects a string but got identifier `${iv}`.")
+                    } else {
+                        proto_error(mut sink, file, offset, "${path} expects a string value.")
+                    }
+                },
+                ProtoScalar.Bytes => {
+                    if value is ProtoSampleValue.Text { value: tv } {
+                        proto_check_text_constraints(field, tv, path, offset, mut sink, file)
+                    } else {
+                        proto_error(mut sink, file, offset, "${path} expects bytes.")
+                    }
+                },
+                ProtoScalar.Bool => {
+                    if value is ProtoSampleValue.Ident { name: iv } {
+                        if iv != "true" && iv != "false" {
+                            proto_error(mut sink, file, offset, "${path} expects bool true/false but got `${iv}`.")
+                        }
+                    } else {
+                        proto_error(mut sink, file, offset, "${path} expects bool true/false.")
+                    }
+                },
+                ProtoScalar.Int32 | ProtoScalar.Int64 | ProtoScalar.Sint32 | ProtoScalar.Sint64 | ProtoScalar.Sfixed32 | ProtoScalar.Sfixed64 => {
+                    if value is ProtoSampleValue.Number { raw: nv } {
+                        let parsed: Option<i64> = try std.num.parse_i64(nv)
+                        if parsed is .Some(n) {
+                            proto_check_signed_constraints(field, n, path, offset, mut sink, file)
+                        } else {
+                            proto_error(mut sink, file, offset, "${path} expects an integer, got `${nv}`.")
+                        }
+                    } else {
+                        proto_error(mut sink, file, offset, "${path} expects an integer.")
+                    }
+                },
+                ProtoScalar.Uint32 | ProtoScalar.Uint64 | ProtoScalar.Fixed32 | ProtoScalar.Fixed64 => {
+                    if value is ProtoSampleValue.Number { raw: nv } {
+                        let parsed: Option<u64> = try std.num.parse_u64(nv)
+                        if parsed is .Some(n) {
+                            if field.min_value is .Some(lo) && (lo > 0i64) {
+                                if n < lo.to_u64() {
+                                    proto_error(mut sink, file, offset, "${path}: value ${n} is below minimum ${lo}.")
+                                }
+                            }
+                            if field.max_value is .Some(hi) && (hi >= 0i64) {
+                                if n > hi.to_u64() {
+                                    proto_error(mut sink, file, offset, "${path}: value ${n} exceeds maximum ${hi}.")
+                                }
+                            }
+                        } else {
+                            proto_error(mut sink, file, offset, "${path} expects an unsigned integer, got `${nv}`.")
+                        }
+                    } else {
+                        proto_error(mut sink, file, offset, "${path} expects an unsigned integer.")
+                    }
+                },
+                ProtoScalar.Float | ProtoScalar.Double => {
+                    if value is ProtoSampleValue.Number { raw: nv } {
+                        let parsed: Option<f64> = try std.num.parse_f64(nv)
+                        if parsed is .None {
+                            proto_error(mut sink, file, offset, "${path} expects a floating-point number, got `${nv}`.")
+                        }
+                    } else {
+                        proto_error(mut sink, file, offset, "${path} expects a floating-point number.")
+                    }
+                },
+            }
+        },
+        ProtoFieldType.EnumType { enum_name } => {
+            let eopt = proto_find_enum(schema, enum_name)
+            if eopt is .None {
+                proto_error(mut sink, file, offset, "${path} references unknown proto enum `${enum_name}`.")
+                return
+            }
+            let en = eopt ?? ProtoEnum { name: enum_name.clone(), values: [] }
+            if value is ProtoSampleValue.Ident { name: iv } {
+                let mut_ok = false
+                for ev in en.values {
+                    if ev.name == iv { mut_ok = true }
+                }
+                if !mut_ok {
+                    proto_error(mut sink, file, offset, "${path} expects a value of `${enum_name}`, got unknown `${iv}`.")
+                }
+            } else {
+                proto_error(mut sink, file, offset, "${path} expects an enum identifier of `${enum_name}`.")
+            }
+        },
+        ProtoFieldType.MessageType { message_name } => {
+            let mopt = proto_find_message(schema, message_name)
+            if mopt is .None {
+                proto_error(mut sink, file, offset, "${path} references unknown proto message `${message_name}`.")
+                return
+            }
+            let child = mopt ?? ProtoMessage { name: message_name.clone(), fields: [] }
+            if value is ProtoSampleValue.Record { fields: rv } {
+                let child_path = if path.len() > 0u64 { "${path}" } else { message_name.clone() }
+                proto_validate_values(schema, child, rv, child_path, mut index, mut sink, file)
+            } else {
+                proto_error(mut sink, file, offset, "${path} expects a `${message_name}` record.")
+            }
+        },
+        ProtoFieldType.Named { type_name } => {
+            proto_error(mut sink, file, offset, "${path} has unresolved proto type `${type_name}`.")
+        },
+    }
+}
+
+fn proto_check_signed_constraints(field: ProtoField, value: i64, path: str, offset: u64, mut sink: DiagnosticSink, file: FileId) {
+    if field.min_value is .Some(lo) {
+        if value < lo {
+            proto_error(mut sink, file, offset, "${path}: value ${value} is below minimum ${lo}.")
+        }
+    }
+    if field.max_value is .Some(hi) {
+        if value > hi {
+            proto_error(mut sink, file, offset, "${path}: value ${value} exceeds maximum ${hi}.")
+        }
+    }
+}
+
+fn proto_stem_matches(message_name: str, stem: str) -> bool {
+    let msg_upper = proto_upper_snake(message_name)
+    let stem_upper = proto_upper_snake(stem)
+    if msg_upper == stem_upper { return true }
+    let suffix = "_${stem_upper}"
+    msg_upper.ends_with(suffix)
+}
+
+/// Validate a `.textproto` fixture against a parsed `ProtoSchema` and root message name.
+pub fn validate_textproto_sample(
+    schema: ProtoSchema,
+    message_name: str,
+    source: str,
+    mut sink: DiagnosticSink,
+    file: FileId,
+) -> ProtoSampleSummary {
+    let root_opt = proto_find_message(schema, message_name)
+    if root_opt is .None {
+        proto_error(mut sink, file, 0u64, "Sampledata root message `${message_name}` is not declared in the imported `.proto` schema.")
+        return ProtoSampleSummary { root_message: message_name.clone(), record_count: 0u64, id_count: 0u64 }
+    }
+    let root = root_opt ?? ProtoMessage { name: message_name.clone(), fields: [] }
+    let tokens = proto_tokenize(source)
+    let p = ProtoParser.new(move tokens)
+    let fields = p.parse_sample_record(mut sink, file)
+    let index = ProtoIdIndex {
+        ids_by_message: Map.new<str, Vec<str>>(),
+        refs: [],
+        seen: Set.new<str>(),
+    }
+    proto_validate_values(schema, root, fields, message_name, mut index, mut sink, file)
+
+    // Foreign-key integrity across the collected IDs.
+    for ref in index.refs {
+        let mut_known = false
+        for msg_name in index.ids_by_message.keys_view() {
+            if proto_stem_matches(msg_name, ref.target_stem) {
+                let ids_opt = index.ids_by_message.lookup(msg_name.clone())
+                if ids_opt is .Some(ids) {
+                    if ids.contains(ref.target_id) {
+                        mut_known = true
+                    }
+                }
+            }
+        }
+        if !mut_known {
+            sink.push(
+                DiagnosticCode.DanglingSampleReference,
+                proto_span(file, ref.offset),
+                "${ref.field_name} references missing `${ref.target_stem}` record ID `${ref.target_id}`.",
+            )
+        }
+    }
+
+    let id_count: u64 = 0u64
+    for msg_name in index.ids_by_message.keys_view() {
+        if index.ids_by_message.lookup(msg_name) is .Some(ids) {
+            id_count = id_count + ids.len()
+        }
+    }
+    ProtoSampleSummary {
+        root_message: message_name.clone(),
+        record_count: 1u64,
+        id_count: id_count,
+    }
+}
+
+/// Validate one inline `.proto` + `.textproto` contract pair in memory.
+pub fn validate_proto_sample(
+    proto_source: str,
+    message_name: str,
+    sample_source: str,
+) -> DiagnosticSink {
+    let sink = DiagnosticSink.new()
+    let schema = parse_proto_schema(proto_source, mut sink, FileId { raw: 0u32 })
+    if sink.has_errors() {
+        return sink
+    }
+    let summary = validate_textproto_sample(schema, message_name, sample_source, mut sink, FileId { raw: 1u32 })
+    let _ = summary
+    sink
+}
+
+/// Input bundle for pure contract validation alongside Stebe modules.
+pub struct ProtoContractInput {
+    pub proto_path: str
+    pub proto_source: str
+    pub sample_path: str
+    pub sample_source: str
+    pub message_name: str
+}
+
+/// Validate a batch of schema/sample pairs pure in memory (no IO).
+pub fn validate_proto_contracts(inputs: [ProtoContractInput]) -> DiagnosticSink {
+    let sink = DiagnosticSink.new()
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        let input = inputs[i]
+        let file = FileId { raw: i.to_u32() }
+        let local = DiagnosticSink.new()
+        let schema = parse_proto_schema(input.proto_source, mut local, file)
+        if local.has_errors() {
+            for item in local.items { sink.items.push(item.clone()) }
+        } else {
+            let summary = validate_textproto_sample(schema, input.message_name, input.sample_source, mut sink, file)
+            let _ = summary
+        }
+        i = i + 1u64
+    }
+    sink
+}
