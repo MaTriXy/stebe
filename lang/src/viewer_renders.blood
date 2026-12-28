@@ -151,7 +151,10 @@ priv fn apply_coverage(audit: LayoutAuditReport, mut graph: ApplicationScreenGra
     graph.overall_coverage_status = .PartiallyCheckedWithinLimit
     for flow in mut graph.named_flows { flow.coverage_status = .PartiallyCheckedWithinLimit }
     for site in mut graph.screen_sites {
-        if site.presentation_kind == "static_unreached" { continue }
+        if site.stacked_states.is_empty() {
+            site.coverage_status = .Unverified
+            continue
+        }
         site.coverage_status = .PartiallyCheckedWithinLimit
         for sc in audit.screens {
             if sc.screen_site_id == site.screen_site_id && sc.coverage_status == .Blind {

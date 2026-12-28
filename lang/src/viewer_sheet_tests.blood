@@ -138,6 +138,37 @@ test "viewer: sheet preview selection never crosses samples, substitutes a dismi
     assert graph.journeys[0].steps[0].captures[0].element_boxes_pb_path == graph.rendered_fragments[0].element_boxes_pb_path
 }
 
+test "viewer: a row picked in a journey supplies the first sheet without a sample argument" {
+    let source = r#"module Library;
+copy Words { open = "Read"; close = "Back"; }
+sheet Article(title: String) {
+    Text(title)
+    Button(Words.close) { dismiss() }
+}
+flow Books(store: BookStore) {
+    state shelf;
+    action read(title: String) from shelf { present Article(title: title); }
+    view shelf { Button(Words.open) { read(store.title) } }
+}
+app BookApp {
+    model BookStore;
+    root -> Books(store: model);
+    provide live {}
+    provide preview {}
+    provide preview "alternate" {}
+    journey browse using alternate { tap read; dismiss; }
+}"#
+    let project = compile_modules([parse_module("Library.stebe", source)?])?
+    let app = project.modules[0].apps[0]
+    let graph = viewer_graph(project, app, viewer_scenarios(app, project.modules))
+    let pending = pending_sheet_previews(graph)
+    let steps = project.app.journeys[0].steps
+    assert graph.screen_sites[1].presentation_kind == "modal_sheet"
+    assert graph.screen_sites[1].stacked_states.is_empty()
+    assert claim_sheet_preview(steps[0], "preview", graph, mut pending).is_none()
+    assert claim_sheet_preview(steps[0], "alternate", graph, mut pending) == .Some(1)
+}
+
 test "viewer: a control cannot open a sheet while dismissing its presenter, including via a forwarded callback" {
     let source = r#"module Picker;
 copy Choices { select = "Select"; close = "Close"; }

@@ -16,7 +16,10 @@ fn pending_sheet_previews(graph: ApplicationScreenGraph) -> Map<str, u64> {
 
 fn claim_sheet_preview(step: ResolvedJourneyStep, world: str, graph: ApplicationScreenGraph,
                        mut pending: Map<str, u64>) -> Option<u64> {
-    if !(step.sheet_step is .Present(_)) { return .None }
+    // Flow actions open the first sheet through the flow's active modal.
+    // SheetStep describes only the travel between nested sheets.
+    let opens_modal = (step.kind is "tap" | "swipe" | "emit") && !step.expected_modal_case.is_empty()
+    if !opens_modal && !(step.sheet_step is .Present(_)) { return .None }
     if step.target_state_id != world || step.state_id != world { return .None }
     let key = capture_key(step.target_screen_site_id, world)
     let .Some(i) = pending.lookup(key) else { return .None }
