@@ -57,10 +57,13 @@ pub enum NodeIr {
         semantic_id: Option<str>
         name: str
         args: Vec<ArgIr>
+        closure_params: Vec<str> = []
+        raw_closure_body: Option<str> = .None
         children: Vec<NodeIr>
         modifiers: Vec<ModifierIr>
     }
     If {
+        binding_name: Option<str> = .None
         condition: ExprIr
         then_nodes: Vec<NodeIr>
         else_nodes: Vec<NodeIr>
@@ -86,11 +89,20 @@ pub struct EmittedEventIr {
     pub payload_type: Option<str> = .None
 }
 
+pub struct ViewLocalStateIr {
+    pub attr: stebe.core.LocalStateAttr
+    pub name: str
+    pub type_name: str
+    pub default_raw: str
+}
+
 pub struct ViewStructIr {
     pub name: str
     pub conformance: stebe.core.ViewConformance
     pub doc: Option<str>
     pub properties: Vec<PropertyIr>
+    pub local_states: Vec<ViewLocalStateIr> = []
+    pub raw_members: Vec<str> = []
     pub emits: Vec<EmittedEventIr>
     pub body: Vec<NodeIr>
 }
@@ -98,7 +110,7 @@ pub struct ViewStructIr {
 @derive(Eq, Show)
 pub struct CallErrArmIr {
     pub case_name: str
-    pub target: str
+    pub target: stebe.core.CallOutcomeTarget
 }
 
 pub enum MachineEffectIr {
@@ -109,7 +121,13 @@ pub enum MachineEffectIr {
     ResetToRoot
     Return
     Present { style: stebe.core.PresentationStyle, child_flow: str, args: Vec<ArgIr> }
-    Call { store_name: str, operation_name: str, args: Vec<ArgIr>, ok_target: str, err_arms: Vec<CallErrArmIr> }
+    Call {
+        store_name: str
+        operation_name: str
+        args: Vec<ArgIr>
+        ok_target: stebe.core.CallOutcomeTarget
+        err_arms: Vec<CallErrArmIr>
+    }
     Notify { child_flow: str }
     DiscardDraft { draft_name: str, next_state: Option<str> }
 }
@@ -133,6 +151,15 @@ pub struct MachineLocalIr {
     pub name: str
     pub type_name: str
     pub is_draft: bool
+    pub init_expr: Option<ExprIr> = .None
+}
+
+pub struct MachineTabIr {
+    pub name: str
+    pub title_expr: Option<ExprIr> = .None
+    pub icon_expr: Option<ExprIr> = .None
+    pub child_flow: str
+    pub args: Vec<ArgIr> = []
 }
 
 pub struct MachineIr {
@@ -140,6 +167,7 @@ pub struct MachineIr {
     pub params: Vec<ParamIr> = []
     pub states: Vec<MachineStateIr>
     pub locals: Vec<MachineLocalIr> = []
+    pub tabs: Vec<MachineTabIr> = []
     pub needs_interfaces: Vec<str> = []
 }
 
@@ -212,11 +240,51 @@ pub struct FlowParamSignatureIr {
     pub params: Vec<ParamIr> = []
 }
 
+pub struct AlertButtonSpecIr {
+    pub title_expr: ExprIr
+    pub event_name: str
+    pub is_destructive: bool
+}
+
+pub struct AlertStateSpecIr {
+    pub state_name: str
+    pub title_expr: Option<ExprIr> = .None
+    pub buttons: Vec<AlertButtonSpecIr> = []
+}
+
+pub struct FlowAlertSpecIr {
+    pub flow_name: str
+    pub states: Vec<AlertStateSpecIr> = []
+}
+
+pub struct FieldConstraintIr {
+    pub message_name: str
+    pub field_name: str
+    pub min_len: Option<u64> = .None
+    pub max_len: Option<u64> = .None
+}
+
+pub struct PaletteCaseIr {
+    pub case_name: str
+    pub fill_light: str
+    pub fill_dark: str
+    pub ink_light: str
+    pub ink_dark: str
+    pub label: str
+}
+
+pub struct PaletteIr {
+    pub name: str
+    pub enum_name: str
+    pub cases: Vec<PaletteCaseIr> = []
+}
+
 pub struct FileIr {
     pub module_name: str
     pub file_name: str
     pub imports: Vec<str>
     pub tokens: Vec<TokenIr>
+    pub palettes: Vec<PaletteIr> = []
     pub copy_decks: Vec<CopyDeckIr>
     pub views: Vec<ViewStructIr>
     pub machines: Vec<MachineIr>
@@ -232,4 +300,6 @@ pub struct FileIr {
     pub machine_needs: Vec<(str, Vec<str>)> = []
     pub all_interfaces: Vec<InterfaceIr> = []
     pub all_flow_params: Vec<FlowParamSignatureIr> = []
+    pub all_flow_alerts: Vec<FlowAlertSpecIr> = []
+    pub proto_field_constraints: Vec<FieldConstraintIr> = []
 }

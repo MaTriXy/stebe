@@ -1,85 +1,14 @@
 import Foundation
 import Observation
 
-/// Pure-Swift Apple Reminders datastore & adapters conforming directly to the Stebe-emitted
-/// `RemindersStore`, `ReminderClock`, `ReminderPersistence` protocols and `.proto`-emitted
-/// `ReminderList`, `ReminderItem`, `RemindersCatalog`, `ReminderSmartList`, and `Draft<T>`.
-@MainActor
-public final class SystemReminderClock: ReminderClock {
-    public init() {}
-    public var nowIso: String {
-        ISO8601DateFormatter().string(from: Date())
-    }
-}
-
-@MainActor
-public final class FixedReminderClock: ReminderClock {
-    public let nowIso: String
-    public init(nowIso: String = "2026-12-28T12:00:00Z") {
-        self.nowIso = nowIso
-    }
-}
-
-@MainActor
-public final class InMemoryReminderPersistence: ReminderPersistence {
-    private var catalog: RemindersCatalog
-    public var forcedSaveFailure: ReminderPersistenceSaveCatalogFailure?
-
-    public init(
-        catalog: RemindersCatalog = StebeSampleData.defaultReminders,
-        forcedSaveFailure: ReminderPersistenceSaveCatalogFailure? = nil
-    ) {
-        self.catalog = catalog
-        self.forcedSaveFailure = forcedSaveFailure
-    }
-
-    public var loadCatalog: RemindersCatalog { catalog }
-
-    public func saveCatalog(catalog: RemindersCatalog) async throws(ReminderPersistenceSaveCatalogFailure) {
-        if let err = forcedSaveFailure { throw err }
-        self.catalog = catalog
-    }
-}
-
-@MainActor
-public final class FileReminderPersistence: ReminderPersistence {
-    private let fileURL: URL
-
-    public init(fileURL: URL = FileReminderPersistence.defaultURL()) {
-        self.fileURL = fileURL
-    }
-
-    public static func defaultURL() -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        return base.appendingPathComponent("StebeReminders/catalog.json")
-    }
-
-    public var loadCatalog: RemindersCatalog {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode(RemindersCatalog.self, from: data) else {
-            return StebeSampleData.defaultReminders
-        }
-        return decoded
-    }
-
-    public func saveCatalog(catalog: RemindersCatalog) async throws(ReminderPersistenceSaveCatalogFailure) {
-        do {
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let encoded = try JSONEncoder().encode(catalog)
-            try encoded.write(to: fileURL, options: [.atomic])
-        } catch {
-            throw .storageFull
-        }
-    }
-}
-
+/// Pure deterministic Apple Reminders domain store (all live OS IO lives in RemindersAdapters.swift).
 @MainActor
 @Observable
 public final class LiveRemindersStore: RemindersStore {
     private let clock: any ReminderClock
     private let persistence: any ReminderPersistence
     private var catalog: RemindersCatalog
+    private var nextIdSequence: Int = 1
     public var isOffline: Bool
 
     public convenience init() {
@@ -109,7 +38,13 @@ public final class LiveRemindersStore: RemindersStore {
     public var lists: [ReminderList] { catalog.lists }
 
     public func reminderList(listId: String) -> ReminderList {
-        catalog.lists.first(where: { $0.id == listId }) ?? ReminderList()
+        switch listId {
+        case "smart:today": return ReminderList(id: "smart:today", name: "Today", color: .blue)
+        case "smart:scheduled": return ReminderList(id: "smart:scheduled", name: "Scheduled", color: .orange)
+        case "smart:all": return ReminderList(id: "smart:all", name: "All", color: .purple)
+        case "smart:flagged": return ReminderList(id: "smart:flagged", name: "Flagged", color: .orange)
+        default: return catalog.lists.first(where: { $0.id == listId }) ?? ReminderList()
+        }
     }
 
     public func reminder(id: String) -> ReminderItem {
@@ -121,11 +56,29 @@ public final class LiveRemindersStore: RemindersStore {
     }
 
     public func reminders(listId: String) -> [ReminderItem] {
-        catalog.items.filter { $0.listId == listId && !$0.isCompleted }
+        switch listId {
+        case "smart:today": return todayReminders
+        case "smart:scheduled": return scheduledReminders
+        case "smart:all": return catalog.items.filter { !$0.isCompleted }
+        case "smart:flagged": return flaggedReminders
+        default: return catalog.items.filter { $0.listId == listId && !$0.isCompleted }
+        }
     }
 
     public func completedReminders(listId: String) -> [ReminderItem] {
-        catalog.items.filter { $0.listId == listId && $0.isCompleted }
+        switch listId {
+        case "smart:today":
+            let dayPrefix = String(clock.nowIso.prefix(10))
+            return catalog.items.filter { $0.isCompleted && $0.dueDateIso8601.hasPrefix(dayPrefix) }
+        case "smart:scheduled":
+            return catalog.items.filter { $0.isCompleted && !$0.dueDateIso8601.isEmpty }
+        case "smart:all":
+            return catalog.items.filter { $0.isCompleted }
+        case "smart:flagged":
+            return catalog.items.filter { $0.isCompleted && $0.isFlagged }
+        default:
+            return catalog.items.filter { $0.listId == listId && $0.isCompleted }
+        }
     }
 
     public var flaggedReminders: [ReminderItem] {
@@ -147,10 +100,12 @@ public final class LiveRemindersStore: RemindersStore {
 
     public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) {
         var item = draft.value
-        let trimmed = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw .syncConflict }
-        item.title = trimmed
-        if item.id.isEmpty { item.id = "item-\(UUID().uuidString.prefix(8))" }
+        item.title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard item.validateFieldConstraints().isEmpty else { throw .syncConflict }
+        if item.id.isEmpty {
+            item.id = "item-\(nextIdSequence)"
+            nextIdSequence += 1
+        }
         if item.listId.isEmpty { item.listId = catalog.lists.first?.id ?? "list-today" }
         if item.createdAtIso8601.isEmpty { item.createdAtIso8601 = clock.nowIso }
         var next = catalog
@@ -268,10 +223,12 @@ public final class LiveRemindersStore: RemindersStore {
 
     public func createList(draft: Draft<ReminderList>) async throws(RemindersStoreCreateListFailure) {
         var list = draft.value
-        let trimmed = list.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw .syncConflict }
-        list.name = trimmed
-        if list.id.isEmpty { list.id = "list-\(UUID().uuidString.prefix(8))" }
+        list.name = list.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard list.validateFieldConstraints().isEmpty else { throw .syncConflict }
+        if list.id.isEmpty {
+            list.id = "list-\(nextIdSequence)"
+            nextIdSequence += 1
+        }
         var next = catalog
         next.lists.append(list)
         do {

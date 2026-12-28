@@ -9,7 +9,7 @@ description: Write, verify, and lift native iOS UIs in Stebe.
 
 Stebe guide (offline)
 
-Views are verbatim SwiftUI (`struct TaskListView: View`, `Shape`, `Layout`, `ButtonStyle`).
+Views are verbatim SwiftUI (`struct TaskListView: View`, `Shape`, `Layout`, `ButtonStyle`, `ViewModifier`).
 Non-view primitives use ripgrep-clean keywords (`stebe guide keywords`).
 
 Commands:
@@ -41,10 +41,10 @@ Commands:
 
 # Pure SwiftUI-Verbatim Views
 
-- Write ordinary SwiftUI: `struct TaskListView: View`, `if`, `if let`, `switch`, `ForEach`, `List`, `Button`, `Shape`, `Canvas`, `Layout`.
+- Write ordinary SwiftUI: `struct TaskListView: View`, `if`, `if let`, `switch`, `ForEach`, `List`, `Button`, `Shape`, `Canvas`, `Layout`, `@GestureState`, ephemeral `@State private var`.
 - Zero capabilities in view position: `.task`, `.onAppear`, `@State`, `@AppStorage`, `.sheet`, `.alert` are rejected.
 - Declare `emits { Open from tasks; NewTask; }` and attach `emit: Open` to controls.
-- Dual numeric domains: free `Pt`/`Double` math inside `Shape`/`Canvas`/`Layout`; opaque `designsystem` tokens at view boundaries.
+- Dual numeric domains: free `Pt`/`Double` math inside `Shape`/`Canvas`/`Layout`; opaque `designsystem` tokens at view boundaries. Exhaustive `palette` maps `.proto` enums to WCAG-checked light/dark colours.
 
 # TORSM Screenflows
 
@@ -59,4 +59,4 @@ Commands:
 - Missing contracts become explicit typed holes: `?copy(...)`, `?token(...)`, `?state(...)`, `?effect(...)`, `?nav(...)`, `?view(...)`.
 - `stebe check --json` lists every remaining hole with a concrete fix; `stebe build` passes once 0 holes remain.
 
-Registered diagnostic codes: **55** (see `docs/ERROR_CODES.md`).
+Registered diagnostic codes: **60** (see `docs/ERROR_CODES.md`).

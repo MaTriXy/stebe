@@ -96,6 +96,7 @@ pub struct DesignTokenEntry {
     pub dark_value: Option<str>
     pub reduced_motion: Option<str>
     pub numeric_value: Option<i64>
+    pub type_rank: Option<u64> = .None
     pub span: SpanId
 }
 
@@ -104,6 +105,27 @@ pub struct DesignSystemDecl {
     pub is_exported: bool
     pub doc: Option<str>
     pub entries: Vec<DesignTokenEntry>
+    pub span: SpanId
+}
+
+/// One exhaustive light/dark colour+label mapping for a `.proto` enum case.
+pub struct PaletteCaseDecl {
+    pub case_name: str
+    pub fill_light: str
+    pub fill_dark: str
+    pub ink_light: str
+    pub ink_dark: str
+    pub label: str
+    pub span: SpanId
+}
+
+/// Exhaustive WCAG-checked palette bound to a `.proto` enum.
+pub struct PaletteDecl {
+    pub name: str
+    pub enum_name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub cases: Vec<PaletteCaseDecl>
     pub span: SpanId
 }
 
@@ -259,12 +281,15 @@ pub enum ViewExpr {
         name: str
         args: Vec<ViewCallArg>
         emits_event: Option<str>
+        closure_params: Vec<str> = []
+        raw_closure_body: Option<str> = .None
         children: Vec<ViewExpr>
         modifiers: Vec<ViewModifierCall>
         span: SpanId
     }
     If {
         id: NodeId
+        binding_name: Option<str> = .None
         condition: ViewValueExpr
         then_branch: Vec<ViewExpr>
         else_branch: Vec<ViewExpr>
@@ -296,6 +321,27 @@ pub struct ViewSwitchCase {
     pub span: SpanId
 }
 
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LocalStateAttr {
+    EphemeralState
+    GestureState
+}
+
+/// Ephemeral Tier-3 visual/motion state (`@State private var` scalar/geometry or `@GestureState`).
+pub struct ViewLocalStateDecl {
+    pub attr: LocalStateAttr
+    pub name: str
+    pub type_name: str
+    pub default_raw: str
+    pub span: SpanId
+}
+
+/// Pure Swift drawing/layout/helper member inside `View` / `Shape` / `Layout` (`func path(in:)`, helpers).
+pub struct ViewRawMemberDecl {
+    pub raw_swift: str
+    pub span: SpanId
+}
+
 /// Pure SwiftUI-verbatim View / Shape / Layout / ButtonStyle / ViewModifier declaration.
 pub struct ViewDecl {
     pub id: ViewId
@@ -304,6 +350,8 @@ pub struct ViewDecl {
     pub is_exported: bool
     pub doc: Option<str>
     pub inputs: Vec<ParamSpec>
+    pub local_states: Vec<ViewLocalStateDecl> = []
+    pub raw_members: Vec<ViewRawMemberDecl> = []
     pub emits: Vec<EmittedEventDecl>
     pub body: Vec<ViewExpr>
     pub span: SpanId
@@ -324,11 +372,22 @@ pub struct FlowStateDecl {
     pub span: SpanId
 }
 
+/// Closed outcome target for `call Store.op(...)` Ok and Err arms (zero stringly targets!).
+@derive(Eq, Show)
+pub enum CallOutcomeTarget {
+    Stay
+    Become { target_state: str }
+    Return
+    Pop
+    ResetToRoot
+    DiscardDraft { draft_name: str, next_state: Option<str> }
+}
+
 /// One typed error handling arm on a `call Store.op(...)` transition.
 @derive(Eq, Show)
 pub struct CallErrArm {
     pub case_name: str
-    pub target: str
+    pub target: CallOutcomeTarget
 }
 
 /// Closed set of TORSM transition targets/effects.
@@ -344,7 +403,7 @@ pub enum TransitionEffect {
         store_name: str
         operation_name: str
         args: Vec<ViewCallArg>
-        ok_target: str
+        ok_target: CallOutcomeTarget
         err_arms: Vec<CallErrArm>
         has_wildcard_err: bool
     }
@@ -364,6 +423,16 @@ pub struct FlowLocalDecl {
     pub name: str
     pub type_name: str
     pub is_draft: bool
+    pub init_expr: Option<ViewValueExpr> = .None
+    pub span: SpanId
+}
+
+pub struct FlowTabDecl {
+    pub name: str
+    pub title_expr: Option<ViewValueExpr> = .None
+    pub icon_expr: Option<ViewValueExpr> = .None
+    pub child_flow: str
+    pub args: Vec<ViewCallArg> = []
     pub span: SpanId
 }
 
@@ -379,6 +448,7 @@ pub struct ScreenflowDecl {
     pub locals: Vec<FlowLocalDecl>
     pub states: Vec<FlowStateDecl>
     pub tabs: Vec<str>
+    pub tab_decls: Vec<FlowTabDecl> = []
     pub has_link_handler: bool
     pub span: SpanId
 }
@@ -450,6 +520,7 @@ pub struct ModuleHir {
     pub proto_imports: Vec<str>
     pub sample_data: Vec<SampleDataDecl>
     pub design_systems: Vec<DesignSystemDecl>
+    pub palettes: Vec<PaletteDecl> = []
     pub view_styles: Vec<ViewStyleDecl>
     pub copy_decks: Vec<CopyDeckDecl>
     pub failures: Vec<FailureDecl>

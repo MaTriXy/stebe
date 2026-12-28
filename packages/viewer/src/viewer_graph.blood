@@ -744,10 +744,22 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                             kind = TransitionKindRecord.Call
                             store_name = .Some(sn.clone())
                             operation_name = .Some(on.clone())
-                            let target_id = "${sf.name}.${ok_target}"
                             target_flow = .Some(sf.name.clone())
-                            target_state_id = .Some(target_id.clone())
-                            target_screen_site_id = state_screen_map.lookup(target_id.clone())
+                            match ok_target {
+                                stebe.core.CallOutcomeTarget.Become { target_state } => {
+                                    let target_id = "${sf.name}.${target_state}"
+                                    target_state_id = .Some(target_id.clone())
+                                    target_screen_site_id = state_screen_map.lookup(target_id.clone())
+                                },
+                                stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => {
+                                    if next_state is .Some(ns) {
+                                        let target_id = "${sf.name}.${ns}"
+                                        target_state_id = .Some(target_id.clone())
+                                        target_screen_site_id = state_screen_map.lookup(target_id.clone())
+                                    }
+                                },
+                                _ => {},
+                            }
                             for arm in err_arms {
                                 handled_failures.push(arm.case_name.clone())
                             }

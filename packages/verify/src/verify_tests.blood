@@ -285,14 +285,14 @@ test "ATL rejects pure Stay dead-end state and inter-flow push cycles, and witne
     let c_wit = stebe.core.compile_program([stebe.core.SourceFileInput { path: "WitnessDemo.stebe", source: witness_src }])
     let wits = derive_reachable_witnesses(c_wit.program)
     let saw_ready_preview = false
-    let saw_err_offline = false
+    let saw_err_honest_uncovered = false
     let saw_orphan_uncovered = false
     for w in wits {
         if w.state_name == "ready" && w.world_name == "preview" && w.is_covered { saw_ready_preview = true }
-        if w.state_name == "offlineErr" && w.world_name == "offline" && w.is_covered { saw_err_offline = true }
+        if w.state_name == "offlineErr" && w.world_name.is_empty() && !w.is_covered { saw_err_honest_uncovered = true }
         if w.state_name == "orphanState" && !w.is_covered { saw_orphan_uncovered = true }
     }
     assert saw_ready_preview
-    assert saw_err_offline
+    assert saw_err_honest_uncovered
     assert saw_orphan_uncovered
 }

@@ -24,17 +24,24 @@ pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, 
     let verified: Vec<VerifiedScreenflow> = []
     let sink = stebe.core.DiagnosticSink.new()
 
-    // Collect view map for modal I/O checks
+    // Collect view map for modal I/O checks and root application flows for ATL resting-state analysis
     let views = Map.new<str, stebe.core.ViewDecl>()
+    let root_flows = Set.new<str>()
     for m in program.modules {
         for v in m.views {
             views.insert(v.name.clone(), v.clone())
+        }
+        for app in m.applications {
+            if !app.root_flow.is_empty() {
+                let _ = root_flows.insert(app.root_flow.clone())
+            }
         }
     }
 
     for m in program.modules {
         for sf in m.screenflows {
-            let report = verify_screenflow(sf, program.spans)
+            let is_root = root_flows.contains(sf.name)
+            let report = verify_screenflow_with_role(sf, program.spans, is_root)
             for d in report.violations {
                 sink.items.push(d.clone())
             }
@@ -105,8 +112,43 @@ fn dfs_flow_cycle(
     color.insert(u.clone(), 2u8)
 }
 
+fn outcome_target_state(target: stebe.core.CallOutcomeTarget) -> Option<str> {
+    match target {
+        stebe.core.CallOutcomeTarget.Become { target_state } => .Some(target_state.clone()),
+        stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => next_state.clone(),
+        _ => .None,
+    }
+}
+
+fn outcome_wins(target: stebe.core.CallOutcomeTarget, state_idx: Map<str, u64>, winning: [bool]) -> bool {
+    match target {
+        stebe.core.CallOutcomeTarget.Return => true,
+        stebe.core.CallOutcomeTarget.Pop => true,
+        stebe.core.CallOutcomeTarget.ResetToRoot => true,
+        stebe.core.CallOutcomeTarget.Stay => false,
+        stebe.core.CallOutcomeTarget.Become { target_state } => {
+            if state_idx.lookup(target_state) is .Some(v) { winning[v] } else { false }
+        },
+        stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => {
+            if next_state is .Some(ns) {
+                if state_idx.lookup(ns) is .Some(v) { winning[v] } else { false }
+            } else {
+                true
+            }
+        },
+    }
+}
+
 /// Verify one TORSM screenflow: reachability, single modal slot, nav cycles, and ATL user-forced recovery.
 pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTable) -> ScreenflowProofReport {
+    verify_screenflow_with_role(sf, spans, false)
+}
+
+pub fn verify_screenflow_with_role(
+    sf: stebe.core.ScreenflowDecl,
+    spans: stebe.core.SpanTable,
+    is_root_flow: bool,
+) -> ScreenflowProofReport {
     let violations: Vec<stebe.core.Diagnostic> = []
     let n = sf.states.len()
     if n == 0u64 {
@@ -157,19 +199,21 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
                     }
                 },
                 stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
-                    let next_opt = state_idx.lookup(ok_target)
-                    if next_opt is .Some(v) {
-                        if !reachable[v] {
-                            reachable[v] = true
-                            queue.push(v)
+                    if outcome_target_state(ok_target) is .Some(ts) {
+                        if state_idx.lookup(ts) is .Some(v) {
+                            if !reachable[v] {
+                                reachable[v] = true
+                                queue.push(v)
+                            }
                         }
                     }
                     for arm in err_arms {
-                        let e_opt = state_idx.lookup(arm.target)
-                        if e_opt is .Some(ev) {
-                            if !reachable[ev] {
-                                reachable[ev] = true
-                                queue.push(ev)
+                        if outcome_target_state(arm.target) is .Some(ets) {
+                            if state_idx.lookup(ets) is .Some(ev) {
+                                if !reachable[ev] {
+                                    reachable[ev] = true
+                                    queue.push(ev)
+                                }
                             }
                         }
                     }
@@ -225,13 +269,18 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
     }
 
     // 2. ATL turn-based User-vs-Environment attractor:
-    // Winning set W = interactive safe states where user can exit or take real progress without
-    // relying on a hostile server succeeding. Pure `Stay` NEVER counts as recovery!
+    // Winning set W = safe resting/exit states where the user can leave or navigate without relying on
+    // a hostile server succeeding. Neither `st.is_initial` nor pure `Stay` EVER gets a free pass!
+    let has_draft = for loc in sf.locals {
+        if loc.is_draft { break true }
+    } else {
+        false
+    }
     let winning = Vec.filled<bool>(n, false)
     let j: u64 = 0u64
     while j < n {
         let st = sf.states[j]
-        if st.is_initial || st.is_terminal {
+        if st.is_terminal {
             winning[j] = true
         } else {
             for tr in st.transitions {
@@ -243,10 +292,37 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
                         stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
                             if next_state.is_none() { winning[j] = true }
                         },
+                        stebe.core.TransitionEffect.Push { .. } => {
+                            if !has_draft { winning[j] = true }
+                        },
                         stebe.core.TransitionEffect.Present { has_cancel_arm, .. } => {
-                            if has_cancel_arm { winning[j] = true }
+                            if !has_draft && has_cancel_arm { winning[j] = true }
                         },
                         _ => {},
+                    }
+                }
+            }
+            // For a root flow (which has no parent to `return` to), an interactive hub state that can
+            // reach another distinct state via user `become` and return via user `become` is a valid resting hub.
+            if is_root_flow && !winning[j] && !has_draft {
+                for tr in st.transitions {
+                    if tr.is_user_controlled {
+                        if tr.effect is stebe.core.TransitionEffect.Become { target_state } {
+                            if state_idx.lookup(target_state) is .Some(v) {
+                                if v != j {
+                                    for rev in sf.states[v].transitions {
+                                        if rev.is_user_controlled {
+                                            if rev.effect is stebe.core.TransitionEffect.Become { target_state: back } {
+                                                if back == st.name {
+                                                    winning[j] = true
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -254,7 +330,8 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
         j = j + 1u64
     }
 
-    // Least fixpoint attractor Attr_User(W): user can force reaching W in finite steps regardless of env
+    // Least fixpoint attractor Attr_User(W): user can force reaching W in finite steps regardless of env.
+    // Automatic `on enter` / `after` transitions also propagate when ALL possible outcomes reach W.
     let changed = true
     while changed {
         changed = false
@@ -263,60 +340,51 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
             if !winning[u] {
                 let st = sf.states[u]
                 for tr in st.transitions {
-                    if tr.is_user_controlled {
-                        match tr.effect {
-                            stebe.core.TransitionEffect.Become { target_state } => {
-                                let t_opt = state_idx.lookup(target_state)
-                                if t_opt is .Some(v) {
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Become { target_state } => {
+                            if state_idx.lookup(target_state) is .Some(v) {
+                                if winning[v] {
+                                    winning[u] = true
+                                    changed = true
+                                }
+                            }
+                        },
+                        stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
+                            if next_state is .Some(ns) {
+                                if state_idx.lookup(ns) is .Some(v) {
                                     if winning[v] {
                                         winning[u] = true
                                         changed = true
                                     }
                                 }
-                            },
-                            stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
-                                if next_state is .Some(ns) {
-                                    if state_idx.lookup(ns) is .Some(v) {
-                                        if winning[v] {
-                                            winning[u] = true
-                                            changed = true
-                                        }
-                                    }
-                                }
-                            },
-                            stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
-                                let ok_wins = if ok_target == "return" || ok_target == "pop" || ok_target == "reset" {
+                            }
+                        },
+                        stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            let ok_wins = outcome_wins(ok_target, state_idx, winning)
+                            let all_err_win = if err_arms.is_empty() {
+                                true
+                            } else {
+                                for arm in err_arms {
+                                    if !outcome_wins(arm.target, state_idx, winning) { break false }
+                                } else {
                                     true
-                                } else if ok_target == "stay" || ok_target == "push" {
-                                    false
-                                } else {
-                                    let t_opt = state_idx.lookup(ok_target)
-                                    if t_opt is .Some(v) { winning[v] } else { false }
                                 }
-                                let all_err_win = if err_arms.is_empty() {
-                                    false
-                                } else {
-                                    for arm in err_arms {
-                                        let etgt = arm.target
-                                        let e_win = if etgt == "return" || etgt == "pop" || etgt == "reset" {
-                                            true
-                                        } else if etgt == "stay" || etgt == "push" {
-                                            false
-                                        } else {
-                                            let e_opt = state_idx.lookup(etgt)
-                                            if e_opt is .Some(ev) { winning[ev] } else { false }
-                                        }
-                                        if !e_win { break false }
-                                    } else {
-                                        true
-                                    }
-                                }
-                                if ok_wins && all_err_win {
-                                    winning[u] = true
-                                    changed = true
-                                }
-                            },
-                            _ => {},
+                            }
+                            if ok_wins && all_err_win {
+                                winning[u] = true
+                                changed = true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if !winning[u] {
+                    if st.after_target is .Some(atgt) {
+                        if state_idx.lookup(atgt) is .Some(v) {
+                            if winning[v] {
+                                winning[u] = true
+                                changed = true
+                            }
                         }
                     }
                 }
@@ -373,20 +441,62 @@ fn verify_guarantee(
     mut sink: stebe.core.DiagnosticSink,
 ) {
     for clause in g.clauses {
-        if clause.kind == stebe.core.GuaranteeKind.Offers {
-            let satisfied = false
-            for m in program.modules {
-                for sf in m.screenflows {
-                    if sf.name != clause.scope_flow { continue }
-                    for st in sf.states {
-                        let state_matches = if clause.scope_state is .Some(sn) { st.name == sn } else { true }
-                        if !state_matches { continue }
-                        if st.rendered_view is .Some(rv) {
-                            let vopt = views.lookup(rv)
-                            if vopt is .Some(vdecl) {
-                                let sum = stebe.core.summarize_view_body(vdecl.body)
-                                for ev in sum.emitted_events {
-                                    if clause.subject == ev || clause.subject.ends_with(".${ev}") {
+        let target_flow: Option<stebe.core.ScreenflowDecl> = .None
+        for m in program.modules {
+            for sf in m.screenflows {
+                if sf.name == clause.scope_flow {
+                    target_flow = .Some(sf.clone())
+                    break
+                }
+            }
+        }
+        if target_flow is .None {
+            sink.push(
+                stebe.core.DiagnosticCode.GuaranteeViolated,
+                program.spans.get(clause.span),
+                "Guarantee `${g.name}` references unknown screenflow `${clause.scope_flow}`.",
+            )
+            continue
+        }
+        if target_flow is .Some(sf) {
+            if clause.scope_state is .Some(sn) {
+                let state_exists = for st in sf.states {
+                    if st.name == sn { break true }
+                } else {
+                    false
+                }
+                if !state_exists {
+                    sink.push(
+                        stebe.core.DiagnosticCode.GuaranteeViolated,
+                        program.spans.get(clause.span),
+                        "Guarantee `${g.name}` references unknown state `${clause.scope_flow}.${sn}`.",
+                    )
+                    continue
+                }
+            }
+
+            if clause.kind == stebe.core.GuaranteeKind.Offers {
+                let satisfied = false
+                for st in sf.states {
+                    let state_matches = if clause.scope_state is .Some(sn) { st.name == sn } else { true }
+                    if !state_matches { continue }
+                    if st.rendered_view is .Some(rv) {
+                        if views.lookup(rv) is .Some(vdecl) {
+                            let sum = stebe.core.summarize_view_body(vdecl.body)
+                            for ev in sum.emitted_events {
+                                if clause.subject == ev || clause.subject == "${rv}.${ev}" {
+                                    // Require a non-no-op transition handler (pure `stay` cannot satisfy a guaranteed action)
+                                    let active_handler = for tr in st.transitions {
+                                        if tr.trigger_event == ev {
+                                            if tr.effect is stebe.core.TransitionEffect.Stay {
+                                                break false
+                                            }
+                                            break true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                    if active_handler {
                                         satisfied = true
                                     }
                                 }
@@ -394,13 +504,73 @@ fn verify_guarantee(
                         }
                     }
                 }
-            }
-            if !satisfied {
-                sink.push(
-                    stebe.core.DiagnosticCode.GuaranteeViolated,
-                    program.spans.get(clause.span),
-                    "Guarantee `${g.name}` requires `${clause.subject}` in `${clause.scope_flow}`, but no rendered control offers it.",
-                )
+                if !satisfied {
+                    sink.push(
+                        stebe.core.DiagnosticCode.GuaranteeViolated,
+                        program.spans.get(clause.span),
+                        "Guarantee `${g.name}` requires active control `${clause.subject}` in `${clause.scope_flow}`, but no rendered control offers a non-no-op handler.",
+                    )
+                }
+            } else if clause.kind == stebe.core.GuaranteeKind.Shows {
+                let satisfied = false
+                for st in sf.states {
+                    let state_matches = if clause.scope_state is .Some(sn) { st.name == sn } else { true }
+                    if !state_matches { continue }
+                    if st.rendered_view is .Some(rv) {
+                        if clause.subject == rv {
+                            satisfied = true
+                        } else if views.lookup(rv) is .Some(vdecl) {
+                            let sum = stebe.core.summarize_view_body(vdecl.body)
+                            for ck in sum.referenced_copy_keys {
+                                if ck == clause.subject { satisfied = true }
+                            }
+                            for cn in sum.control_names {
+                                if cn == clause.subject || "${rv}.${cn}" == clause.subject { satisfied = true }
+                            }
+                        }
+                    }
+                }
+                if !satisfied {
+                    sink.push(
+                        stebe.core.DiagnosticCode.GuaranteeViolated,
+                        program.spans.get(clause.span),
+                        "Guarantee `${g.name}` requires `${clause.scope_flow}` to show `${clause.subject}`, which is not rendered.",
+                    )
+                }
+            } else if clause.kind == stebe.core.GuaranteeKind.Preserves {
+                let satisfied = false
+                for loc in sf.locals {
+                    if loc.name == clause.subject || "${sf.name}.${loc.name}" == clause.subject {
+                        satisfied = true
+                    }
+                }
+                for p in sf.params {
+                    if p.name == clause.subject || "${sf.name}.${p.name}" == clause.subject {
+                        satisfied = true
+                    }
+                }
+                if !satisfied {
+                    sink.push(
+                        stebe.core.DiagnosticCode.GuaranteeViolated,
+                        program.spans.get(clause.span),
+                        "Guarantee `${g.name}` requires `${clause.scope_flow}` to preserve `${clause.subject}`, which is not declared on that flow.",
+                    )
+                }
+            } else if clause.kind == stebe.core.GuaranteeKind.Enters {
+                let satisfied = for st in sf.states {
+                    if st.name == clause.subject || "${sf.name}.${st.name}" == clause.subject {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !satisfied {
+                    sink.push(
+                        stebe.core.DiagnosticCode.GuaranteeViolated,
+                        program.spans.get(clause.span),
+                        "Guarantee `${g.name}` requires `${clause.scope_flow}` to enter unknown state `${clause.subject}`.",
+                    )
+                }
             }
         }
     }
@@ -427,20 +597,17 @@ pub fn derive_explorer_choices(program: stebe.core.Program) -> Vec<DerivedExplor
 }
 
 /// Derive concrete whole-app visibility witnesses using real BFS reachability and honest world mapping.
-/// Error-only states require a failure-injecting appworld (not falsely stamped covered in `preview`).
+/// Only states reachable along the happy path in `preview` are marked covered by `preview`; error-only
+/// states are reported honestly as uncovered (`is_covered: false`, `world_name: ""`) unless a proven
+/// fault-injection world reaches their exact failure arm.
 pub fn derive_reachable_witnesses(program: stebe.core.Program) -> Vec<ReachableWitness> {
     let out: Vec<ReachableWitness> = []
     let preview_world: Option<str> = .None
-    let failure_world: Option<str> = .None
     for m in program.modules {
         for app in m.applications {
             for w in app.worlds {
                 if w.name == "preview" {
                     preview_world = .Some(w.name.clone())
-                } else if w.parent_world is .Some(pw) {
-                    if pw == "preview" && failure_world.is_none() {
-                        failure_world = .Some(w.name.clone())
-                    }
                 }
             }
         }
@@ -474,8 +641,10 @@ pub fn derive_reachable_witnesses(program: stebe.core.Program) -> Vec<ReachableW
                             }
                         },
                         stebe.core.TransitionEffect.Call { ok_target, .. } => {
-                            if state_idx.lookup(ok_target) is .Some(v) {
-                                if !reach_happy[v] { reach_happy[v] = true; q_happy.push(v) }
+                            if outcome_target_state(ok_target) is .Some(ts) {
+                                if state_idx.lookup(ts) is .Some(v) {
+                                    if !reach_happy[v] { reach_happy[v] = true; q_happy.push(v) }
+                                }
                             }
                         },
                         _ => {},
@@ -502,12 +671,16 @@ pub fn derive_reachable_witnesses(program: stebe.core.Program) -> Vec<ReachableW
                             }
                         },
                         stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
-                            if state_idx.lookup(ok_target) is .Some(v) {
-                                if !reach_any[v] { reach_any[v] = true; q_all.push(v) }
+                            if outcome_target_state(ok_target) is .Some(ts) {
+                                if state_idx.lookup(ts) is .Some(v) {
+                                    if !reach_any[v] { reach_any[v] = true; q_all.push(v) }
+                                }
                             }
                             for arm in err_arms {
-                                if state_idx.lookup(arm.target) is .Some(ev) {
-                                    if !reach_any[ev] { reach_any[ev] = true; q_all.push(ev) }
+                                if outcome_target_state(arm.target) is .Some(ets) {
+                                    if state_idx.lookup(ets) is .Some(ev) {
+                                        if !reach_any[ev] { reach_any[ev] = true; q_all.push(ev) }
+                                    }
                                 }
                             }
                         },
@@ -528,12 +701,10 @@ pub fn derive_reachable_witnesses(program: stebe.core.Program) -> Vec<ReachableW
                 let is_reach = reach_any[idx]
                 let world = if is_happy {
                     (preview_world ?? "").clone()
-                } else if is_reach {
-                    (failure_world ?? "").clone()
                 } else {
                     ""
                 }
-                let covered = is_reach && st.rendered_view.is_some() && !world.is_empty()
+                let covered = is_happy && is_reach && st.rendered_view.is_some() && !world.is_empty()
                 out.push(ReachableWitness {
                     flow_name: sf.name.clone(),
                     state_name: st.name.clone(),

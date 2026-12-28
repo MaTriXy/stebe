@@ -1,0 +1,72 @@
+import Foundation
+
+/// Live and deterministic OS capability adapters for Apple Reminders.
+@MainActor
+public final class SystemReminderClock: ReminderClock {
+    public init() {}
+    public var nowIso: String {
+        ISO8601DateFormatter().string(from: Date())
+    }
+}
+
+@MainActor
+public final class FixedReminderClock: ReminderClock {
+    public let nowIso: String
+    public init(nowIso: String = "2026-12-28T12:00:00Z") {
+        self.nowIso = nowIso
+    }
+}
+
+@MainActor
+public final class InMemoryReminderPersistence: ReminderPersistence {
+    private var catalog: RemindersCatalog
+    public var forcedSaveFailure: ReminderPersistenceSaveCatalogFailure?
+
+    public init(
+        catalog: RemindersCatalog = StebeSampleData.defaultReminders,
+        forcedSaveFailure: ReminderPersistenceSaveCatalogFailure? = nil
+    ) {
+        self.catalog = catalog
+        self.forcedSaveFailure = forcedSaveFailure
+    }
+
+    public var loadCatalog: RemindersCatalog { catalog }
+
+    public func saveCatalog(catalog: RemindersCatalog) async throws(ReminderPersistenceSaveCatalogFailure) {
+        if let err = forcedSaveFailure { throw err }
+        self.catalog = catalog
+    }
+}
+
+@MainActor
+public final class FileReminderPersistence: ReminderPersistence {
+    private let fileURL: URL
+
+    public init(fileURL: URL = FileReminderPersistence.defaultURL()) {
+        self.fileURL = fileURL
+    }
+
+    public static func defaultURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base.appendingPathComponent("StebeReminders/catalog.json")
+    }
+
+    public var loadCatalog: RemindersCatalog {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode(RemindersCatalog.self, from: data) else {
+            return StebeSampleData.defaultReminders
+        }
+        return decoded
+    }
+
+    public func saveCatalog(catalog: RemindersCatalog) async throws(ReminderPersistenceSaveCatalogFailure) {
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encoded = try JSONEncoder().encode(catalog)
+            try encoded.write(to: fileURL, options: [.atomic])
+        } catch {
+            throw .storageFull
+        }
+    }
+}

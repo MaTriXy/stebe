@@ -68,8 +68,8 @@ export screenflow ReminderDeleteConfirmFlow(reminderId: String) needs { Reminder
 }
 
 /// Reminder inspector sheet flow with flag, priority, due date, and delete confirmation presentation.
-export screenflow ReminderInspectorFlow(reminderId: String) needs { RemindersStore } {
-    local nextDueIso: String;
+export screenflow ReminderInspectorFlow(reminderId: String) needs { RemindersStore, ReminderClock } {
+    local nextDueIso: String = ReminderClock.nowIso;
     initial state inspecting;
     at inspecting {
         show ReminderInspectorView(reminder: RemindersStore.reminder(id: reminderId), hasDueDate: RemindersStore.hasDueDate(id: reminderId)) {
@@ -96,8 +96,8 @@ export screenflow ReminderInspectorFlow(reminderId: String) needs { RemindersSto
     }
 }
 
-/// Custom list detail screenflow pushed from overview with real listId payload.
-export screenflow ReminderListDetailFlow(listId: String) needs { RemindersStore } {
+/// Custom or smart list detail screenflow pushed from overview with real listId payload.
+export screenflow ReminderListDetailFlow(listId: String) needs { RemindersStore, ReminderClock } {
     initial state listDetail;
     state completed;
     state loadError;
@@ -163,10 +163,10 @@ export screenflow RemindersRootFlow() needs { RemindersStore, ReminderClock } {
     };
     at overview {
         show ReminderSmartListsView(smartLists: RemindersStore.smartLists, lists: RemindersStore.lists, openCount: RemindersStore.openReminderCount, isOffline: false) {
-            OpenToday -> push ReminderListDetailFlow(listId: "list-today");
-            OpenScheduled -> push ReminderListDetailFlow(listId: "list-work");
-            OpenAll -> push ReminderListDetailFlow(listId: "list-today");
-            OpenFlagged -> push ReminderListDetailFlow(listId: "list-today");
+            OpenToday -> push ReminderListDetailFlow(listId: "smart:today");
+            OpenScheduled -> push ReminderListDetailFlow(listId: "smart:scheduled");
+            OpenAll -> push ReminderListDetailFlow(listId: "smart:all");
+            OpenFlagged -> push ReminderListDetailFlow(listId: "smart:flagged");
             OpenList(listId) -> push ReminderListDetailFlow(listId: listId);
             CreateReminder -> present sheet ReminderComposerFlow() {
                 cancel -> stay;

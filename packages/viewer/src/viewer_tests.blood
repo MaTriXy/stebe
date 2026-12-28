@@ -68,7 +68,7 @@ fn sample_source() -> str {
         "    initial state ready;",
         "    state offlineError;",
         "    at ready {",
-        "        show FieldTaskListView() {",
+        "        show FieldTaskListView(tasks: FieldTaskStore.tasks) {",
         "            CreateTask -> stay;",
         "            RefreshTasks -> call FieldTaskStore.refresh() {",
         "                Ok -> stay;",
@@ -189,7 +189,7 @@ test "compiler-derived semantic diff reports changed copy, tokens, controls, tra
     assert diff.changed_transitions[0].after.contains("become")
 
     let screen_before = compile_source("/project/FieldTasks.stebe", sample_source())
-    let screen_after_source = sample_source().replace("show FieldTaskListView()", "show FieldTaskErrorView()")
+    let screen_after_source = sample_source().replace("show FieldTaskListView(tasks: FieldTaskStore.tasks)", "show FieldTaskErrorView()")
     let screen_after = compile_source("/project/FieldTasks.stebe", screen_after_source)
     let screen_diff = compare_programs(screen_before.program, screen_after.program)
     assert !screen_diff.added_screens.is_empty() || !screen_diff.removed_screens.is_empty()

@@ -1,9 +1,10 @@
 import Foundation
 
-/// Real executable end-to-end test compiled in ONE swiftc invocation alongside ALL emitted
+/// Root-driven end-to-end test compiled in ONE swiftc invocation alongside ALL emitted
 /// SyncUps SwiftUI/Machine/Runtime/ProtoModels/SampleData files and the real SyncUpsStore.
-/// Proves zero stubs: real on-enter load, real NavigationStack push, real Draft save + disk
-/// persistence reload, real delete, and real failingPersistence error + recovery paths.
+/// Every child flow and modal is constructed strictly via parent `makeChildRuntime` / `makeModalRuntime`
+/// so navigation push, `onReturn` pop/dismiss, in-place Edit, double-tap save guard, recording,
+/// disk persistence reload, proto field constraints, and real failure recovery are all proved live.
 @main
 struct SyncUpsEndToEndRunner {
     static func fail(_ message: String) -> Never {
@@ -18,7 +19,8 @@ struct SyncUpsEndToEndRunner {
     @MainActor
     static func main() async {
         let clock = FixedMeetingClock(seconds: 1_800_000_000)
-        // 1. Preview world: boot -> on enter loads StebeSampleData.defaultSyncUps -> ready
+
+        // 1. Preview world: boot root -> on enter loads StebeSampleData.defaultSyncUps -> ready
         let previewStore = InMemorySyncUpsStore(seed: StebeSampleData.defaultSyncUps)
         let root = SyncUpsRootFlowRuntime(syncUpsStore: previewStore, meetingClock: clock)
         expect(root.machine.phase == .loading, "Expected initial phase .loading")
@@ -26,43 +28,99 @@ struct SyncUpsEndToEndRunner {
         await root.runOnEnter()
         expect(root.machine.phase == .ready, "Expected .ready after on enter load(), got \(root.machine.phase)")
         expect(previewStore.syncUps.count == 2, "Expected 2 seeded sync-ups from default_syncups.textproto")
-        expect(previewStore.syncUp(syncUpId: "eng").title == "Engineering", "Expected seeded Engineering sync-up")
-        expect(previewStore.meetings(syncUpId: "eng").count == 1, "Expected 1 seeded meeting for eng")
+        expect(previewStore.syncUp(syncUpId: "design").title == "Design", "Expected second seeded sync-up 'Design'")
 
-        // 2. Navigation push with real row payload (zero no-op)
+        // 2. Edit the SECOND record ("design") in place from root via parent -> modal wiring + double-tap guard!
+        root.dispatch(.editSyncUp("design"))
+        guard let editModal = root.machine.activeModal,
+              case .syncUpEditorFlow(let editFlow) = root.makeModalRuntime(for: editModal) else {
+            fail("Expected root.activeModal to present SyncUpEditorFlow for 'design'")
+        }
+        expect(editFlow.machine.draft.value.id == "design", "Expected editor draft initialized with existing id 'design'")
+        expect(editFlow.machine.draft.value.title == "Design", "Expected editor draft initialized with existing title 'Design'")
+        editFlow.machine.draft.value.title = "Design Critique"
+        editFlow.dispatch(.saveSyncUp)
+        // Double-tap while in flight must be ignored by machine shift-left guard
+        editFlow.dispatch(.saveSyncUp)
+        await editFlow.waitForIdle()
+        // Second tap immediately after return must also be ignored
+        editFlow.dispatch(.saveSyncUp)
+        await editFlow.waitForIdle()
+        expect(editFlow.machine.didReturn, "Expected editor flow to return on save")
+        expect(root.machine.activeModal == nil, "Expected parent modal dismissed automatically via onReturn")
+        expect(previewStore.syncUps.count == 2, "Expected in-place edit + double-tap guard to keep exactly 2 records (no duplicate!)")
+        expect(previewStore.syncUp(syncUpId: "design").title == "Design Critique", "Expected updated title in place")
+
+        // 3. Push Detail for "eng" from root via parent -> child wiring
         root.dispatch(.openSyncUp("eng"))
-        expect(root.machine.navigationPath == [.syncUpsDetailFlow(syncUpId: "eng")], "Expected NavigationStack push with syncUpId 'eng'")
+        guard let detailRoute = root.machine.navigationPath.last,
+              case .syncUpsDetailFlow(let detail) = root.makeChildRuntime(for: detailRoute) else {
+            fail("Expected root.navigationPath to push SyncUpsDetailFlow for 'eng'")
+        }
 
-        // 3. Detail flow + speech permission + modal alert + transcript push
-        let detail = SyncUpsDetailFlowRuntime(syncUpId: "eng", syncUpsStore: previewStore, meetingClock: clock)
+        // 4. Push Transcript from detail and verify ReturnToList pops parent navigationPath via onReturn
         detail.dispatch(.openMeeting("m1"))
-        expect(detail.machine.navigationPath == [.syncUpsTranscriptFlow(meetingId: "m1")], "Expected transcript push with meetingId 'm1'")
+        guard let transcriptRoute = detail.machine.navigationPath.last,
+              case .syncUpsTranscriptFlow(let transcript) = detail.makeChildRuntime(for: transcriptRoute) else {
+            fail("Expected detail.navigationPath to push SyncUpsTranscriptFlow for 'm1'")
+        }
+        transcript.dispatch(.returnToList)
+        expect(transcript.machine.didReturn, "Expected transcript flow to set didReturn")
+        expect(detail.machine.navigationPath.isEmpty, "Expected ReturnToList onReturn to pop detail.navigationPath")
+
+        // 5. Real meeting recording on "eng": speech permission -> push recording -> advanceSpeaker -> endMeeting -> saves & pops!
         detail.dispatch(.startMeeting)
         await detail.waitForIdle()
         expect(detail.machine.phase == .readyToRecord, "Expected .readyToRecord after authorized speech permission")
+        detail.dispatch(.startRecording)
+        guard let recRoute = detail.machine.navigationPath.last,
+              case .syncUpsRecordingFlow(let recording) = detail.makeChildRuntime(for: recRoute) else {
+            fail("Expected detail.navigationPath to push SyncUpsRecordingFlow for 'eng'")
+        }
+        expect(recording.machine.draft.value.syncUpId == "eng", "Expected recording draft initialized with syncUpId 'eng'")
+        expect(previewStore.recordingSpeakerIndex(syncUpId: "eng") == 0, "Expected speaker index 0 initially")
+        recording.dispatch(.nextSpeaker)
+        await recording.waitForIdle()
+        expect(previewStore.recordingSpeakerIndex(syncUpId: "eng") == 1, "Expected NextSpeaker to advance speaker index to 1")
+        recording.dispatch(.endMeeting)
+        expect(recording.machine.phase == .saving, "Expected .saving after EndMeeting")
+        await recording.runOnEnter()
+        expect(recording.machine.didReturn, "Expected recording save to succeed and return (not land in .orphaned)")
+        expect(detail.machine.navigationPath.isEmpty, "Expected recording return to pop detail.navigationPath via onReturn")
+        expect(previewStore.meetings(syncUpId: "eng").count == 2, "Expected recorded meeting appended to 'eng' (1 -> 2)")
 
-        // 4. Real disk persistence round-trip: create -> save -> reopen fresh FilePersistence -> edit -> delete
+        // 6. Proto field length constraints live in Swift models
+        expect(SyncUp.titleMaxLength == 80, "Expected SyncUp.titleMaxLength emitted from syncups.proto")
+        let tooLong = SyncUp(id: "x", title: String(repeating: "a", count: 81), durationMinutes: 5)
+        expect(tooLong.validateFieldConstraints().contains("title.max_len"), "Expected title.max_len violation on 81-char title")
+
+        // 7. Real disk persistence round-trip from root: create -> reload fresh store -> edit -> reload -> delete
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("stebe-syncups-e2e-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
-        let diskPersistence = FilePersistence(fileURL: tempURL)
         let diskStore = LiveSyncUpsStore(
-            persistence: diskPersistence,
+            persistence: FilePersistence(fileURL: tempURL),
             clock: FixedMeetingClock(seconds: 1_800_000_000),
             speech: ScriptedSpeechRecognizer()
         )
-        let editor = SyncUpEditorFlowRuntime(syncUpsStore: diskStore)
-        editor.machine.draft.value.title = "Core Architecture"
-        editor.machine.draft.value.durationMinutes = 20
-        editor.machine.draft.value.theme = .teal
-        editor.dispatch(.saveSyncUp)
-        await editor.waitForIdle()
-        expect(editor.machine.didReturn, "Expected SyncUpEditorFlow to return after successful disk save")
+        let diskRoot = SyncUpsRootFlowRuntime(syncUpsStore: diskStore, meetingClock: clock)
+        await diskRoot.runOnEnter()
+        diskRoot.dispatch(.addSyncUp)
+        guard let addModal = diskRoot.machine.activeModal,
+              case .syncUpEditorFlow(let addEditor) = diskRoot.makeModalRuntime(for: addModal) else {
+            fail("Expected AddSyncUp modal")
+        }
+        addEditor.machine.draft.value.title = "Core Architecture"
+        addEditor.machine.draft.value.durationMinutes = 20
+        addEditor.machine.draft.value.theme = .teal
+        addEditor.dispatch(.saveSyncUp)
+        await addEditor.waitForIdle()
+        expect(diskRoot.machine.activeModal == nil, "Expected AddSyncUp modal dismissed on save")
         expect(diskStore.syncUps.count == 1, "Expected 1 saved sync-up in diskStore")
         let createdId = diskStore.syncUps[0].id
 
-        // Re-instantiate brand-new LiveSyncUpsStore from the same disk file and boot via SyncUpsRootFlowRuntime!
+        // Re-instantiate brand-new LiveSyncUpsStore from disk, open detail, edit in place, delete via native alert flow
         let reloadedStore = LiveSyncUpsStore(
             persistence: FilePersistence(fileURL: tempURL),
             clock: FixedMeetingClock(),
@@ -74,43 +132,53 @@ struct SyncUpsEndToEndRunner {
         expect(reloadedStore.syncUps.count == 1, "Expected saved sync-up to survive store re-instantiation")
         expect(reloadedStore.syncUp(syncUpId: createdId).title == "Core Architecture", "Expected persisted title")
 
-        // Delete via SyncUpsDeleteAlertFlowRuntime
-        let deleteAlert = SyncUpsDeleteAlertFlowRuntime(syncUpId: createdId, syncUpsStore: reloadedStore)
-        deleteAlert.dispatch(.deleteConfirmed)
-        await deleteAlert.waitForIdle()
-        expect(deleteAlert.machine.didReturn, "Expected delete alert flow to return after delete")
-        expect(reloadedStore.syncUps.isEmpty, "Expected deleted sync-up to be removed from store")
+        reloadedRoot.dispatch(.openSyncUp(createdId))
+        guard let relRoute = reloadedRoot.machine.navigationPath.last,
+              case .syncUpsDetailFlow(let relDetail) = reloadedRoot.makeChildRuntime(for: relRoute) else {
+            fail("Expected detail route on reloaded root")
+        }
+        relDetail.dispatch(.deleteSyncUp)
+        guard let delModal = relDetail.machine.activeModal,
+              case .syncUpsDeleteAlertFlow(let delAlert) = relDetail.makeModalRuntime(for: delModal) else {
+            fail("Expected delete alert modal")
+        }
+        delAlert.dispatch(.deleteConfirmed)
+        await delAlert.waitForIdle()
+        expect(relDetail.machine.activeModal == nil, "Expected delete alert dismissed via onReturn")
+        expect(reloadedStore.syncUps.isEmpty, "Expected deleted sync-up removed from disk store")
 
-        // 5. Failing world: real thrown SyncUpLoadFailure -> .loadError -> user dismiss recovers
+        // 8. Real failure recovery paths from root
         let failingStore = FailingSyncUpsStore(loadFailure: .unreadable, saveFailure: .storageFull)
         let failingRoot = SyncUpsRootFlowRuntime(syncUpsStore: failingStore, meetingClock: clock)
         await failingRoot.runOnEnter()
-        expect(failingRoot.machine.phase == .loadError, "Expected .loadError on real thrown .unreadable failure, got \(failingRoot.machine.phase)")
-        failingRoot.dispatch(.retryLoad)
-        await failingRoot.waitForIdle()
-        expect(failingRoot.machine.phase == .loadError, "Expected retry against failing store to remain .loadError")
+        expect(failingRoot.machine.phase == .loadError, "Expected .loadError on thrown .unreadable")
         failingRoot.dispatch(.dismissError)
         expect(failingRoot.machine.phase == .ready, "Expected user dismiss to recover to .ready")
 
-        // 6. Failing save -> .saveFailed -> discard discharges draft and returns
-        let failingEditor = SyncUpEditorFlowRuntime(syncUpsStore: failingStore)
-        failingEditor.machine.draft.value.title = "Will Fail Save"
-        failingEditor.machine.draft.value.durationMinutes = 10
-        failingEditor.dispatch(.saveSyncUp)
-        await failingEditor.waitForIdle()
-        expect(failingEditor.machine.phase == .saveFailed, "Expected .saveFailed on real thrown .storageFull, got \(failingEditor.machine.phase)")
-        failingEditor.dispatch(.discardEdits)
-        expect(failingEditor.machine.didReturn, "Expected discardEdits to discharge draft and return")
-        expect(failingEditor.machine.draft.value.title.isEmpty, "Expected discarded draft to be reset")
+        failingRoot.dispatch(.addSyncUp)
+        guard let failAddModal = failingRoot.machine.activeModal,
+              case .syncUpEditorFlow(let failEditor) = failingRoot.makeModalRuntime(for: failAddModal) else {
+            fail("Expected failing AddSyncUp modal")
+        }
+        failEditor.machine.draft.value.title = "Will Fail Save"
+        failEditor.machine.draft.value.durationMinutes = 10
+        failEditor.dispatch(.saveSyncUp)
+        await failEditor.waitForIdle()
+        expect(failEditor.machine.phase == .saveFailed, "Expected .saveFailed on thrown .storageFull")
+        failEditor.dispatch(.discardEdits)
+        expect(failingRoot.machine.activeModal == nil, "Expected discardEdits to dismiss modal")
 
-        // 7. Failing speech permission -> .speechDenied -> cancel recovers to .detail
-        let failingDetail = SyncUpsDetailFlowRuntime(syncUpId: "eng", syncUpsStore: failingStore, meetingClock: clock)
-        failingDetail.dispatch(.startMeeting)
-        await failingDetail.waitForIdle()
-        expect(failingDetail.machine.phase == .speechDenied, "Expected .speechDenied on thrown .denied speech permission")
-        failingDetail.dispatch(.cancelSpeech)
-        expect(failingDetail.machine.phase == .detail, "Expected cancelSpeech to return to .detail")
+        failingRoot.dispatch(.openSyncUp("eng"))
+        guard let failDetailRoute = failingRoot.machine.navigationPath.last,
+              case .syncUpsDetailFlow(let failDetail) = failingRoot.makeChildRuntime(for: failDetailRoute) else {
+            fail("Expected detail route on failing root")
+        }
+        failDetail.dispatch(.startMeeting)
+        await failDetail.waitForIdle()
+        expect(failDetail.machine.phase == .speechDenied, "Expected .speechDenied on thrown .denied speech permission")
+        failDetail.dispatch(.cancelSpeech)
+        expect(failDetail.machine.phase == .detail, "Expected cancelSpeech to recover to .detail")
 
-        print("PASS: SyncUps end-to-end execution verified (on-enter textproto load, NavigationStack push, Draft save + disk reload, delete, and all 3 real failure-recovery paths)")
+        print("PASS: SyncUps root-driven end-to-end execution verified")
     }
 }

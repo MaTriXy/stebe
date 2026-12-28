@@ -253,9 +253,14 @@ fn lift_node_to_stebe(node: NodeIr, depth: u32, mut out: std.bytes.Bytes, mut ho
             push_hole_syntax(kind, payload, mut out)
             out.push_byte(10u8)
         },
-        NodeIr.If { condition, then_nodes, else_nodes } => {
+        NodeIr.If { binding_name, condition, then_nodes, else_nodes } => {
             push_stebe_indent(mut out, depth)
             out.push_str("if ")
+            if binding_name is .Some(bn) {
+                out.push_str("let ")
+                out.push_str(bn)
+                out.push_str(" = ")
+            }
             lift_expr_to_stebe(condition, false, false, mut out, mut holes)
             out.push_str(" {\n")
             for n in then_nodes { lift_node_to_stebe(n, depth + 1u32, mut out, mut holes) }

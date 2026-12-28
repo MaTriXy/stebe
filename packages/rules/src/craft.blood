@@ -116,11 +116,14 @@ pub fn check_craft_rules(program: stebe.core.Program, config: CraftPolicyConfig)
             }
         }
 
-        // 4. Metadata cramming / middle-dot lint in copydeck entries
+        // 4. Metadata cramming / middle-dot ban in copydeck templates and plural forms
         if config.enforce_metadata_cramming {
             for cd in m.copy_decks {
                 for e in cd.entries {
-                    if e.template.contains("·") || e.template.contains("•") {
+                    let has_dot = e.template.contains("·") || e.template.contains("•")
+                        || (if e.plural_one is .Some(p1) { p1.contains("·") || p1.contains("•") } else { false })
+                        || (if e.plural_other is .Some(p2) { p2.contains("·") || p2.contains("•") } else { false })
+                    if has_dot {
                         sink.push(
                             stebe.core.DiagnosticCode.MetadataCramming,
                             program.spans.get(e.span),

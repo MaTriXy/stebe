@@ -35,6 +35,11 @@ pub enum DiagnosticCode {
     ViewSideEffectForbidden
     UnknownSdkModifier
     UnclassifiedSdkModifier
+    DeprecatedSdkModifier
+    TypeHierarchyViolation
+    SwiftBoundaryViolation
+    AmbientSideEffect
+    EmptyAdapterBody
     UnstableForEachIdentity
     MissingInputPurpose
     SecretLeakage
@@ -107,6 +112,11 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.ViewSideEffectForbidden,
         DiagnosticCode.UnknownSdkModifier,
         DiagnosticCode.UnclassifiedSdkModifier,
+        DiagnosticCode.DeprecatedSdkModifier,
+        DiagnosticCode.TypeHierarchyViolation,
+        DiagnosticCode.SwiftBoundaryViolation,
+        DiagnosticCode.AmbientSideEffect,
+        DiagnosticCode.EmptyAdapterBody,
         DiagnosticCode.UnstableForEachIdentity,
         DiagnosticCode.MissingInputPurpose,
         DiagnosticCode.SecretLeakage,
@@ -249,7 +259,32 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
         DiagnosticCode.UnclassifiedSdkModifier => DiagnosticMeta {
             code: code, id: "E_UNCLASSIFIED_SDK_MODIFIER", severity: Severity.Error,
             summary: "SDK modifier exists but has no semantic purity classification yet (fail-closed).",
-            default_fix: "Classify the modifier in `stebe.swift/sdk_surface.blood`.",
+            default_fix: "Classify the modifier in `packages/core/src/sdk_model.blood`.",
+        },
+        DiagnosticCode.DeprecatedSdkModifier => DiagnosticMeta {
+            code: code, id: "E_DEPRECATED_SDK_MODIFIER", severity: Severity.Error,
+            summary: "SwiftUI modifier is deprecated in the iOS 27 SDK.",
+            default_fix: "Replace with the modern iOS 27 SwiftUI modifier named in the diagnostic.",
+        },
+        DiagnosticCode.TypeHierarchyViolation => DiagnosticMeta {
+            code: code, id: "E_TYPE_HIERARCHY", severity: Severity.Error,
+            summary: "Higher-rank heading/title typography token is smaller than lower-rank body or caption text.",
+            default_fix: "Choose a larger Dynamic Type text style so heading rank and visual size stay monotonic.",
+        },
+        DiagnosticCode.SwiftBoundaryViolation => DiagnosticMeta {
+            code: code, id: "E_SWIFT_BOUNDARY", severity: Severity.Error,
+            summary: "Hand-written Swift store or adapter imports SwiftUI/UIKit or declares UI conformances/property wrappers.",
+            default_fix: "Keep all UI in `.stebe` files and restrict hand-written Swift to domain stores and OS adapters.",
+        },
+        DiagnosticCode.AmbientSideEffect => DiagnosticMeta {
+            code: code, id: "E_AMBIENT_SIDE_EFFECT", severity: Severity.Error,
+            summary: "Pure domain store calls ambient non-deterministic OS APIs (`Date.now`, `UUID()`, `FileManager.default`, etc.).",
+            default_fix: "Inject a typed `capability` and place live OS calls inside `*Adapters.swift`.",
+        },
+        DiagnosticCode.EmptyAdapterBody => DiagnosticMeta {
+            code: code, id: "E_EMPTY_ADAPTER_BODY", severity: Severity.Error,
+            summary: "Live adapter method has an empty or no-op stub body.",
+            default_fix: "Implement the live capability operation in `*Adapters.swift`.",
         },
         DiagnosticCode.UnstableForEachIdentity => DiagnosticMeta {
             code: code, id: "E_UNSTABLE_FOREACH_ID", severity: Severity.Error,
@@ -412,7 +447,7 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             default_fix: "Expose a direct visible control or declare the access mode intentionally.",
         },
         DiagnosticCode.MetadataCramming => DiagnosticMeta {
-            code: code, id: "W_METADATA_CRAMMING", severity: Severity.Warning,
+            code: code, id: "E_METADATA_CRAMMING", severity: Severity.Error,
             summary: "Copy entry joins multiple fields with decorative middle-dot or bullet separators.",
             default_fix: "Split distinct fields into separate structured layout views.",
         },

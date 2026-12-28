@@ -2,21 +2,10 @@ import Foundation
 import Observation
 
 @MainActor
-public final class SystemFieldTaskClock: FieldTaskClock {
-    public init() {}
-    public var nowEpochSeconds: Int { Int(Date().timeIntervalSince1970) }
-}
-
-@MainActor
-public final class FixedFieldTaskClock: FieldTaskClock {
-    public init() {}
-    public var nowEpochSeconds: Int { 1_800_000_000 }
-}
-
-@MainActor
 @Observable
 public final class LiveFieldTaskStore: FieldTaskStore {
     public private(set) var tasks: [FieldTask]
+    private var nextIdSequence: Int = 1
 
     public init(initial: [FieldTask] = StebeSampleData.defaultTasks.tasks) {
         self.tasks = initial
@@ -26,7 +15,10 @@ public final class LiveFieldTaskStore: FieldTaskStore {
 
     public func saveTask(draft: Draft<FieldTask>) async throws(SaveTaskFailure) {
         var next = draft.value
-        if next.id.isEmpty { next.id = "task-\(UUID().uuidString.prefix(8))" }
+        if next.id.isEmpty {
+            next.id = "task-\(nextIdSequence)"
+            nextIdSequence += 1
+        }
         tasks.append(next)
     }
 }

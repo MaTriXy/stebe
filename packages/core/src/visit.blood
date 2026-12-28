@@ -4,6 +4,8 @@ namespace stebe.core
 
 pub struct ViewWalkSummary {
     pub emitted_events: Vec<str>
+    pub control_names: Vec<str>
+    pub referenced_copy_keys: Vec<str>
     pub holes: Vec<TypedHole>
     pub control_count: u64
     pub modifier_count: u64
@@ -56,6 +58,8 @@ pub fn walk_view_expr(node: ViewExpr, on_node: |ViewExpr| -> ()) {
 pub fn summarize_view_body(nodes: [ViewExpr]) -> ViewWalkSummary {
     let summary = ViewWalkSummary {
         emitted_events: [],
+        control_names: [],
+        referenced_copy_keys: [],
         holes: [],
         control_count: 0u64,
         modifier_count: 0u64,
@@ -72,8 +76,11 @@ fn collect_summary_list(nodes: [ViewExpr], mut summary: ViewWalkSummary) {
 
 fn collect_summary_node(node: ViewExpr, mut summary: ViewWalkSummary) {
     match node {
-        ViewExpr.Control { args, emits_event, children, modifiers, .. } => {
+        ViewExpr.Control { name, args, emits_event, children, modifiers, .. } => {
             summary.control_count = summary.control_count + 1u64
+            if !summary.control_names.contains(name) {
+                summary.control_names.push(name.clone())
+            }
             if emits_event is .Some(ev) {
                 if !summary.emitted_events.contains(ev) {
                     summary.emitted_events.push(ev.clone())
@@ -115,7 +122,21 @@ fn collect_summary_node(node: ViewExpr, mut summary: ViewWalkSummary) {
 fn collect_value_holes(val: ViewValueExpr, mut summary: ViewWalkSummary) {
     match val {
         ViewValueExpr.Hole { hole } => { summary.holes.push(hole.clone()) },
-        ViewValueExpr.Call { args, .. } => {
+        ViewValueExpr.MemberPath { segments, .. } => {
+            if segments.len() == 2u64 {
+                let ref_key = "${segments[0]}.${segments[1]}"
+                if !summary.referenced_copy_keys.contains(ref_key) {
+                    summary.referenced_copy_keys.push(ref_key)
+                }
+            }
+        },
+        ViewValueExpr.Call { callee, args, .. } => {
+            if callee.len() == 2u64 {
+                let ref_key = "${callee[0]}.${callee[1]}"
+                if !summary.referenced_copy_keys.contains(ref_key) {
+                    summary.referenced_copy_keys.push(ref_key)
+                }
+            }
             for a in args {
                 collect_value_holes(a.value, mut summary)
             }

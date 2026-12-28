@@ -11,6 +11,9 @@ public final class LiveSyncUpsStore: SyncUpsStore {
     private let speech: any SpeechRecognizer
     private let openSettingsHandler: @MainActor () async throws(SettingsFailure) -> Void
     private var catalog: SyncUpsData
+    private var speakerIndices: [String: Int] = [:]
+    private var elapsedBySyncUp: [String: Int] = [:]
+    private var nextIdSequence: Int = 1
 
     public convenience init() {
         self.init(
@@ -41,6 +44,58 @@ public final class LiveSyncUpsStore: SyncUpsStore {
 
     public func syncUp(syncUpId: String) -> SyncUp {
         catalog.syncUps.first(where: { $0.id == syncUpId }) ?? SyncUp()
+    }
+
+    public func draftSyncUp(syncUpId: String) -> Draft<SyncUp> {
+        if !syncUpId.isEmpty, let existing = catalog.syncUps.first(where: { $0.id == syncUpId }) {
+            return Draft(existing)
+        }
+        return Draft(SyncUp(durationMinutes: 5, theme: .poppy))
+    }
+
+    public func draftMeeting(syncUpId: String) -> Draft<Meeting> {
+        let su = syncUp(syncUpId: syncUpId)
+        speakerIndices[syncUpId] = 0
+        elapsedBySyncUp[syncUpId] = 0
+        let iso = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(clock.nowEpochSeconds)))
+        return Draft(Meeting(
+            id: "",
+            syncUpId: syncUpId,
+            dateIso8601: iso,
+            durationSeconds: max(su.durationMinutes * 60, 60),
+            attendees: su.attendees,
+            transcript: ""
+        ))
+    }
+
+    public func recordingElapsedSeconds(syncUpId: String) -> Int {
+        elapsedBySyncUp[syncUpId] ?? 0
+    }
+
+    public func recordingRemainingSeconds(syncUpId: String) -> Int {
+        let total = max(syncUp(syncUpId: syncUpId).durationMinutes * 60, 60)
+        return max(total - recordingElapsedSeconds(syncUpId: syncUpId), 0)
+    }
+
+    public func recordingSpeakerIndex(syncUpId: String) -> Int {
+        speakerIndices[syncUpId] ?? 0
+    }
+
+    public func recordingSpeakerTotal(syncUpId: String) -> Int {
+        max(syncUp(syncUpId: syncUpId).attendees.count, 1)
+    }
+
+    public func recordingHasMoreSpeakers(syncUpId: String) -> Bool {
+        recordingSpeakerIndex(syncUpId: syncUpId) + 1 < recordingSpeakerTotal(syncUpId: syncUpId)
+    }
+
+    public func advanceSpeaker(syncUpId: String) async throws(SyncUpsStoreAdvanceSpeakerFailure) {
+        guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
+            throw .teamRemoved
+        }
+        let nextIdx = recordingSpeakerIndex(syncUpId: syncUpId) + 1
+        speakerIndices[syncUpId] = min(nextIdx, recordingSpeakerTotal(syncUpId: syncUpId) - 1)
+        elapsedBySyncUp[syncUpId] = recordingElapsedSeconds(syncUpId: syncUpId) + 60
     }
 
     public func meetings(syncUpId: String) -> [Meeting] {
@@ -84,17 +139,18 @@ public final class LiveSyncUpsStore: SyncUpsStore {
     public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) {
         var proposed = draft.value
         let trimmed = proposed.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, (1...60).contains(proposed.durationMinutes) else {
+        proposed.title = trimmed
+        guard proposed.validateFieldConstraints().isEmpty, (1...60).contains(proposed.durationMinutes) else {
             throw .invalidTitle
         }
-        proposed.title = trimmed
         var next = catalog
         if let idx = next.syncUps.firstIndex(where: { $0.id == proposed.id && !proposed.id.isEmpty }) {
             proposed.revision = next.syncUps[idx].revision + 1
             next.syncUps[idx] = proposed
         } else {
             if proposed.id.isEmpty {
-                proposed.id = "syncup-\(clock.nowEpochSeconds)-\(UUID().uuidString.prefix(8))"
+                proposed.id = "syncup-\(clock.nowEpochSeconds)-\(nextIdSequence)"
+                nextIdSequence += 1
             }
             proposed.revision = max(proposed.revision, 1)
             next.syncUps.append(proposed)
@@ -124,7 +180,8 @@ public final class LiveSyncUpsStore: SyncUpsStore {
             throw .teamRemoved
         }
         if proposed.id.isEmpty {
-            proposed.id = "meeting-\(clock.nowEpochSeconds)-\(UUID().uuidString.prefix(8))"
+            proposed.id = "meeting-\(clock.nowEpochSeconds)-\(nextIdSequence)"
+            nextIdSequence += 1
         }
         var next = catalog
         next.meetings.append(proposed)

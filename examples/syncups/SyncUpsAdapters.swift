@@ -153,12 +153,20 @@ public final class InMemorySyncUpsStore: SyncUpsStore {
 
     public var syncUps: [SyncUp] { backing.syncUps }
     public func syncUp(syncUpId: String) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
+    public func draftSyncUp(syncUpId: String) -> Draft<SyncUp> { backing.draftSyncUp(syncUpId: syncUpId) }
+    public func draftMeeting(syncUpId: String) -> Draft<Meeting> { backing.draftMeeting(syncUpId: syncUpId) }
+    public func recordingElapsedSeconds(syncUpId: String) -> Int { backing.recordingElapsedSeconds(syncUpId: syncUpId) }
+    public func recordingRemainingSeconds(syncUpId: String) -> Int { backing.recordingRemainingSeconds(syncUpId: syncUpId) }
+    public func recordingSpeakerIndex(syncUpId: String) -> Int { backing.recordingSpeakerIndex(syncUpId: syncUpId) }
+    public func recordingSpeakerTotal(syncUpId: String) -> Int { backing.recordingSpeakerTotal(syncUpId: syncUpId) }
+    public func recordingHasMoreSpeakers(syncUpId: String) -> Bool { backing.recordingHasMoreSpeakers(syncUpId: syncUpId) }
     public func meetings(syncUpId: String) -> [Meeting] { backing.meetings(syncUpId: syncUpId) }
     public func meeting(meetingId: String) -> Meeting { backing.meeting(meetingId: meetingId) }
     public func load() async throws(SyncUpLoadFailure) { try await backing.load() }
     public func refresh() async throws(SyncUpsStoreRefreshFailure) { try await backing.refresh() }
     public func requestSpeechPermission() async throws(SyncUpsStoreRequestSpeechPermissionFailure) { try await backing.requestSpeechPermission() }
     public func openSettings() async throws(SettingsFailure) { try await backing.openSettings() }
+    public func advanceSpeaker(syncUpId: String) async throws(SyncUpsStoreAdvanceSpeakerFailure) { try await backing.advanceSpeaker(syncUpId: syncUpId) }
     public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) { try await backing.saveSyncUp(draft: draft) }
     public func deleteSyncUp(syncUpId: String) async throws(SyncUpsStoreDeleteSyncUpFailure) { try await backing.deleteSyncUp(syncUpId: syncUpId) }
     public func appendMeeting(draft: Draft<Meeting>) async throws(MeetingWriteFailure) { try await backing.appendMeeting(draft: draft) }
@@ -183,12 +191,20 @@ public final class FailingSyncUpsStore: SyncUpsStore {
 
     public var syncUps: [SyncUp] { backing.syncUps }
     public func syncUp(syncUpId: String) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
+    public func draftSyncUp(syncUpId: String) -> Draft<SyncUp> { backing.draftSyncUp(syncUpId: syncUpId) }
+    public func draftMeeting(syncUpId: String) -> Draft<Meeting> { backing.draftMeeting(syncUpId: syncUpId) }
+    public func recordingElapsedSeconds(syncUpId: String) -> Int { backing.recordingElapsedSeconds(syncUpId: syncUpId) }
+    public func recordingRemainingSeconds(syncUpId: String) -> Int { backing.recordingRemainingSeconds(syncUpId: syncUpId) }
+    public func recordingSpeakerIndex(syncUpId: String) -> Int { backing.recordingSpeakerIndex(syncUpId: syncUpId) }
+    public func recordingSpeakerTotal(syncUpId: String) -> Int { backing.recordingSpeakerTotal(syncUpId: syncUpId) }
+    public func recordingHasMoreSpeakers(syncUpId: String) -> Bool { backing.recordingHasMoreSpeakers(syncUpId: syncUpId) }
     public func meetings(syncUpId: String) -> [Meeting] { backing.meetings(syncUpId: syncUpId) }
     public func meeting(meetingId: String) -> Meeting { backing.meeting(meetingId: meetingId) }
     public func load() async throws(SyncUpLoadFailure) { try await backing.load() }
     public func refresh() async throws(SyncUpsStoreRefreshFailure) { try await backing.refresh() }
     public func requestSpeechPermission() async throws(SyncUpsStoreRequestSpeechPermissionFailure) { try await backing.requestSpeechPermission() }
     public func openSettings() async throws(SettingsFailure) { try await backing.openSettings() }
+    public func advanceSpeaker(syncUpId: String) async throws(SyncUpsStoreAdvanceSpeakerFailure) { try await backing.advanceSpeaker(syncUpId: syncUpId) }
     public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) { try await backing.saveSyncUp(draft: draft) }
     public func deleteSyncUp(syncUpId: String) async throws(SyncUpsStoreDeleteSyncUpFailure) { try await backing.deleteSyncUp(syncUpId: syncUpId) }
     public func appendMeeting(draft: Draft<Meeting>) async throws(MeetingWriteFailure) { try await backing.appendMeeting(draft: draft) }

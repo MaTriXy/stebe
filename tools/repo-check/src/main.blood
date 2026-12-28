@@ -44,7 +44,7 @@ fn check_blood_file(path: str, content: str, mut violations: Vec<RepoViolation>)
                     })
                 }
             }
-            // 3. Ban prefix-guessed providers, hidden run_<req> conventions, and stub/heuristic shortcuts
+            // 3. Ban prefix-guessed providers, hidden run_<req> conventions, and fail-open stub/heuristic shortcuts
             if !is_test {
                 if trimmed.contains("starts_with(\"Preview") || trimmed.contains("starts_with(\"Mock")
                     || trimmed.contains("run_$${")
@@ -52,11 +52,17 @@ fn check_blood_file(path: str, content: str, mut violations: Vec<RepoViolation>)
                     || trimmed.contains("completeRequest(ticket: ticket, succeeded: true)")
                     || trimmed.contains("infer_prop_type")
                     || trimmed.contains("Path(rect)")
-                    || trimmed.contains("trigger_event == \"Discard\"") {
+                    || trimmed.contains("trigger_event == \"Discard\"")
+                    || trimmed.contains("Binding.constant(")
+                    || trimmed.contains("find_query_interface")
+                    || trimmed.contains("zero-stub")
+                    || trimmed.contains("ok_target: str")
+                    || trimmed.contains("alert_modals, \"sheet\"")
+                    || trimmed.contains("dialog_modals, \"sheet\"") {
                     violations.push(RepoViolation {
                         path: path.clone(),
                         line: ln,
-                        detail: "Forbidden stub, stringly heuristic, or magic convention detected by repo-check.",
+                        detail: "Forbidden stub, fail-open fallback, or stringly heuristic detected by repo-check.",
                     })
                 }
             }

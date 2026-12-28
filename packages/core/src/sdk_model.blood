@@ -22,42 +22,16 @@ pub enum SdkSymbolClass {
     Unclassified
 }
 
-/// Classify a SwiftUI modifier name semantically (explicit semantic model, not signature-only guessing).
+/// Classify a SwiftUI modifier name semantically against the auto-generated Apple iOS 27.3 SDK table.
+/// Unknown SDK modifiers fail closed (Unclassified); iOS 27 deprecated modifiers are flagged explicitly.
 pub fn classify_sdk_modifier(name: str) -> SdkSymbolClass {
-    // Pure layout
-    if name == "padding" || name == "frame" || name == "fixedSize"
-        || name == "layoutPriority" || name == "alignmentGuide"
-        || name == "ignoresSafeArea" || name == "safeAreaInset"
-        || name == "containerRelativeFrame" || name == "gridCellColumns"
-        || name == "aspectRatio" || name == "scaledToFit" || name == "scaledToFill"
-        || name == "clipped" || name == "clipShape" || name == "overlay"
-        || name == "background" || name == "offset" || name == "position"
-        || name == "zIndex" || name == "listRowInsets" || name == "listRowSeparator"
-        || name == "listStyle" || name == "buttonStyle" || name == "pickerStyle"
-        || name == "textFieldStyle" || name == "navigationTitle"
-        || name == "navigationBarTitleDisplayMode" || name == "toolbar"
-        || name == "toolbarMinimizationBehavior" || name == "toolbarBackground"
-        || name == "searchable" || name == "refreshable" || name == "badge"
-        || name == "swipeActions" || name == "swipeActionsContainer"
-        || name == "contextMenu" || name == "reorderable" || name == "reorderContainer"
-        || name == "accessibilityLabel" || name == "accessibilityHint"
-        || name == "accessibilityValue" || name == "accessibilityElement"
-        || name == "accessibilityHidden" || name == "accessibilityAddTraits"
-        || name == "contentShape" || name == "glassEffect" || name == "focused"
-        || name == "tag" || name == "listRowBackground" || name == "scrollIndicators"
-        || name == "scrollContentBackground" || name == "listSectionSpacing"
-        || name == "presentationDragIndicator" || name == "labelsHidden"
-        || name == "submitLabel" || name == "autocorrectionDisabled"
-        || name == "textInputAutocapitalization" || name == "keyboardType"
-        || name == "textContentType" || name == "navigationSubtitle"
-        || name == "buttonBorderShape" || name == "controlSize"
-        || name == "badgeProminence" || name == "contentMargins"
-        || name == "sensoryFeedback" {
-        return SdkSymbolClass.PureLayout
+    // Stebe-native style modifier
+    if name == "viewstyle" || name == "role" {
+        return SdkSymbolClass.TokenStyle
     }
 
     // Pure drawing
-    if name == "stroke" || name == "fill" || name == "trim"
+    if name == "stroke" || name == "strokeBorder" || name == "fill" || name == "trim"
         || name == "drawingGroup" || name == "colorEffect"
         || name == "distortionEffect" || name == "layerEffect"
         || name == "visualEffect" || name == "blendMode" || name == "mask"
@@ -65,13 +39,13 @@ pub fn classify_sdk_modifier(name: str) -> SdkSymbolClass {
         return SdkSymbolClass.PureDrawing
     }
 
-    // Pure presentation motion & gestures
+    // Pure presentation motion & gestures (Tier 3 short-lived visual/motion interaction)
     if name == "animation" || name == "transition" || name == "matchedGeometryEffect"
         || name == "symbolEffect" || name == "contentTransition"
         || name == "rotationEffect" || name == "scaleEffect" || name == "opacity"
         || name == "blur" || name == "gesture" || name == "simultaneousGesture"
         || name == "highPriorityGesture" || name == "onTapGesture"
-        || name == "onLongPressGesture" {
+        || name == "onLongPressGesture" || name == "phaseAnimator" || name == "keyframeAnimator" {
         return SdkSymbolClass.PureMotion
     }
 
@@ -80,30 +54,51 @@ pub fn classify_sdk_modifier(name: str) -> SdkSymbolClass {
         || name == "tint" || name == "cornerRadius" || name == "bold"
         || name == "italic" || name == "monospacedDigit" || name == "lineLimit"
         || name == "multilineTextAlignment" || name == "textCase"
-        || name == "strikethrough" || name == "underline" || name == "viewstyle"
-        || name == "role" || name == "fontWeight" || name == "symbolRenderingMode"
+        || name == "strikethrough" || name == "underline"
+        || name == "fontWeight" || name == "symbolRenderingMode"
         || name == "fontDesign" || name == "kerning" || name == "tracking" {
         return SdkSymbolClass.TokenStyle
     }
 
-    // Interaction / reachability gates (must be tracked by modal obligation checks)
+    // Interaction / reachability gates (tracked by modal obligation checks)
     if name == "disabled" || name == "hidden" || name == "allowsHitTesting"
         || name == "interactiveDismissDisabled" || name == "presentationDetents"
         || name == "presentationBackgroundInteraction" {
         return SdkSymbolClass.InteractionGate
     }
 
-    // Forbidden side-effect / imperative / ambient-authority modifiers inside pure Views
-    if name == "task" || name == "onAppear" || name == "onDisappear"
-        || name == "onChange" || name == "onReceive" || name == "onOpenURL"
-        || name == "sheet" || name == "fullScreenCover" || name == "popover"
-        || name == "alert" || name == "confirmationDialog"
-        || name == "navigationDestination" || name == "fileImporter"
-        || name == "fileExporter" || name == "environmentObject" {
+    // Auto-generated iPhoneOS27.3.sdk declarative modifiers (~350 real SDK symbols)
+    if sdk_is_declarative_modifier(name) {
+        return SdkSymbolClass.PureLayout
+    }
+
+    // Auto-generated iPhoneOS27.3.sdk imperative/lifecycle/presentation modifiers forbidden in pure views
+    if sdk_is_imperative_modifier(name) || name == "environmentObject" {
         return SdkSymbolClass.ForbiddenEffect
     }
 
     SdkSymbolClass.Unclassified
+}
+
+/// Return iOS 27 deprecation replacement guidance from the SDK symbol table (empty if not deprecated).
+pub fn sdk_modifier_deprecation(name: str) -> str {
+    sdk_deprecated_replacement(name)
+}
+
+/// Standard Apple HIG Dynamic Type default point sizes for typography hierarchy checks.
+pub fn apple_text_style_point_size(style: str) -> Option<u64> {
+    if style == "largeTitle" { return .Some(34u64) }
+    if style == "title" { return .Some(28u64) }
+    if style == "title2" { return .Some(22u64) }
+    if style == "title3" { return .Some(20u64) }
+    if style == "headline" { return .Some(17u64) }
+    if style == "body" { return .Some(17u64) }
+    if style == "callout" { return .Some(16u64) }
+    if style == "subheadline" { return .Some(15u64) }
+    if style == "footnote" { return .Some(13u64) }
+    if style == "caption" { return .Some(12u64) }
+    if style == "caption2" { return .Some(11u64) }
+    .None
 }
 
 /// Check whether a SwiftUI view/control name requires tokenised copy in its first positional argument.

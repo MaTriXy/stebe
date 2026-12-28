@@ -371,10 +371,18 @@ fn transition_matches_symbol(effect: stebe.core.TransitionEffect, symbol: str) -
         stebe.core.TransitionEffect.Notify { child_flow } => ref_matches(child_flow, symbol),
         stebe.core.TransitionEffect.Become { target_state } => ref_matches(target_state, symbol),
         stebe.core.TransitionEffect.Call { store_name, operation_name, ok_target, .. } => {
+            let ok_match = match ok_target {
+                stebe.core.CallOutcomeTarget.Become { target_state } => ref_matches(target_state, symbol),
+                stebe.core.CallOutcomeTarget.DiscardDraft { draft_name, next_state } => {
+                    ref_matches(draft_name, symbol)
+                        || (if next_state is .Some(ns) { ref_matches(ns, symbol) } else { false })
+                },
+                _ => false,
+            }
             ref_matches(store_name, symbol)
                 || ref_matches(operation_name, symbol)
                 || ref_matches("${store_name}.${operation_name}", symbol)
-                || ref_matches(ok_target, symbol)
+                || ok_match
         },
         stebe.core.TransitionEffect.DiscardDraft { draft_name, next_state } => {
             ref_matches(draft_name, symbol)

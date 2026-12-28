@@ -20,10 +20,10 @@ export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
     at ready {
         show SyncUpsListView(syncUps: SyncUpsStore.syncUps) {
             OpenSyncUp(syncUpId) -> push SyncUpsDetailFlow(syncUpId: syncUpId);
-            AddSyncUp -> present sheet SyncUpEditorFlow() {
+            AddSyncUp -> present sheet SyncUpEditorFlow(syncUpId: "") {
                 cancel -> stay;
             };
-            EditSyncUp -> present sheet SyncUpEditorFlow() {
+            EditSyncUp(syncUpId) -> present sheet SyncUpEditorFlow(syncUpId: syncUpId) {
                 cancel -> stay;
             };
             RefreshSyncUps -> call SyncUpsStore.refresh() {
@@ -58,7 +58,7 @@ export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
                 Err(.denied) -> become speechDenied;
                 Err(.restricted) -> become speechRestricted;
             };
-            EditSyncUp -> present sheet SyncUpEditorFlow() {
+            EditSyncUp -> present sheet SyncUpEditorFlow(syncUpId: syncUpId) {
                 cancel -> stay;
             };
             DeleteSyncUp -> present alert SyncUpsDeleteAlertFlow(syncUpId: syncUpId) {
@@ -72,13 +72,13 @@ export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
     }
     at readyToRecord {
         show SyncUpsReadyToRecordView() {
-            StartRecording -> push SyncUpsRecordingFlow();
+            StartRecording -> push SyncUpsRecordingFlow(syncUpId: syncUpId);
             CancelStart -> become detail;
         }
     }
     at speechDenied {
         show SyncUpsSpeechDeniedView() {
-            ContinueWithoutSpeech -> push SyncUpsRecordingFlow();
+            ContinueWithoutSpeech -> push SyncUpsRecordingFlow(syncUpId: syncUpId);
             OpenSettings -> call SyncUpsStore.openSettings() {
                 Ok -> become detail;
                 Err(.unavailable) -> stay;
@@ -88,20 +88,20 @@ export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
     }
     at speechRestricted {
         show SyncUpsSpeechRestrictedView() {
-            ContinueWithoutSpeech -> push SyncUpsRecordingFlow();
+            ContinueWithoutSpeech -> push SyncUpsRecordingFlow(syncUpId: syncUpId);
             CancelSpeech -> become detail;
         }
     }
 }
 
-/// Sheet screenflow owning an affine Draft<SyncUp> for creating or editing sync-ups.
-export screenflow SyncUpEditorFlow() needs { SyncUpsStore } {
-    local draft: Draft<SyncUp>;
+/// Sheet screenflow owning an affine Draft<SyncUp> initialized from an existing record or blank for creation.
+export screenflow SyncUpEditorFlow(syncUpId: String) needs { SyncUpsStore } {
+    local draft: Draft<SyncUp> = SyncUpsStore.draftSyncUp(syncUpId: syncUpId);
     initial state editing;
     state saveFailed;
     at editing {
         show SyncUpEditorView(draftTitle: $draft.title, draftDurationMinutes: $draft.durationMinutes, draftAttendees: draft.attendees, draftThemeTitle: draft.theme.rawValue) {
-            SaveSyncUp -> call SyncUpsStore.saveSyncUp(draft) {
+            SaveSyncUp -> call SyncUpsStore.saveSyncUp(draft: draft) {
                 Ok -> return;
                 Err(.storageFull) -> become saveFailed;
                 Err(.invalidTitle) -> stay;
@@ -112,7 +112,7 @@ export screenflow SyncUpEditorFlow() needs { SyncUpsStore } {
     }
     at saveFailed {
         show SyncUpsSaveFailedView() {
-            RetrySaveSyncUp -> call SyncUpsStore.saveSyncUp(draft) {
+            RetrySaveSyncUp -> call SyncUpsStore.saveSyncUp(draft: draft) {
                 Ok -> return;
                 Err(.storageFull) -> stay;
                 Err(.invalidTitle) -> stay;
@@ -123,20 +123,23 @@ export screenflow SyncUpEditorFlow() needs { SyncUpsStore } {
     }
 }
 
-/// Active meeting recording screenflow owning a Draft<Meeting> and saving the transcript.
-export screenflow SyncUpsRecordingFlow() needs { SyncUpsStore, MeetingClock } {
-    local draft: Draft<Meeting>;
+/// Active meeting recording screenflow owning a Draft<Meeting> bound to the target sync-up.
+export screenflow SyncUpsRecordingFlow(syncUpId: String) needs { SyncUpsStore, MeetingClock } {
+    local draft: Draft<Meeting> = SyncUpsStore.draftMeeting(syncUpId: syncUpId);
     initial state recording;
     state saving;
     state unsaved;
     state orphaned;
     at recording {
-        show SyncUpsMeetingView() {
+        show SyncUpsMeetingView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), elapsedSeconds: SyncUpsStore.recordingElapsedSeconds(syncUpId: syncUpId), remainingSeconds: SyncUpsStore.recordingRemainingSeconds(syncUpId: syncUpId), speakerIndex: SyncUpsStore.recordingSpeakerIndex(syncUpId: syncUpId), speakerTotal: SyncUpsStore.recordingSpeakerTotal(syncUpId: syncUpId), hasMoreSpeakers: SyncUpsStore.recordingHasMoreSpeakers(syncUpId: syncUpId)) {
             EndMeeting -> become saving;
-            NextSpeaker -> stay;
+            NextSpeaker -> call SyncUpsStore.advanceSpeaker(syncUpId: syncUpId) {
+                Ok -> stay;
+                Err(.teamRemoved) -> become orphaned;
+            };
         }
     }
-    on enter saving -> call SyncUpsStore.appendMeeting(draft) {
+    on enter saving -> call SyncUpsStore.appendMeeting(draft: draft) {
         Ok -> return;
         Err(.teamRemoved) -> become orphaned;
         Err(.writeFailed) -> become unsaved;
@@ -148,7 +151,7 @@ export screenflow SyncUpsRecordingFlow() needs { SyncUpsStore, MeetingClock } {
     }
     at unsaved {
         show SyncUpsUnsavedView() {
-            RetrySave -> call SyncUpsStore.appendMeeting(draft) {
+            RetrySave -> call SyncUpsStore.appendMeeting(draft: draft) {
                 Ok -> return;
                 Err(.teamRemoved) -> become orphaned;
                 Err(.writeFailed) -> stay;

@@ -158,14 +158,24 @@ export struct SyncUpEditorView: View {
     }
 }
 
-/// Custom pure-SwiftUI arc view drawing elapsed meeting progress.
-export struct MeetingArcShape: View {
+/// Custom pure-SwiftUI Shape drawing the elapsed meeting arc geometry.
+export struct MeetingArcShape: Shape {
     let completed: Double
     let total: Double
-    var body: some View {
-        Circle()
-        .trim(from: 0, to: completed)
-        .stroke(SyncUpDesign.accent, lineWidth: SyncUpDesign.arc)
+    func path(in rect: CGRect) -> Path {
+        let diameter = min(rect.size.width, rect.size.height) - 24.0
+        let radius = diameter / 2.0
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let fraction = total > 0.0 ? min(max(completed / total, 0.0), 1.0) : 0.0
+        return Path { path in
+            path.addArc(
+            center: center,
+            radius: radius,
+            startAngle: Angle(degrees: -90.0),
+            endAngle: Angle(degrees: -90.0 + 360.0 * fraction),
+            clockwise: false
+            )
+        }
     }
 }
 
@@ -187,7 +197,8 @@ export struct SyncUpsMeetingView: View {
             .viewstyle(SyncUpTimerStyle)
             Text(String(elapsedSeconds))
             .viewstyle(SyncUpTimerStyle)
-            MeetingArcShape(completed: Double(elapsedSeconds), total: Double(syncUp.durationMinutes))
+            MeetingArcShape(completed: Double(elapsedSeconds), total: Double(syncUp.durationMinutes * 60))
+            .stroke(syncUp.theme.paletteInk, lineWidth: SyncUpDesign.arc)
             if hasMoreSpeakers {
                 Text(SyncUpCopy.speakerProgress(current: speakerIndex, total: speakerTotal))
                 .viewstyle(SyncUpRowMetaStyle)
@@ -203,6 +214,8 @@ export struct SyncUpsMeetingView: View {
             Button(SyncUpCopy.endMeeting, emit: EndMeeting)
         }
         .padding(SyncUpDesign.m)
+        .background(syncUp.theme.paletteFill)
+        .foregroundStyle(syncUp.theme.paletteInk)
     }
 }
 

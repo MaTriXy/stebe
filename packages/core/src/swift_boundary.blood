@@ -1,0 +1,360 @@
+/// Swift boundary verifier for hand-written domain store and adapter Swift files.
+/// Zero regexes: tokenizes Swift source cleanly and rejects SwiftUI/UIKit escapes,
+/// ambient non-determinism in domain stores, UI prose middle-dot assembly, and stub adapters.
+namespace stebe.core
+
+priv struct SwiftTok {
+    text: str
+    literal: str
+    quoted: bool
+    is_string: bool
+    offset: u32
+}
+
+fn is_swift_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn is_swift_ident_cont(b: u8) -> bool {
+    is_swift_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn tokenize_swift(source: str) -> Vec<SwiftTok> {
+    let bytes: [u8] = source
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let out: Vec<SwiftTok> = []
+    while i < n {
+        let b = bytes[i]
+        // Whitespace
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
+            continue
+        }
+        // Line comment
+        if b == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+            i = i + 2u64
+            while i < n && bytes[i] != 10u8 { i = i + 1u64 }
+            continue
+        }
+        // Nested block comment
+        if b == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+            i = i + 2u64
+            let depth: u32 = 1u32
+            while i < n && depth > 0u32 {
+                if bytes[i] == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 42u8 {
+                    depth = depth + 1u32
+                    i = i + 2u64
+                } else if bytes[i] == 42u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
+                    depth = depth - 1u32
+                    i = i + 2u64
+                } else {
+                    i = i + 1u64
+                }
+            }
+            continue
+        }
+        // Triple-quoted or single-quoted string literal
+        if b == 34u8 {
+            let start = i
+            if i + 2u64 < n && bytes[i + 1u64] == 34u8 && bytes[i + 2u64] == 34u8 {
+                i = i + 3u64
+                let content_start = i
+                while i + 2u64 < n {
+                    if bytes[i] == 34u8 && bytes[i + 1u64] == 34u8 && bytes[i + 2u64] == 34u8 {
+                        break
+                    }
+                    i = i + 1u64
+                }
+                let lit = source[content_start..i].clone()
+                if i + 2u64 < n { i = i + 3u64 }
+                out.push(SwiftTok { text: "\"", literal: lit, quoted: false, is_string: true, offset: start.to_u32() })
+            } else {
+                i = i + 1u64
+                let content_start = i
+                while i < n && bytes[i] != 34u8 && bytes[i] != 10u8 {
+                    if bytes[i] == 92u8 && i + 1u64 < n {
+                        i = i + 2u64
+                    } else {
+                        i = i + 1u64
+                    }
+                }
+                let lit = source[content_start..i].clone()
+                if i < n && bytes[i] == 34u8 { i = i + 1u64 }
+                out.push(SwiftTok { text: "\"", literal: lit, quoted: false, is_string: true, offset: start.to_u32() })
+            }
+            continue
+        }
+        // Backtick-quoted identifier
+        if b == 96u8 {
+            let start = i
+            i = i + 1u64
+            let id_start = i
+            while i < n && bytes[i] != 96u8 && bytes[i] != 10u8 { i = i + 1u64 }
+            let id_text = source[id_start..i].clone()
+            if i < n && bytes[i] == 96u8 { i = i + 1u64 }
+            out.push(SwiftTok { text: id_text, literal: "", quoted: true, is_string: false, offset: start.to_u32() })
+            continue
+        }
+        // Identifier
+        if is_swift_ident_start(b) {
+            let start = i
+            i = i + 1u64
+            while i < n && is_swift_ident_cont(bytes[i]) { i = i + 1u64 }
+            out.push(SwiftTok { text: source[start..i].clone(), literal: "", quoted: false, is_string: false, offset: start.to_u32() })
+            continue
+        }
+        // Single punctuation byte
+        let start = i
+        i = i + 1u64
+        out.push(SwiftTok { text: source[start..i].clone(), literal: "", quoted: false, is_string: false, offset: start.to_u32() })
+    }
+    out
+}
+
+fn tok_at(ts: [SwiftTok], idx: u64, expected: str) -> bool {
+    idx < ts.len() && ts[idx].text == expected
+}
+
+fn tok_is_member(ts: [SwiftTok], idx: u64) -> bool {
+    idx > 0u64 && ts[idx - 1u64].text == "."
+}
+
+fn swift_import_allowed(name: str, is_adapter: bool) -> bool {
+    if name.starts_with("_DarwinFoundation") { return true }
+    if name == "Swift" || name == "Foundation" || name == "Observation"
+        || name == "Darwin" || name == "CoreFoundation" || name == "_Concurrency"
+        || name == "_StringProcessing" || name == "_RegexParser" {
+        return true
+    }
+    if is_adapter {
+        if name == "Dispatch" || name == "SwiftData" || name == "CoreData"
+            || name == "SQLite3" || name == "CloudKit" || name == "CryptoKit"
+            || name == "Security" || name == "OSLog" || name == "os"
+            || name == "UniformTypeIdentifiers" || name == "Network"
+            || name == "Speech" || name == "AVFAudio" {
+            return true
+        }
+    }
+    false
+}
+
+fn swift_ambient_effect(ts: [SwiftTok], i: u64) -> str {
+    let name = ts[i].text
+    if tok_is_member(ts, i) {
+        if i < 2u64 || ts[i - 2u64].text != "Foundation" || tok_is_member(ts, i - 2u64) { return "" }
+    } else if i > 0u64 && !ts[i - 1u64].quoted {
+        let prev = ts[i - 1u64].text
+        if prev == "func" || prev == "struct" || prev == "class" || prev == "enum"
+            || prev == "protocol" || prev == "typealias" || prev == "actor"
+            || prev == "case" || prev == "let" || prev == "var" {
+            return ""
+        }
+    }
+    let pos = i + 1u64
+    if tok_at(ts, pos, ".") && tok_at(ts, pos + 1u64, "self") { pos = pos + 2u64 }
+    if tok_at(ts, pos, ".") && tok_at(ts, pos + 1u64, "init") { pos = pos + 2u64 }
+    if tok_at(ts, pos, "(") {
+        if name == "Date" && tok_at(ts, pos + 1u64, "timeIntervalSinceNow") { return "Date(timeIntervalSinceNow:)" }
+        if name == "UserDefaults" { return "UserDefaults(...)" }
+        if (name == "Date" || name == "UUID") && tok_at(ts, pos + 1u64, ")") { return "${name}()" }
+    }
+    if !tok_at(ts, pos, ".") || pos + 1u64 >= ts.len() { return "" }
+    let field = ts[pos + 1u64].text
+    let is_ambient = (name == "Date" && (field == "now" || field == "timeIntervalSinceReferenceDate"))
+        || ((name == "Calendar" || name == "TimeZone" || name == "Locale") && (field == "current" || field == "autoupdatingCurrent"))
+        || (name == "UserDefaults" && field == "standard")
+        || (name == "URLSession" && field == "shared")
+        || (name == "FileManager" && field == "default")
+        || (name == "ProcessInfo" && field == "processInfo")
+        || (name == "Bundle" && field == "main")
+    if is_ambient { "${name}.${field}" } else { "" }
+}
+
+fn swift_is_empty_stub_func(ts: [SwiftTok], start: u64) -> bool {
+    let depth: u64 = 0u64
+    let saw_params = false
+    let i = start + 2u64
+    while i < ts.len() {
+        let word = ts[i].text
+        if word == "(" { depth = depth + 1u64; saw_params = true }
+        else if word == ")" && depth > 0u64 { depth = depth - 1u64 }
+        else if depth == 0u64 && !ts[i].quoted {
+            if word == "{" { break }
+            if word == "}" || word == ";" || word == "func" || word == "init"
+                || word == "var" || word == "let" || word == "struct" || word == "class"
+                || word == "enum" || word == "protocol" || word == "extension" {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    if !saw_params || i >= ts.len() { return false }
+    i = i + 1u64
+    let body: Vec<str> = []
+    while i < ts.len() && ts[i].text != "}" {
+        if ts[i].text != ";" { body.push(ts[i].text.clone()) }
+        if body.len() > 4u64 { return false }
+        i = i + 1u64
+    }
+    if i >= ts.len() { return false }
+    if body.len() == 3u64 && body[0] == "_" && body[1] == "=" { return true }
+    let joined = std.text.join(body, " ")
+    joined == "" || joined == "return" || joined == "( )" || joined == "return ( )" || joined == "_ = ( )"
+}
+
+fn check_swift_inheritance(file: FileId, path: str, ts: [SwiftTok], start: u64, mut sink: DiagnosticSink) {
+    let i = start + 2u64
+    let angles: u64 = 0u64
+    let in_inherits = false
+    while i < ts.len() {
+        let word = ts[i].text
+        if word == "{" || word == "}" || word == ";" { return }
+        if word == "<" { angles = angles + 1u64 }
+        else if word == ">" && angles > 0u64 { angles = angles - 1u64 }
+        else if angles == 0u64 {
+            if word == "where" && !ts[i].quoted { return }
+            if word == ":" { in_inherits = true }
+            else if !in_inherits {
+                if word != "." && !tok_is_member(ts, i) { return }
+            } else if !tok_at(ts, i + 1u64, ".") {
+                if word == "View" || word == "ViewModifier" || word == "Shape" || word == "InsettableShape"
+                    || word == "UIView" || word == "UIViewController" || word == "UIViewRepresentable"
+                    || word == "UIViewControllerRepresentable" || word == "NSView" || word == "NSViewController" {
+                    let type_name = if start + 1u64 < ts.len() { ts[start + 1u64].text } else { "" }
+                    sink.push(
+                        DiagnosticCode.SwiftBoundaryViolation,
+                        SourceSpan { file: file, start: ts[i].offset, end: ts[i].offset + 1u32 },
+                        "Hand-written Swift `${path}` declares UI conformance `${word}` on `${type_name}`; UI belongs in `.stebe`.",
+                    )
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Pure Swift boundary check for one hand-written Swift store or adapter file.
+/// `is_adapter` is true for live OS adapter files (`Adapters/` or `*Adapters.swift`).
+pub fn check_swift_boundary_file(
+    file: FileId,
+    path: str,
+    source: str,
+    is_adapter: bool,
+    mut sink: DiagnosticSink,
+) {
+    let ts = tokenize_swift(source)
+    let i: u64 = 0u64
+    while i < ts.len() {
+        let tok = ts[i]
+        let word = tok.text
+        let sp = SourceSpan { file: file, start: tok.offset, end: tok.offset + 1u32 }
+
+        // 1. Middle-dot / bullet UI prose assembly hidden in domain store string literals
+        if !is_adapter && tok.is_string && !tok.literal.is_empty() {
+            if tok.literal.contains("·") || tok.literal.contains("•")
+                || tok.literal.contains("\\u{00B7}") || tok.literal.contains("\\u{2022}") {
+                sink.push(
+                    DiagnosticCode.MetadataCramming,
+                    sp,
+                    "Hand-written Swift store `${path}` assembles UI prose with a middle-dot/bullet separator; lay out typed fields in `.stebe`.",
+                )
+            }
+        }
+
+        // 2. Import allowlist (bans SwiftUI/UIKit/AppKit and OS imports in pure domain stores)
+        if !tok.quoted && word == "import" && i + 1u64 < ts.len() {
+            let next_idx = i + 1u64
+            let mod_tok = ts[next_idx]
+            if (mod_tok.text == "struct" || mod_tok.text == "class" || mod_tok.text == "enum"
+                || mod_tok.text == "func" || mod_tok.text == "var" || mod_tok.text == "let"
+                || mod_tok.text == "protocol" || mod_tok.text == "typealias") && next_idx + 1u64 < ts.len() {
+                next_idx = next_idx + 1u64
+            }
+            let mod_name = ts[next_idx].text
+            if !swift_import_allowed(mod_name, is_adapter) {
+                sink.push(
+                    DiagnosticCode.SwiftBoundaryViolation,
+                    sp,
+                    "Hand-written Swift `${path}` imports disallowed UI/OS framework `${mod_name}`.",
+                )
+            }
+        }
+
+        // 3. SwiftUI property wrappers in hand-written Swift
+        if i > 0u64 && ts[i - 1u64].text == "@" {
+            if word == "State" || word == "Binding" || word == "Environment" || word == "ViewBuilder"
+                || word == "StateObject" || word == "ObservedObject" || word == "EnvironmentObject"
+                || word == "FocusState" || word == "AppStorage" || word == "SceneStorage" {
+                sink.push(
+                    DiagnosticCode.SwiftBoundaryViolation,
+                    sp,
+                    "Hand-written Swift `${path}` uses SwiftUI attribute `@${word}`; define views in `.stebe`.",
+                )
+            }
+        }
+
+        // 4. UI conformances and empty adapter stubs
+        if !tok.quoted && !tok_is_member(ts, i) && (i == 0u64 || ts[i - 1u64].text != "import") {
+            if word == "struct" || word == "class" || word == "enum" || word == "actor"
+                || word == "extension" || word == "protocol" {
+                check_swift_inheritance(file, path, ts, i, mut sink)
+            }
+            if is_adapter && word == "func" && swift_is_empty_stub_func(ts, i) {
+                let fname = if i + 1u64 < ts.len() { ts[i + 1u64].text } else { "" }
+                sink.push(
+                    DiagnosticCode.EmptyAdapterBody,
+                    sp,
+                    "Live adapter method `${fname}` in `${path}` has an empty or no-op stub body.",
+                )
+            }
+        }
+
+        // 5. Ambient non-deterministic side effects in pure domain stores
+        if !is_adapter {
+            let eff = swift_ambient_effect(ts, i)
+            if !eff.is_empty() {
+                sink.push(
+                    DiagnosticCode.AmbientSideEffect,
+                    sp,
+                    "Domain store `${path}` uses ambient non-deterministic `${eff}`; inject a typed `capability` and keep live OS calls in `*Adapters.swift`.",
+                )
+            }
+        }
+
+        i = i + 1u64
+    }
+}
+
+/// Check pure raw Swift helper/Shape/Canvas body embedded inside a `.stebe` view/shape.
+/// Permits pure Swift math and CoreGraphics/Path/GraphicsContext drawing while forbidding ambient IO.
+pub fn check_pure_swift_drawing_snippet(
+    file: FileId,
+    base_offset: u32,
+    snippet: str,
+    owner_name: str,
+    mut sink: DiagnosticSink,
+) {
+    let ts = tokenize_swift(snippet)
+    let i: u64 = 0u64
+    while i < ts.len() {
+        let tok = ts[i]
+        let sp = SourceSpan { file: file, start: base_offset + tok.offset, end: base_offset + tok.offset + 1u32 }
+        let eff = swift_ambient_effect(ts, i)
+        if !eff.is_empty() {
+            sink.push(
+                DiagnosticCode.ViewSideEffectForbidden,
+                sp,
+                "Pure drawing/helper inside `${owner_name}` cannot use ambient side effect `${eff}`.",
+            )
+        }
+        if !tok.quoted && tok.text == "Task" && i + 1u64 < ts.len() && (ts[i + 1u64].text == "{" || ts[i + 1u64].text == ".") {
+            sink.push(
+                DiagnosticCode.ViewSideEffectForbidden,
+                sp,
+                "Pure drawing/helper inside `${owner_name}` cannot spawn async `Task`.",
+            )
+        }
+        i = i + 1u64
+    }
+}

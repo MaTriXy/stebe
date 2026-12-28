@@ -55,12 +55,20 @@ export capability SpeechRecognizer {
 export datastore SyncUpsStore needs { Persistence, MeetingClock, SpeechRecognizer } {
     query syncUps: [SyncUp];
     query syncUp(syncUpId: String) -> SyncUp;
+    query draftSyncUp(syncUpId: String) -> Draft<SyncUp>;
+    query draftMeeting(syncUpId: String) -> Draft<Meeting>;
+    query recordingElapsedSeconds(syncUpId: String) -> Int;
+    query recordingRemainingSeconds(syncUpId: String) -> Int;
+    query recordingSpeakerIndex(syncUpId: String) -> Int;
+    query recordingSpeakerTotal(syncUpId: String) -> Int;
+    query recordingHasMoreSpeakers(syncUpId: String) -> Bool;
     query meetings(syncUpId: String) -> [Meeting];
     query meeting(meetingId: String) -> Meeting;
     request load() fails SyncUpLoadFailure;
     request refresh() fails { offline, timeout };
     request requestSpeechPermission() fails { denied, restricted };
     request openSettings() fails SettingsFailure;
+    command advanceSpeaker(syncUpId: String) fails { teamRemoved };
     command saveSyncUp(commit draft: Draft<SyncUp>) fails SyncUpWriteFailure;
     command deleteSyncUp(syncUpId: String) fails { alreadyRemoved, writeFailed };
     command appendMeeting(commit draft: Draft<Meeting>) fails MeetingWriteFailure;
