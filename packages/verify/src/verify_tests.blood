@@ -166,6 +166,42 @@ test "ATL recovery catches hostile-server trap and approves user-controlled esca
     }
 }
 
+test "ATL reachability follows Err branches and catches hostile trap inside error-only state" {
+    let err_trap_src = std.text.join([
+        "module ErrTrapDemo;",
+        "export datastore DemoStore { request refresh() fails { offline }; }",
+        "export struct HomeView: View { emits { Refresh; } var body: some View { Button(DemoCopy.go, emit: Refresh) } }",
+        "export struct ErrTrappedView: View { emits { Retry; } var body: some View { Button(DemoCopy.retry, emit: Retry) } }",
+        "export screenflow ErrTrapFlow() needs { DemoStore } {",
+        "    initial state home;",
+        "    state offlineTrap;",
+        "    at home {",
+        "        show HomeView() {",
+        "            Refresh -> call DemoStore.refresh() {",
+        "                Ok -> stay;",
+        "                Err(.offline) -> become offlineTrap;",
+        "            };",
+        "        }",
+        "    }",
+        "    at offlineTrap {",
+        "        show ErrTrappedView() {",
+        "            Retry -> call DemoStore.refresh() {",
+        "                Ok -> become home;",
+        "                Err(.offline) -> become offlineTrap;",
+        "            };",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "ErrTrapDemo.stebe", source: err_trap_src }])
+    let (verified, vsink) = verify_program(compiled.program)
+    assert vsink.contains_code(stebe.core.DiagnosticCode.DeadlockState)
+    for v in move verified {
+        v.release()
+    }
+}
+
 test "guarantee checker catches missing offered control and passes when present" {
     let src_missing = std.text.join([
         "module GuaranteeDemo;",

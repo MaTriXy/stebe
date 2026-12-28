@@ -362,6 +362,7 @@ struct SyntaxArgJson {
 struct SyntaxModifierJson {
     name: str
     args: Vec<SyntaxArgJson>
+    children: Vec<SyntaxNodeJson>
 }
 
 @derive(std.Json)
@@ -380,6 +381,9 @@ pub fn lift_swiftsyntax_json(module_name: str, json_text: str) -> LiftResult fai
     for vo in snap.views {
         let props: Vec<PropertyIr> = []
         for po in vo.properties {
+            if po.name == "onEmit" {
+                continue
+            }
             let pattr: Option<AttrKind> = if po.attr == "State" { .Some(AttrKind.State) }
                 else if po.attr == "Binding" { .Some(AttrKind.Binding) }
                 else if po.attr == "Bindable" { .Some(AttrKind.Bindable) }
@@ -463,7 +467,11 @@ fn decode_syntax_node(obj: SyntaxNodeJson) -> NodeIr {
         for mao in mo.args {
             margs.push(decode_syntax_arg(mao))
         }
-        modifiers.push(ModifierIr { name: mo.name.clone(), args: margs, children: [] })
+        let mchildren: Vec<NodeIr> = []
+        for mco in mo.children {
+            mchildren.push(decode_syntax_node(mco))
+        }
+        modifiers.push(ModifierIr { name: mo.name.clone(), args: margs, children: mchildren })
     }
     NodeIr.Call {
         semantic_id: .None,

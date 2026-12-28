@@ -441,6 +441,19 @@ pub layer SpatialCanvasServer(project_dir: str, canvas_dir: str): http.App needs
     }
 }
 
+/// Serve the spatial canvas UI and live compiler-derived review APIs on `0.0.0.0:port`.
+pub fn serve_dir(project_dir: str, canvas_dir: str, port: u16) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    std.sys.Stdio.eprintln("Stebe spatial canvas listening on http://0.0.0.0:${port} (project ${project_dir}, canvas ${canvas_dir})")
+    provide { SpatialCanvasServer(project_dir.clone(), canvas_dir.clone()) } {
+        http.serve_with(
+            port,
+            http.ServeOptions { addr: http.ANY_ADDR },
+            |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+        )?
+    }
+    0u8
+}
+
 /// Entry point: `stebe.viewer [PROJECT_DIR] [--port 8080] [--canvas canvas]`.
 pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host } {
@@ -481,14 +494,6 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
             return 0u8
         }
         let bounded_port: u16 = if port > 0u64 && port <= 65535u64 { port.to_u16() } else { 8080u16 }
-        std.sys.Stdio.eprintln("Stebe spatial canvas listening on http://0.0.0.0:${bounded_port} (project ${project_dir}, canvas ${canvas_dir})")
-        provide { SpatialCanvasServer(project_dir.clone(), canvas_dir.clone()) } {
-            http.serve_with(
-                bounded_port,
-                http.ServeOptions { addr: http.ANY_ADDR },
-                |_ms: u64| -> http.TickAction { http.TickAction.Continue },
-            )?
-        }
+        serve_dir(project_dir, canvas_dir, bounded_port)?
     }
-    0u8
 }

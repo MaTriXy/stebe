@@ -13,13 +13,16 @@ Views are verbatim SwiftUI (`struct TaskListView: View`, `Shape`, `Layout`, `But
 Non-view primitives use ripgrep-clean keywords (`stebe guide keywords`).
 
 Commands:
-  stebe check [--json] DIR          Pure type, purity, and screenflow check
-  stebe build DIR --out OUT         Verify and emit clean native SwiftUI
-  stebe lift SWIFT_DIR --out OUT    Oneshot convert SwiftUI -> Stebe with typed holes
-  stebe fmt [--check] DIR           Canonical idempotent CST formatter
-  stebe map / sig / impact DIR      Whole-app text map, signatures, blast radius
-  stebe catalog DIR [--json]        Index all exported /// contracts
-  stebe guide [TOPIC]               Topics: overview, language, keywords, views, screenflows, lift, verification
+  stebe check [--json] DIR              Pure type, proto, purity, and screenflow check
+  stebe build DIR --out OUT [--typecheck] Verify, emit SwiftUI + graph, optional iOS swiftc check
+  stebe lift SWIFT_DIR --out OUT        Oneshot convert SwiftUI -> Stebe with typed holes
+  stebe serve DIR [--port 8080]         Live Ring 4 spatial canvas + copy-edit/comment APIs
+  stebe mcp DIR                         Native stdio MCP server (cached FacetStore + impact)
+  stebe compare BEFORE AFTER            Compiler-derived semantic before/after diff JSON
+  stebe fmt [--check] DIR               Canonical idempotent CST formatter
+  stebe map / sig / impact DIR          Whole-app text map, signatures, blast radius
+  stebe catalog DIR [--json]            Index all exported /// contracts
+  stebe guide [TOPIC]                   Topics: overview, language, keywords, views, screenflows, lift, verification
 
 # Stebe Canonical Keywords (Modem Ripgrep-Clean Lexicon)
 

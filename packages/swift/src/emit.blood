@@ -21,6 +21,7 @@ priv struct ModelPropertyIr {
 priv struct ModelIr {
     pub name: str
     pub properties: Vec<ModelPropertyIr>
+    pub enum_cases: Vec<str>
     pub has_id: bool
 }
 
@@ -549,7 +550,7 @@ fn default_swift_value(type_name: str) -> str {
     if trimmed.ends_with("?") { return "nil" }
     if trimmed == "Date" { return "Date(timeIntervalSince1970: 0)" }
     if trimmed == "UUID" { return "UUID()" }
-    trimmed.clone()
+    "${trimmed}()"
 }
 
 fn model_is_builtin(name: str) -> bool {
@@ -609,7 +610,24 @@ fn ensure_model(mut models: Vec<ModelIr>, name: str) {
     for m in models {
         if m.name == name { return }
     }
-    models.push(ModelIr { name: name.clone(), properties: [], has_id: name == "id" })
+    models.push(ModelIr { name: name.clone(), properties: [], enum_cases: [], has_id: name == "id" })
+}
+
+fn ensure_model_enum(mut models: Vec<ModelIr>, name: str, cases: Vec<str>) {
+    if name.is_empty() || model_is_builtin(name) || cases.is_empty() { return }
+    let i: u64 = 0u64
+    while i < models.len() {
+        if models[i].name == name {
+            for c in cases {
+                if !models[i].enum_cases.contains(c) {
+                    models[i].enum_cases.push(c.clone())
+                }
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    models.push(ModelIr { name: name.clone(), properties: [], enum_cases: cases.clone(), has_id: false })
 }
 
 fn ensure_type_models(mut models: Vec<ModelIr>, type_text: str) {
@@ -640,9 +658,22 @@ fn add_model_prop(mut models: Vec<ModelIr>, model_name: str, prop_name: str, can
     let i: u64 = 0u64
     while i < models.len() {
         if models[i].name == model_name {
+            let p_idx: u64 = 0u64
             let found = false
-            for p in models[i].properties {
-                if p.name == prop_name { found = true }
+            while p_idx < models[i].properties.len() {
+                if models[i].properties[p_idx].name == prop_name {
+                    found = true
+                    if candidate is .Some(explicit_t) {
+                        let cur = models[i].properties[p_idx].type_name
+                        if !explicit_t.is_empty() && explicit_t != "String" {
+                            if cur == "String" || (cur == "[String]" && explicit_t.starts_with("[") && explicit_t != "[String]") {
+                                models[i].properties[p_idx].type_name = explicit_t.clone()
+                            }
+                        }
+                    }
+                    break
+                }
+                p_idx = p_idx + 1u64
             }
             if !found {
                 models[i].properties.push(ModelPropertyIr { name: prop_name.clone(), type_name: inferred.clone() })
@@ -683,7 +714,9 @@ fn scan_expr_models(
                 if env.lookup(root) is .Some(type_text) {
                     let elem = element_type_name(type_text)
                     if !model_is_builtin(elem) {
-                        let candidate: Option<str> = if segments.len() == 2u64 {
+                        let candidate: Option<str> = if segments.len() == 3u64 && segments[2] == "count" {
+                            .Some("[String]")
+                        } else if segments.len() == 2u64 {
                             find_view_input_type(sigs, call_name, segments[1])
                         } else { .None }
                         add_model_prop(mut models, elem, segments[1], candidate)
@@ -691,13 +724,44 @@ fn scan_expr_models(
                 }
             }
         },
-        ExprIr.Call { args, .. } => {
+        ExprIr.Call { callee, args } => {
+            let is_numeric_cast = callee.len() == 1u64 && (callee[0] == "Double" || callee[0] == "Int")
             for a in args {
+                if is_numeric_cast {
+                    if a.expr is ExprIr.Member { segments } {
+                        if segments.len() == 2u64 {
+                            if env.lookup(segments[0].clone()) is .Some(type_text) {
+                                let elem = element_type_name(type_text)
+                                if !model_is_builtin(elem) {
+                                    add_model_prop(mut models, elem, segments[1], .Some("Int"))
+                                }
+                            }
+                        }
+                    }
+                }
                 scan_expr_models(a.expr, env, sigs, call_name, mut models)
             }
         },
         _ => {},
     }
+}
+
+priv fn upper_camel(name: str) -> str {
+    let bytes: [u8] = name
+    if bytes.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let first = bytes[0]
+    if first >= 97u8 && first <= 122u8 {
+        out.push_byte(first - 32u8)
+    } else {
+        out.push_byte(first)
+    }
+    let i: u64 = 1u64
+    while i < bytes.len() {
+        out.push_byte(bytes[i])
+        i = i + 1u64
+    }
+    out.to_str() ?? name.clone()
 }
 
 fn scan_nodes_models(nodes: Vec<NodeIr>, env: Map<str, str>, sigs: Vec<ViewSignatureIr>, mut models: Vec<ModelIr>) {
@@ -720,11 +784,48 @@ fn scan_nodes_models(nodes: Vec<NodeIr>, env: Map<str, str>, sigs: Vec<ViewSigna
                 scan_nodes_models(children, env, sigs, mut models)
             },
             NodeIr.If { condition, then_nodes, else_nodes } => {
+                if condition is ExprIr.Member { segments } {
+                    if segments.len() == 2u64 {
+                        if env.lookup(segments[0].clone()) is .Some(type_text) {
+                            let elem = element_type_name(type_text)
+                            if !model_is_builtin(elem) {
+                                add_model_prop(mut models, elem, segments[1], .Some("Bool"))
+                            }
+                        }
+                    }
+                }
                 scan_expr_models(condition, env, sigs, "", mut models)
                 scan_nodes_models(then_nodes, env, sigs, mut models)
                 scan_nodes_models(else_nodes, env, sigs, mut models)
             },
             NodeIr.Switch { subject, cases } => {
+                let dot_cases: Vec<str> = []
+                for pair in cases {
+                    let (pat, _) = pair
+                    let trimmed = pat.trim()
+                    if trimmed.starts_with(".") && trimmed.len() > 1u64 {
+                        let raw_c = trimmed[1..trimmed.len()].clone()
+                        let cut = try raw_c.find("(")
+                        let clean_c = if cut is .Ok(ci) { raw_c[0..ci].trim() } else { raw_c.trim() }
+                        if !clean_c.is_empty() && !dot_cases.contains(clean_c) {
+                            dot_cases.push(clean_c)
+                        }
+                    }
+                }
+                if !dot_cases.is_empty() {
+                    if subject is ExprIr.Member { segments } {
+                        if segments.len() == 2u64 {
+                            if env.lookup(segments[0].clone()) is .Some(type_text) {
+                                let elem = element_type_name(type_text)
+                                if !model_is_builtin(elem) {
+                                    let enum_name = "${elem}${upper_camel(segments[1])}"
+                                    ensure_model_enum(mut models, enum_name, dot_cases)
+                                    add_model_prop(mut models, elem, segments[1], .Some(enum_name))
+                                }
+                            }
+                        }
+                    }
+                }
                 scan_expr_models(subject, env, sigs, "", mut models)
                 for pair in cases {
                     let (_, body) = pair
@@ -735,6 +836,20 @@ fn scan_nodes_models(nodes: Vec<NodeIr>, env: Map<str, str>, sigs: Vec<ViewSigna
                 let elem_type = ""
                 if collection is ExprIr.Ident { name } {
                     if env.lookup(name) is .Some(t) { elem_type = element_type_name(t) }
+                } else if collection is ExprIr.Member { segments } {
+                    if segments.len() == 2u64 {
+                        if env.lookup(segments[0].clone()) is .Some(parent_t) {
+                            let parent_elem = element_type_name(parent_t)
+                            let inferred_item = upper_camel(item_name)
+                            if !inferred_item.is_empty() && !model_is_builtin(inferred_item) {
+                                elem_type = inferred_item.clone()
+                                ensure_model(mut models, elem_type)
+                                if !model_is_builtin(parent_elem) {
+                                    add_model_prop(mut models, parent_elem, segments[1], .Some("[${elem_type}]"))
+                                }
+                            }
+                        }
+                    }
                 }
                 if id_keypath is .Some(kp) {
                     if kp is ExprIr.KeyPath { segments } {
@@ -1128,7 +1243,7 @@ fn render_design_systems(file: FileIr, mut out: std.bytes.Bytes) {
             return UIColor(red: CGFloat((rgb >> 16) & 0xFF) / 255.0, green: CGFloat((rgb >> 8) & 0xFF) / 255.0, blue: CGFloat(rgb & 0xFF) / 255.0, alpha: 1.0)
         })
     }
-    private static func stebeMotion(_ primary: Animation, _ reduced: Animation) -> Animation {
+    @MainActor private static func stebeMotion(_ primary: Animation, _ reduced: Animation) -> Animation {
         UIAccessibility.isReduceMotionEnabled ? reduced : primary
     }
 "#)
@@ -1163,7 +1278,7 @@ fn render_design_systems(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_byte(10u8)
                 },
                 stebe.core.TokenCategory.Motion => {
-                    out.push_str("    public static var ")
+                    out.push_str("    @MainActor public static var ")
                     out.push_str(ident)
                     out.push_str(": Animation { stebeMotion(")
                     push_swift_animation(mut out, t)
@@ -1186,7 +1301,7 @@ fn render_design_systems(file: FileIr, mut out: std.bytes.Bytes) {
 
 fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
     for cd in file.copy_decks {
-        out.push_str("@Observable\npublic final class ")
+        out.push_str("@MainActor\n@Observable\npublic final class ")
         out.push_str(swift_ident(cd.name))
         out.push_str(" {\n")
         out.push_str("    @ObservationIgnored public static let shared = ")
@@ -1355,9 +1470,6 @@ fn render_view_styles(file: FileIr, mut out: std.bytes.Bytes) {
         }
         out.push_str("    }\n}\n\n")
     }
-    out.push_str("private extension View {\n")
-    out.push_str("    func viewstyle<Style: ViewModifier>(_ style: Style) -> some View {\n")
-    out.push_str("        modifier(style)\n    }\n}\n\n")
 }
 
 fn render_failure_enum(f: FailureIr, mut out: std.bytes.Bytes) {
@@ -1494,7 +1606,7 @@ fn render_views(file: FileIr, mut out: std.bytes.Bytes) {
             }
             out.push_str("    }\n}\n\n")
         } else if is_shape {
-            out.push_str("\n    public var body: some View {\n")
+            out.push_str("\n    @MainActor public var body: some View {\n")
             for n in v.body { render_swift_node(n, 2u32, copy_names, mut out) }
             out.push_str("    }\n")
             out.push_str("    public func path(in rect: CGRect) -> Path { Path(rect) }\n}\n\n")
@@ -2035,6 +2147,9 @@ private extension View {
     func stebeSemanticAnchor(_ id: String) -> some View {
         modifier(StebeSemanticAnchorModifier(id: id))
     }
+    func viewstyle<Style: ViewModifier>(_ style: Style) -> some View {
+        modifier(style)
+    }
 }
 
 "#)
@@ -2065,6 +2180,20 @@ fn render_models_file(models: Vec<ModelIr>) -> str {
     out.push_str("// Generated by Stebe compiler (pure domain models for standalone typechecking).\n")
     out.push_str("import Foundation\n\n")
     for m in models {
+        if m.enum_cases.len() > 0u64 {
+            out.push_str("public enum ")
+            out.push_str(swift_ident(m.name))
+            out.push_str(": Sendable, Equatable {\n")
+            for c in m.enum_cases {
+                out.push_str("    case ")
+                out.push_str(swift_ident(c))
+                out.push_byte(10u8)
+            }
+            out.push_str("    public init() { self = .")
+            out.push_str(swift_ident(m.enum_cases[0]))
+            out.push_str(" }\n}\n\n")
+            continue
+        }
         out.push_str("public struct ")
         out.push_str(swift_ident(m.name))
         out.push_str(": ")

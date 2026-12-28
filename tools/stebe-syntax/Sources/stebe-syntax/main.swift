@@ -31,6 +31,7 @@ struct SyntaxArgJson: Encodable {
 struct SyntaxModifierJson: Encodable {
     let name: String
     let args: [SyntaxArgJson]
+    let children: [SyntaxNodeJson]
 }
 
 struct SyntaxNodeJson: Encodable {
@@ -86,7 +87,14 @@ func parseViewExpr(_ expr: ExprSyntax) -> SyntaxNodeJson {
             let margs = call.arguments.map { arg in
                 decodeExprArg(label: arg.label?.text, expr: arg.expression)
             }
-            modifiers.append(SyntaxModifierJson(name: mname, args: margs))
+            var mchildren: [SyntaxNodeJson] = []
+            if let trailing = call.trailingClosure {
+                mchildren.append(contentsOf: parseCodeBlockItems(trailing.statements))
+            }
+            for extra in call.additionalTrailingClosures {
+                mchildren.append(contentsOf: parseCodeBlockItems(extra.closure.statements))
+            }
+            modifiers.append(SyntaxModifierJson(name: mname, args: margs, children: mchildren))
             current = base
             continue
         }

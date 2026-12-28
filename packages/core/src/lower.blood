@@ -131,15 +131,49 @@ fn dfs_import_cycle(
     color[idx] = 2u8
 }
 
+@derive(Eq, Hash)
+priv struct TokenNameKey {
+    category: TokenCategory
+    name: str
+}
+
+priv struct SymbolTables {
+    copy_decks: Map<str, Set<str>>
+    design_tokens: Map<str, Set<str>>
+    view_styles: Set<str>
+}
+
 fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: DiagnosticSink) {
-    // Build cross-module symbol tables for failures, views, stores, capabilities, and screenflows
+    // Build cross-module symbol tables for failures, views, stores, screenflows, copy decks, design tokens, and styles
     let failures = Map.new<str, FailureDecl>()
     let views = Map.new<str, ViewDecl>()
     let stores = Map.new<str, DataStoreDecl>()
     let flows = Map.new<str, ScreenflowDecl>()
+    let copy_decks = Map.new<str, Set<str>>()
+    let design_tokens = Map.new<str, Set<str>>()
+    let view_styles = Set.new<str>()
 
     for m in modules {
         let local_syms = Set.new<str>()
+        for cd in m.copy_decks {
+            let keys = Set.new<str>()
+            for ce in cd.entries {
+                if !keys.insert(ce.key.clone()) {
+                    sink.push(DiagnosticCode.DuplicateSymbol, spans.get(ce.span), "Duplicate copy key `${ce.key}` in `copydeck ${cd.name}`.")
+                }
+            }
+            copy_decks.insert(cd.name.clone(), keys)
+        }
+        for ds in m.design_systems {
+            let names = Set.new<str>()
+            for te in ds.entries {
+                let _ = names.insert(te.name.clone())
+            }
+            design_tokens.insert(ds.name.clone(), names)
+        }
+        for vs in m.view_styles {
+            let _ = view_styles.insert(vs.name.clone())
+        }
         for f in m.failures {
             if !local_syms.insert(f.name.clone()) {
                 sink.push(DiagnosticCode.DuplicateSymbol, spans.get(f.span), "Duplicate failure `${f.name}` in module `${m.name}`.")
@@ -211,8 +245,13 @@ fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: Diagnosti
         for ds in m.design_systems {
             check_designsystem(ds, spans, mut sink)
         }
+        let syms = SymbolTables {
+            copy_decks: copy_decks.clone(),
+            design_tokens: design_tokens.clone(),
+            view_styles: view_styles.clone(),
+        }
         for v in m.views {
-            check_view_purity(v, spans, mut sink)
+            check_view_purity(v, syms, spans, mut sink)
         }
         for sf in m.screenflows {
             check_screenflow_soundness(sf, views, stores, failures, flows, spans, mut sink)
@@ -224,9 +263,9 @@ fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: Diagnosti
 }
 
 fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: DiagnosticSink) {
-    let seen = Set.new<str>()
+    let seen = Set.new<TokenNameKey>()
     for e in ds.entries {
-        if !seen.insert(e.name.clone()) {
+        if !seen.insert(TokenNameKey { category: e.category, name: e.name.clone() }) {
             sink.push(DiagnosticCode.DuplicateSymbol, spans.get(e.span), "Duplicate token `${e.name}` in `designsystem`.")
         }
         if e.category == TokenCategory.HitTarget {
@@ -291,18 +330,69 @@ fn report_typed_hole(hole: TypedHole, spans: SpanTable, mut sink: DiagnosticSink
     sink.push(code, spans.get(hole.span), "Unresolved lifted SwiftUI hole (${hole.payload}).")
 }
 
-fn check_view_purity(v: ViewDecl, spans: SpanTable, mut sink: DiagnosticSink) {
+fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink: DiagnosticSink) {
     let is_drawing = v.conformance == ViewConformance.Shape || v.conformance == ViewConformance.Layout
-    check_view_expr_list(v.body, is_drawing, spans, mut sink)
+    check_view_expr_list(v.body, is_drawing, syms, spans, mut sink)
 }
 
-fn check_view_expr_list(nodes: [ViewExpr], is_drawing: bool, spans: SpanTable, mut sink: DiagnosticSink) {
+fn check_view_expr_list(nodes: [ViewExpr], is_drawing: bool, syms: SymbolTables, spans: SpanTable, mut sink: DiagnosticSink) {
     for node in nodes {
-        check_view_expr_node(node, is_drawing, spans, mut sink)
+        check_view_expr_node(node, is_drawing, syms, spans, mut sink)
     }
 }
 
-fn check_view_expr_node(node: ViewExpr, is_drawing: bool, spans: SpanTable, mut sink: DiagnosticSink) {
+fn check_value_refs(val: ViewValueExpr, syms: SymbolTables, spans: SpanTable, mut sink: DiagnosticSink) {
+    match val {
+        ViewValueExpr.MemberPath { segments, span } => {
+            if segments.len() == 2u64 {
+                let owner = segments[0]
+                let member = segments[1]
+                let cd_opt = syms.copy_decks.lookup(owner)
+                if cd_opt is .Some(keys) {
+                    if !keys.contains(member) {
+                        sink.push(
+                            DiagnosticCode.UnresolvedSymbol,
+                            spans.get(span),
+                            "Copy deck `${owner}` has no key `${member}`.",
+                        )
+                    }
+                }
+                let ds_opt = syms.design_tokens.lookup(owner)
+                if ds_opt is .Some(toks) {
+                    if !toks.contains(member) {
+                        sink.push(
+                            DiagnosticCode.UnresolvedSymbol,
+                            spans.get(span),
+                            "Design system `${owner}` has no token `${member}`.",
+                        )
+                    }
+                }
+            }
+        },
+        ViewValueExpr.Call { callee, args, span } => {
+            if callee.len() == 2u64 {
+                let owner = callee[0]
+                let member = callee[1]
+                let cd_opt = syms.copy_decks.lookup(owner)
+                if cd_opt is .Some(keys) {
+                    if !keys.contains(member) {
+                        sink.push(
+                            DiagnosticCode.UnresolvedSymbol,
+                            spans.get(span),
+                            "Copy deck `${owner}` has no key `${member}`.",
+                        )
+                    }
+                }
+            }
+            for a in args {
+                check_value_refs(a.value, syms, spans, mut sink)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn check_view_expr_node(node: ViewExpr, is_drawing: bool, syms: SymbolTables, spans: SpanTable, mut sink: DiagnosticSink) {
     match node {
         ViewExpr.Hole { hole, .. } => {
             report_typed_hole(hole, spans, mut sink)
@@ -322,17 +412,19 @@ fn check_view_expr_node(node: ViewExpr, is_drawing: bool, spans: SpanTable, mut 
                     _ => {},
                 }
             }
-            check_view_expr_list(body, is_drawing, spans, mut sink)
+            check_view_expr_list(body, is_drawing, syms, spans, mut sink)
         },
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
             check_value_holes_only(condition, spans, mut sink)
-            check_view_expr_list(then_branch, is_drawing, spans, mut sink)
-            check_view_expr_list(else_branch, is_drawing, spans, mut sink)
+            check_value_refs(condition, syms, spans, mut sink)
+            check_view_expr_list(then_branch, is_drawing, syms, spans, mut sink)
+            check_view_expr_list(else_branch, is_drawing, syms, spans, mut sink)
         },
         ViewExpr.Switch { subject, cases, .. } => {
             check_value_holes_only(subject, spans, mut sink)
+            check_value_refs(subject, syms, spans, mut sink)
             for c in cases {
-                check_view_expr_list(c.body, is_drawing, spans, mut sink)
+                check_view_expr_list(c.body, is_drawing, syms, spans, mut sink)
             }
         },
         ViewExpr.Control { name, args, children, modifiers, span, .. } => {
@@ -363,6 +455,7 @@ fn check_view_expr_node(node: ViewExpr, is_drawing: bool, spans: SpanTable, mut 
             // Check raw SF Symbol on Image(systemName: "...") or systemImage: "..."
             for a in args {
                 check_value_holes_only(a.value, spans, mut sink)
+                check_value_refs(a.value, syms, spans, mut sink)
                 if a.label is .Some(lbl) {
                     if lbl == "systemName" || lbl == "systemImage" {
                         if a.value is ViewValueExpr.StringLit { span: vspan, .. } {
@@ -425,6 +518,18 @@ fn check_view_expr_node(node: ViewExpr, is_drawing: bool, spans: SpanTable, mut 
                 }
                 for ma in m.args {
                     check_value_holes_only(ma.value, spans, mut sink)
+                    check_value_refs(ma.value, syms, spans, mut sink)
+                    if m.name == "viewstyle" {
+                        if ma.value is ViewValueExpr.Ident { name: style_name, span: vspan } {
+                            if !syms.view_styles.contains(style_name) {
+                                sink.push(
+                                    DiagnosticCode.UnresolvedSymbol,
+                                    spans.get(vspan),
+                                    "Unknown viewstyle `${style_name}`.",
+                                )
+                            }
+                        }
+                    }
                     if !child_drawing && modifier_requires_spacing_token(m.name) {
                         if ma.value is ViewValueExpr.IntLit { span: vspan, .. } {
                             sink.push(
@@ -464,10 +569,10 @@ fn check_view_expr_node(node: ViewExpr, is_drawing: bool, spans: SpanTable, mut 
                         }
                     }
                 }
-                check_view_expr_list(m.children, child_drawing, spans, mut sink)
+                check_view_expr_list(m.children, child_drawing, syms, spans, mut sink)
             }
 
-            check_view_expr_list(children, child_drawing, spans, mut sink)
+            check_view_expr_list(children, child_drawing, syms, spans, mut sink)
         },
     }
 }

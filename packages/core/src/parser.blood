@@ -232,7 +232,7 @@ fn Parser.parse_type_text(mut p: Parser) -> str {
                 || tok.kind == TokenKind.Arrow || tok.kind == TokenKind.KwEmits
                 || tok.kind == TokenKind.KwVar || tok.kind == TokenKind.KwLet
                 || tok.kind == TokenKind.KwFunc || tok.kind == TokenKind.KwPrivate
-                || tok.kind == TokenKind.At || tok.kind == TokenKind.Question {
+                || tok.kind == TokenKind.At || (tok.kind == TokenKind.Question && out.len() == 0u64) {
                 break
             }
         }
@@ -1140,6 +1140,7 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
         }
         let _ = p.skip_balanced_parens()
         let ok_target = ""
+        let err_targets: Vec<str> = []
         let handled: Vec<str> = []
         let has_wild = false
         if p.eat(TokenKind.LBrace) {
@@ -1153,6 +1154,9 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
                         TransitionEffect.Become { target_state } => { ok_target = target_state },
                         TransitionEffect.Stay => { ok_target = "stay" },
                         TransitionEffect.Return { .. } => { ok_target = "return" },
+                        TransitionEffect.Pop => { ok_target = "pop" },
+                        TransitionEffect.ResetToRoot => { ok_target = "reset" },
+                        TransitionEffect.Push { .. } => { ok_target = "push" },
                         _ => {},
                     }
                     let _ = p.eat(TokenKind.Semicolon)
@@ -1172,7 +1176,22 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
                         handled.push(pat)
                     }
                     let _ = p.eat(TokenKind.Arrow)
-                    let _ = p.parse_transition_effect(mut spans, mut sink)
+                    let err_eff = p.parse_transition_effect(mut spans, mut sink)
+                    match err_eff {
+                        TransitionEffect.Become { target_state } => { err_targets.push(target_state) },
+                        TransitionEffect.Stay => { err_targets.push("stay") },
+                        TransitionEffect.Return { .. } => { err_targets.push("return") },
+                        TransitionEffect.Pop => { err_targets.push("pop") },
+                        TransitionEffect.ResetToRoot => { err_targets.push("reset") },
+                        TransitionEffect.DiscardDraft { next_state, .. } => {
+                            if next_state is .Some(ns) {
+                                err_targets.push(ns)
+                            } else {
+                                err_targets.push("return")
+                            }
+                        },
+                        _ => {},
+                    }
                     let _ = p.eat(TokenKind.Semicolon)
                 } else {
                     let _ = p.bump()
@@ -1184,6 +1203,7 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
             store_name: sname,
             operation_name: op,
             ok_target: ok_target,
+            err_targets: err_targets,
             handled_failures: handled,
             has_wildcard_err: has_wild,
         }

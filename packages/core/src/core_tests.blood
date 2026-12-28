@@ -198,6 +198,41 @@ test "inline narrowable failure sets work without wrapper enum boilerplate and r
     assert !out_ok.diagnostics.has_errors()
 }
 
+test "unresolved copydeck key, designsystem token, and viewstyle emit UnresolvedSymbol while distinct token categories do not collide" {
+    let src = std.text.join([
+        "module SymCheckDemo;",
+        "export designsystem DemoDesign {",
+        "    color flag #B23A1F #FF9A80;",
+        "    icon flag \"flag.fill\";",
+        "    space m 16;",
+        "}",
+        "export viewstyle RealRowStyle { type: body; }",
+        "export copydeck DemoCopy {",
+        "    realTitle = \"Real\";",
+        "}",
+        "export struct SymCheckView: View {",
+        "    let maybeItem: DemoItem?",
+        "    var body: some View {",
+        "        VStack(spacing: DemoDesign.missingSpace) {",
+        "            Text(DemoCopy.missingKey)",
+        "                .viewstyle(GhostStyle)",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out = compile_program([SourceFileInput { path: "SymCheckDemo.stebe", source: src }])
+    assert !out.diagnostics.contains_code(DiagnosticCode.DuplicateSymbol)
+    assert out.diagnostics.contains_code(DiagnosticCode.UnresolvedSymbol)
+    let unresolved_count: u64 = 0u64
+    for d in out.diagnostics.items {
+        if d.code == DiagnosticCode.UnresolvedSymbol {
+            unresolved_count = unresolved_count + 1u64
+        }
+    }
+    assert unresolved_count == 3u64
+}
+
 test "incremental facet store cuts off whitespace edits and matches clean compile on mutations" {
     let store = FacetStore.new()
     let base = sample_valid_source()

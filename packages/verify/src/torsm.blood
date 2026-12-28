@@ -98,12 +98,21 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
                         }
                     }
                 },
-                stebe.core.TransitionEffect.Call { ok_target, .. } => {
+                stebe.core.TransitionEffect.Call { ok_target, err_targets, .. } => {
                     let next_opt = state_idx.lookup(ok_target)
                     if next_opt is .Some(v) {
                         if !reachable[v] {
                             reachable[v] = true
                             queue.push(v)
+                        }
+                    }
+                    for etgt in err_targets {
+                        let e_opt = state_idx.lookup(etgt)
+                        if e_opt is .Some(ev) {
+                            if !reachable[ev] {
+                                reachable[ev] = true
+                                queue.push(ev)
+                            }
                         }
                     }
                 },
@@ -196,10 +205,38 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
                                     }
                                 }
                             },
-                            stebe.core.TransitionEffect.Call { ok_target, .. } => {
-                                // Only winning if ALL outcomes (including hostile failure) stay in W;
-                                // a bare call whose Ok goes to W does NOT win against a hostile server!
-                                let _ = ok_target
+                            stebe.core.TransitionEffect.Call { ok_target, err_targets, .. } => {
+                                // ATL universal-env check: a user Call wins iff BOTH Ok AND every Err arm
+                                // land in a winning/terminal/exit outcome (never trapping on hostile failure!).
+                                let ok_wins = if ok_target == "return" || ok_target == "pop" || ok_target == "reset" || ok_target == "push" {
+                                    true
+                                } else if ok_target == "stay" {
+                                    false
+                                } else {
+                                    let t_opt = state_idx.lookup(ok_target)
+                                    if t_opt is .Some(v) { winning[v] } else { false }
+                                }
+                                let all_err_win = if err_targets.is_empty() {
+                                    false
+                                } else {
+                                    for etgt in err_targets {
+                                        let e_win = if etgt == "return" || etgt == "pop" || etgt == "reset" || etgt == "push" {
+                                            true
+                                        } else if etgt == "stay" {
+                                            false
+                                        } else {
+                                            let e_opt = state_idx.lookup(etgt)
+                                            if e_opt is .Some(ev) { winning[ev] } else { false }
+                                        }
+                                        if !e_win { break false }
+                                    } else {
+                                        true
+                                    }
+                                }
+                                if ok_wins && all_err_win {
+                                    winning[u] = true
+                                    changed = true
+                                }
                             },
                             _ => {},
                         }

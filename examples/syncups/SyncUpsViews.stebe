@@ -17,10 +17,13 @@ export struct SyncUpsLoadErrorView: View {
         DismissError;
     }
     var body: some View {
-        ContentUnavailableView(SyncUpCopy.loadErrorTitle) {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.loadErrorTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.retryAction, emit: RetryLoad)
             Button(SyncUpCopy.cancelAction, emit: DismissError)
         }
+        .padding(SyncUpDesign.m)
     }
 }
 
@@ -35,19 +38,22 @@ export struct SyncUpsListView: View {
     }
     var body: some View {
         if syncUps.isEmpty {
-            ContentUnavailableView(SyncUpCopy.screenTitle) {
+            VStack(spacing: SyncUpDesign.m) {
+                Text(SyncUpCopy.screenTitle)
+                .viewstyle(SyncUpScreenTitleStyle)
                 Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
             }
+            .padding(SyncUpDesign.m)
         } else {
             List {
-                Section(SyncUpCopy.openCount(syncUps.count)) {
+                Section(SyncUpCopy.openCount(count: syncUps.count)) {
                     ForEach(syncUps, id: \.id) { syncUp in
                         HStack(spacing: SyncUpDesign.s) {
                             Button(SyncUpCopy.openLabel, emit: OpenSyncUp) {
                                 VStack(alignment: .leading, spacing: SyncUpDesign.xs) {
                                     Text(syncUp.title)
                                     .viewstyle(SyncUpRowTitleStyle)
-                                    Text(SyncUpCopy.attendeeProgress(syncUp.attendees.count))
+                                    Text(SyncUpCopy.attendeeProgress(count: syncUp.attendees.count))
                                     .viewstyle(SyncUpRowMetaStyle)
                                 }
                             }
@@ -83,17 +89,17 @@ export struct SyncUpsDetailView: View {
     var body: some View {
         List {
             Section(SyncUpCopy.infoSection) {
-                LabeledContent(SyncUpCopy.lengthLabel, value: syncUp.durationMinutes)
+                LabeledContent(SyncUpCopy.lengthLabel, value: String(syncUp.durationMinutes))
                 Button(SyncUpCopy.startMeeting, emit: StartMeeting)
             }
-            Section(SyncUpCopy.meetingCount(meetings.count)) {
+            Section(SyncUpCopy.meetingCount(count: meetings.count)) {
                 ForEach(meetings, id: \.id) { meeting in
                     HStack(spacing: SyncUpDesign.s) {
                         Button(SyncUpCopy.transcriptTitle, emit: OpenMeeting) {
                             VStack(alignment: .leading, spacing: SyncUpDesign.xs) {
                                 Text(meeting.dateISO8601)
                                 .viewstyle(SyncUpRowTitleStyle)
-                                Text(SyncUpCopy.attendeeProgress(meeting.attendees.count))
+                                Text(SyncUpCopy.attendeeProgress(count: meeting.attendees.count))
                                 .viewstyle(SyncUpRowMetaStyle)
                             }
                         }
@@ -179,11 +185,11 @@ export struct SyncUpsMeetingView: View {
         VStack(spacing: SyncUpDesign.l) {
             Text(SyncUpCopy.timeElapsed)
             .viewstyle(SyncUpTimerStyle)
-            Text(elapsedSeconds)
+            Text(String(elapsedSeconds))
             .viewstyle(SyncUpTimerStyle)
-            MeetingArcShape(completed: elapsedSeconds, total: syncUp.durationMinutes)
+            MeetingArcShape(completed: Double(elapsedSeconds), total: Double(syncUp.durationMinutes))
             if hasMoreSpeakers {
-                Text(SyncUpCopy.speakerProgress(speakerIndex, speakerTotal))
+                Text(SyncUpCopy.speakerProgress(current: speakerIndex, total: speakerTotal))
                 .viewstyle(SyncUpRowMetaStyle)
             } else {
                 Text(SyncUpCopy.noMoreSpeakers)
@@ -191,7 +197,7 @@ export struct SyncUpsMeetingView: View {
             }
             Text(SyncUpCopy.timeRemaining)
             .viewstyle(SyncUpRowMetaStyle)
-            Text(remainingSeconds)
+            Text(String(remainingSeconds))
             .viewstyle(SyncUpRowMetaStyle)
             Button(SyncUpCopy.nextSpeakerAction, emit: NextSpeaker)
             Button(SyncUpCopy.endMeeting, emit: EndMeeting)
@@ -211,7 +217,7 @@ export struct SyncUpsTranscriptView: View {
             VStack(alignment: .leading, spacing: SyncUpDesign.m) {
                 Text(meeting.dateISO8601)
                 .viewstyle(SyncUpRowTitleStyle)
-                Text(SyncUpCopy.attendeeProgress(meeting.attendees.count))
+                Text(SyncUpCopy.attendeeProgress(count: meeting.attendees.count))
                 .viewstyle(SyncUpRowMetaStyle)
                 if meeting.transcript.isEmpty {
                     Text(SyncUpCopy.meetingTranscriptEmpty)
