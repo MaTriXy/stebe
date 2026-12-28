@@ -7,6 +7,10 @@ import { gallery, indexInspections, redline } from './inspection.js'
 import { journeyMenu, journeyPosition, stepList, visits } from './journey.js'
 import { clearCanvas, drawCanvas, camera, trace, zoomBy } from './viewport.js'
 import { observePreviews } from './device.js'
+import {
+  apiCreateComment, apiDeleteComment, apiResolveComment, apiSaveCopy, apiUnlockCopy,
+  commentsPanel, copyPanel, hitTestScreen, loadReviewState,
+} from './review.js'
 
 const app = $('#app'), panel = $('#panel'), outline = $('#outline'), notice = $('#notice')
 const profile = $('#profile')
@@ -15,6 +19,21 @@ let catalog, model, pending, events, live
 let railOpen = true, preference = query.get('theme') || 'light'
 const initial = () => ({mode:'', expanded:new Set(), focus:null, journey:null, step:0, selected:null, component:null, sheet:''})
 let state = initial(), previous
+const review = {
+  live: false, comments: [], copy: [], filter: 'open',
+  draft: null, draftText: '', selectedCommentId: '',
+  selectedCopyKey: '', copySearch: '', copyDrafts: {}, status: '', error: '',
+}
+
+function updateReviewHeader() {
+  const show = !!review.live
+  $('#commentsBtn').hidden = !show
+  $('#copyBtn').hidden = !show
+  const openCount = (review.comments || []).filter(c => c.status !== 'resolved').length
+  const badge = $('#commentBadge')
+  badge.textContent = openCount ? String(openCount) : ''
+  badge.hidden = !openCount
+}
 
 function desk(dark) {
   document.documentElement.classList.toggle('dark',dark)
@@ -47,6 +66,19 @@ function watch() {
       if (live.buildId && live.buildId !== buildId) start().catch(fail)
     })
   }
+  events.addEventListener('comments_updated', event => {
+    try {
+      review.comments = JSON.parse(event.data)
+      updateReviewHeader()
+      if (model) { renderPanel(); drawCanvas(model, {...state, camera: camera()}, review) }
+    } catch {}
+  })
+  events.addEventListener('copy_updated', () => {
+    loadReviewState(true).then(next => {
+      review.copy = next.copy
+      if (model && state.mode === 'copy') renderPanel()
+    }).catch(() => {})
+  })
 }
 
 async function load(params = new URLSearchParams(location.search)) {
@@ -69,6 +101,14 @@ async function load(params = new URLSearchParams(location.search)) {
     if (controller.signal.aborted) return
     model = next
     previous = null
+    const rev = await loadReviewState(!!(catalog?.live || model?.live))
+    if (controller.signal.aborted) return
+    review.live = rev.live
+    review.comments = rev.comments
+    review.copy = rev.copy
+    review.status = ''
+    review.error = ''
+    updateReviewHeader()
     renderAppHeader(model, entry)
     showBuildStatus()
     notice.hidden = true
@@ -103,9 +143,14 @@ function renderPanel() {
   if (panel.hidden) return panel.replaceChildren()
   panel.classList.toggle('expanded', !!sheet)
   const audit = mode === 'redline'
-  const title = audit ? 'Redline' : mode ? 'Components' : journey?.title || focus?.title || 'App Tree'
+  const isComments = mode === 'comments'
+  const isCopy = mode === 'copy'
+  const title = audit ? 'Redline' : isComments ? 'Comments' : isCopy ? 'Copy' : mode ? 'Components' : journey?.title || focus?.title || 'App Tree'
   const auditSummary = model.auditError || selected?.measuredValue || count(model.issues.length,'finding') + ' in this view'
-  const detail = audit ? [auditSummary, model.incomplete.length ? 'Unverified' : ''].filter(Boolean).join(' · ') : component?.name
+  const openComments = (review.comments || []).filter(c => c.status !== 'resolved').length
+  const detail = audit ? [auditSummary, model.incomplete.length ? 'Unverified' : ''].filter(Boolean).join(' · ') :
+    isComments ? count(openComments, 'open comment') :
+    isCopy ? count((review.copy || []).length, 'copy key') : component?.name
   const heading = mode ? 'inspector' : journey ? 'journeys' : 'screens'
   const toggle = (id,name) => `<button class="${id}Switch" data-do="${id}" aria-expanded="${sheet===id}">${name}</button>`
   let html = ''
@@ -119,7 +164,10 @@ function renderPanel() {
   } else html = `<div class="panelTitle"><strong>${title}</strong>${button('close','Close','close')}</div>`
   if (sheet || !mobile()) {
     const body = sheet === 'journeys' ? stepList(state)+journeyMenu(model,state) :
-      sheet === 'screens' ? outlineRows(model,state) : audit ? redline(model,selected,focus) : gallery(model,component)
+      sheet === 'screens' ? outlineRows(model,state) :
+      audit ? redline(model,selected,focus) :
+      isComments ? commentsPanel(model,state,review) :
+      isCopy ? copyPanel(model,state,review) : gallery(model,component)
     html += '<div class="contents">'+body+'</div>'
   }
   const scroll = panel.querySelector('.contents')?.scrollTop || 0
@@ -127,7 +175,7 @@ function renderPanel() {
   const contents = panel.querySelector('.contents')
   if (contents) {
     contents.scrollTop = scroll
-    const active = contents.querySelector('.measurement,.sample.active,[aria-current=step],[aria-current=true]')
+    const active = contents.querySelector('.commentComposer,.copyCard.active,.commentCard.active,.measurement,.sample.active,[aria-current=step],[aria-current=true]')
     active?.scrollIntoView({block:active.classList.contains('sample')?'start':'nearest'})
   }
 }
@@ -137,6 +185,10 @@ function draw() {
   $('#tree').setAttribute('aria-pressed',!state.mode && !state.journey)
   $('#audit').setAttribute('aria-pressed',state.mode==='redline')
   $('#gallery').setAttribute('aria-pressed',state.mode==='components')
+  $('#commentsBtn').setAttribute('aria-pressed',state.mode==='comments')
+  $('#copyBtn').setAttribute('aria-pressed',state.mode==='copy')
+  $('#stage').classList.toggle('commentMode', state.mode === 'comments')
+  $('#stage').classList.toggle('copyMode', state.mode === 'copy')
   $('#context').hidden = $('#world').hidden = false
   if (state.fit || state.branch || state.component || state.journey) {
     for (const s of model.screens) if (s.states.length) state.expanded.add(s)
@@ -147,7 +199,7 @@ function draw() {
   renderOutline()
   renderPanel()
   context(model,state)
-  drawCanvas(model,state)
+  drawCanvas(model,state,review)
   prepareFrames()
   state.camera = null
   observePreviews()
@@ -169,8 +221,17 @@ function prepareFrames() {
   if (!pending.length) return
   Promise.all(pending).then(() => {
     if (!model || (journey !== state.journey && !frames.has(state.focus))) return
-    if (state.mode === 'redline' && frames.has(state.focus)) renderPanel()
-    drawCanvas(model,{...state,camera:camera()})
+    if (review.draft && state.focus?.site?.screenSiteId === review.draft.screenSiteId) {
+      const enriched = hitTestScreen(state.focus, review.draft.xPt, review.draft.yPt, 0, review.copy)
+      review.draft = { ...review.draft, ...enriched, screenTitle: state.focus.title, buildId: model.graph?.buildId || '' }
+      const metaEl = panel.querySelector('.composerMeta small')
+      if (metaEl) {
+        const chips = [review.draft.componentName, review.draft.copyKey, review.draft.controlId ? 'control' : ''].filter(Boolean)
+        metaEl.textContent = `(${review.draft.xPt}, ${review.draft.yPt})pt${chips.length ? ' · ' + chips.join(' · ') : ''}`
+      }
+    }
+    if ((state.mode === 'redline' || state.mode === 'copy') && frames.has(state.focus)) renderPanel()
+    drawCanvas(model,{...state,camera:camera()},review)
     observePreviews()
   }).catch(error => {
     if (error.name !== 'AbortError') fail(error)
@@ -202,10 +263,18 @@ function toggle(mode) {
     state.mode = ''
     state.selected = state.component = null
     state.sheet = ''
+    review.draft = null
   } else if (mode === 'redline') {
     state.mode = mode
     state.component = null
     state.selected = state.focus?.issues?.[0]
+    state.sheet = mobile() ? 'inspector' : ''
+  } else if (mode === 'comments' || mode === 'copy') {
+    state.mode = mode
+    state.component = null
+    state.selected = null
+    review.error = ''
+    if (mode === 'copy' && !state.focus) state.focus = model.tree.entry
     state.sheet = mobile() ? 'inspector' : ''
   } else {
     const component = model.components.find(c => c.instances.has(state.focus)) || model.components[0]
@@ -228,6 +297,9 @@ function selectScreen(screen) {
   if (state.mode === 'redline') {
     state.selected = null
     focusInspection(screen)
+  } else if (state.mode === 'comments' || state.mode === 'copy') {
+    state.focus = screen
+    state.fit = false
   } else {
     const component = state.component
     const keep = component && (component.instances.has(screen) || component.sites.has(screen.site.screenSiteId))
@@ -269,10 +341,95 @@ function closeJourney() {
 
 document.querySelector('main').onclick = event => {
   if (!model) return
-  if (event.target.closest('.choice')) return
-  const target = event.target.closest('[data-issue],[data-do],button,.phone')
+  if (event.target.closest('.choice,input,textarea')) return
+  const target = event.target.closest('[data-copy-key],[data-copy-unlock],[data-comment-id],[data-comment-filter],[data-comment-resolve],[data-comment-delete],[data-issue],[data-do],button,.phone')
   if (!target) return
   const d = target.dataset
+  if (d.copyKey) {
+    review.selectedCopyKey = d.copyKey
+    state.mode = 'copy'
+    if (mobile()) state.sheet = 'inspector'
+    draw()
+    panel.querySelector(`[data-copy-input="${CSS.escape(d.copyKey)}"]`)?.focus()
+    return
+  }
+  if (d.copyUnlock) {
+    apiUnlockCopy(d.copyUnlock).then(async () => {
+      const next = await loadReviewState(true)
+      review.copy = next.copy
+      review.status = `Unlocked ${d.copyUnlock}`
+      review.error = ''
+      draw()
+    }).catch(err => { review.error = err.message; renderPanel() })
+    return
+  }
+  if (d.commentFilter) {
+    review.filter = d.commentFilter
+    draw()
+    return
+  }
+  if (d.commentResolve) {
+    const want = d.resolved === 'true'
+    apiResolveComment(d.commentResolve, want).then(async () => {
+      const next = await loadReviewState(true)
+      review.comments = next.comments
+      review.error = ''
+      updateReviewHeader()
+      draw()
+    }).catch(err => { review.error = err.message; renderPanel() })
+    return
+  }
+  if (d.commentDelete) {
+    apiDeleteComment(d.commentDelete).then(async () => {
+      const next = await loadReviewState(true)
+      review.comments = next.comments
+      if (review.selectedCommentId === d.commentDelete) review.selectedCommentId = ''
+      review.error = ''
+      updateReviewHeader()
+      draw()
+    }).catch(err => { review.error = err.message; renderPanel() })
+    return
+  }
+  if (d.commentId) {
+    const found = (review.comments || []).find(c => c.id === d.commentId)
+    if (found) {
+      review.selectedCommentId = found.id
+      state.mode = 'comments'
+      if (found.status === 'resolved' && review.filter === 'open') review.filter = 'resolved'
+      const screen = model.screens.find(s => s.site?.screenSiteId === found.screenSiteId)
+      if (screen) state.focus = screen
+      if (mobile()) state.sheet = 'inspector'
+      draw()
+    }
+    return
+  }
+  if (d.do === 'cancelDraft') {
+    review.draft = null
+    review.draftText = ''
+    draw()
+    return
+  }
+  if (target.matches('.phone') && state.mode === 'comments' && review.live) {
+    const display = target.querySelector('.display')
+    if (display && event.target.closest('.display')) {
+      const rect = display.getBoundingClientRect()
+      const screen = target.frame
+      if (rect.width > 0 && rect.height > 0 && screen?.site) {
+        const xPt = ((event.clientX - rect.left) / rect.width) * screen.width
+        const yPt = ((event.clientY - rect.top) / rect.height) * screen.height
+        const scroller = target.querySelector('.scroller')
+        const hit = hitTestScreen(screen, xPt, yPt, scroller?._scrollY || 0, review.copy)
+        review.draft = { ...hit, screenTitle: screen.title, buildId: model.graph?.buildId || '' }
+        review.draftText = ''
+        review.error = ''
+        state.focus = screen
+        if (mobile()) state.sheet = 'inspector'
+        draw()
+        panel.querySelector('#commentInput')?.focus()
+        return
+      }
+    }
+  }
   if (d.sample && state.focus) {
     const params = new URLSearchParams(location.search)
     params.set('sample',d.sample)
@@ -344,6 +501,57 @@ $('#fit').onclick = () => {
 }
 $('#audit').onclick = () => toggle('redline')
 $('#gallery').onclick = () => toggle('components')
+$('#commentsBtn').onclick = () => toggle('comments')
+$('#copyBtn').onclick = () => toggle('copy')
+
+panel.addEventListener('input', e => {
+  if (e.target.id === 'commentInput') review.draftText = e.target.value
+  else if (e.target.id === 'copySearch') {
+    review.copySearch = e.target.value
+    const pos = e.target.selectionStart
+    renderPanel()
+    const next = panel.querySelector('#copySearch')
+    if (next) { next.focus(); next.setSelectionRange(pos, pos) }
+  } else if (e.target.dataset.copyInput) {
+    review.copyDrafts[e.target.dataset.copyInput] = e.target.value
+    const btn = e.target.closest('form')?.querySelector('button[type=submit]')
+    if (btn) { btn.disabled = false; btn.textContent = 'Save & Lock' }
+  }
+})
+
+panel.addEventListener('submit', e => {
+  e.preventDefault()
+  if (e.target.id === 'commentForm' && review.draft) {
+    const body = (panel.querySelector('#commentInput')?.value || '').trim()
+    if (!body) return
+    apiCreateComment({ ...review.draft, body }).then(async created => {
+      const next = await loadReviewState(true)
+      review.comments = next.comments
+      review.draft = null
+      review.draftText = ''
+      review.selectedCommentId = created.id
+      review.error = ''
+      updateReviewHeader()
+      draw()
+    }).catch(err => { review.error = err.message; renderPanel() })
+    return
+  }
+  const copyKey = e.target.dataset.copyForm
+  if (copyKey) {
+    const input = e.target.querySelector('[data-copy-input]')
+    if (!input) return
+    const text = input.value
+    apiSaveCopy(copyKey, text, true).then(async () => {
+      delete review.copyDrafts[copyKey]
+      const next = await loadReviewState(true)
+      review.copy = next.copy
+      review.selectedCopyKey = copyKey
+      review.status = `Saved & locked ${copyKey} (rebuilding…)`
+      review.error = ''
+      draw()
+    }).catch(err => { review.error = err.message; renderPanel() })
+  }
+})
 $('#desk').onclick = () => { desk(!document.documentElement.classList.contains('dark')); if (model) locationState(model,state,app) }
 function reloadPresentation() {
   const params = new URLSearchParams(location.search)
@@ -383,14 +591,14 @@ for (const el of [outline,$('#phones')]) {
 }
 window.onkeydown = e => {
   if ($('#reviewMenu:popover-open')) return
-  if (!model || e.altKey || e.ctrlKey || e.metaKey || e.target.matches('select')) return
+  if (!model || e.altKey || e.ctrlKey || e.metaKey || e.target.matches('select,input,textarea')) return
   const key = e.key.toLowerCase()
   if (key === 'enter' && e.target.matches('.phone')) e.target.click()
   if (key === 'escape') return state.mode ? toggle(state.mode) : state.journey ? closeJourney() : reset()
   if (key === 'arrowright' || key === 'arrowleft') cycle(key === 'arrowleft'?-1:1)
   if (['+','=','-'].includes(key)) zoomBy(key === '-'?.8:1.25)
-  const control = {f:'#fit', r:'#audit', c:'#gallery', d:'#appearance'}[key]
-  if (control) $(control).click()
+  const control = {f:'#fit', r:'#audit', c:'#gallery', d:'#appearance', m:'#commentsBtn', t:'#copyBtn'}[key]
+  if (control && !$(control).hidden) $(control).click()
 }
 let resize
 window.onresize = () => {

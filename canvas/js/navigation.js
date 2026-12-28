@@ -66,5 +66,8 @@ export function restore(params,model,state,focusInspection) {
     state.mode = 'redline'
     state.selected = model.issues[Number(params.get('issue'))-1]
     if (state.selected) focusInspection(state.selected.screen)
+  } else if (params.get('view') === 'comments' || params.get('view') === 'copy') {
+    state.mode = params.get('view')
+    if (state.mode === 'copy' && !state.focus) state.focus = model.tree.entry
   }
 }

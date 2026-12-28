@@ -11,7 +11,7 @@ function titleForFinding(f) {
     RAIL_DRIFT:'Off grid', ICON_TEXT_MISALIGNED:'Icon and label misaligned', ICON_OFF_FIRST_LINE:'Icon off first line',
     TEXT_TRUNCATED:'Truncated text', TEXT_CLIPPED:'Clipped text', TEXT_OVERLAP:'Text overlaps',
     EXCESSIVE_RAILS:'Inconsistent alignment', WRAPPED_BADGE:'Wrapped badge', DIVIDER_OFF_RAIL:'Misaligned divider',
-    BAR_OVERLAP:'Bar overlaps content', E_MISSING_CAPTURE:'Missing capture',
+    BAR_OVERLAP:'Bar overlaps content', LAYOUT_JUMP:'Layout jump', E_MISSING_CAPTURE:'Missing capture',
   }[f.code] || f.code.replaceAll('_',' ').toLowerCase()
   return f.humanLabel ? kind + ' · ' + f.humanLabel : kind
 }

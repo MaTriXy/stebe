@@ -63,7 +63,9 @@ export function storyboard({ graph, screens, world }) {
       target.link = edge
     }
     const kind = parent.link?.transitionKind
+    const pkind = parent.site.presentationKind
     parent.role = !parent.parent ? 'root' :
+      pkind === 'transient_state' || pkind === 'mode_state' ? 'state' :
       [transition('SHEET'), transition('POPOVER')].includes(kind) ? 'modal' :
       [transition('WITHIN_SCREEN_STATE_CHANGE'), transition('REPLACE')].includes(kind) ? 'state' : 'destination'
   }
@@ -73,14 +75,14 @@ export function storyboard({ graph, screens, world }) {
     s.unvisited = s.site.unverifiedSites.find(u => u.unverifiedKind === 'missing_preview' && u.stateId === world)
   }
   const order = [...roots,...previews].flatMap(branch)
-  // Group a common presentation by its definition and invocation, never
-  // by pixel equality. Two actions can open the same sheet in different modes.
+  // Deduplicate shared modal sheets across tabs and callers by declared sheet type.
+  // Keep every caller selectable via the sheet's caller picker or "Show each use".
   const shared = []
-  const tabSheet = s => s.image && !s.children.length && s.role === 'modal' && s.parent.site.presentationKind === 'root_tab'
+  const leafSheet = s => s.image && !s.children.length && s.role === 'modal' && s.site.presentationKind === 'modal_sheet'
   for (const screen of order) {
-    if (!tabSheet(screen) || !screen.link.actionName || screen.group) continue
-    const uses = screen.uses.filter(s => tabSheet(s) && s.link.actionName === screen.link.actionName)
-    if (uses.length < 2 || new Set(uses.map(s => s.parent)).size !== uses.length) continue
+    if (!leafSheet(screen) || screen.group) continue
+    const uses = screen.uses.filter(s => leafSheet(s))
+    if (uses.length < 2 || new Set(uses.map(s => s.parent)).size < 2) continue
     for (const s of uses) s.group = uses
     shared.push(screen)
   }

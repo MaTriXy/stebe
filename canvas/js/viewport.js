@@ -2,6 +2,7 @@ import { $, mobile, escape, count } from './ui.js'
 import { actionTarget, device, inspect } from './device.js'
 import { bounds, layout, routePath } from './storyboard.js'
 import { layVisits } from './journey.js'
+import { renderScreenReviewOverlay } from './review.js'
 
 const stage = $('#stage'), world = $('#world'), phones = $('#phones')
 const points = new Map()
@@ -175,7 +176,7 @@ function frameView({nodes}, path, tree, state) {
   if (children.length) move(tx,Math.min(ty,64),scale)
 }
 
-export function drawCanvas(model, state) {
+export function drawCanvas(model, state, review = null) {
   const {tree} = model
   const redline = state.mode === 'redline'
   // At Fit scale use spare width for legible labels between the siblings.
@@ -202,6 +203,7 @@ export function drawCanvas(model, state) {
   phones.replaceChildren(...nodes.map(n => phone(n,n.current,tree.entry,path,state)))
   for (const el of phones.children) {
     const current = el.classList.contains('current')
+    if (review) renderScreenReviewOverlay(el, el.frame, state, review)
     if (!current && !el.action && !redline && !state.component) continue
     inspect(el, el.frame, {redline, component:state.component, current,
       action:el.action,
@@ -252,7 +254,7 @@ stage.addEventListener('gesturechange', e => {
   zoom(gestureScale*e.scale,e.clientX-r.left,e.clientY-r.top)
 })
 stage.onpointerdown = e => {
-  if (e.target.closest('button,select') || e.button !== 0) {
+  if (e.target.closest('button,select,input,textarea,.pin,.copyTarget') || e.button !== 0) {
     if (!points.size) dragged = false
     return
   }
