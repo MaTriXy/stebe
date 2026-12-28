@@ -1,0 +1,144 @@
+namespace stebe
+
+// A selection is a read of one named model property at the point of use.
+// Same Swift type does not imply the same selection (e.g. two open accounts).
+pub struct BoundSelection {
+    input: str,
+    ty: str,
+    source: str,
+}
+
+fn emit_arguments(args: Vec<ViewArg>) -> str {
+    let parts = Vec.new<str>()
+    for a in args {
+        if a.label.is_empty() { parts.push(a.expr.clone()) }
+        else { parts.push("${a.label}: ${a.expr}") }
+    }
+    std.text.join(parts, ", ")
+}
+
+fn encode_command(flow: FlowDecl, payload: str, effect: str, args: Vec<ViewArg>, mut transition: std.bytes.Bytes) {
+    if effect.is_empty() { return }
+    pb_string(mut transition, 7, effect)
+    for arg in args {
+        let operand = std.bytes.Bytes.new()
+        pb_string(mut operand, 1, arg.label)
+        let selected = for input in flow.params {
+            if arg.expr != payload && input.is_selection && input.name.text == arg.expr { break true }
+        } else { false }
+        pb_string(mut operand, if selected { 3u64 } else { 2u64 }, arg.expr)
+        pb_msg(mut transition, 8, operand)
+    }
+}
+
+fn has_selection_operand(mem: StoreMember) -> bool {
+    for p in mem.params { if p.is_selection { return true } }
+    false
+}
+
+fn check_command_selections(mem: StoreMember, args: Vec<ViewArg>, flow: FlowDecl, payload: str,
+                            at: SourceSpan, mut errors: Vec<Problem>) {
+    if !has_selection_operand(mem) { return }
+    if args.len() != mem.params.len() {
+        errors.push(err(at, "E_SELECTION", "'${flow.name.text}' must supply every argument to '${format_store_member(mem)}'"))
+        return
+    }
+    for i in 0..mem.params.len() {
+        let p = mem.params[i]
+        let label = if p.label == "_" { "" } else { p.label.clone() }
+        let a = args[i]
+        if a.label != label {
+            errors.push(err(a.span, "E_SELECTION", "expected argument '${p.label}' in '${format_store_member(mem)}'"))
+            return
+        }
+        if !p.is_selection { continue }
+        let name = p.name.text
+        let valid = for input in flow.params {
+            if input.name.text == name && input.is_selection && input.ty == p.ty { break true }
+        } else { false }
+        if !valid || payload == name || a.expr != name || a.is_raw {
+            errors.push(err_fix(a.span, "E_SELECTION",
+                "'${mem.name.text}' requires '$name: selection(${p.ty})' from '${flow.name.text}', got '${a.expr}'",
+                "pass the flow input '$name' directly and choose its source at the app root"))
+        }
+    }
+}
+
+fn bind_selections(app: AppDecl, mut bindings: Vec<AppFlowBinding>, modules: Vec<StebeModule>,
+                   mut irs: Vec<FlowIR>) fails { Problem } {
+    let sources = Map.new<str, str>()
+    if find_store_by_name(modules, app.model_type.text) is .Some(store) {
+        for member in store.members {
+            if member.kind == "selection" {
+                sources.insert("model.${member.name.text}", member.return_ty.clone())
+            }
+        }
+    }
+    for j in 0..bindings.len() {
+        let b = bindings[j]
+        let selected = Vec.new<BoundSelection>()
+        for p in b.flow.params {
+            if !p.is_selection { continue }
+            let name = p.name.text
+            let count = 0u64
+            for arg in b.args {
+                if arg.label != name { continue }
+                count += 1
+                if sources.lookup(arg.expr) != .Some(p.ty.clone()) {
+                    fail err_fix(arg.span, "E_SELECTION", "'${b.flow_qname}.$name' requires selection(${p.ty}), got '${arg.expr}'",
+                        "pass a selection declared on '${app.model_type.text}' as '$name: model.<selection>'")
+                }
+                selected.push(BoundSelection { input: name.clone(), ty: p.ty.clone(), source: arg.expr.clone() })
+            }
+            if count != 1 {
+                fail err(p.name.span, "E_SELECTION", "supply exactly one '$name: selection(${p.ty})' when mounting '${b.flow_qname}'")
+            }
+        }
+        for arg in b.args {
+            if !sources.contains(arg.expr) { continue }
+            let bound = for s in selected { if s.input == arg.label { break true } } else { false }
+            if !bound {
+                fail err(arg.span, "E_SELECTION", "'${arg.expr}' requires a selection input on '${b.flow_qname}'")
+            }
+        }
+        for i in 0..irs.len() {
+            if irs[i].flow_qname == b.flow_qname { irs[i].selections = selected.clone(); break }
+        }
+        bindings[j].ir.selections = move selected
+    }
+}
+
+// Read afresh for each interaction. Switching tabs or choosing another
+// account can change the value of the same selection between gestures.
+fn emit_replay_selections(ir: FlowIR, pad: str, mut out: str) {
+    for s in ir.selections {
+        let name = swift_ident(s.input)
+        out.push("${pad}let $name: ${s.ty} = ${s.source}; _ = $name\n")
+    }
+}
+
+fn append_selection_map(irs: Vec<FlowIR>, mut out: str) {
+    let heading = false
+    for ir in irs {
+        let tab = if ir.tab_name.is_empty() { "root" } else { ir.tab_name.clone() }
+        for s in ir.selections {
+            if !heading {
+                out.push("\nSELECTIONS (Swift command implementations unverified)\n")
+                heading = true
+            }
+            out.push("  - ${s.source}: ${s.ty} -> $tab / ${ir.flow_qname}.${s.input}\n")
+        }
+    }
+}
+
+fn compare_selections(before: FlowIR, after: FlowIR, mut report: str) -> bool {
+    let changed = false
+    for s in before.selections {
+        let next = for t in after.selections { if t.input == s.input { break "${t.source}: ${t.ty}" } } else { "unbound" }
+        let prev = "${s.source}: ${s.ty}"
+        if prev == next { continue }
+        report.push("- changed selection for ${before.flow_qname}.${s.input}: $prev -> $next\n")
+        changed = true
+    }
+    changed
+}

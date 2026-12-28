@@ -30,12 +30,10 @@ public enum StebeExporterJobRegistry {
     public nonisolated(unsafe) static var defaultOutputDirectoryPath: String = "/tmp/stebe-layer-export"
     public nonisolated(unsafe) static var componentBoundsRootWrapper: (@MainActor (AnyView, @escaping @MainActor ([ResolvedComponentInstanceBounds]) -> Void) -> AnyView)?
     public nonisolated(unsafe) static var preferenceCollectorWrapper: (@MainActor (AnyView, LiveCaptureCollectorBox) -> AnyView)?
-    public nonisolated(unsafe) static var activeModalCollector: LiveCaptureCollectorBox?
 
     @MainActor
     public static func wrapModalSheetContent(_ content: AnyView) -> AnyView {
-        guard let modalCollector = activeModalCollector else { return content }
-        return AnyView(StebePreferenceCaptureView(collector: modalCollector, content: content))
+        AnyView(SheetCapture(content: content))
     }
 
     @MainActor
@@ -46,6 +44,45 @@ public enum StebeExporterJobRegistry {
         if bridgeCls.responds(to: sel) {
             _ = bridgeCls.perform(sel)
         }
+    }
+}
+
+// A covered sheet keeps laying out behind its child. Give each presentation
+// its own preferences and resolve them in the presenting UIKit hierarchy.
+@MainActor
+private struct SheetCapture: View {
+    let content: AnyView
+    @State private var collector = LiveCaptureCollectorBox()
+
+    var body: some View {
+        StebePreferenceCaptureView(collector: collector, content: content)
+            .background(SheetCoordinateSpace(collector: collector))
+    }
+}
+
+struct SheetCoordinateSpace: UIViewRepresentable {
+    let collector: LiveCaptureCollectorBox
+
+    final class Marker: UIView {
+        var collector: LiveCaptureCollectorBox?
+    }
+
+    func makeUIView(context: Context) -> Marker {
+        let view = Marker()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Marker, context: Context) {
+        view.collector = collector
+    }
+
+    static func find(in view: UIView) -> Marker? {
+        if let marker = view as? Marker { return marker }
+        for child in view.subviews {
+            if let marker = find(in: child) { return marker }
+        }
+        return nil
     }
 }
 
@@ -180,7 +217,6 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         willConnectTo session: UISceneSession,
         options connectionOptions: UIScene.ConnectionOptions
     ) {
-        StebeExporterJobRegistry.activeModalCollector = captureCollector.modalCollector
         StebeExporterJobRegistry.installComponentBoundsBridgeIfPresent()
         #if !targetEnvironment(simulator)
         InvisibleCatalystHost.configureSceneHeadlessState()
@@ -428,7 +464,6 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
                     applyWindowVariantTraits(job, on: window)
                     captureCollector = LiveCaptureCollectorBox()
-                    StebeExporterJobRegistry.activeModalCollector = captureCollector.modalCollector
                     let wrappedRoot = LiveVariantEnvironmentHost(
                         box: envBox,
                         collector: captureCollector,

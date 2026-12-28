@@ -133,9 +133,10 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
         cur_pad = "$cur_pad    "; closes += 1
     }
 
-    if node.kind is "slot" | "block" | "let" {
-        emit_local_value(node, cur_pad, mut out)
-        for ch in node.children { emit_comp_walk_node(ch, ctx, cur_pad, mut uid, mut out) }
+    if node.kind is "slot" | "block" | "let" | "switch" | "case" {
+        let inner = open_collector_scope(node, cur_pad, mut out)
+        for ch in node.children { emit_comp_walk_node(ch, ctx, inner, mut uid, mut out) }
+        close_collector_scope(node, inner, mut out)
     } else if node.kind == "when" {
         if !node.let_name.is_empty() {
             let rhs = map_token_expr(node.let_expr)
@@ -179,7 +180,7 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
             out.push("${cur_pad}    let stebeBeforeFor_$fid = stebeHits.count\n")
             for ch in node.children { emit_comp_walk_node(ch, ctx, "$cur_pad    ", mut uid, mut out) }
             for md in node.mods { for mc in md.children { emit_comp_walk_node(mc, ctx, "$cur_pad    ", mut uid, mut out) } }
-            out.push("${cur_pad}    if stebeExplicitRec.isEmpty && stebeHits.count > stebeBeforeFor_$fid { break }\n${cur_pad}}\n")
+            out.push("${cur_pad}    if !stebeHits.allRows && stebeExplicitRec.isEmpty && stebeHits.count > stebeBeforeFor_$fid { break }\n${cur_pad}}\n")
         }
     } else if node.kind == "view" {
         for md in node.mods {
@@ -191,7 +192,7 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
             for a in node.args {
                 if !a.is_action { continue }
                 let idp = lookup_ctrl_identity(ctx.control_map, ctx.owner_qname, ctx.state_name, a.span, a.action_target)
-                let cid_esc = escape_swift_str(idp.0)
+                let cid_esc = escape_swift_lit(idp.0)
                 let caption = replay_button_label(node, ctx.comps)
                 if ctx.sample {
                     out.push("${cur_pad}stebeMissing.remove(\"${a.action_target}|$cid_esc\")\n")
@@ -212,11 +213,11 @@ priv fn emit_comp_walk_node(node: ViewNode, ctx: CompWalkCtx, pad: str, mut uid:
                 if a.label != "to" { continue }
                 if ctx.sample {
                     let idp = lookup_ctrl_identity(ctx.control_map, ctx.owner_qname, ctx.state_name, a.span, a.root_ident)
-                    out.push("${cur_pad}stebeMissing.remove(\"${a.root_ident}|${escape_swift_str(idp.0)}\")\n")
+                    out.push("${cur_pad}stebeMissing.remove(\"${a.root_ident}|${escape_swift_lit(idp.0)}\")\n")
                 } else if ctx.eff_params.lookup(a.root_ident) is .Some(ep) {
                     let idp = lookup_ctrl_identity(ctx.control_map, ctx.owner_qname, ctx.state_name, a.span, a.root_ident)
-                    let cid_esc = escape_swift_str(idp.0)
-                    let lbl_esc = escape_swift_str(idp.1)
+                    let cid_esc = escape_swift_lit(idp.0)
+                    let lbl_esc = escape_swift_lit(idp.1)
                     let raw_a = extract_call_arg(a.expr)
                     let arg_s = if ep.effect_arg_ty.is_empty() { "" } else { ", ${map_token_expr(raw_a)}" }
                     out.push("${cur_pad}${swift_ident(ep.name.text)}(\"$cid_esc\", \"$lbl_esc\", false$arg_s)\n")
@@ -263,7 +264,7 @@ priv fn emit_comp_child_call(node: ViewNode, child: ComponentDecl, ctx: CompWalk
             let action = if a.is_action { a.action_target.clone() } else { a.expr.clone() }
             let args = "id, _, _"
             for _i in 0..count_type_args(p.effect_arg_ty) { args.push(", _") }
-            parts.push("$pn: { $args in stebeMissing.remove(\"${escape_swift_str(action)}|\" + id) }")
+            parts.push("$pn: { $args in stebeMissing.remove(\"${escape_swift_lit(action)}|\" + id) }")
         } else if a.is_action && a.action_target == "dismiss" && p.effect_arg_ty.is_empty() {
             parts.push("$pn: { id, label, _ in stebeDismiss(id, label) }")
         } else if !a.is_action && ctx.eff_params.contains(a.expr) {
@@ -291,7 +292,7 @@ pub fn emit_component_control_collectors(project: CompiledProject, mut out: str)
     let active_collectors = collect_active_collector_comps(modules)
 
     out.push("    private final class StebeHitCounter {\n        enum Input { case tap, left, right, up, down }\n")
-    out.push("        var count = 0\n        let input: Input?\n        init(_ input: Input? = .tap) { self.input = input }\n")
+    out.push("        var count = 0\n        var allRows = false\n        let input: Input?\n        init(_ input: Input? = .tap) { self.input = input }\n")
     out.push("        func accepts(_ value: Input) -> Bool { input == nil || input == value }\n    }\n")
     out.push("    private static func stebeMatchesExplicitRec<T>(_ value: T, _ target: String) -> Bool {\n")
     out.push("        if let s = value as? String { return s == target }\n")

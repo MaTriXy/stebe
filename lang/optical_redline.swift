@@ -48,6 +48,7 @@ struct ScrollOffsetFrameBox: Decodable {
     let step_index: UInt32?
     let offset_y_pt: Double?
     let frame_png_path: String?
+    let pinned_instance_id: String?
 }
 
 struct ScrollRegionBox: Decodable {
@@ -68,14 +69,23 @@ struct ElementBox: Decodable {
     let frame_pt: RectPt
     let swift_component_name: String?
     let rendered_text: String?
-    let intrinsic_text_width_pt: Double?
     let is_text_truncated: Bool?
     let is_clipped: Bool?
     let font_size_pt: Double?
     let is_interactive: Bool?
     let component_instance_id: String?
     let control_id: String?
+    let copy_key: String?
+    let record_id: String?
     let scroll_step_index: UInt32?
+    let design_token_names: [String]?
+
+    var text: String { (rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    var step: UInt32 { scroll_step_index ?? 0 }
+
+    func belongsToComponent(_ id: String) -> Bool {
+        component_instance_id == id || component_instance_id?.hasPrefix(id + "/") == true
+    }
 }
 
 struct ScreenBoxes: Decodable {
@@ -144,6 +154,8 @@ struct OpticalAuditFindingJSON: Encodable {
     let expected_value: String
     let suggested_fix: String
     let scroll_step_index: UInt32
+    let control_id: String
+    let human_label: String
 }
 
 struct ScreenLayoutAuditJSON: Encodable {
@@ -200,6 +212,8 @@ struct OpticalFinding {
     let expectedValue: String
     let fix: String
     let scrollStepIndex: UInt32
+    var controlID = ""
+    var humanLabel = ""
 }
 
 struct Rail {
@@ -420,6 +434,55 @@ func canScrollClearAboveBar(_ rect: RectPt, bar: RectPt, scrollRegions: [ScrollR
     return false
 }
 
+// No two visible pixels inside a text box can have more contrast than
+// its darkest and lightest pixels. A low upper bound warrants inspection.
+// A high bound proves nothing, particularly over photographs or materials.
+private struct TextContrast {
+    private static let linear = (0...255).map { value -> Double in
+        let c = Double(value) / 255
+        return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+    }
+    private let bitmap: CGContext
+    private let scale: Double
+
+    init?(_ file: URL, width: Double, height: Double) {
+        guard width > 0, height > 0,
+              let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              abs(Double(image.width) / width - Double(image.height) / height) < 0.01,
+              Double(image.width) >= width,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let buffer = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                  bytesPerRow: image.width * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        buffer.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        bitmap = buffer
+        scale = Double(image.width) / width
+    }
+
+    func lowRange(in f: RectPt) -> Double? {
+        guard let data = bitmap.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let left = Int(f.x * scale), right = Int(ceil(f.maxX * scale))
+        let top = Int(f.y * scale), bottom = Int(ceil(f.maxY * scale))
+        guard left >= 0, right <= bitmap.width, top >= 0, bottom <= bitmap.height,
+              left < right, top < bottom else { return nil }
+        var high = 0.0, low = 1.0
+        for y in top..<bottom {
+            var pixel = data.advanced(by: y * bitmap.bytesPerRow + 4 * left)
+            for _ in left..<right {
+                guard pixel[3] == 255 else { return nil }
+                let lum = 0.2126 * Self.linear[Int(pixel[0])] + 0.7152 * Self.linear[Int(pixel[1])]
+                    + 0.0722 * Self.linear[Int(pixel[2])]
+                high = max(high, lum)
+                low = min(low, lum)
+                if high + 0.05 >= 2 * (low + 0.05) { return nil }
+                pixel += 4
+            }
+        }
+        return (high + 0.05) / (low + 0.05)
+    }
+}
+
 func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScreenSpec? = nil) throws -> ScreenAudit {
     let boxData = try Data(contentsOf: baseDir.appendingPathComponent(entry.element_boxes_json_path))
     let screen = try JSONDecoder().decode(ScreenBoxes.self, from: boxData)
@@ -489,13 +552,33 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
 
     let scrollRegions = screen.scroll_regions ?? []
     let componentInstances = screen.component_instances ?? []
+    let components = Dictionary(componentInstances.compactMap { instance -> (String, ComponentInstanceBox)? in
+        guard let id = instance.instance_id, !id.isEmpty else { return nil }
+        return (id, instance)
+    }, uniquingKeysWith: { first, _ in first })
+
+    func componentName(_ element: ElementBox) -> String {
+        components[element.component_instance_id ?? ""]?.component_name ?? element.swift_component_name ?? ""
+    }
+
+    func context(_ element: ElementBox) -> String {
+        var parts = [componentName(element)]
+        let row = components[element.component_instance_id ?? ""]?.record_id
+        if let record = element.record_id?.isEmpty == false ? element.record_id : row, !record.isEmpty {
+            parts.append("record \(record)")
+        }
+        parts += element.design_token_names ?? []
+        if element.step > 0 { parts.append("scroll step \(element.step)") }
+        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
 
     // Measure collisions in a common frame. A lazy row from a later scroll
     // offset never occupies the same screen as the initial set of rows.
     let initialElements = screen.elements.filter { ($0.scroll_step_index ?? 0) == 0 }
-    let rawTextBoxes = initialElements.filter { el in
-        let t = (el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty && el.frame_pt.width > 2 && el.frame_pt.height > 2
+    let rawTextBoxes = screen.elements.filter { el in
+        guard !el.text.isEmpty && el.text != "SwiftUI.Text" && el.text != "[clipped text]"
+            && el.swift_component_name != "SwiftUI.Control"
+            && el.frame_pt.width > 2 && el.frame_pt.height > 2
             && el.frame_pt.y >= 0 && el.frame_pt.maxY <= H + 2 else { return false }
         if isElementPartOfFixedChrome(el)
             || isNativeBackButtonInnerElement(el, allElements: screen.elements)
@@ -528,25 +611,28 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         let combined = (el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let f = el.frame_pt
         let enclosedChildren = rawTextBoxes.filter { other in
-            guard other.node_id != el.node_id, other.is_interactive != true else { return false }
+            guard other.step == el.step, other.node_id != el.node_id, other.is_interactive != true else { return false }
             let ot = (other.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !ot.isEmpty, combined.contains(ot) else { return false }
             return rectContains(f, other.frame_pt, tolerance: 2.0)
         }
         return enclosedChildren.count >= 2 || enclosedChildren.contains {
             isDescendant($0, of: el) || (el.control_id?.isEmpty == false && $0.control_id == el.control_id)
+                || (el.component_instance_id?.isEmpty == false && $0.component_instance_id == el.component_instance_id)
         }
     }.map(\.node_id))
+    let measuredText = screen.elements.filter {
+        $0.swift_component_name != "SwiftUI.Control" && !spokenLabels.contains($0.node_id)
+    }
     let textBoxes = rawTextBoxes.filter { !spokenLabels.contains($0.node_id) }
 
     // 0. Measurement coverage honesty — recompute observed elements directly from `elements[]`,
     //    NEVER trust JSON counters or unattributed placeholder strings!
-    let trimmedElementTexts = screen.elements.filter { !spokenLabels.contains($0.node_id) }.map {
-        ($0.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    let actualRealTextCount = UInt32(trimmedElementTexts.filter {
+    let trimmedElementTexts = measuredText.map(\.text)
+    let realTexts = trimmedElementTexts.filter {
         !$0.isEmpty && $0 != "SwiftUI.Text" && $0 != "[clipped text]"
-    }.count)
+    }
+    let actualRealTextCount = UInt32(realTexts.count)
     let placeholderTextCount = UInt32(trimmedElementTexts.filter {
         $0 == "SwiftUI.Text"
     }.count)
@@ -644,7 +730,9 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
             requiredCounts[shortExp, default: 0] += 1
         }
         var observedCompCounts: [String: Int] = [:]
+        var counted = Set<String>()
         for inst in componentInstances {
+            if let id = inst.instance_id, !id.isEmpty, !counted.insert(id).inserted { continue }
             if let cname = inst.component_name?.trimmingCharacters(in: .whitespacesAndNewlines), !cname.isEmpty {
                 let shortObs = cname.split(separator: ".").last.map(String.init) ?? cname
                 observedCompCounts[shortObs, default: 0] += 1
@@ -730,11 +818,11 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         .filter { !$0.isEmpty }
     let alternatives = expectedSpec?.text_alternatives ?? []
     if !expectedTexts.isEmpty || !alternatives.isEmpty {
-        let obsLower = Set(trimmedElementTexts.map { $0.lowercased() })
+        let obsLower = Set(realTexts.map { $0.lowercased() })
         var missingTexts: [String] = []
         for expT in expectedTexts {
             let low = expT.lowercased()
-            if !obsLower.contains(low) && !obsLower.contains(where: { $0.contains(low) }) {
+            if !obsLower.contains(low) {
                 missingTexts.append(expT)
             }
         }
@@ -763,45 +851,130 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         }
     }
 
-    // 1. Text truncation (TEXT_TRUNCATED) and narrow-glyph clipping (TEXT_CLIPPED)
-    for tb in textBoxes {
-        let txt = (tb.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if tb.is_text_truncated == true || txt.contains("…") {
+    // A scroll view may lay out a truncated row below the initial viewport.
+    // The native layout flags remain evidence there. An authored ellipsis
+    // (e.g. "Search…") does not by itself establish truncation.
+    for tb in measuredText where tb.is_text_truncated == true || tb.is_clipped == true {
+        let f = tb.frame_pt
+        let box = "\(Int(f.width))x\(Int(f.height))pt"
+        let label = tb.text.isEmpty || tb.text == "SwiftUI.Text" ? "unattributed text" : "\"\(tb.text)\""
+        let subject = [context(tb), label].filter { !$0.isEmpty }.joined(separator: " · ")
+        if tb.is_text_truncated == true {
+            // Give the agent the nearest inline neighbour in this row.
+            // Geometry alone cannot say which view caused the constraint.
+            let neighbour = measuredText.filter { other in
+                guard let id = tb.component_instance_id, !id.isEmpty, id == other.component_instance_id,
+                      other.node_id != tb.node_id, other.step == tb.step, !other.text.isEmpty, other.text != "SwiftUI.Text",
+                      other.frame_pt.x >= f.maxX - 0.5 else { return false }
+                return min(f.maxY, other.frame_pt.maxY) - max(f.y, other.frame_pt.y) > 2
+            }.min { $0.frame_pt.x < $1.frame_pt.x }
+            let beside = neighbour.map { " beside \"\($0.text.prefix(48))\" (\(Int($0.frame_pt.width))pt)" } ?? ""
             findings.append(OpticalFinding(
                 severity: .error,
                 code: "TEXT_TRUNCATED",
-                rect: tb.frame_pt,
+                rect: f,
                 affectedNodeId: tb.node_id,
-                affectedComponentName: tb.swift_component_name ?? "",
-                detail: "\"\(txt)\" truncated at (\(Int(tb.frame_pt.x)),\(Int(tb.frame_pt.y)))",
-                measuredValue: "\(Int(tb.frame_pt.width))pt",
-                expectedValue: "\(Int(tb.intrinsic_text_width_pt ?? tb.frame_pt.width))pt",
-                fix: "widen container, remove competing inline chip, or allow native toolbar pill sizing",
-                scrollStepIndex: 0
+                affectedComponentName: componentName(tb),
+                detail: "\(subject) truncated in \(box) at (\(Int(f.x)),\(Int(f.y)))\(beside)",
+                measuredValue: box,
+                expectedValue: "full text",
+                fix: isElementPartOfFixedChrome(tb)
+                    ? "move the full title into wrapping content or free space in the bar"
+                    : "use overflow: wrap on the role and let the row grow, or stack the inline content when it cannot fit",
+                scrollStepIndex: tb.step
             ))
         }
         if tb.is_clipped == true {
-            let intrinsicW = tb.intrinsic_text_width_pt ?? tb.frame_pt.width
             findings.append(OpticalFinding(
                 severity: .error,
                 code: "TEXT_CLIPPED",
-                rect: tb.frame_pt,
+                rect: f,
                 affectedNodeId: tb.node_id,
-                affectedComponentName: tb.swift_component_name ?? "",
-                detail: "\"\(txt)\" clipped inside \(Int(tb.frame_pt.width))x\(Int(tb.frame_pt.height))pt bounds (intrinsic width \(Int(intrinsicW))pt)",
-                measuredValue: "\(Int(tb.frame_pt.width))x\(Int(tb.frame_pt.height))pt",
-                expectedValue: ">=\(Int(ceil(intrinsicW)))pt",
-                fix: "widen container or apply .fixedSize() so glyph bounds fit without clipping",
-                scrollStepIndex: 0
+                affectedComponentName: componentName(tb),
+                detail: "\(subject) clipped inside \(box) at (\(Int(f.x)),\(Int(f.y)))",
+                measuredValue: box,
+                expectedValue: "full glyph bounds",
+                fix: "remove the constraining frame or allow the text to grow vertically",
+                scrollStepIndex: tb.step
             ))
         }
+    }
+
+    if let file = entry.reference_png_path,
+       let pixels = TextContrast(baseDir.appendingPathComponent(file), width: W, height: H) {
+        for label in textBoxes where label.step == 0 && label.design_token_names?.isEmpty == false {
+            // Accessibility frames and SwiftUI layout anchors describe
+            // control or proposal bounds. Only measure painted layers.
+            guard label.swift_component_name == "CGDrawingLayer" || label.swift_component_name == "_UILabelLayer" else { continue }
+            // The first viewport cannot measure the unobscured colour
+            // of a row under a floating bar, or a native input's placeholder.
+            if let parent = elementById[label.parent_node_id ?? ""], label.copy_key?.isEmpty == false,
+               parent.swift_component_name?.contains("TextField") == true { continue }
+            if fixedChromeRects.contains(where: { overlapRect(label.frame_pt, $0) != nil }) { continue }
+            guard label.is_interactive != true, let ratio = pixels.lowRange(in: label.frame_pt) else { continue }
+            let bound = String(format: "%.2f:1", ratio)
+            findings.append(OpticalFinding(
+                severity: .warn, code: "LOW_VISIBLE_CONTRAST", rect: label.frame_pt,
+                affectedNodeId: label.node_id, affectedComponentName: componentName(label),
+                detail: "\(context(label)) · “\(label.text.prefix(48))” has at most \(bound) visible contrast",
+                measuredValue: bound, expectedValue: "review below 2:1",
+                fix: "check the actual foreground, background and any covering view in this appearance",
+                scrollStepIndex: 0, humanLabel: label.text
+            ))
+        }
+    }
+
+    // A lazy stack can publish all of its anchors and still paint a blank
+    // screen. Inspect the delivered scroll pixels in content coordinates.
+    // A pinned header has a separate image and never travels with the list.
+    for region in scrollRegions {
+        guard let file = region.full_content_png_path, !file.isEmpty,
+              let offsets = region.offset_frames, let extent = region.max_offset_y_pt,
+              let pixels = TextContrast(baseDir.appendingPathComponent(file), width: W, height: H + extent)
+        else { continue }
+        for label in textBoxes where label.step > 0 && label.swift_component_name == "SwiftUI.Text" {
+            guard let frame = offsets.first(where: { $0.step_index == label.step }),
+                  let offset = frame.offset_y_pt, let owner = label.component_instance_id, !owner.isEmpty else { continue }
+            if let header = frame.pinned_instance_id, !header.isEmpty,
+               owner == header || owner.hasPrefix(header + "/") { continue }
+            let r = label.frame_pt
+            let content = RectPt(x: r.x, y: r.y + offset, width: r.width, height: r.height)
+            guard r.height >= (label.font_size_pt ?? 0), pixels.lowRange(in: content) == 1 else { continue }
+            if coverageStatus == .complete { coverageStatus = .incomplete }
+            findings.append(OpticalFinding(
+                severity: .error, code: "E_CAPTURE_BLIND", rect: r,
+                affectedNodeId: label.node_id, affectedComponentName: componentName(label),
+                detail: "\(context(label)) · no visible text pixels for “\(label.text.prefix(48))”",
+                measuredValue: "uniform luminance", expectedValue: "visible text at the measured position",
+                fix: "check that the row is mounted and its text is visible at this scroll position",
+                scrollStepIndex: label.step, humanLabel: label.text
+            ))
+        }
+    }
+
+    // A wrapping policy can avoid ellipses by stacking one letter per
+    // line. Flag the measured shape, leaving deliberate display type to
+    // design review. Font sizes here are estimates, not glyph counts.
+    for el in textBoxes where el.design_token_names?.isEmpty == false {
+        let f = el.frame_pt
+        guard let size = el.font_size_pt, size > 0, f.width < size * 1.6,
+              f.height > max(4 * size, 4 * f.width), el.text.count >= 6,
+              !el.text.contains("\n") else { continue }
+        findings.append(OpticalFinding(
+            severity: .warn, code: "NARROW_TEXT_COLUMN", rect: f,
+            affectedNodeId: el.node_id, affectedComponentName: componentName(el),
+            detail: "\(context(el)) · “\(el.text.prefix(48))” wraps into a \(Int(f.width))pt column",
+            measuredValue: "\(Int(f.width))×\(Int(f.height))pt", expectedValue: "readable line length",
+            fix: "offer a vertical stack with ViewThatFits or give the text more width",
+            scrollStepIndex: el.step, humanLabel: el.text
+        ))
     }
 
     // 2. Dominant leading vertical rails in content area (leading half of screen; excluding native DatePicker
     //    inline pills, nav bar chrome, and square icon-only accessibility buttons like SF Symbol checkboxes)
     let bodyTexts = textBoxes.filter { el in
         let f = el.frame_pt
-        guard f.y > 48 && f.y < H - 80 && f.x < W * 0.48 else {
+        guard el.step == 0 && f.y > 48 && f.y < H - 80 && f.x < W * 0.48 else {
             return false
         }
         if el.is_interactive == true && el.swift_component_name != "UILabel" && f.width <= 48 && f.height <= 64 {
@@ -820,6 +993,20 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         return true
     }
 
+    let controlFrames = initialElements.compactMap { element -> RectPt? in
+        guard element.control_id?.isEmpty == false else { return nil }
+        return element.frame_pt
+    }
+    // Centred captions can share a button's axis while their leading
+    // edges differ. They neither establish nor drift from a leading rail.
+    let railTexts = bodyTexts.filter { text in
+        let frame = text.frame_pt
+        return !controlFrames.contains { control in
+            rectContains(control, frame) && control.width > frame.width + 4
+                && abs(control.midX - frame.midX) <= 0.5
+        }
+    }
+
     struct RailCluster {
         var sum: Double
         var count: Int
@@ -828,7 +1015,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         var nodeIds: [String]
     }
     var clusters: [RailCluster] = []
-    for tb in bodyTexts.sorted(by: { $0.frame_pt.x < $1.frame_pt.x }) {
+    for tb in railTexts.sorted(by: { $0.frame_pt.x < $1.frame_pt.x }) {
         if let idx = clusters.firstIndex(where: { abs(($0.sum / Double($0.count)) - tb.frame_pt.x) <= 2.0 }) {
             clusters[idx].sum += tb.frame_pt.x
             clusters[idx].count += 1
@@ -876,10 +1063,17 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
 
     // Flag jittery rail drift (2.5pt .. 7.5pt off a strong rail of count >= 3)
     let strongRails = dominantRails.filter { $0.count >= 3 }
-    for tb in bodyTexts where !isNativeBarButtonChrome(tb.swift_component_name) {
+    for tb in railTexts where !isNativeBarButtonChrome(tb.swift_component_name) {
         if let nearest = strongRails.min(by: { abs($0.x - tb.frame_pt.x) < abs($1.x - tb.frame_pt.x) }) {
             let delta = abs(tb.frame_pt.x - nearest.x)
-            if delta >= 2.5 && delta <= 7.5 {
+            // An inset on an unrelated component (e.g. a transient notice)
+            // isn't evidence that another component's rows are misaligned.
+            let related = nearest.memberNodeIds.contains { id in
+                guard let peer = elementById[id] else { return false }
+                return componentName(peer) == componentName(tb)
+                    || !(Set(peer.design_token_names ?? []).isDisjoint(with: tb.design_token_names ?? []))
+            }
+            if related && delta >= 2.5 && delta <= 7.5 {
                 let txt = String((tb.rendered_text ?? "").prefix(28))
                 findings.append(OpticalFinding(
                     severity: .warn,
@@ -899,26 +1093,54 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
 
     // 3. Leading icon alignment
     let iconBoxes = initialElements.filter { el in
-        let t = (el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // A button's control anchor measures its layout, not its glyph.
+        guard el.is_interactive != true, el.swift_component_name != "SwiftUI.Control" else { return false }
         let f = el.frame_pt
-        return t.isEmpty && f.width >= 10 && f.width <= 44 && f.height >= 10 && f.height <= 44
+        return el.text.isEmpty && f.width >= 10 && f.width <= 44 && f.height >= 10 && f.height <= 44
             && abs(f.width - f.height) <= 12 && f.y > 54 && f.y < H - 80
             && !fixedChromeRects.contains(where: { rectContains($0, f) })
             && !isElementPartOfFixedChrome(el)
             && !isNativeBackButtonInnerElement(el, allElements: screen.elements)
+    }
+    // Native menus can own a trailing chevron without a Stebe control ID.
+    // It isn't a leading icon for the caption outside the menu.
+    let iconControls = initialElements.filter { $0.is_interactive == true || $0.control_id?.isEmpty == false }
+    func canLead(_ icon: ElementBox, _ text: ElementBox) -> Bool {
+        (1...28).contains(text.frame_pt.x - icon.frame_pt.maxX) && !iconControls.contains {
+            rectContains($0.frame_pt, icon.frame_pt) && !rectContains($0.frame_pt, text.frame_pt)
+        }
+    }
+
+    // A thumbnail can centre on a column whose title, amount and detail
+    // are sibling components. Use their nearest shared row with the image.
+    func centredOnColumn(_ icon: ElementBox, beside text: ElementBox) -> Bool {
+        guard let id = text.component_instance_id, !id.isEmpty else { return false }
+        let record = components[id]?.record_id
+        let row = components.lazy.filter { key, component in
+            guard text.belongsToComponent(key), component.record_id == record else { return false }
+            if icon.component_instance_id?.isEmpty == false { return icon.belongsToComponent(key) }
+            return rectContains(component.frame_pt, icon.frame_pt)
+        }.max { $0.key.count < $1.key.count }?.key ?? id
+        let column = bodyTexts.filter { peer in
+            abs(peer.frame_pt.x - text.frame_pt.x) <= 1 && peer.belongsToComponent(row)
+                && components[peer.component_instance_id ?? ""]?.record_id == record
+        }
+        guard column.count > 1, let top = column.map({ $0.frame_pt.y }).min(),
+              let bottom = column.map({ $0.frame_pt.maxY }).max() else { return false }
+        return abs(icon.frame_pt.midY - (top + bottom) / 2) <= 4.5
     }
     for tb in bodyTexts {
         let fs = max(11.0, tb.font_size_pt ?? 15.0)
         let isMultiLine = tb.frame_pt.height >= fs * 2.1
         let targetMidY = isMultiLine ? (tb.frame_pt.y + fs * 0.65) : tb.frame_pt.midY
         for ic in iconBoxes {
-            let hGap = tb.frame_pt.x - ic.frame_pt.maxX
-            if hGap >= 1 && hGap <= 28 && ic.frame_pt.maxY >= tb.frame_pt.y - 4 && ic.frame_pt.y <= tb.frame_pt.maxY + 4 {
+            if canLead(ic, tb) && ic.frame_pt.maxY >= tb.frame_pt.y - 4 && ic.frame_pt.y <= tb.frame_pt.maxY + 4 {
+                if centredOnColumn(ic, beside: tb) { continue }
                 let dy = abs(ic.frame_pt.midY - targetMidY)
                 let belongsToCloserLine = bodyTexts.contains { other in
                     other.node_id != tb.node_id
                         && abs(other.frame_pt.x - tb.frame_pt.x) <= 4.0
-                        && abs(ic.frame_pt.midY - other.frame_pt.midY) + 1.0 < dy
+                        && abs(ic.frame_pt.midY - other.frame_pt.midY) + 1.0 < dy && canLead(ic, other)
                 }
                 if belongsToCloserLine { continue }
                 if isMultiLine && dy > 9.0 {
@@ -936,7 +1158,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
                         scrollStepIndex: 0
                     ))
                     break
-                } else if !isMultiLine && (dy > 4.5 || hGap > 22.0) {
+                } else if !isMultiLine && dy > 4.5 {
                     let txt = String((tb.rendered_text ?? "").prefix(26))
                     findings.append(OpticalFinding(
                         severity: .warn,
@@ -944,10 +1166,10 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
                         rect: ic.frame_pt,
                         affectedNodeId: ic.node_id,
                         affectedComponentName: ic.swift_component_name ?? "",
-                        detail: "icon beside \"\(txt)\" has dy=\(String(format: "%.1f", dy))pt, gap=\(String(format: "%.1f", hGap))pt",
-                        measuredValue: "dy=\(String(format: "%.1f", dy))pt, gap=\(String(format: "%.1f", hGap))pt",
-                        expectedValue: "dy<=4.5pt, gap<=22.0pt",
-                        fix: "use native Label or tight HStack(alignment: .center) spacing so icon and text align cleanly",
+                        detail: "icon beside \"\(txt)\" is \(String(format: "%.1f", dy))pt off the label’s vertical centre",
+                        measuredValue: "dy=\(String(format: "%.1f", dy))pt",
+                        expectedValue: "dy<=4.5pt",
+                        fix: "use native Label or HStack(alignment: .center) to align the icon with its label",
                         scrollStepIndex: 0
                     ))
                     break
@@ -978,34 +1200,49 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
             duplicateTargets.insert(button.node_id)
         }
     }
+    let anchors = targets.filter { $0.swift_component_name == "SwiftUI.Control" }
     for el in targets where !duplicateTargets.contains(el.node_id) {
         let f = el.frame_pt
-        if f.width > 1 && f.height > 1 && f.y >= 44 && f.maxY <= H + 2 {
-            if f.width < 43.5 || f.height < 43.5 {
-                let label = (el.rendered_text ?? el.swift_component_name ?? el.node_id)
-                findings.append(OpticalFinding(
-                    severity: .error,
-                    code: "SMALL_HIT_TARGET",
-                    rect: f,
-                    affectedNodeId: el.node_id,
-                    affectedComponentName: el.swift_component_name ?? "",
-                    detail: "interactive \"\(String(label.prefix(24)))\" is \(Int(f.width))x\(Int(f.height))pt (< 44pt Apple HIG floor)",
-                    measuredValue: "\(Int(f.width))x\(Int(f.height))pt",
-                    expectedValue: ">=44x44pt",
-                    fix: "expand hit region to at least 44x44pt via .frame(minWidth: 44, minHeight: 44) or native toolbar/control chrome",
-                    scrollStepIndex: el.scroll_step_index ?? 0
-                ))
-            }
+        guard f.width > 1, f.height > 1, f.y >= 44, f.maxY <= H + 2,
+              f.width < 43.5 || f.height < 43.5 else { continue }
+        let cls = el.swift_component_name ?? ""
+        let unbound = (el.control_id ?? "").isEmpty
+        if unbound && (cls == "AccessibilityNode" || cls.contains("UIButton")),
+           anchors.contains(where: { $0.step == el.step && $0.frame_pt == f }) { continue }
+        // A spoken label's accessibility bounds can be smaller than its
+        // button. Neither rectangle establishes the recogniser's hit area.
+        let smallAX = unbound && cls == "AccessibilityNode" && anchors.contains {
+            $0.step == el.step && rectContains($0.frame_pt, f, tolerance: 0)
         }
+        let label = el.text.isEmpty ? (el.control_id ?? "") : String(el.text.prefix(36))
+        let subject = [context(el), label].filter { !$0.isEmpty }.joined(separator: " · ")
+        let size = "\(Int(f.width))x\(Int(f.height))pt"
+        let kind = smallAX ? "accessibility frame inside a larger control (hit area unverified)" : "control bounds (hit area unverified)"
+        findings.append(OpticalFinding(
+            severity: smallAX ? .warn : .error,
+            code: smallAX ? "SMALL_ACCESSIBILITY_FRAME" : "SMALL_HIT_TARGET",
+            rect: f,
+            affectedNodeId: el.node_id,
+            affectedComponentName: componentName(el),
+            detail: "\(subject) \(kind) \(size) at (\(Int(f.x)),\(Int(f.y)))",
+            measuredValue: size,
+            expectedValue: ">=44x44pt",
+            fix: smallAX ? "check the accessibility frame separately from the tappable area" :
+                "give the button label a 44pt minimum frame and include that frame in its content shape",
+            scrollStepIndex: el.step,
+            controlID: el.control_id ?? "",
+            humanLabel: el.text
+        ))
     }
 
-    // 3c. Compact badge/pill text wrapping awkwardly across multiple lines
+    // Geometry alone cannot distinguish a compact badge from a label
+    // deliberately wrapped by its role. Keep this as a design suggestion.
     for tb in bodyTexts where (tb.font_size_pt ?? 0) > 0 && !isNativeBarButtonChrome(tb.swift_component_name) {
         let txt = (tb.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let fs = max(9.0, tb.font_size_pt ?? 13.0)
         if txt.count >= 4 && txt.count <= 16 && tb.frame_pt.width < 96 && tb.frame_pt.height > fs * 2.0 {
             findings.append(OpticalFinding(
-                severity: .error,
+                severity: .warn,
                 code: "WRAPPED_BADGE",
                 rect: tb.frame_pt,
                 affectedNodeId: tb.node_id,
@@ -1013,14 +1250,14 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
                 detail: "compact label \"\(txt)\" wrapped into \(Int(tb.frame_pt.width))x\(Int(tb.frame_pt.height))pt box",
                 measuredValue: "\(Int(tb.frame_pt.width))x\(Int(tb.frame_pt.height))pt",
                 expectedValue: "single-line height <= \(Int(fs * 2.0))pt",
-                fix: "apply .fixedSize(horizontal: true, vertical: false) or widen badge container",
+                fix: "if this is a single-line badge, give it more room or move it below the title",
                 scrollStepIndex: 0
             ))
         }
     }
 
     // 4. Horizontal dividers starting halfway under leading icons
-    let dividers = screen.elements.filter { el in
+    let dividers = initialElements.filter { el in
         let t = (el.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let f = el.frame_pt
         return t.isEmpty && f.height > 0 && f.height <= 1.5 && f.width >= 120 && f.width < W - 4 && f.y > 60 && f.y < H - 60
@@ -1034,7 +1271,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
             return iconBoxes.contains { icon in
                 let f = icon.frame_pt
                 return abs(f.midY - label.midY) <= 5 && abs(f.x - dv.frame_pt.x) < 8 &&
-                    (1...28).contains(label.x - f.maxX)
+                    canLead(icon, text)
             }
         }
         if let textRail = iconLabels.map({ $0.frame_pt.x }).min(), abs(dv.frame_pt.x - textRail) > 8 {
@@ -1148,23 +1385,18 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         }
     }
 
-    // 5. Text-vs-text overlap / floating chrome collision
-    var reportedPairs = Set<String>()
+    // 5. Compare text within one scroll observation at a time.
     for i in 0..<textBoxes.count {
         for j in (i + 1)..<textBoxes.count {
             let a = textBoxes[i], b = textBoxes[j]
-            let ta = (a.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let tb = (b.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if ta == tb { continue }
-            if (a.scroll_step_index ?? 0) != (b.scroll_step_index ?? 0) { continue }
+            guard a.step == b.step, let ov = overlapRect(a.frame_pt, b.frame_pt),
+                  ov.width > 6, ov.height > 6 else { continue }
+            // A painted label and its accessibility mirror can differ in
+            // size. Two separate rows can genuinely show the same string.
+            if a.text == b.text && a.component_instance_id == b.component_instance_id { continue }
             if a.parent_node_id == b.node_id || b.parent_node_id == a.node_id { continue }
             if isNativeFormOrSystemInputChrome(a, byId: elementById, datePickerRects: datePickerRects)
                 || isNativeFormOrSystemInputChrome(b, byId: elementById, datePickerRects: datePickerRects)
-            {
-                continue
-            }
-            if (isNativeBarButtonChrome(a.swift_component_name) || isNativeBackButtonInnerElement(a, allElements: screen.elements))
-                && (isNativeBarButtonChrome(b.swift_component_name) || isNativeBackButtonInnerElement(b, allElements: screen.elements))
             {
                 continue
             }
@@ -1175,30 +1407,18 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
                 guard pinnedA != pinnedB else { return false }
                 return canScrollClearAboveBar(pinnedA ? b.frame_pt : a.frame_pt, bar: bar, scrollRegions: [region])
             }) { continue }
-            if isElementPartOfFixedChrome(a) && canScrollClearAboveBar(b.frame_pt, bar: a.frame_pt, scrollRegions: scrollRegions) {
-                continue
-            }
-            if isElementPartOfFixedChrome(b) && canScrollClearAboveBar(a.frame_pt, bar: b.frame_pt, scrollRegions: scrollRegions) {
-                continue
-            }
-            if let ov = overlapRect(a.frame_pt, b.frame_pt), ov.width > 6 && ov.height > 6 {
-                let key = "\(min(ta, tb))|\(max(ta, tb))"
-                if reportedPairs.insert(key).inserted {
-                    let isBar = a.frame_pt.y > H - 96 || b.frame_pt.y > H - 96
-                    findings.append(OpticalFinding(
-                        severity: .error,
-                        code: isBar ? "BAR_OVERLAP" : "TEXT_OVERLAP",
-                        rect: ov,
-                        affectedNodeId: a.node_id,
-                        affectedComponentName: a.swift_component_name ?? "",
-                        detail: "\"\(String(ta.prefix(20)))\" collides with \"\(String(tb.prefix(20)))\" (\(Int(ov.width))x\(Int(ov.height))pt)",
-                        measuredValue: "\(Int(ov.width))x\(Int(ov.height))pt overlap",
-                        expectedValue: "0pt overlap",
-                        fix: isBar ? "add bottom safe-area inset or use native List/ScrollView inset behind floating TabView" : "separate sibling frames or increase container width",
-                        scrollStepIndex: 0
-                    ))
-                }
-            }
+            findings.append(OpticalFinding(
+                severity: .error,
+                code: "TEXT_OVERLAP",
+                rect: ov,
+                affectedNodeId: a.node_id,
+                affectedComponentName: componentName(a),
+                detail: "\(context(a)) · \"\(a.text.prefix(24))\" overlaps \"\(b.text.prefix(24))\" (\(Int(ov.width))x\(Int(ov.height))pt)",
+                measuredValue: "\(Int(ov.width))x\(Int(ov.height))pt overlap",
+                expectedValue: "0pt overlap",
+                fix: "check that both layers should be visible together, then separate their frames",
+                scrollStepIndex: a.step
+            ))
         }
     }
 
@@ -1261,7 +1481,9 @@ func buildStructuredReport(_ audits: [ScreenAudit], buildId: String) -> LayoutAu
                 measured_value: f.measuredValue,
                 expected_value: f.expectedValue,
                 suggested_fix: f.fix,
-                scroll_step_index: f.scrollStepIndex
+                scroll_step_index: f.scrollStepIndex,
+                control_id: f.controlID,
+                human_label: f.humanLabel
             ))
         }
         screenReports.append(ScreenLayoutAuditJSON(
@@ -1389,7 +1611,7 @@ func renderRedlineSheet(_ audits: [ScreenAudit], cols: Int, destPath: String) th
             line.stroke()
         }
 
-        for f in a.findings {
+        for f in a.findings where f.scrollStepIndex == 0 {
             let fx = imgRect.minX + CGFloat(f.rect.x) * scaleX
             let fy = imgRect.maxY - CGFloat(f.rect.maxY) * scaleY
             let fw = max(6, CGFloat(f.rect.width) * scaleX)

@@ -4,6 +4,75 @@ priv fn compile_review(source: str) -> CompiledProject fails { Problem } {
     compile_modules([parse_module("Library.stebe", source)?])?
 }
 
+test "selection styling checks the colours used, including surfaces supplied by a caller" {
+    let source = r#"module Shelf;
+tokens {
+    color ink system.label;
+    color paper system.background;
+    color panel system.secondaryBackground;
+    color tint #D0F0FA #D0F0FA;
+    color badgeInk #151515 #151515;
+}
+struct ToggleBook: View {
+    let title: String
+    let selected: Bool
+    let change: () -> Void
+    var body: some View {
+        Button(action: change) {
+            Text(title)
+                .foregroundStyle(selected ? color.paper : color.ink)
+                .background(selected ? color.ink : color.paper, in: Capsule())
+        }
+    }
+}
+component ShelfRow(title: String, selected: Bool, change: effect()) {
+    HStack {
+        ToggleBook(title: title, selected: selected, change: change)
+        Text(title).foregroundStyle(color.badgeInk).background { Capsule().fill(color.tint) }
+    }
+    .background(color.panel)
+}"#
+    assert compile_review(source)?.warnings.is_empty()
+    let ambiguous = source.replace("system.secondaryBackground", "system.groupedBackground")
+    assert compile_review(ambiguous)?.warnings[0].code == "W_BUTTON_SURFACE"
+    let unreadable = source.replace("selected ? color.paper : color.ink", "color.ink")
+    let risk = compile_review(unreadable)?.warnings[0]
+    assert risk.code == "W_UNVERIFIED_CONTRAST" && risk.message.contains("selected")
+    let badge = source.replace("foregroundStyle(color.badgeInk)", "foregroundStyle(color.ink)")
+    let dark = compile_review(badge)?.warnings[0]
+    assert dark.code == "W_UNVERIFIED_CONTRAST" && dark.message.contains("dark")
+    let identical = source.replace("foregroundStyle(color.badgeInk)", "foregroundStyle(color.tint)")
+    assert compile_error([("Shelf.stebe", identical)]).contains("E_CONTRAST")
+}
+
+test "a nearer role can override the title ink supplied by a caller in just one appearance" {
+    let style = r#"module Shelf;
+tokens {
+    color background #FFFFFF #FFFFFF;
+    color heading #CCCCCC #FFFFFF;
+    color active #111111 #111111;
+    type body .body rank 2;
+}
+role nameStyle { type: body; color: heading; }
+component Heading(name: String) {
+    Text(name).role(nameStyle)
+}
+component Entry(name: String) {
+    VStack { Heading(name: name) }
+        .foregroundStyle(color.active)
+        .background(color.background)
+}
+"#
+    assert compile_error([("Shelf.stebe", style.clone())]).contains("E_CONTRAST")
+    let safe = style.replace(".role(nameStyle)", ".foregroundStyle(color.active).role(nameStyle)")
+    assert compile_review(safe)?.warnings.is_empty()
+    let forced = style.replace(".background(color.background)", ".background(color.background).environment(\\.colorScheme, .light)")
+    let light = compile_review(forced)?
+    assert light.warnings.len() == 1 && light.warnings[0].message.contains("light")
+    let variant = "$safe\nvariant Alternate of Heading { Text(name).role(nameStyle) }"
+    assert compile_error([("Shelf.stebe", variant)]).contains("E_CONTRAST")
+}
+
 test "warn when the only route to a sheet is a context menu, even through a forwarded callback" {
     let source = r#"module Library;
 copy Words { edit = "Change"; done = "Done"; }
@@ -90,7 +159,7 @@ struct CatalogRow: View {
     for c in compiled.modules[0].components { comps.insert(c.name.text.clone(), c.clone()) }
     let button = compiled.modules[0].components[1].body
     assert replay_button_label(button, comps) == "stebeTextString(book.title)"
-    for replacement in ["Text(value).hidden()", "if ready { Text(value) }", "Text(value).privacySensitive()"] {
+    for replacement in ["Text(value).hidden()", "Text(value).opacity(0)", "if ready { Text(value) }", "Text(value).privacySensitive()"] {
         let changed = parse_module("Library.stebe", source.replace("Text(value)", replacement))?
         comps.insert("Line", changed.components[0].clone())
         assert nested_button_title(button, comps).is_empty()

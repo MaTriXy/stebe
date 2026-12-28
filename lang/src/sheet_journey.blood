@@ -19,7 +19,7 @@ fn sheet_named(modules: Vec<StebeModule>, qualified: str) -> Option<ComponentDec
     .None
 }
 
-fn enter_sheet(modules: Vec<StebeModule>, action: SheetAction, parent: str) -> SheetCaller fails { Problem } {
+fn enter_sheet(modules: Vec<StebeModule>, action: SheetAction, parent: str, inputs: Vec<ViewArg>) -> SheetCaller fails { Problem } {
     let child = ""
     for m in modules {
         for c in m.components {
@@ -31,7 +31,20 @@ fn enter_sheet(modules: Vec<StebeModule>, action: SheetAction, parent: str) -> S
     for a in action.args {
         if a.expr is "true" | "false" { bools.insert(a.label.clone(), a.expr == "true") }
     }
-    SheetCaller { name: child_site(parent, action.name.text), qualified: move child, args: action.args.clone(), bools: move bools, is_new: "" }
+    let args = action.args.clone()
+    let .Some(sheet) = sheet_named(modules, child) else { fail err(action.target.span, "E_SHEET_REF", "unknown child sheet") }
+    for i in 0..args.len() {
+        let effect = for p in sheet.params { if p.name.text == args[i].label && p.is_effect { break true } } else { false }
+        if !effect { continue }
+        for input in inputs {
+            if args[i].expr == input.label {
+                args[i].expr = input.expr.clone()
+                args[i].sheet_command = input.sheet_command.clone()
+                break
+            }
+        }
+    }
+    SheetCaller { name: child_site(parent, action.name.text), qualified: move child, args: move args, bools: move bools, is_new: "" }
 }
 
 struct SheetLocation {
@@ -46,7 +59,6 @@ fn resolve_sheet_control(st: JourneyStep, location: SheetLocation,
                          controls: Vec<WiredControlEdge>, args: Vec<ViewArg>, copy: Map<str, str>,
                          is_new: str, move travel: SheetStep) -> ResolvedJourneyStep fails { Problem } {
     let wc = controls[0]
-    let saved = for pa in args { if pa.label == st.target { break pa.expr.clone() } } else { "" }
     check_expected_failure(st, wc)?
     let dismiss = st.kind.text == "dismiss"
     let action = if dismiss { "dismiss" } else { st.target.clone() }
@@ -60,7 +72,12 @@ fn resolve_sheet_control(st: JourneyStep, location: SheetLocation,
     rs.control_id = wc.control_id.clone()
     rs.expected_modal_case = location.modal.clone()
     rs.step_value = st.value.clone()
-    rs.sheet_save_effect = move saved
+    for a in args {
+        if a.label != st.target { continue }
+        rs.sheet_save_effect = a.expr.clone()
+        rs.sheet_command = a.sheet_command.clone()
+        break
+    }
     rs.expected_failure = st.expected_failure.clone()
     if !st.expected_failure.is_empty() { rs.state_summary = resolve_label(feedback_copy(wc.feedback, st.expected_failure), st.expected_failure, copy) }
     rs.control_action_arg = raw_action_arg(wc.action_arg)

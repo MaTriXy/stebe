@@ -1,0 +1,47 @@
+namespace stebe
+
+test "an imported wrap role owns the full product name across rows" {
+    let style = r#"module Style;
+export tokens { type caption .subheadline rank 1; }
+export role productName {
+    type: caption;
+    overflow: wrap;
+}
+"#
+    let row = r#"module Shop;
+import Style;
+export component ProductRow(name: String, price: String) {
+    HStack { Text(name).role(productName); Text(price); }
+}
+"#
+    let source = format_stebe_source("Style.stebe", style)?
+    assert source.contains("overflow: wrap;") && format_stebe_source("Style.stebe", source)? == source
+    let project = compile_modules([parse_module("Style.stebe", source)?, parse_module("Shop.stebe", row)?])?
+    let swift = emit_module_swift(project.modules[0], project, "base")
+    assert swift.contains(".lineLimit(nil)") && swift.contains(".fixedSize(horizontal: false, vertical: true)")
+    assert swift.contains("Style.productName")
+    assert format_app_sig(project.modules).contains("type=caption overflow=wrap")
+    assert format_text_map(project, "base").contains("overflow=wrap")
+    assert format_impact(project, "Style.productName").contains("component Shop.ProductRow")
+    assert format_impact(project, "productName").contains("component Shop.ProductRow")
+    for modifier in [".lineLimit(1)", ".truncationMode(.tail)", ".fixedSize()", ".minimumScaleFactor(0.5)"] {
+        for expr in ["$modifier.role(productName)", ".role(productName)$modifier"] {
+            let bad = row.replace(".role(productName)", expr)
+            let error = compile_error([("Style.stebe", style.clone()), ("Shop.stebe", move bad)])
+            assert error.contains("E_ROLE_OVERFLOW") && error.contains("Style.productName")
+        }
+    }
+    let limit = style.replace("overflow: wrap;", "lineLimit: 2;")
+    let capped = compile_modules([parse_module("Style.stebe", limit)?, parse_module("Shop.stebe", row)?])?
+    assert emit_module_swift(capped.modules[0], capped, "base").contains(".lineLimit(2)")
+    let (report, regression) = compare_projects(project, capped)
+    assert regression && report.contains("removed overflow=wrap from visual role Style.productName")
+}
+
+test "roles cannot select contradictory or unknown overflow policies" {
+    for policy in ["overflow: wrap; lineLimit: 1;", "lineLimit: 1; overflow: wrap;",
+                   "overflow: wrap; overflow: wrap;", "overflow: wrpa;", "lineLimit: 0;"] {
+        let source = "module Style; tokens { type caption .caption rank 1; } role productName { type: caption; $policy }"
+        assert compile_error([("Style.stebe", move source)]).contains("E_ROLE_OVERFLOW")
+    }
+}

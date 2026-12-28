@@ -119,7 +119,7 @@ pub fn Parser.parse_role(mut p: Parser, exported: bool) -> RoleDecl fails { Prob
     let uppercase = false
     let tabular = false
     let strikethrough = false
-    let line_limit = 0u64
+    let overflow: RoleOverflow = .Inherit
 
     while !p.eat("}") {
         let field = p.expect_ident()?
@@ -132,8 +132,20 @@ pub fn Parser.parse_role(mut p: Parser, exported: bool) -> RoleDecl fails { Prob
             tabular = p.expect_ident()?.text == "true"
         } else if field.text == "strikethrough" {
             strikethrough = p.expect_ident()?.text == "true"
-        } else if field.text == "lineLimit" {
-            line_limit = p.expect_number()?
+        } else if field.text is "lineLimit" | "overflow" {
+            if overflow != .Inherit {
+                fail err(field.span, "E_ROLE_OVERFLOW",
+                    "role '${name.text}' must choose one overflow policy: overflow: wrap or lineLimit: N")
+            }
+            if field.text == "lineLimit" {
+                let count = p.expect_number()?
+                if count == 0 { fail err(field.span, "E_ROLE_OVERFLOW", "lineLimit must be positive; use overflow: wrap for unlimited lines") }
+                overflow = .Lines(count)
+            } else {
+                let value = p.expect_ident()?
+                if value.text != "wrap" { fail err(value.span, "E_ROLE_OVERFLOW", "expected overflow: wrap or a positive lineLimit") }
+                overflow = .Wrap
+            }
         } else {
             let val = p.expect_ident()?
             if field.text == "type" { type_tok = .Some(move val) }
@@ -160,7 +172,7 @@ pub fn Parser.parse_role(mut p: Parser, exported: bool) -> RoleDecl fails { Prob
         min_hit_token: move hit_tok, radius_token: move rad_tok,
         pad_h_token: move pad_h_tok, pad_v_token: move pad_v_tok,
         shape_kind: move shape_kind, button_style: move button_style,
-        align_kind: move align_kind, full_width, uppercase, tabular, strikethrough, line_limit,
+        align_kind: move align_kind, full_width, uppercase, tabular, strikethrough, overflow,
     }
 }
 

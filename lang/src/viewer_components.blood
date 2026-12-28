@@ -1,102 +1,85 @@
 namespace stebe
 
-struct ComponentUsageIndex {
-    positions: Map<str, u64>,
-    children: Map<str, Vec<str>>,
+priv fn ordered_refs(names: Set<str>) -> Vec<str> {
+    let result = [name.clone() for name in names.items_view()]
+    result.sort()
+    move result
 }
 
-fn index_components(proj: CompiledProject, mut graph: ApplicationScreenGraph) -> ComponentUsageIndex {
-    let index = ComponentUsageIndex { positions: Map.new<str, u64>(), children: Map.new<str, Vec<str>>() }
-    for m in proj.modules {
-        for c in m.components {
-            let name = "${m.name.text}.${c.name.text}"
-            let calls = Set.new<str>()
-            let roles = Set.new<str>()
-            collect_view_refs(c.body, m, proj.index, mut calls, mut roles)
-            let usage = ReusableComponentUsageRecord {
-                component_name: c.name.text.clone(),
-                definition_location: source_location(m.file_path, c.name.span.line),
-            }
-            let children = Vec.new<str>()
-            for child in calls.items_view() { children.push(child.clone()) }
-            children.sort()
-            for role in roles.items_view() { usage.used_design_token_names.push(role.clone()) }
-            usage.used_design_token_names.sort()
-            index.positions.insert(name.clone(), graph.reusable_components.len())
-            index.children.insert(move name, move children)
-            graph.reusable_components.push(move usage)
-        }
+priv fn component_names(names: Set<str>) -> Vec<str> {
+    let result = [last_segment(name) for name in names.items_view()]
+    result.sort()
+    move result
+}
+
+// Both directions come from the same references. Component lists are
+// direct uses; screen and flow lists include the composed view tree.
+fn record_view_usage(project: CompiledProject, mut graph: ApplicationScreenGraph) {
+    let components = Map.new<str, u64>()
+    let roles = Map.new<str, u64>()
+    let copies = Map.new<str, u64>()
+    for m in project.modules {
         for r in m.roles {
+            let name = "${m.name.text}.${r.name.text}"
+            roles.insert(name.clone(), graph.design_tokens.len())
             graph.design_tokens.push(DesignTokenDeclaration {
-                token_axis: "role", token_name: "${m.name.text}.${r.name.text}",
+                token_axis: "role", token_name: move name,
                 source_location: source_location(m.file_path, r.name.span.line),
             })
         }
         for deck in m.copies {
             for entry in deck.entries {
+                let key = "${deck.name.text}.${entry.key.text}"
+                copies.insert(key.clone(), graph.copy_symbols.len())
                 graph.copy_symbols.push(CopySymbolUsageRecord {
-                    copy_symbol: "${deck.name.text}.${entry.key.text}", preview_text: entry.text.text.clone(),
+                    copy_symbol: move key, preview_text: entry.text.text.clone(),
                     definition_location: source_location(m.file_path, entry.key.span.line),
                 })
             }
         }
     }
-    for name in index.positions.keys_view() {
-        let .Some(pos) = index.positions.lookup(name) else { continue }
-        let .Some(children) = index.children.lookup(name) else { continue }
-        for child in children {
-            let .Some(ci) = index.positions.lookup(child) else { continue }
-            let short_name = graph.reusable_components[ci].component_name.clone()
-            graph.reusable_components[pos].child_component_names.push(move short_name)
-        }
-    }
-    move index
-}
-
-fn record_screen_usage(
-    proj: CompiledProject, binding: AppFlowBinding, plan: StoryboardScreenPlan, index: ComponentUsageIndex,
-    mut site: ScreenSiteDefinition, mut graph: ApplicationScreenGraph,
-) fails { Problem } {
-    let .Some(mi) = proj.index.module_by_name.lookup(binding.ir.module_name) else { return }
-    let m = proj.modules[mi]
-    let roots = Set.new<str>()
-    let roles = Set.new<str>()
-    if plan.presentation_kind == "modal_sheet" {
-        if resolve_visible_symbol(proj.index, m, plan.target_component, "sheet", binding.flow.name.span)? is .Some(q) {
-            let _ = roots.insert(move q)
-        }
-    } else if plan.presentation_kind == "root_screen" || plan.presentation_kind == "pushed_detail" {
-        for vw in binding.flow.views {
-            if vw.state_name.text == plan.name { collect_view_refs(vw.body, m, proj.index, mut roots, mut roles) }
-        }
-    }
-    record_component_tree(move roots, move roles, index, mut site, mut graph)
-}
-
-fn record_component_tree(move roots: Set<str>, move roles: Set<str>, index: ComponentUsageIndex,
-                         mut site: ScreenSiteDefinition, mut graph: ApplicationScreenGraph) {
-    let todo = Vec.new<str>()
-    for q in roots.items_view() { todo.push(q.clone()) }
-    let i = 0u64
-    while i < todo.len() {
-        let name = todo[i].clone()
-        i += 1
-        let .Some(pos) = index.positions.lookup(name) else { continue }
-        site.used_component_names.push(graph.reusable_components[pos].component_name.clone())
-        graph.reusable_components[pos].used_in_screen_site_ids.push(site.screen_site_id.clone())
-        let shared = graph.reusable_components[pos].used_in_screen_site_ids.len() > 1
-        graph.reusable_components[pos].is_shared_across_screens = shared
-        if !vec_contains_str(graph.reusable_components[pos].used_in_flow_ids, site.region_id) {
-            graph.reusable_components[pos].used_in_flow_ids.push(site.region_id.clone())
-        }
-        for role in graph.reusable_components[pos].used_design_token_names { let _ = roles.insert(role.clone()) }
-        if index.children.lookup(name) is .Some(children) {
-            for child in children {
-                if roots.insert(child.clone()) { todo.push(child.clone()) }
+    for m in project.modules {
+        for c in m.components {
+            let name = "${m.name.text}.${c.name.text}"
+            let refs = project.usage.references(name)
+            components.insert(move name, graph.reusable_components.len())
+            graph.reusable_components.push(ReusableComponentUsageRecord {
+                component_name: c.name.text.clone(),
+                definition_location: source_location(m.file_path, c.name.span.line),
+                child_component_names: component_names(refs.components),
+                used_design_token_names: ordered_refs(refs.roles),
+                used_copy_symbols: ordered_refs(refs.copies),
+            })
+            for role in refs.roles.items_view() {
+                if roles.lookup(role) is .Some(i) { graph.design_tokens[i].used_in_component_names.push(c.name.text.clone()) }
+            }
+            for key in refs.copies.items_view() {
+                if copies.lookup(key) is .Some(i) { graph.copy_symbols[i].used_in_component_names.push(c.name.text.clone()) }
             }
         }
     }
-    site.used_component_names.sort()
-    for role in roles.items_view() { site.used_design_token_names.push(role.clone()) }
-    site.used_design_token_names.sort()
+    for j in 0..graph.screen_sites.len() {
+        let site = graph.screen_sites[j].screen_site_id.clone()
+        let flow = graph.screen_sites[j].region_id.clone()
+        let .Some(refs) = project.usage.sites.lookup(site) else { continue }
+        graph.screen_sites[j].used_component_names = component_names(refs.components)
+        graph.screen_sites[j].used_design_token_names = ordered_refs(refs.roles)
+        graph.screen_sites[j].used_copy_symbols = ordered_refs(refs.copies)
+        for name in refs.components.items_view() {
+            let .Some(i) = components.lookup(name) else { continue }
+            graph.reusable_components[i].used_in_screen_site_ids.push(site.clone())
+            graph.reusable_components[i].is_shared_across_screens = graph.reusable_components[i].used_in_screen_site_ids.len() > 1
+            push_unique_str(mut graph.reusable_components[i].used_in_flow_ids, flow)
+        }
+        for role in refs.roles.items_view() {
+            let .Some(i) = roles.lookup(role) else { continue }
+            graph.design_tokens[i].used_in_screen_site_ids.push(site.clone())
+            push_unique_str(mut graph.design_tokens[i].used_in_flow_ids, flow)
+        }
+        for key in refs.copies.items_view() {
+            let .Some(i) = copies.lookup(key) else { continue }
+            graph.copy_symbols[i].used_in_screen_site_ids.push(site.clone())
+            push_unique_str(mut graph.copy_symbols[i].used_in_flow_ids, flow)
+        }
+    }
 }

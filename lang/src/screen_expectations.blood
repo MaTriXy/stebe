@@ -31,7 +31,7 @@ fn adaptive_text(node: ViewNode) -> bool {
     if node.name.text != "ViewThatFits" || node.children.is_empty() { return false }
     for child in node.children {
         if child.name.text != "Text" || child.args.len() != 1 || !child.args[0].label.is_empty() ||
-           child.has_block || !node_visibility_guard(child).is_empty() { return false }
+           child.has_block || !node_render_guard(child).is_empty() { return false }
         for md in child.mods { if md.has_block { return false } }
     }
     true
@@ -59,6 +59,15 @@ priv fn eval_node_exp(
     comps: Map<str, ComponentDecl>,
     visited: Set<str>,
 ) -> (u64, Vec<str>) {
+    if is_const_false(node_render_guard(node)) { return (0u64, Vec.new<str>()) }
+    if node.kind == "switch" {
+        let common = eval_children_exp(node.children[0].children, is_root, comps, visited)
+        for i in 1..node.children.len() {
+            let branch = eval_children_exp(node.children[i].children, is_root, comps, visited)
+            common = (if branch.0 < common.0 { branch.0 } else { common.0 }, intersect_vecs(common.1, branch.1))
+        }
+        return move common
+    }
     if node.kind is "slot" | "block" | "let" {
         return eval_children_exp(node.children, is_root, comps, visited)
     }
@@ -205,6 +214,17 @@ priv fn presentation_children(node: ViewNode) -> Vec<ViewNode> {
     move children
 }
 
+priv fn presentation_style(node: ViewNode) -> Option<str> {
+    let style = ""
+    for md in node.mods {
+        if md.has_block { return .None }
+        if md.name.text is "fixedSize" | "padding" | "role" { continue }
+        if md.name.text != "buttonStyle" || md.args.len() != 1 || !style.is_empty() { return .None }
+        style = fmt_view_arg(md.args[0])
+    }
+    .Some(move style)
+}
+
 priv fn same_presentation(a: ViewNode, b: ViewNode) -> bool {
     if a.kind != b.kind || a.let_name != b.let_name || a.let_expr != b.let_expr ||
         !a.extra_closures.is_empty() || !b.extra_closures.is_empty() ||
@@ -213,11 +233,11 @@ priv fn same_presentation(a: ViewNode, b: ViewNode) -> bool {
     if !(a.name.text is "HStack" | "VStack") || !(b.name.text is "HStack" | "VStack") {
         if a.name.text != b.name.text || a.args.len() != b.args.len() { return false }
         for i in 0..a.args.len() {
-            if a.args[i].label != b.args[i].label || a.args[i].expr != b.args[i].expr { return false }
+            if fmt_view_arg(a.args[i]) != fmt_view_arg(b.args[i]) { return false }
         }
     }
-    for md in a.mods { if md.has_block || !(md.name.text is "fixedSize" | "padding" | "role") { return false } }
-    for md in b.mods { if md.has_block || !(md.name.text is "fixedSize" | "padding" | "role") { return false } }
+    let style = presentation_style(a)
+    if style.is_none() || style != presentation_style(b) { return false }
     let left = presentation_children(a)
     let right = presentation_children(b)
     if left.len() != right.len() { return false }

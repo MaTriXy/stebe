@@ -19,6 +19,7 @@ pub struct WiredFieldControl {
 }
 
 priv struct FieldWalkCtx {
+    titles: Map<str, str> = Map.new<str, str>(),
     owner_qname: str,
     guard_expr: str,
     disabled_expr: str,
@@ -73,11 +74,30 @@ priv fn leaf_field_name(path: str) -> str {
 }
 
 pub fn view_bindings(modules: Vec<StebeModule>) -> ViewBindings {
+    let out = collect_bindings(modules, "base")
+    if !out.problems.is_empty() { return move out }
+    let variants = Set.new<str>()
+    for m in modules {
+        for v in m.variants {
+            if !variants.insert(v.name.text.clone()) { continue }
+            let other = collect_bindings(modules, v.name.text)
+            out.problems.append_move(move other.problems)
+            out.color_pairs.append_move(move other.color_pairs)
+        }
+    }
+    move out
+}
+
+priv fn collect_bindings(modules: Vec<StebeModule>, variant: str) -> ViewBindings {
     let comps = Map.new<str, ComponentDecl>()
     for m in modules {
-        for c in m.components { comps.insert(c.name.text.clone(), c.clone()) }
+        for c in m.components {
+            let component = c.clone()
+            if selected_variant(modules, variant, c.name.text, false) is .Some(v) { component.body = move v.body }
+            comps.insert(c.name.text.clone(), move component)
+        }
     }
-    let out = ViewBindings {}
+    let out = ViewBindings { paint: paint_defaults(modules) }
     for m in modules {
         for c in m.components {
             let ctx = FieldWalkCtx {
@@ -86,18 +106,23 @@ pub fn view_bindings(modules: Vec<StebeModule>) -> ViewBindings {
             }
             let vis = Set.new<str>()
             let _ = vis.insert(c.name.text.clone())
-            walk_field_node(c.body, ctx, comps, vis, mut out)
+            if selected_variant(modules, variant, c.name.text, false) is .Some(v) {
+                walk_field_node(v.body, ctx, comps, vis, mut out)
+            } else { walk_field_node(c.body, ctx, comps, vis, mut out) }
         }
         for f in m.flows {
-            for vw in f.views {
+            let views = if selected_variant(modules, variant, f.name.text, true) is .Some(v) { move v.flow_views } else { f.views.clone() }
+            for vw in views {
                 let ctx = FieldWalkCtx {
                     owner_qname: "${m.name.text}.${f.name.text}.${vw.state_name.text}",
                     guard_expr: "", disabled_expr: "", subst: Map.new<str, str>(),
                 }
+                bind_action_titles(f, vw.state_name.text, mut ctx, mut out.display)
                 walk_field_node(vw.body, ctx, comps, Set.new<str>(), mut out)
             }
         }
     }
+    check_required_actions(modules, mut out, variant)
     move out
 }
 
@@ -108,20 +133,22 @@ priv fn walk_field_node(
     visited: Set<str>,
     mut out: ViewBindings,
 ) {
-    let raw_dis = subst_guard_params(node_disabled_expr(node), ctx.subst)
-    let raw_vis = subst_guard_params(node_visibility_guard(node), ctx.subst)
+    let raw_dis = subst_guard_params(node_disabled_expr(node), ctx.display.origins)
+    let raw_vis = subst_guard_params(node_visibility_guard(node), ctx.display.origins)
     let my_dis = combine_or(ctx.disabled_expr, raw_dis)
     let my_guard = combine_guards(ctx.guard_expr, raw_vis)
     let cur_ctx = FieldWalkCtx {
+        titles: ctx.titles.clone(),
         owner_qname: ctx.owner_qname.clone(),
         guard_expr: move my_guard,
         disabled_expr: move my_dis,
         subst: ctx.subst.clone(),
         display: ctx.display.clone(),
     }
-
+    record_view_colors(node, cur_ctx.guard_expr, mut cur_ctx.display, mut out)
     check_row_payloads(node, cur_ctx, mut out.problems)
-    record_display(node, mut cur_ctx, mut out.display)
+    if !cur_ctx.titles.is_empty() { check_action_titles(node, cur_ctx, comps, mut out.problems) }
+    record_display(node, comps, mut cur_ctx, mut out.display)
     bind_button_titles(node, cur_ctx, mut out.labels)
     if node.kind == "view" && is_input_control(node.name.text) {
         let range_ex = ""
@@ -163,6 +190,7 @@ priv fn walk_field_node(
             let next_vis = visited.clone()
             let _ = next_vis.insert(node.name.text.clone())
             let child_ctx = FieldWalkCtx {
+                titles: cur_ctx.titles.clone(),
                 owner_qname: cur_ctx.owner_qname.clone(),
                 guard_expr: cur_ctx.guard_expr.clone(),
                 disabled_expr: cur_ctx.disabled_expr.clone(),
@@ -177,30 +205,45 @@ priv fn walk_field_node(
     let else_ctx = cur_ctx.clone()
     bind_view_subject(node, mut then_ctx.display, mut out.problems)
     if node.kind == "let" {
-        bind_display_origin(mut then_ctx.display, node.let_name, node.let_expr, "")
+        let _ = bind_display_origin(mut then_ctx.display, node.let_name, node.let_expr, .Value)
         then_ctx.subst.insert(node.let_name.clone(), subst_guard_params(node.let_expr, cur_ctx.subst))
     } else if node.kind == "when" && !node.let_name.is_empty() {
-        let lex = subst_guard_params(node.let_expr, cur_ctx.subst)
-        then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) != nil")
-        else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "($lex) == nil")
-        bind_display_origin(mut then_ctx.display, node.let_name, node.let_expr, "")
+        let cond = bind_display_origin(mut then_ctx.display, node.let_name, node.let_expr, .Unwrap)
+        then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
+        else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
     } else if node.kind == "when" && !node.args.is_empty() {
-        let cond = subst_guard_params(node.args[0].expr, cur_ctx.subst)
+        let cond = subst_guard_params(node.args[0].expr, cur_ctx.display.origins)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
     } else if node.kind == "unless" && !node.args.is_empty() {
-        let cond = subst_guard_params(node.args[0].expr, cur_ctx.subst)
+        let cond = subst_guard_params(node.args[0].expr, cur_ctx.display.origins)
         then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($cond)")
         else_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
     } else if node.kind == "foreach" && !node.loop_source.is_empty() {
-        let coll = apply_binding_subst(strip_dollar(node.loop_source), cur_ctx.subst)
         let item = strip_dollar(node.loop_item)
-        then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, "!($coll).isEmpty")
-        bind_display_origin(mut then_ctx.display, item, strip_dollar(node.loop_source), "[]")
+        let cond = bind_display_origin(mut then_ctx.display, item, strip_dollar(node.loop_source), .Row)
+        then_ctx.guard_expr = combine_guards(cur_ctx.guard_expr, cond)
     }
     if node.name.text == "Menu" && then_ctx.display.reveal.is_empty() { then_ctx.display.reveal = "menu" }
     if node.name.text == "DisclosureGroup" && then_ctx.display.reveal.is_empty() { then_ctx.display.reveal = "disclosure" }
-    for ch in node.children { walk_field_node(ch, then_ctx, comps, visited, mut out) }
+    if node.kind == "switch" {
+        walk_switch_fields(node, then_ctx, comps, visited, mut out)
+    } else if node.name.text == "ViewThatFits" {
+        // Exactly one alternative is chosen. Until layout, each can win.
+        out.layouts += 1
+        let layout = out.layouts
+        for i in 0..node.children.len() {
+            let alternative = then_ctx.clone()
+            if i + 1 < node.children.len() {
+                let fits = "fits($layout, ${i+1})"
+                alternative.guard_expr = combine_guards(then_ctx.guard_expr, fits)
+                then_ctx.guard_expr = combine_guards(then_ctx.guard_expr, "!$fits")
+            }
+            walk_field_node(node.children[i], alternative, comps, visited, mut out)
+        }
+    } else {
+        for ch in node.children { walk_field_node(ch, then_ctx, comps, visited, mut out) }
+    }
     for ec in node.else_children { walk_field_node(ec, else_ctx, comps, visited, mut out) }
     for cl in node.extra_closures {
         for ch in cl.children { walk_field_node(ch, cur_ctx, comps, visited, mut out) }

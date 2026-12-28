@@ -20,26 +20,8 @@ for f in "$ROOT"/src/*.blood; do
         exit 1
     fi
 done
-for example_dir in "$ROOT"/examples/*; do
-    for f in "$example_dir"/*.stebe; do
-        lines=$(wc -l < "$f" | tr -d ' ')
-        is_ui=0
-        if grep -qE '^(export )?(component|sheet|flow|variant|app)[[:space:]]' "$f"; then
-            is_ui=1
-        fi
-        limit=300
-        kind="data"
-        if [ "$is_ui" -eq 1 ]; then
-            limit=180
-            kind="UI"
-        fi
-        if [ "$lines" -gt "$limit" ]; then
-            echo "FAIL: $f has $lines lines (> $limit $kind module limit)" >&2
-            exit 1
-        fi
-    done
-done
-echo "PASS: all compiler modules <= 350 lines, example UI modules <= 180, data modules <= 300"
+# The compiler applies the size limit to parsed declarations in each example.
+echo "PASS: compiler modules <= 350 lines"
 
 echo "=== 2. Blood checks and tests ==="
 export BLOOD_DB="${BLOOD_DB:-$WORK/db}"
@@ -59,6 +41,30 @@ echo "=== 4. Canonical formatter check (stebe fmt --check) ==="
 for example_dir in "$ROOT"/examples/*; do
     "$WORK/stebe" fmt --check "$example_dir"
 done
+
+echo "=== Exhaustive switches follow the Swift model ==="
+mkdir "$WORK/loans"
+cat > "$WORK/loans/Loan.swift" <<'SWIFT'
+enum Loan { case available, borrowed(until: String) }
+SWIFT
+cat > "$WORK/loans/Shelf.stebe" <<'STEBE'
+module Shelf;
+copy Words { available = "Available"; }
+component LoanStatus(loan: Loan) {
+    switch loan {
+    case .available: Text(Words.available)
+    case .borrowed(let date): Text(date)
+    }
+}
+STEBE
+"$WORK/stebe" check "$WORK/loans"
+echo 'enum Loan { case available, borrowed(until: String), reserved }' > "$WORK/loans/Loan.swift"
+if "$WORK/stebe" check "$WORK/loans" > "$WORK/new_case.log" 2>&1; then
+    echo "FAIL: a new Swift case must require a presentation" >&2
+    exit 1
+fi
+grep -q 'switch must be exhaustive' "$WORK/new_case.log"
+grep -q 'missing case: .*reserved' "$WORK/new_case.log"
 
 echo "=== 5. Full native builds and storyboard audits ==="
 "$WORK/stebe" build "$ROOT/examples/syncups" --out "$WORK/gen_syncups"
@@ -550,6 +556,10 @@ g = json.load(open(sys.argv[1]))
 by_id = {j["journeyId"]: j["steps"] for j in g.get("journeys", [])}
 e_step1 = by_id["editSecondSyncUpCancelAndSave"][1]
 assert e_step1["controlId"] == "SyncUpDetailScreen.DetailEditAction.component.Button.onEdit.1", f"Expected rendered leaf component button ID, got: {e_step1}"
+edit = by_id["editSecondSyncUpCancelAndSave"]
+assert edit[3]["actionName"] == "dismiss" and '"Engineering"' in edit[3]["verifiedConditions"][0]
+assert edit[6]["actionName"] == "onSave" and '"Platform"' in edit[6]["verifiedConditions"][0]
+assert not edit[7]["verifiedConditions"]
 PY
 
 mkdir -p "$WORK/mut_comp_disabled_branch"

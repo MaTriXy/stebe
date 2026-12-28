@@ -24,23 +24,29 @@ pub struct ViewEmitCtx {
     copy_keys: Set<str>,
 }
 
-priv fn emit_ctrl_track(ctx: ViewEmitCtx, span: SourceSpan, act_name: str, pad: str, mut out: str) {
+priv fn emit_ctrl_track(ctx: ViewEmitCtx, action: ViewArg, pad: str, mut out: str) {
+    let span = action.span
+    let act_name = if action.is_action { action.action_target.clone() } else { action.root_ident.clone() }
+    // An if-let or a sheet can supply the record without a surrounding ForEach.
+    // The same subject can also appear on a different control in the list.
+    let subject = if !ctx.loop_item.is_empty() && ctx.loop_item != "_" { ctx.loop_item.clone() }
+        else if action.is_action && action.action_arg != "nil" { action.action_arg.clone() }
+        else { "" }
+    let record = if subject.is_empty() { "" } else { ", recordID: stebeRecordID($subject)" }
     if !ctx.phases.is_empty() {
         let id = "\"\""
-        let label = "\"\""
         for state in ctx.phases {
             let k = "${ctx.flow_qname}::$state::${span.line}:${span.column}::$act_name"
             if ctx.control_map.lookup(k) is .Some(item) {
                 id = "phase == .${swift_ident(state)} ? \"${escape_swift_lit(item.0)}\" : ($id)"
-                label = "phase == .${swift_ident(state)} ? \"${escape_swift_lit(item.1)}\" : ($label)"
             }
         }
-        out.push("\n${pad}    .stebeTrackControl($id, label: $label)")
+        out.push("\n${pad}    .stebeTrackControl($id$record)")
         return
     }
     let key = "${ctx.flow_qname}::${ctx.state_name}::${span.line}:${span.column}::$act_name"
     if ctx.control_map.lookup(key) is .Some(pair) {
-        out.push("\n${pad}    .stebeTrackControl(\"${escape_swift_lit(pair.0)}\", label: \"${escape_swift_lit(pair.1)}\")")
+        out.push("\n${pad}    .stebeTrackControl(\"${escape_swift_lit(pair.0)}\"$record)")
     }
 }
 
@@ -59,6 +65,17 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         flow_qname: ctx.flow_qname.clone(), state_name: ctx.state_name.clone(),
         comp_names: ctx.comp_names.clone(), flow_acts: ctx.flow_acts.clone(), push_routes: ctx.push_routes.clone(),
         control_map: ctx.control_map.clone(), copy_keys: ctx.copy_keys.clone(),
+    }
+    if node.kind == "switch" {
+        let at = node.name.span
+        out.push("#sourceLocation(file: \"${escape_swift_lit(at.file)}\", line: ${at.line})\n")
+        out.push("$pad${switch_header(node)}\n")
+        for arm in node.children {
+            out.push("$pad${case_header(arm)}\n")
+            for ch in arm.children { emit_view_node(ch, lvl + 1, child_ctx, mut out) }
+        }
+        out.push("$pad}\n")
+        return
     }
     if node.kind is "slot" | "block" | "let" {
         emit_local_value(node, pad, mut out)
@@ -106,13 +123,13 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         out.push("${pad}    ForEach(${node.peer_collection}) { choice in\n")
         out.push("${pad}        Button(action: { $act(choice) }) {\n")
         out.push("${pad}            Text(choice.title)$expand\n")
-        out.push("${pad}                .modifier(StebeRole_${node.peer_role.text}())\n")
         out.push("${pad}                .stebeTrackText(choice.title)\n")
+        out.push("${pad}                .modifier(StebeRole_${node.peer_role.text}())\n")
         out.push("${pad}        }\n")
         out.push("${pad}        .buttonStyle(.plain)\n")
         let pkey = "${ctx.flow_qname}::${ctx.state_name}::${node.peer_action.span.line}:${node.peer_action.span.column}::${node.peer_action.text}"
         if ctx.control_map.lookup(pkey) is .Some(pair) {
-            out.push("${pad}        .stebeTrackControl(\"${escape_swift_lit(pair.0)}\", label: choice.title)\n")
+            out.push("${pad}        .stebeTrackControl(\"${escape_swift_lit(pair.0)}\", recordID: stebeRecordID(choice))\n")
         }
         out.push("${pad}    }\n")
         out.push("${pad}}")
@@ -139,7 +156,7 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
             for ch in node.children { emit_view_node(ch, lvl + 1, child_ctx, mut out) }
             out.push("${pad}}")
         }
-        emit_ctrl_track(ctx, a.span, a.root_ident, pad, mut out)
+        emit_ctrl_track(ctx, a, pad, mut out)
         emit_mods_swift(node.mods, lvl, child_ctx, mut out)
         out.push("\n")
         return
@@ -158,11 +175,10 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
 
     if is_button_with_title_and_role {
         let title_expr = ""; let raw_title = ""; let act_stmt = ""; let role_name = ""
-        let act_line = 0u64; let act_col = 0u64; let act_name = ""
         let extra_btn_args = Vec.new<str>()
         for a in node.args {
             if a.is_action {
-                act_stmt = format_action_stmt(a, ctx.in_flow); act_line = a.span.line; act_col = a.span.column; act_name = a.action_target.clone()
+                act_stmt = format_action_stmt(a, ctx.in_flow)
             } else if a.label.is_empty() {
                 raw_title = a.expr.clone(); title_expr = map_token_expr(a.expr)
             } else {
@@ -175,9 +191,9 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         }
         let ttrack = format_stebe_text_track(raw_title, title_expr, ctx.copy_keys)
         out.push("${pad}Button(${std.text.join(extra_btn_args, ", ")}) {\n")
-        out.push("${pad}    Text($title_expr).modifier(StebeRole_$role_name())$ttrack\n")
+        out.push("${pad}    Text($title_expr)$ttrack.modifier(StebeRole_$role_name())\n")
         out.push("${pad}}")
-        if act_line > 0 { emit_ctrl_track(ctx, span_of("", act_line, act_col), act_name, pad, mut out) }
+        for a in node.args { if a.is_action { emit_ctrl_track(ctx, a, pad, mut out); break } }
         for md in node.mods {
             if md.name.text == "role" { continue }
             emit_single_mod_swift(md, lvl, child_ctx, mut out)
@@ -188,7 +204,8 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
 
     let is_title_section = node.name.text == "Section" && node.args.len() == 1 && node.args[0].label.is_empty() && !node.children.is_empty() && node.extra_closures.is_empty()
     let titled_stepper = has_visible_stepper_title(node)
-    let is_icon_label = node.name.text == "Label" && node.args.len() == 2 && node.args[0].label.is_empty() && node.args[1].label == "icon" && node.children.is_empty()
+    let is_icon_label = node.name.text == "Label" && node.args.len() == 2 && node.args[0].label.is_empty()
+        && (node.args[1].label is "icon" | "systemImage") && node.children.is_empty()
     let progress_has_total = node.name.text == "ProgressView" && for a in node.args { if a.label == "total" { break true } } else { false }
     if !is_title_section && !is_icon_label {
         for a in node.args {
@@ -244,6 +261,17 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
         }
     }
     if ctx.comp_names.contains(node.name.text) {
+        // A parameterless child button can close over an identifiable value
+        // at its call site. Attach it to that button, never the entire child.
+        for arg in node.args {
+            if !arg.is_action || arg.action_arg.is_empty() || arg.action_arg == "nil" { continue }
+            let key = "${ctx.flow_qname}::${ctx.state_name}::${arg.span.line}:${arg.span.column}::${arg.action_target}"
+            if ctx.control_map.lookup(key) is .Some(pair) {
+                out.push("\n${pad}    #if STEBE_EXPORT_HOST")
+                out.push("\n${pad}    .stebeBindRecord(\"${escape_swift_lit(pair.0)}\", to: stebeRecordID(${arg.action_arg}))")
+                out.push("\n${pad}    #endif")
+            }
+        }
         let base_id = "${ctx.owner_id}.${node.name.text}@L${node.name.span.line}"
         if ctx.loop_item.is_empty() {
             out.push("\n${pad}    .stebeTrackComponent(\"${node.name.text}\", instanceID: \"$base_id\")")
@@ -253,7 +281,20 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
     }
     if node.name.text == "Button" {
         for a in node.args {
-            if a.is_action { emit_ctrl_track(ctx, a.span, a.action_target, pad, mut out); break }
+            if a.is_action { emit_ctrl_track(ctx, a, pad, mut out); break }
+        }
+    }
+    if is_text_tracked_primitive(node.name.text) && has_visible_label(node) && !node.args.is_empty() && node.args[0].label.is_empty() {
+        let ttrack = format_node_text_track(node, ctx.copy_keys)
+        out.push("\n${pad}    $ttrack")
+    }
+    if node.name.text == "Button" && node.children.is_empty() {
+        for a in node.args {
+            if !a.is_action && a.label.is_empty() {
+                let ttrack = format_stebe_text_track(a.expr, map_token_expr(a.expr), ctx.copy_keys)
+                out.push("\n${pad}    $ttrack")
+                break
+            }
         }
     }
     emit_mods_swift(node.mods, lvl, child_ctx, mut out)
@@ -264,18 +305,6 @@ priv fn emit_view_node(node: ViewNode, lvl: u64, ctx: ViewEmitCtx, mut out: str)
     }
     if uses_default_large_button(node, ctx.in_toolbar) {
         out.push("\n${pad}    .controlSize(.large)")
-    }
-    if is_text_tracked_primitive(node.name.text) && has_visible_label(node) && !node.args.is_empty() && node.args[0].label.is_empty() {
-        let ttrack = format_node_text_track(node, ctx.copy_keys)
-        out.push("\n${pad}    $ttrack")
-    } else if node.name.text == "Button" && node.children.is_empty() {
-        for a in node.args {
-            if !a.is_action && a.label.is_empty() {
-                let ttrack = format_stebe_text_track(a.expr, map_token_expr(a.expr), ctx.copy_keys)
-                out.push("\n${pad}    $ttrack")
-                break
-            }
-        }
     }
     out.push("\n")
 }

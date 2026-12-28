@@ -304,28 +304,6 @@ public enum RenderAppearanceMode: String, Codable, Sendable, CaseIterable {
     }
 }
 
-public enum RenderDynamicTypePreset: String, Codable, Sendable, CaseIterable {
-    case `default` = "default"
-    case accessibilityLarge = "accessibility_large"
-    case accessibilityXxl = "accessibility_xxl"
-
-    public var uiContentSizeCategory: UIContentSizeCategory {
-        switch self {
-        case .default: return .large
-        case .accessibilityLarge: return .accessibilityMedium
-        case .accessibilityXxl: return .accessibilityExtraExtraLarge
-        }
-    }
-
-    public var swiftUiDynamicTypeSize: DynamicTypeSize {
-        switch self {
-        case .default: return .large
-        case .accessibilityLarge: return .accessibility1
-        case .accessibilityXxl: return .accessibility4
-        }
-    }
-}
-
 public struct ScreenRenderJob {
     public let screenSiteId: String
     public let stateId: String
@@ -461,39 +439,55 @@ public struct ResolvedComponentInstanceBounds: Sendable, Equatable {
 public struct ResolvedTextBounds: Sendable, Equatable {
     public let text: String
     public let copyKey: String
-    public let framePt: CGRect
+    public let role: String
+    public let componentInstanceId: String
+    public var framePt: CGRect
+
+    var designTokens: [String] { role.isEmpty ? [] : [role] }
 
     public init(
         text: String,
         copyKey: String,
+        role: String = "",
+        componentInstanceId: String = "",
         framePt: CGRect
     ) {
         self.text = text
         self.copyKey = copyKey
+        self.role = role
+        self.componentInstanceId = componentInstanceId
         self.framePt = framePt
     }
 }
 
 public struct ResolvedControlBounds: Sendable, Equatable {
     public let controlId: String
-    public let label: String
+    public let recordId: String
+    public let accessibilityIdentifier: String
+    public let isEnabled: Bool
+    public let componentInstanceId: String
     public let framePt: CGRect
 
     public init(
         controlId: String,
-        label: String,
+        recordId: String,
+        accessibilityIdentifier: String,
+        isEnabled: Bool = true,
+        componentInstanceId: String = "",
         framePt: CGRect
     ) {
         self.controlId = controlId
-        self.label = label
+        self.recordId = recordId
+        self.accessibilityIdentifier = accessibilityIdentifier
+        self.isEnabled = isEnabled
+        self.componentInstanceId = componentInstanceId
         self.framePt = framePt
     }
 }
 
 /// Plain non-@Observable MainActor box holding the latest resolved SwiftUI preference geometry
 /// (`Text.LayoutKey`, `StebeComponentBoundsKey`, `StebeTextBoundsKey`, and `StebeControlBoundsKey`)
-/// without triggering SwiftUI invalidation loops. Holds a separate `modalCollector` for presented
-/// SwiftUI `.sheet(...)` modals so sheet geometry never mixes with dimmed background screens.
+/// without triggering SwiftUI invalidation loops.
 @MainActor
 public final class LiveCaptureCollectorBox {
     public var textLayouts: [CapturedTextLayoutEntry] = []
@@ -502,19 +496,7 @@ public final class LiveCaptureCollectorBox {
     public var trackedTexts: [ResolvedTextBounds] = []
     public var trackedControls: [ResolvedControlBounds] = []
     public var lastRootOriginPt: CGPoint = .zero
-    public let modalCollector: LiveCaptureCollectorBox?
-
-    public var hasReceivedAnyCallback: Bool {
-        hasReceivedTextLayoutCallback
-            || !textLayouts.isEmpty
-            || !componentBounds.isEmpty
-            || !trackedTexts.isEmpty
-            || !trackedControls.isEmpty
-    }
-
-    public init(includeModalCollector: Bool = true) {
-        self.modalCollector = includeModalCollector ? LiveCaptureCollectorBox(includeModalCollector: false) : nil
-    }
+    public init() {}
 
     public func reset() {
         textLayouts = []
@@ -523,7 +505,6 @@ public final class LiveCaptureCollectorBox {
         trackedTexts = []
         trackedControls = []
         lastRootOriginPt = .zero
-        modalCollector?.reset()
     }
 
     public func updateRootOrigin(_ origin: CGPoint) {
@@ -604,6 +585,9 @@ public struct ProtoScrollOffsetFrame: Codable, Sendable {
     public var step_index: UInt32
     public var offset_y_pt: Double
     public var frame_png_path: String
+    public var pinned_top_pt: ProtoRectPoints?
+    public var pinned_top_png_path: String?
+    public var pinned_instance_id: String?
 
     public init(step_index: UInt32, offset_y_pt: Double, frame_png_path: String) {
         self.step_index = step_index
@@ -688,6 +672,7 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
     public var is_clipped: Bool
     public var component_instance_id: String
     public var control_id: String
+    public var record_id: String
     public var scroll_step_index: UInt32
 
     public init(
@@ -710,6 +695,7 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
         is_clipped: Bool = false,
         component_instance_id: String = "",
         control_id: String = "",
+        record_id: String = "",
         scroll_step_index: UInt32 = 0
     ) {
         self.node_id = node_id
@@ -731,6 +717,7 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
         self.is_clipped = is_clipped
         self.component_instance_id = component_instance_id
         self.control_id = control_id
+        self.record_id = record_id
         self.scroll_step_index = scroll_step_index
     }
 }
@@ -1081,6 +1068,7 @@ public final class PhoneWindow: UIWindow {
 
 struct HarvestedViewMetadata {
     let layerIdentifier: ObjectIdentifier?
+    let accessibilityIdentifier: String?
     let frameInWindowPt: CGRect
     let metadata: StebeNodeAccessibilityMetadata?
     let accessibilityLabel: String
@@ -1195,10 +1183,17 @@ enum ViewAndAccessibilityMetadataHarvester {
     static func harvest(
         from rootView: UIView,
         in activeWindow: UIWindow,
-        primaryWindow: UIWindow
+        primaryWindow: UIWindow,
+        clippedScroll: UIScrollView? = nil
     ) -> [HarvestedViewMetadata] {
         var results: [HarvestedViewMetadata] = []
         var visitedAccessibilityObjects = Set<ObjectIdentifier>()
+
+        func isVisible(_ rect: CGRect, in container: UIView) -> Bool {
+            guard let scroll = clippedScroll, container.isDescendant(of: scroll) else { return true }
+            let viewport = convertRectToPrimaryWindow(scroll.bounds, from: scroll, activeWindow: activeWindow, primaryWindow: primaryWindow)
+            return viewport.contains(CGPoint(x: rect.midX, y: rect.midY))
+        }
 
         func isInteractiveTraits(_ traits: UIAccessibilityTraits) -> Bool {
             traits.contains(.button)
@@ -1214,7 +1209,8 @@ enum ViewAndAccessibilityMetadataHarvester {
             let frameInWindow = convertRectToPrimaryWindow(view.bounds, from: view, activeWindow: activeWindow, primaryWindow: primaryWindow)
             let parsedMeta = StebeNodeAccessibilityMetadata.parse(fromAccessibilityIdentifier: view.accessibilityIdentifier)
             let isControl = view is UIControl
-            let interactive = parsedMeta?.isInteractive ?? (isControl || isInteractiveTraits(view.accessibilityTraits))
+            let interactive = (parsedMeta?.isInteractive ?? (isControl || isInteractiveTraits(view.accessibilityTraits)))
+                && (view as? UIControl)?.isEnabled != false && !view.accessibilityTraits.contains(.notEnabled)
             let imageOnly = (view is UIImageView) || (view.accessibilityTraits.contains(.image) && !(view is UILabel))
 
             var labelText: String?
@@ -1249,10 +1245,11 @@ enum ViewAndAccessibilityMetadataHarvester {
             }
 
             let hasMeaningfulSignal = parsedMeta != nil || labelText != nil || interactive || !(view.accessibilityLabel ?? "").isEmpty
-            if hasMeaningfulSignal && frameInWindow.width > 0 && frameInWindow.height > 0 {
+            if hasMeaningfulSignal && frameInWindow.width > 0 && frameInWindow.height > 0 && isVisible(frameInWindow, in: view) {
                 results.append(
                     HarvestedViewMetadata(
                         layerIdentifier: ObjectIdentifier(view.layer),
+                        accessibilityIdentifier: view.accessibilityIdentifier,
                         frameInWindowPt: frameInWindow,
                         metadata: parsedMeta,
                         accessibilityLabel: view is UIStepper ? "" : (view.accessibilityLabel ?? ""),
@@ -1327,7 +1324,7 @@ enum ViewAndAccessibilityMetadataHarvester {
                 let label = obj.accessibilityLabel ?? ""
                 let value = obj.accessibilityValue ?? ""
                 let traits = obj.accessibilityTraits
-                let interactive = parsedMeta?.isInteractive ?? isInteractiveTraits(traits)
+                let interactive = (parsedMeta?.isInteractive ?? isInteractiveTraits(traits)) && !traits.contains(.notEnabled)
 
                 // Compute window-space frame cleanly.
                 let frameInWindow = resolveAccessibilityFrameInWindow(
@@ -1337,13 +1334,14 @@ enum ViewAndAccessibilityMetadataHarvester {
                     primaryWindow: primaryWindow
                 )
 
-                if (parsedMeta != nil || interactive || !label.isEmpty),
+                if (parsedMeta != nil || interactive || !label.isEmpty), isVisible(frameInWindow, in: containerView),
                    frameInWindow.width > 0.5, frameInWindow.height > 0.5,
                    frameInWindow.origin.x.isFinite, frameInWindow.origin.y.isFinite
                 {
                     results.append(
                         HarvestedViewMetadata(
                             layerIdentifier: nil,
+                            accessibilityIdentifier: rawIdentifier,
                             frameInWindowPt: frameInWindow,
                             metadata: parsedMeta,
                             accessibilityLabel: label,
@@ -5089,173 +5087,77 @@ public final class LiveLayerToHtmlFragmentExporter {
             : nil
 
         let fixedChromeRects = collectFixedChromeRects(in: activeWindow, primaryWindow: window)
-        // When a modal sheet or UIAlertController is presented on top of primaryWindow,
-        // primaryWindow's root preference collector holds the dimmed background screen beneath it —
-        // never mix background entries into foreground modal audits. Instead, SwiftUI `.sheet(...)`
-        // modals populate `collector.modalCollector` via `StebeExportModalHook.wrapSheet`.
-        func isAlertPresentationView(_ view: UIView, activeWindow: UIWindow, primaryWindow: UIWindow) -> Bool {
-            if activeWindow !== primaryWindow { return true }
-            var cur: UIResponder? = view
-            var hops = 0
-            while let r = cur, hops < 8 {
-                if r is UIAlertController { return true }
-                let cls = String(describing: type(of: r))
-                if cls.contains("UIAlertController") { return true }
-                cur = r.next
-                hops += 1
-            }
-            var stack: [UIView] = [view]
-            var visited = 0
-            while let v = stack.popLast(), visited < 40 {
-                visited += 1
-                let cls = String(describing: type(of: v))
-                if cls.contains("_UIAlertController") { return true }
-                stack.append(contentsOf: v.subviews)
-            }
-            return false
-        }
-        let isAlertOverlay = activeTarget.isModalPresentation
-            && isAlertPresentationView(foregroundRootView, activeWindow: activeWindow, primaryWindow: window)
+        let sheet = activeTarget.isModalPresentation ? SheetCoordinateSpace.find(in: foregroundRootView) : nil
+        let activeCollector = activeTarget.isModalPresentation ? sheet?.collector : collector
 
-        let activeCollector: LiveCaptureCollectorBox?
-        let collectorOffset: CGPoint
-        if activeTarget.isModalPresentation {
-            if !isAlertOverlay, let modal = collector?.modalCollector, modal.hasReceivedAnyCallback {
-                activeCollector = modal
-                let sheetOrigin = ViewAndAccessibilityMetadataHarvester.convertRectToPrimaryWindow(
-                    foregroundRootView.bounds,
-                    from: foregroundRootView,
-                    activeWindow: activeWindow,
-                    primaryWindow: window
-                ).origin
-                if (sheetOrigin.y > 4.0 || sheetOrigin.x > 4.0)
-                    && abs(modal.lastRootOriginPt.y) <= 2.0
-                    && abs(modal.lastRootOriginPt.x) <= 2.0
-                {
-                    collectorOffset = sheetOrigin
-                } else {
-                    collectorOffset = .zero
-                }
-            } else {
-                activeCollector = nil
-                collectorOffset = .zero
-            }
-        } else {
-            activeCollector = collector
-            collectorOffset = .zero
+        func windowRect(_ rect: CGRect) -> CGRect {
+            guard let sheet, let origin = activeCollector?.lastRootOriginPt else { return rect }
+            // SwiftUI reports sheet-local points. UIKit can translate and scale
+            // the sheet, including when a second presentation is stacked.
+            return ViewAndAccessibilityMetadataHarvester.convertRectToPrimaryWindow(
+                rect.offsetBy(dx: -origin.x, dy: -origin.y), from: sheet,
+                activeWindow: activeWindow, primaryWindow: window
+            )
         }
 
-        func shiftRect(_ rect: CGRect) -> CGRect {
-            if collectorOffset == .zero { return rect }
-            return rect.offsetBy(dx: collectorOffset.x, dy: collectorOffset.y)
-        }
-
-        let initialTextLayouts: [CapturedTextLayoutEntry] = (activeCollector?.textLayouts ?? []).map { entry in
-            if collectorOffset == .zero { return entry }
+        func resolveLayout(_ entry: CapturedTextLayoutEntry) -> CapturedTextLayoutEntry {
+            guard sheet != nil else { return entry }
             return CapturedTextLayoutEntry(
-                originPt: CGPoint(x: entry.originPt.x + collectorOffset.x, y: entry.originPt.y + collectorOffset.y),
+                originPt: windowRect(CGRect(origin: entry.originPt, size: .zero)).origin,
                 typographicRectPt: entry.typographicRectPt,
-                windowRectPt: shiftRect(entry.windowRectPt),
+                windowRectPt: windowRect(entry.windowRectPt),
                 lineCount: entry.lineCount,
                 isTruncated: entry.isTruncated
             )
         }
-        let initialComponentBounds: [ResolvedComponentInstanceBounds] = (activeCollector?.componentBounds ?? []).map { cb in
-            if collectorOffset == .zero { return cb }
+        let initialTextLayouts = (activeCollector?.textLayouts ?? []).map(resolveLayout)
+        var initialComponentBounds: [ResolvedComponentInstanceBounds] = (activeCollector?.componentBounds ?? []).map { cb in
+            guard sheet != nil else { return cb }
             return ResolvedComponentInstanceBounds(
                 instanceId: cb.instanceId,
                 componentName: cb.componentName,
                 recordId: cb.recordId,
-                framePt: shiftRect(cb.framePt)
+                framePt: windowRect(cb.framePt)
             )
         }
-        let initialTrackedTexts: [ResolvedTextBounds] = (activeCollector?.trackedTexts ?? []).map { tt in
-            if collectorOffset == .zero { return tt }
-            return ResolvedTextBounds(text: tt.text, copyKey: tt.copyKey, framePt: shiftRect(tt.framePt))
+        var initialTrackedTexts: [ResolvedTextBounds] = (activeCollector?.trackedTexts ?? []).map { tt in
+            var text = tt
+            text.framePt = windowRect(tt.framePt)
+            return text
         }
-        let initialTrackedControls: [ResolvedControlBounds] = (activeCollector?.trackedControls ?? []).map { ctrl in
-            if collectorOffset == .zero { return ctrl }
-            return ResolvedControlBounds(controlId: ctrl.controlId, label: ctrl.label, framePt: shiftRect(ctrl.framePt))
-        }
+        var initialTrackedControls = activeCollector?.trackedControls ?? []
         var consumedTextLayoutIndices = Set<Int>()
+        var clippedTextLayoutIndices = Set<Int>()
+        let primaryScroll = findPrimaryVerticalScrollView(in: foregroundRootView)
+        let clippedScroll = primaryScroll?.clipsToBounds == true ? primaryScroll : nil
+        let scrollClip = clippedScroll.map {
+            ViewAndAccessibilityMetadataHarvester.convertRectToPrimaryWindow(
+                $0.bounds, from: $0, activeWindow: activeWindow, primaryWindow: window
+            )
+        }
 
-        func matchTrackedText(for rectPt: CGRect) -> ResolvedTextBounds? {
-            guard !initialTrackedTexts.isEmpty, rectPt.width > 0.5, rectPt.height > 0.5 else { return nil }
-            let boxArea = max(1.0, Double(rectPt.width * rectPt.height))
-            var bestIoUMatch: (score: Double, item: ResolvedTextBounds)?
-            var bestContainingMatch: (area: Double, item: ResolvedTextBounds)?
+        // A field or picker can report one allocation around its label AND
+        // value. A shared rectangle alone cannot identify editable copy.
+        func trackedText(for rect: CGRect, displaying text: String) -> ResolvedTextBounds? {
+            guard !rect.isEmpty else { return nil }
+            var match: ResolvedTextBounds?
             for item in initialTrackedTexts {
-                let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
-                let cand = item.framePt
-                guard cand.width > 0.5, cand.height > 0.5 else { continue }
-                let inter = rectPt.intersection(cand)
-                if !inter.isNull && inter.width > 0.5 && inter.height > 0.5 {
-                    let interArea = Double(inter.width * inter.height)
-                    let candArea = max(1.0, Double(cand.width * cand.height))
-                    let iou = interArea / max(1.0, boxArea + candArea - interArea)
-                    let contain = interArea / boxArea
-                    let reverseContain = interArea / candArea
-                    if iou >= 0.35 || (contain >= 0.80 && reverseContain >= 0.45) {
-                        let score = iou * 0.8 + contain * 0.2
-                        if bestIoUMatch == nil || score > bestIoUMatch!.score {
-                            bestIoUMatch = (score, item)
-                        }
-                    } else if contain >= 0.70 && cand.height <= max(76.0, rectPt.height * 2.8) {
-                        if bestContainingMatch == nil || candArea < bestContainingMatch!.area {
-                            bestContainingMatch = (candArea, item)
-                        }
-                    }
-                } else {
-                    let dx = abs(rectPt.midX - cand.midX)
-                    let dy = abs(rectPt.midY - cand.midY)
-                    let dw = abs(rectPt.width - cand.width)
-                    if dx <= 6.0 && dy <= 4.0 && dw <= 16.0 {
-                        let score = 0.34 / (1.0 + Double(dx + dy))
-                        if bestIoUMatch == nil || score > bestIoUMatch!.score {
-                            bestIoUMatch = (score, item)
-                        }
-                    }
-                }
+                let frame = item.framePt.insetBy(dx: -1, dy: -1)
+                guard !item.framePt.isEmpty, frame.contains(CGPoint(x: rect.midX, y: rect.midY)) else { continue }
+                let candidate = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidate.isEmpty, text.isEmpty || text == candidate else { continue }
+                guard match == nil else { return nil }
+                match = item
             }
-            return bestIoUMatch?.item ?? bestContainingMatch?.item
+            return match
         }
 
-        func matchTrackedControl(for rectPt: CGRect, text: String = "", isInteractive: Bool = false) -> ResolvedControlBounds? {
-            guard !initialTrackedControls.isEmpty, rectPt.width > 0.5, rectPt.height > 0.5 else { return nil }
-            let boxArea = max(1.0, Double(rectPt.width * rectPt.height))
-            let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            var bestMatch: (score: Double, area: Double, item: ResolvedControlBounds)?
-            for ctrl in initialTrackedControls {
-                guard !ctrl.controlId.isEmpty else { continue }
-                let cand = ctrl.framePt
-                guard cand.width > 0.5, cand.height > 0.5 else { continue }
-                let inter = rectPt.intersection(cand)
-                guard !inter.isNull, inter.width > 1.0, inter.height > 1.0 else { continue }
-                let interArea = Double(inter.width * inter.height)
-                let candArea = max(1.0, Double(cand.width * cand.height))
-                let iou = interArea / max(1.0, boxArea + candArea - interArea)
-                let boxInCtrl = interArea / boxArea
-                let ctrlInBox = interArea / candArea
-                let matchedByGeometry = iou >= 0.35 || boxInCtrl >= 0.75 || ctrlInBox >= 0.75
-                guard matchedByGeometry else { continue }
-
-                let ctrlLabel = ctrl.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let labelBonus: Double = (!trimmedText.isEmpty && !ctrlLabel.isEmpty && (trimmedText == ctrlLabel || trimmedText.contains(ctrlLabel) || ctrlLabel.contains(trimmedText))) ? 0.25 : 0.0
-                let interactiveBonus: Double = isInteractive ? 0.08 : 0.0
-                let score = iou * 0.7 + max(boxInCtrl, ctrlInBox) * 0.3 + labelBonus + interactiveBonus
-                if bestMatch == nil || score > bestMatch!.score || (abs(score - bestMatch!.score) < 0.02 && candArea < bestMatch!.area) {
-                    bestMatch = (score, candArea, ctrl)
-                }
-            }
-            return bestMatch?.item
-        }
-
-        func matchTextLayout(for rectPt: CGRect) -> CapturedTextLayoutEntry? {
+        func matchTextLayout(for rectPt: CGRect, in layouts: [CapturedTextLayoutEntry], excluding consumed: Set<Int>) -> Int? {
             var bestIdx: Int?
             var bestScore: Double = 0
             let boxArea = max(1.0, Double(rectPt.width * rectPt.height))
-            for (idx, entry) in initialTextLayouts.enumerated() {
+            for (idx, entry) in layouts.enumerated() {
+                if consumed.contains(idx) { continue }
                 let candidate = entry.windowRectPt
                 let heightDiff = abs(rectPt.height - candidate.height)
                 guard heightDiff <= max(10.0, min(rectPt.height, candidate.height) * 0.65) else { continue }
@@ -5281,11 +5183,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                     }
                 }
             }
-            if let bestIdx {
-                consumedTextLayoutIndices.insert(bestIdx)
-                return initialTextLayouts[bestIdx]
-            }
-            return nil
+            return bestIdx
         }
 
         func isRectInsideFixedChrome(_ rectPt: CGRect) -> Bool {
@@ -5320,7 +5218,7 @@ public final class LiveLayerToHtmlFragmentExporter {
         let harvestedMetadata = ViewAndAccessibilityMetadataHarvester.harvest(
             from: foregroundRootView,
             in: activeWindow,
-            primaryWindow: window
+            primaryWindow: window, clippedScroll: clippedScroll
         )
 
         var directLayerMetadataMap: [ObjectIdentifier: Int] = [:]
@@ -5390,19 +5288,10 @@ public final class LiveLayerToHtmlFragmentExporter {
 
             for (idx, item) in harvestedMetadata.enumerated() {
                 if consumedHarvestedIndices.contains(idx) { continue }
-                // A native control owns a specific layer. A wrapper with
-                // similar bounds must not consume its identity and leave
-                // the actual control to be reported as a second CALayer.
-                if item.isInteractive && item.layerIdentifier != nil { continue }
+                // Interactive accessibility nodes have their own frames.
+                // Never transfer their identity to a nearby glyph or background.
+                if item.isInteractive || item.metadata != nil || item.isInsideTabBar { continue }
                 let targetRect = item.frameInWindowPt
-                // A combined row can contain several labels. The glyphs
-                // for one label must not consume the row's accessibility
-                // node. Keep that node for its own hit rectangle below.
-                if hasText && item.isInteractive && item.uiViewClassName == "AccessibilityNode",
-                   targetRect.insetBy(dx: -1, dy: -1).contains(windowFramePt),
-                   targetRect.height > windowFramePt.height + 2 || targetRect.width > windowFramePt.width + 2 {
-                    continue
-                }
                 let inter = windowFramePt.intersection(targetRect)
                 guard !inter.isNull, inter.width > 0.5, inter.height > 0.5 else { continue }
                 let interArea = Double(inter.width * inter.height)
@@ -5430,12 +5319,21 @@ public final class LiveLayerToHtmlFragmentExporter {
             return nil
         }
 
-        func walkNativeLayer(_ layer: CALayer, isRoot: Bool, parentNodeId: String) {
+        func walkNativeLayer(_ layer: CALayer, isRoot: Bool, parentNodeId: String, inTabBar: Bool = false, inScroll: Bool = false) {
+            let isTabChrome = inTabBar || layer.delegate is UITabBar
             guard !layer.isHidden, layer.opacity > 0.001, layer.bounds.width > 0.5, layer.bounds.height > 0.5 else {
                 return
             }
             let windowFramePt = convertLayerRectToPrimaryWindow(layer)
             let layerClassName = String(describing: type(of: layer))
+            if inScroll, let scrollClip {
+                guard scrollClip.intersects(windowFramePt) else { return }
+                // A few pixels at a scroll boundary don't establish that a
+                // caption was visible. Measure it when it comes into view.
+                if layerClassName == "CGDrawingLayer" || layer.delegate is UILabel {
+                    guard scrollClip.contains(CGPoint(x: windowFramePt.midX, y: windowFramePt.midY)) else { return }
+                }
+            }
             let delegateClassName = layer.delegate.map { String(describing: type(of: $0)) } ?? ""
 
             if !isRoot && (
@@ -5452,12 +5350,12 @@ public final class LiveLayerToHtmlFragmentExporter {
             }
 
             var resolvedText = ""
-            var resolvedCopyKey = ""
             var fontSizePt: Double = 0
             var intrinsicWidthPt: Double = Double(windowFramePt.width)
             var isTruncated = false
             var isClipped = false
             var reportedBoxRect = windowFramePt
+            var spokenFallback = false
 
             if let label = layer.delegate as? UILabel {
                 let text = (label.text ?? label.attributedText?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5481,6 +5379,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 // Find tight UIKit/SwiftUI accessibility text as a companion fallback for private CTLine
                 // constructors that omit UTF-8 strings on truncated prefix runs.
                 var fastMatchedText = ""
+                var fastTextIsSpoken = false
                 var fastFontPt: Double = 0
                 var fastTruncated = false
                 var fastScore: Double = 0
@@ -5503,6 +5402,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                     if iou >= 0.58 && iou > fastScore {
                         fastScore = iou
                         fastMatchedText = cand
+                        fastTextIsSpoken = item.uiLabelText?.isEmpty != false
                         fastFontPt = item.uiLabelFontSizePt
                         fastTruncated = item.uiLabelIsTruncated
                     }
@@ -5542,6 +5442,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                             }.trimmingCharacters(in: .whitespacesAndNewlines)
                         } else if !fastMatchedText.isEmpty {
                             resolvedText = fastMatchedText
+                            spokenFallback = fastTextIsSpoken
                         }
                         if let first = rawRuns.first {
                             fontSizePt = ProtoNumberFormatter.round2(first.fontSizePx / Double(max(1.0, pixelScale)))
@@ -5553,34 +5454,35 @@ public final class LiveLayerToHtmlFragmentExporter {
                         }
                         let maxRunWidthPt = rawRuns.map { $0.widthPx / Double(max(1.0, pixelScale)) }.reduce(0.0, +)
                         intrinsicWidthPt = max(Double(reportedBoxRect.width), maxRunWidthPt)
-                        isTruncated = rawRuns.contains(where: { $0.truncated }) || fastTruncated || resolvedText.hasSuffix("…")
+                        isTruncated = rawRuns.contains(where: { $0.truncated }) || fastTruncated
                     }
                 }
                 let isLikelySfSymbolIcon = windowFramePt.width <= 34 && windowFramePt.height <= 34 && abs(windowFramePt.width - windowFramePt.height) <= 8
                 if !capturedViaCoreText && !fastMatchedText.isEmpty && !isLikelySfSymbolIcon {
                     resolvedText = fastMatchedText
+                    spokenFallback = fastTextIsSpoken
                     fontSizePt = fastFontPt > 0 ? fastFontPt : ProtoNumberFormatter.round2(Double(min(windowFramePt.height * 0.78, 34.0)))
-                    isTruncated = fastTruncated || resolvedText.hasSuffix("…")
+                    isTruncated = fastTruncated
                     intrinsicWidthPt = Double(reportedBoxRect.width)
                 }
             }
 
-            if let trackedText = matchTrackedText(for: reportedBoxRect) {
-                if resolvedText.isEmpty {
-                    let isLikelySfSymbolIcon = windowFramePt.width <= 34 && windowFramePt.height <= 34 && abs(windowFramePt.width - windowFramePt.height) <= 8
-                    if layerClassName == "CGDrawingLayer" && !isLikelySfSymbolIcon {
-                        resolvedText = trackedText.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if fontSizePt == 0 {
-                            fontSizePt = ProtoNumberFormatter.round2(Double(min(reportedBoxRect.height * 0.78, 34.0)))
-                        }
-                    }
-                }
-                if resolvedCopyKey.isEmpty && !trackedText.copyKey.isEmpty {
-                    resolvedCopyKey = trackedText.copyKey
-                }
+            // Some SwiftUI layers expose no CoreText string. Require both
+            // a real text layout and one source anchor before filling it in.
+            let canContainText = !isTabChrome && (!resolvedText.isEmpty || layerClassName == "CGDrawingLayer")
+            let layoutIndex = canContainText ? matchTextLayout(for: reportedBoxRect, in: initialTextLayouts, excluding: consumedTextLayoutIndices) : nil
+            // A button's spoken hint is not its painted caption. A unique
+            // source anchor plus a measured layout outrank that fallback.
+            let useAnchor = resolvedText.isEmpty || (spokenFallback && layoutIndex != nil)
+            let source = !isTabChrome && (!resolvedText.isEmpty || layoutIndex != nil)
+                ? trackedText(for: reportedBoxRect, displaying: useAnchor ? "" : resolvedText) : nil
+            if useAnchor, let source {
+                resolvedText = source.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                fontSizePt = ProtoNumberFormatter.round2(Double(min(reportedBoxRect.height * 0.78, 34.0)))
             }
-
-            if !resolvedText.isEmpty, let layoutMatch = matchTextLayout(for: reportedBoxRect) {
+            if !resolvedText.isEmpty, let layoutIndex {
+                consumedTextLayoutIndices.insert(layoutIndex)
+                let layoutMatch = initialTextLayouts[layoutIndex]
                 if layoutMatch.isTruncated {
                     isTruncated = true
                 }
@@ -5590,7 +5492,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 let localLines = CGRect(origin: layer.bounds.origin, size: layoutMatch.typographicRectPt.size)
                 let lines = convertLayerRectToPrimaryWindow(layer, rect: localLines)
                 intrinsicWidthPt = max(intrinsicWidthPt, Double(lines.width))
-                let allocated = matchTrackedText(for: reportedBoxRect)?.framePt ?? reportedBoxRect
+                let allocated = source?.framePt ?? reportedBoxRect
                 if lines.width > allocated.width + 2.0 || lines.height > allocated.height + 2.0 {
                     isClipped = true
                 }
@@ -5621,18 +5523,17 @@ public final class LiveLayerToHtmlFragmentExporter {
             }
             let matchedItem = matched?.item
             let meta = matchedItem?.metadata
-            // A button's painted background can be smaller than its interactive
-            // bounds. When the label comes from accessibility, its frame must
-            // come from the same node, not from the inner shape we matched.
-            if !hasText, let item = matchedItem, item.isInteractive,
-               item.uiViewClassName == "AccessibilityNode",
-               item.frameInWindowPt.insetBy(dx: -0.5, dy: -0.5).contains(reportedBoxRect) {
-                reportedBoxRect = item.frameInWindowPt
-            }
             if resolvedText.isEmpty, let matchedItem, matchedItem.isInteractive, !(matchedItem.isImageOnly && matchedItem.uiLabelText == nil) {
                 let fallbackLabel = (matchedItem.uiLabelText?.isEmpty == false ? matchedItem.uiLabelText! : matchedItem.accessibilityLabel)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !fallbackLabel.isEmpty {
+                // UIKit can expose a spoken title on multiple wrappers of
+                // the same painted label (notably UIAlertController).
+                func hasPaintedLabel(_ view: UIView) -> Bool {
+                    if view.isHidden || view.alpha <= 0.001 { return false }
+                    if let label = view as? UILabel, label.text == fallbackLabel { return true }
+                    return view.subviews.contains(where: hasPaintedLabel)
+                }
+                if !fallbackLabel.isEmpty, (layer.delegate as? UIView).map({ !hasPaintedLabel($0) }) ?? true {
                     resolvedText = fallbackLabel
                 }
             }
@@ -5644,19 +5545,12 @@ public final class LiveLayerToHtmlFragmentExporter {
                 || (matchedItem?.isImageOnly == true)
                 || (layer.contents != nil && windowFramePt.width >= 10 && windowFramePt.width <= 44 && windowFramePt.height >= 10 && windowFramePt.height <= 44)
             )
-            let isInteractive = matchedItem?.isInteractive ?? (layer.delegate is UIControl)
+            let isInteractive = matchedItem?.isInteractive ?? ((layer.delegate as? UIControl)?.isEnabled == true)
 
             var currentNodeIdForChildren = parentNodeId
             if !isRoot && (effectiveHasText || isDivider || isIcon || isInteractive || meta != nil) {
                 let nodeId = nextNodeId(meta?.nodeId)
                 currentNodeIdForChildren = nodeId
-
-                let interactiveTargetRect = matchedItem?.frameInWindowPt ?? reportedBoxRect
-                let isInnerTextOfLargerInteractiveControl = hasText
-                    && isInteractive
-                    && interactiveTargetRect.height > reportedBoxRect.height + 8.0
-                    && interactiveTargetRect.width >= 43.5
-                    && interactiveTargetRect.height >= 43.5
 
                 let componentName = (meta?.swiftComponentName.isEmpty == false)
                     ? meta!.swiftComponentName
@@ -5677,12 +5571,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                     )
                 }()
 
-                let effectiveCopyKey = (meta?.copyKey.isEmpty == false) ? meta!.copyKey : resolvedCopyKey
-                let effectiveControlId: String = {
-                    if let cid = meta?.controlId, !cid.isEmpty { return cid }
-                    return matchTrackedControl(for: reportedBoxRect, text: resolvedText, isInteractive: isInteractive)?.controlId ?? ""
-                }()
-
+                let effectiveCopyKey = !effectiveHasText ? "" :
+                    (meta?.copyKey.isEmpty == false ? meta!.copyKey : source?.copyKey ?? "")
                 let effectiveTextSourceKind: String = {
                     if !effectiveHasText {
                         return "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED"
@@ -5690,6 +5580,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                     if let metaKind = meta?.textSourceKind, metaKind != "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED" {
                         return metaKind
                     }
+                    if !hasText { return "ELEMENT_TEXT_SOURCE_KIND_SYSTEM_LABEL" }
                     return effectiveCopyKey.isEmpty
                         ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA"
                         : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY"
@@ -5709,17 +5600,17 @@ public final class LiveLayerToHtmlFragmentExporter {
                         is_text_truncated: isTruncated,
                         corner_radius_pt: ProtoNumberFormatter.round2(Double(layer.cornerRadius)),
                         font_size_pt: ProtoNumberFormatter.round2(fontSizePt),
-                        is_interactive: isInnerTextOfLargerInteractiveControl ? false : isInteractive,
+                        is_interactive: isInteractive,
                         horizontal_alignment_mode: classifyHorizontalAlignment(framePt: reportedBoxRect),
-                        design_token_names: meta?.designTokenNames ?? [],
+                        design_token_names: (meta?.designTokenNames ?? []) + (source?.designTokens ?? []),
                         source_location: sourceLocation,
                         is_clipped: isClipped,
-                        component_instance_id: matchComponentInstanceId(
+                        component_instance_id: source?.componentInstanceId ?? matchComponentInstanceId(
                             for: reportedBoxRect,
-                            isFixedChrome: (matchedItem?.isInsideTabBar == true)
+                            isFixedChrome: isTabChrome || (matchedItem?.isInsideTabBar == true)
                                 || (isRectInsideFixedChrome(reportedBoxRect) && (layer.delegate is UILabel || layerClassName == "_UILabelLayer" || layerClassName == "_UIMultiLayer"))
                         ),
-                        control_id: effectiveControlId
+                        control_id: meta?.controlId ?? ""
                     )
                 )
                 if hasText {
@@ -5738,60 +5629,431 @@ public final class LiveLayerToHtmlFragmentExporter {
                 .filter { !$0.isHidden && $0.opacity > 0.001 && $0.bounds.width > 0.5 && $0.bounds.height > 0.5 }
                 .sorted { $0.zPosition < $1.zPosition }
             for sub in visibleSublayers {
-                walkNativeLayer(sub, isRoot: false, parentNodeId: currentNodeIdForChildren)
+                walkNativeLayer(sub, isRoot: false, parentNodeId: currentNodeIdForChildren, inTabBar: isTabChrome,
+                                inScroll: inScroll || layer === clippedScroll?.layer)
             }
         }
 
         walkNativeLayer(foregroundRootView.layer, isRoot: true, parentNodeId: "")
 
-        // Emit unconsumed interactive accessibility controls (e.g. SwiftUI Buttons / NavigationLinks / alert actions)
-        // strictly from the foreground subtree so hit-target checks and canvas hotspots stay accurate without
-        // duplicating inner text labels as overlapping text boxes.
-        for (idx, item) in harvestedMetadata.enumerated() where !consumedHarvestedIndices.contains(idx) {
-            guard item.isInteractive || item.metadata != nil else { continue }
-            let framePt = item.frameInWindowPt
-            guard framePt.width > 1, framePt.height > 1,
-                  framePt.maxX >= 0, framePt.minX <= window.bounds.width,
-                  framePt.maxY >= 0, framePt.minY <= window.bounds.height
-            else { continue }
-
-            let overlapsEmittedText = emittedTextRects.contains { r in
-                let inter = r.intersection(framePt)
-                return !inter.isNull && inter.width > 4 && inter.height > 4
+        // A control's identity belongs to its compiler anchor, never to an
+        // overlapping label, glyph or native control. UIKit can establish
+        // that the tab bar intercepts the centre, but a hosting view hit
+        // does not establish which SwiftUI recogniser would handle a tap.
+        func hitInterceptedByTabBar(_ frame: CGRect) -> Bool {
+            guard activeWindow === window else { return false }
+            var hit = window.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil)
+            while let view = hit {
+                if view is UITabBar { return true }
+                hit = view.superview
             }
-            let boxText = (overlapsEmittedText || (item.isImageOnly && item.uiLabelText == nil))
-                ? ""
-                : (item.uiLabelText ?? item.accessibilityLabel).trimmingCharacters(in: .whitespacesAndNewlines)
-            let nodeId = nextNodeId(item.metadata?.nodeId)
-            let trackedTextForItem = matchTrackedText(for: framePt)
-            let itemCopyKey = (item.metadata?.copyKey.isEmpty == false) ? item.metadata!.copyKey : (trackedTextForItem?.copyKey ?? "")
-            let itemControlId: String = {
-                if let cid = item.metadata?.controlId, !cid.isEmpty { return cid }
-                return matchTrackedControl(for: framePt, text: boxText, isInteractive: item.isInteractive)?.controlId ?? ""
-            }()
-            emittedElementBoxes.append(
-                ProtoRenderedElementBox(
-                    node_id: nodeId,
-                    parent_node_id: item.metadata?.parentNodeId ?? "",
-                    frame_pt: ProtoRectPoints(rect: framePt),
-                    swift_component_name: item.metadata?.swiftComponentName.isEmpty == false ? item.metadata!.swiftComponentName : item.uiViewClassName,
-                    visual_origin: item.metadata?.visualOrigin ?? "ELEMENT_VISUAL_ORIGIN_NATIVE_APPLE_CONTROL",
-                    text_source_kind: boxText.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED" : (itemCopyKey.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA" : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY"),
-                    copy_key: itemCopyKey,
-                    rendered_text: boxText,
-                    intrinsic_text_width_pt: ProtoNumberFormatter.round2(item.uiLabelIntrinsicWidthPt),
-                    is_text_truncated: item.uiLabelIsTruncated,
-                    corner_radius_pt: 0,
-                    font_size_pt: ProtoNumberFormatter.round2(item.uiLabelFontSizePt),
-                    is_interactive: item.isInteractive,
-                    horizontal_alignment_mode: classifyHorizontalAlignment(framePt: framePt),
-                    design_token_names: item.metadata?.designTokenNames ?? [],
-                    source_location: nil,
-                    is_clipped: false,
-                    component_instance_id: matchComponentInstanceId(for: framePt),
-                    control_id: itemControlId
+            return false
+        }
+
+        func emitControls(_ controls: [ResolvedControlBounds], step: UInt32, viewport: CGRect,
+                          native: [HarvestedViewMetadata]) {
+            let byIdentifier = Dictionary(grouping: native.filter {
+                $0.isInteractive && !$0.isInsideTabBar && $0.accessibilityIdentifier != nil
+            }, by: { $0.accessibilityIdentifier! })
+            for ctrl in controls where !ctrl.controlId.isEmpty {
+                let inToolbar = ctrl.controlId.contains(".ToolbarButton.")
+                var r = windowRect(ctrl.framePt)
+                // List and Form can extend a button across its entire row.
+                // Toolbar anchors can be local to a separate hosting view.
+                if let matches = byIdentifier[ctrl.accessibilityIdentifier], matches.count == 1,
+                   let frame = matches.first?.frameInWindowPt,
+                   inToolbar || frame.insetBy(dx: -1, dy: -1).contains(r) {
+                    r = frame
+                }
+                let centre = CGPoint(x: r.midX, y: r.midY)
+                guard r.width > 1, r.height > 1, viewport.intersects(r) else { continue }
+                let interactive = ctrl.isEnabled && viewport.contains(centre) && !hitInterceptedByTabBar(r)
+                emittedElementBoxes.append(
+                    ProtoRenderedElementBox(
+                        node_id: nextNodeId(nil),
+                        parent_node_id: "",
+                        frame_pt: ProtoRectPoints(rect: r),
+                        swift_component_name: inToolbar ? "_UIBarButtonItem" : "SwiftUI.Control",
+                        visual_origin: "ELEMENT_VISUAL_ORIGIN_NATIVE_APPLE_CONTROL",
+                        text_source_kind: "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED",
+                        copy_key: "",
+                        rendered_text: "",
+                        intrinsic_text_width_pt: 0,
+                        is_text_truncated: false,
+                        corner_radius_pt: 0,
+                        font_size_pt: 0,
+                        is_interactive: interactive,
+                        horizontal_alignment_mode: classifyHorizontalAlignment(framePt: r),
+                        design_token_names: [],
+                        source_location: nil,
+                        component_instance_id: ctrl.componentInstanceId,
+                        control_id: ctrl.controlId,
+                        record_id: ctrl.recordId,
+                        scroll_step_index: step
+                    )
                 )
-            )
+            }
+        }
+
+        func coalesceComponentInstances(
+            _ bounds: [ResolvedComponentInstanceBounds],
+            scrollStepIndex: UInt32
+        ) -> [ProtoComponentInstanceBounds] {
+            var order: [String] = []
+            var grouped: [String: (name: String, recordId: String, rect: CGRect)] = [:]
+            for cb in bounds {
+                if let existing = grouped[cb.instanceId] {
+                    grouped[cb.instanceId] = (
+                        name: existing.name,
+                        recordId: existing.recordId.isEmpty ? cb.recordId : existing.recordId,
+                        rect: existing.rect.union(cb.framePt)
+                    )
+                } else {
+                    order.append(cb.instanceId)
+                    grouped[cb.instanceId] = (name: cb.componentName, recordId: cb.recordId, rect: cb.framePt)
+                }
+            }
+            return order.compactMap { id in
+                guard let g = grouped[id] else { return nil }
+                return ProtoComponentInstanceBounds(
+                    instance_id: id,
+                    component_name: g.name,
+                    record_id: g.recordId,
+                    frame_pt: ProtoRectPoints(rect: g.rect),
+                    scroll_step_index: scrollStepIndex
+                )
+            }
+        }
+
+        // Record step 0 component instance bounds and run dynamic multi-offset ScrollGeometry capture when scrollable.
+        var allComponentInstances: [ProtoComponentInstanceBounds] = coalesceComponentInstances(
+            initialComponentBounds,
+            scrollStepIndex: 0
+        )
+        var scrollRegions: [ProtoScrollRegionCapture] = []
+        var extraPngImages: [(filename: String, image: UIImage)] = []
+
+        if let sv = primaryScroll {
+            let viewportInActive = sv.convert(sv.bounds, to: activeWindow)
+            let viewportFramePt = (activeWindow === window)
+                ? viewportInActive
+                : activeWindow.convert(viewportInActive, to: window)
+            let minY = -sv.adjustedContentInset.top
+            let originalOffset = sv.contentOffset
+            var currentOffsetY = originalOffset.y
+            var dynamicMaxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            // Cover the *visible* band, including lists that end above a
+            // separate action row. A viewport-sized stride leaves blind seams.
+            let visibleBand = viewportFramePt.inset(by: sv.adjustedContentInset)
+            let stepDelta = max(1.0, visibleBand.height * 0.85)
+            let maxScrollSteps = 20
+
+            if dynamicMaxY > minY + 4.0 {
+                var offsetFrames: [ProtoScrollOffsetFrame] = []
+                var stepImages: [(offsetY: CGFloat, image: UIImage)] = []
+                var pinnedBottom: CGRect?
+                var coverage = ScrollTextCoverage()
+                var header: ResolvedComponentInstanceBounds?
+                for text in initialTrackedTexts where text.framePt.maxY > visibleBand.maxY {
+                    let match = matchTextLayout(for: text.framePt, in: initialTextLayouts, excluding: [])
+                    _ = coverage.observe(text, frame: text.framePt, delta: 0, visible: visibleBand,
+                                         truncated: match.map { initialTextLayouts[$0].isTruncated } ?? false)
+                }
+                var seenContentText = emittedElementBoxes.compactMap { box -> (String, String, Double, Double)? in
+                    let f = box.frame_pt
+                    guard !box.rendered_text.isEmpty,
+                          viewportFramePt.contains(CGPoint(x: f.x + f.width / 2, y: f.y + f.height / 2)) else { return nil }
+                    return (box.rendered_text, box.component_instance_id, f.x, f.y)
+                }
+
+                let step0File = "\(job.artifactStem).reference.png"
+                if let refImg = referenceImage {
+                    stepImages.append((offsetY: currentOffsetY, image: refImg))
+                }
+                offsetFrames.append(
+                    ProtoScrollOffsetFrame(
+                        step_index: 0,
+                        offset_y_pt: ProtoNumberFormatter.round2(Double(max(0, currentOffsetY - minY))),
+                        frame_png_path: referenceImage != nil ? step0File : ""
+                    )
+                )
+
+                var stepIdx: UInt32 = 0
+                while currentOffsetY < dynamicMaxY - 1.0 && Int(stepIdx) < maxScrollSteps {
+                    stepIdx += 1
+                    // A long paragraph can straddle two captures without ever
+                    // fitting either. Advance less when the next cut would
+                    // lose its first lines, preserving the usual top overlap.
+                    let contentTop = max(visibleBand.minY, header?.framePt.maxY ?? visibleBand.minY)
+                    var advance = min(stepDelta, max(1, visibleBand.maxY - contentTop - 2))
+                    for text in activeCollector?.trackedTexts ?? [] {
+                        let frame = windowRect(text.framePt)
+                        let height = visibleBand.maxY - contentTop
+                        guard frame.minY > contentTop, frame.minY < visibleBand.maxY,
+                              frame.maxY > visibleBand.maxY + 1, frame.height < height else { continue }
+                        let overlap = height - max(stepDelta, frame.height)
+                        let shift = frame.minY - contentTop - max(0, overlap)
+                        if shift > 1 { advance = min(advance, shift) }
+                    }
+                    let targetY = min(dynamicMaxY, currentOffsetY + advance)
+                    let previousBounds = activeCollector?.componentBounds ?? []
+                    let previousControls = activeCollector?.trackedControls ?? []
+                    let previousTexts = activeCollector?.trackedTexts ?? []
+                    sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: targetY), animated: false)
+                    window.setNeedsLayout()
+                    window.layoutIfNeeded()
+                    CATransaction.flush()
+                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+                    window.layoutIfNeeded()
+                    CATransaction.flush()
+
+                    // UIKit updates contentOffset before SwiftUI publishes its
+                    // anchors. A stale snapshot makes every row appear pinned.
+                    // Never infer that a particular row moved from the offset.
+                    if let activeCollector, !previousBounds.isEmpty || !previousControls.isEmpty || !previousTexts.isEmpty,
+                       abs(sv.contentOffset.y - currentOffsetY) > 1 {
+                        let deadline = Date(timeIntervalSinceNow: max(0.15, job.settleDelaySeconds))
+                        while activeCollector.componentBounds == previousBounds && activeCollector.trackedControls == previousControls
+                                && activeCollector.trackedTexts == previousTexts && Date() < deadline {
+                            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+                            window.layoutIfNeeded()
+                            CATransaction.flush()
+                        }
+                    }
+
+                    // A tab or sheet has its own hosting view. Its new anchors
+                    // can arrive before lazy rows or a pinned bar have painted.
+                    // Invalidate the actual chain that owns the scrolled view.
+                    var ancestor: UIView? = sv
+                    while let view = ancestor {
+                        view.setNeedsLayout()
+                        ancestor = view.superview
+                    }
+                    activeWindow.layoutIfNeeded()
+                    window.layoutIfNeeded()
+                    CATransaction.flush()
+                    let actualY = sv.contentOffset.y
+                    dynamicMaxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+
+                    let stepFile = "\(job.artifactStem).scroll_step_\(stepIdx).png"
+                    let stepImg = job.captureReferencePng
+                        ? compositeNativeWindowsImage(primaryWindow: window, scale: nativeCaptureScale)
+                        : nil
+                    if let stepImg {
+                        stepImages.append((offsetY: actualY, image: stepImg))
+                    }
+                    offsetFrames.append(
+                        ProtoScrollOffsetFrame(
+                            step_index: stepIdx,
+                            offset_y_pt: ProtoNumberFormatter.round2(Double(max(0, actualY - minY))),
+                            frame_png_path: stepImg != nil ? stepFile : ""
+                        )
+                    )
+
+                    if let activeCollector {
+                        // Root preferences flatten the scroll content and its siblings.
+                        // Outside the scroll clip only keep anchors that stayed put
+                        // when we observed the next viewport. Do this before using
+                        // those preferences to fill gaps in the native layer tree.
+                        if stepIdx == 1, let clip = scrollClip, abs(actualY - originalOffset.y) > 1 {
+                            func outside(_ frame: CGRect) -> Bool {
+                                !clip.contains(CGPoint(x: frame.midX, y: frame.midY))
+                            }
+                            let nextTexts = activeCollector.trackedTexts
+                            initialTrackedTexts.removeAll { item in
+                                outside(item.framePt) && !nextTexts.contains {
+                                    $0.text == item.text && $0.componentInstanceId == item.componentInstanceId &&
+                                        windowRect($0.framePt) == item.framePt
+                                }
+                            }
+                            initialTrackedControls.removeAll { item in
+                                outside(windowRect(item.framePt)) && !activeCollector.trackedControls.contains(item)
+                            }
+                            // Keep all component positions in the scroll history,
+                            // but never use a clipped one to identify a sibling.
+                            initialComponentBounds.removeAll { item in
+                                !clip.intersects(item.framePt) && !activeCollector.componentBounds.contains {
+                                    $0.instanceId == item.instanceId && windowRect($0.framePt) == item.framePt
+                                }
+                            }
+                            let nextLayouts = activeCollector.textLayouts.map { windowRect($0.windowRectPt) }
+                            for (i, entry) in initialTextLayouts.enumerated() where outside(entry.windowRectPt) {
+                                if !nextLayouts.contains(entry.windowRectPt) { clippedTextLayoutIndices.insert(i) }
+                            }
+                        }
+                        let shiftedStepComponents = activeCollector.componentBounds.map { cb in
+                            sheet == nil
+                                ? cb
+                                : ResolvedComponentInstanceBounds(
+                                    instanceId: cb.instanceId,
+                                    componentName: cb.componentName,
+                                    recordId: cb.recordId,
+                                    framePt: windowRect(cb.framePt)
+                                )
+                        }
+                        allComponentInstances.append(
+                            contentsOf: coalesceComponentInstances(shiftedStepComponents, scrollStepIndex: stepIdx)
+                        )
+                        header = pinnedHeader(in: viewportFramePt, initial: initialComponentBounds,
+                                              current: shiftedStepComponents, initialControls: initialTrackedControls,
+                                              controls: activeCollector.trackedControls)
+                        if let header, let image = stepImg?.cgImage {
+                            let pixels = header.framePt.applying(CGAffineTransform(scaleX: nativeCaptureScale, y: nativeCaptureScale))
+                            if let bar = image.cropping(to: pixels.integral) {
+                                let path = "\(job.artifactStem).header_\(stepIdx).png"
+                                extraPngImages.append((filename: path, image: UIImage(cgImage: bar, scale: nativeCaptureScale, orientation: .up)))
+                                offsetFrames[Int(stepIdx)].pinned_top_pt = ProtoRectPoints(rect: header.framePt)
+                                offsetFrames[Int(stepIdx)].pinned_top_png_path = path
+                                offsetFrames[Int(stepIdx)].pinned_instance_id = header.instanceId
+                            }
+                        }
+                        if !activeCollector.trackedControls.isEmpty {
+                            let stepMetadata = ViewAndAccessibilityMetadataHarvester.harvest(
+                                from: foregroundRootView, in: activeWindow, primaryWindow: window
+                            )
+                            emitControls(activeCollector.trackedControls, step: stepIdx,
+                                         viewport: visibleBand.intersection(window.bounds), native: stepMetadata)
+                        }
+                    }
+
+                    // Capture below-the-fold lazily virtualized text elements that materialize on scroll.
+                    let scrollDeltaY = actualY - originalOffset.y
+                    if scrollDeltaY > 1.0, let activeCollector {
+                        let layouts = activeCollector.textLayouts.map(resolveLayout)
+                        var consumed = Set<Int>()
+                        for tt in activeCollector.trackedTexts {
+                            let trimmed = tt.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { continue }
+                            let shifted = windowRect(tt.framePt)
+                            guard shifted.width > 1, shifted.height > 1, shifted.intersects(viewportFramePt) else { continue }
+                            // Text fixed by safeAreaInset doesn't travel with
+                            // its list. Keep the original label and pin its
+                            // measured strip in the viewer and the stitcher.
+                            if initialTrackedTexts.contains(where: {
+                                $0.text == tt.text && $0.componentInstanceId == tt.componentInstanceId &&
+                                    abs($0.framePt.minY - shifted.minY) < 1 &&
+                                    abs($0.framePt.minX - shifted.minX) < 1
+                            }) {
+                                if shifted.minY >= visibleBand.maxY - 1, shifted.midY < viewportFramePt.maxY,
+                                   !fixedChromeRects.contains(where: { $0.minY <= visibleBand.maxY + 1 && $0.maxY >= shifted.maxY }) {
+                                    let strip = CGRect(x: viewportFramePt.minX, y: visibleBand.maxY,
+                                                       width: viewportFramePt.width, height: sv.adjustedContentInset.bottom)
+                                    pinnedBottom = strip
+                                }
+                                continue
+                            }
+                            let unscrolled = CGRect(
+                                x: shifted.minX,
+                                y: shifted.minY + scrollDeltaY,
+                                width: shifted.width,
+                                height: shifted.height
+                            )
+                            let dup = seenContentText.contains { ex in
+                                ex.0 == trimmed && ex.1 == tt.componentInstanceId &&
+                                    abs(ex.2 - unscrolled.minX) <= 1 && abs(ex.3 - unscrolled.minY) <= 8
+                            }
+                            if dup { continue }
+                            // A pinned title can overlap a paragraph. Only its
+                            // own layout supplies a caption's truncation flag.
+                            let index = matchTextLayout(for: shifted, in: layouts, excluding: consumed)
+                            if let index { consumed.insert(index) }
+                            var visible = visibleBand
+                            if let header, tt.componentInstanceId != header.instanceId,
+                               !tt.componentInstanceId.hasPrefix(header.instanceId + "/") {
+                                visible = visible.divided(atDistance: max(0, header.framePt.maxY - visible.minY), from: .minYEdge).remainder
+                            }
+                            guard let observation = coverage.observe(tt, frame: shifted, delta: scrollDeltaY, visible: visible,
+                                                                    truncated: index.map { layouts[$0].isTruncated } ?? false)
+                            else { continue }
+                            seenContentText.append((trimmed, tt.componentInstanceId, unscrolled.minX, unscrolled.minY))
+                            emittedElementBoxes.append(
+                                ProtoRenderedElementBox(
+                                    node_id: nextNodeId(nil),
+                                    parent_node_id: "",
+                                    frame_pt: ProtoRectPoints(rect: observation.frame),
+                                    swift_component_name: "SwiftUI.Text",
+                                    visual_origin: "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION",
+                                    text_source_kind: tt.copyKey.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA" : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY",
+                                    copy_key: tt.copyKey,
+                                    rendered_text: trimmed,
+                                    intrinsic_text_width_pt: ProtoNumberFormatter.round2(Double(unscrolled.width)),
+                                    is_text_truncated: observation.truncated,
+                                    corner_radius_pt: 0,
+                                    font_size_pt: ProtoNumberFormatter.round2(Double(min(unscrolled.height * 0.78, 34.0))),
+                                    is_interactive: false,
+                                    horizontal_alignment_mode: classifyHorizontalAlignment(framePt: unscrolled),
+                                    design_token_names: tt.designTokens,
+                                    source_location: nil,
+                                    is_clipped: false,
+                                    component_instance_id: tt.componentInstanceId,
+                                    control_id: "",
+                                    scroll_step_index: stepIdx
+                                )
+                            )
+                        }
+                    }
+
+                    if abs(actualY - currentOffsetY) < 1.0 {
+                        break
+                    }
+                    currentOffsetY = actualY
+                }
+
+                var fullContentPngPath = ""
+                let topBar: CGFloat = fixedChromeRects
+                    .filter { $0.midY < window.bounds.height * 0.5 }
+                    .map { $0.maxY }
+                    .max() ?? 0
+                let bottomFixedChromeMinY: CGFloat? = fixedChromeRects
+                    .filter { $0.midY >= window.bounds.height * 0.5 }
+                    .map { $0.minY }
+                    .min()
+                if stepImages.count == offsetFrames.count && currentOffsetY >= dynamicMaxY - 1,
+                   let stitched = stitchScrollContentImage(
+                       stepImages: stepImages,
+                       viewportRectPt: viewportFramePt,
+                       windowSizePt: window.bounds.size,
+                       scale: nativeCaptureScale,
+                       // The inset includes native search drawers. Using just
+                       // the navigation bar stamps a new drawer on every tile.
+                       topFixedChromeMaxY: max(topBar, visibleBand.minY),
+                       bottomFixedChromeMinY: pinnedBottom?.minY ?? bottomFixedChromeMinY
+                   )
+                {
+                    fullContentPngPath = "\(job.artifactStem).scroll_full.png"
+                    extraPngImages.append((filename: fullContentPngPath, image: stitched))
+                    // The single continuous image and the recorded offsets
+                    // also supply every below-the-fold component crop.
+                    for i in offsetFrames.indices where i > 0 { offsetFrames[i].frame_png_path = "" }
+                } else {
+                    for (step, frame) in zip(stepImages.dropFirst(), offsetFrames.dropFirst().filter({ !$0.frame_png_path.isEmpty })) {
+                        extraPngImages.append((filename: frame.frame_png_path, image: step.image))
+                    }
+                }
+
+                let finalContentWidth = Double(sv.contentSize.width)
+                let finalContentHeight = Double(sv.contentSize.height)
+                let finalMaxOffsetY = Double(max(0, dynamicMaxY - minY))
+                let finalInsets = sv.adjustedContentInset
+
+                sv.setContentOffset(originalOffset, animated: false)
+                window.layoutIfNeeded()
+                CATransaction.flush()
+
+                scrollRegions.append(
+                    ProtoScrollRegionCapture(
+                        scroll_id: "scroll-0",
+                        viewport_frame_pt: ProtoRectPoints(rect: viewportFramePt),
+                        content_width_pt: ProtoNumberFormatter.round2(finalContentWidth),
+                        content_height_pt: ProtoNumberFormatter.round2(finalContentHeight),
+                        max_offset_y_pt: ProtoNumberFormatter.round2(finalMaxOffsetY),
+                        content_insets_pt: ProtoEdgeInsetsPoints(insets: finalInsets),
+                        offset_frames: offsetFrames,
+                        full_content_png_path: fullContentPngPath,
+                        pinned_bottom_pt: pinnedBottom.map { ProtoRectPoints(rect: $0) }
+                    )
+                )
+            }
         }
 
         let topSafeFloorPt: CGFloat = job.deviceProfile.safeAreaInsetsPt.top > 0
@@ -5819,6 +6081,7 @@ public final class LiveLayerToHtmlFragmentExporter {
         // while excluding occluded root-view ghosts that NavigationStack keeps off-left / under topViewController.
         var foregroundVisibleTextLayoutIndices = Set<Int>()
         for (idx, entry) in initialTextLayouts.enumerated() {
+            if clippedTextLayoutIndices.contains(idx) { continue }
             let r = entry.windowRectPt
             guard r.width > 1, r.height > 1,
                   r.minX >= -1, r.maxX <= window.bounds.width + 1,
@@ -5829,9 +6092,6 @@ public final class LiveLayerToHtmlFragmentExporter {
                 foregroundVisibleTextLayoutIndices.insert(idx)
                 continue
             }
-
-            let entryClipped = entry.typographicRectPt.width > r.width + 2.0
-                || entry.typographicRectPt.height > r.height + 2.0
 
             // Check if a harvested accessibility text node matches this exact Text.LayoutKey rect
             // (either tight IoU, tight single-row container, or smallest enclosing combined accessibility element).
@@ -5883,17 +6143,11 @@ public final class LiveLayerToHtmlFragmentExporter {
                 continue
             }
 
-            let trackedTextMatch = matchTrackedText(for: r)
-            let finalText: String
-            let finalCopyKey: String
-            if let trackedTextMatch {
-                let tt = trackedTextMatch.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                finalText = !tt.isEmpty ? tt : matchedText
-                finalCopyKey = trackedTextMatch.copyKey
-            } else {
-                finalText = matchedText
-                finalCopyKey = ""
-            }
+            let trackedTextMatch = trackedText(for: r, displaying: matchedText)
+            let allocated = trackedTextMatch?.framePt ?? r
+            let entryClipped = r.width > allocated.width + 2 || r.height > allocated.height + 2
+            let finalText = trackedTextMatch?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? matchedText
+            let finalCopyKey = trackedTextMatch?.copyKey ?? ""
 
             foregroundVisibleTextLayoutIndices.insert(idx)
             consumedTextLayoutIndices.insert(idx)
@@ -5901,7 +6155,6 @@ public final class LiveLayerToHtmlFragmentExporter {
             let boxText = !finalText.isEmpty
                 ? finalText
                 : (entry.isTruncated ? "…" : (entryClipped ? "[clipped text]" : "SwiftUI.Text"))
-            let layoutControlId = matchTrackedControl(for: r, text: boxText, isInteractive: false)?.controlId ?? ""
             emittedElementBoxes.append(
                 ProtoRenderedElementBox(
                     node_id: nodeId,
@@ -5918,11 +6171,10 @@ public final class LiveLayerToHtmlFragmentExporter {
                     font_size_pt: ProtoNumberFormatter.round2(Double(min(entry.typographicRectPt.height * 0.78, 34.0))),
                     is_interactive: false,
                     horizontal_alignment_mode: classifyHorizontalAlignment(framePt: r),
-                    design_token_names: [],
+                    design_token_names: trackedTextMatch?.designTokens ?? [],
                     source_location: nil,
                     is_clipped: entryClipped,
-                    component_instance_id: matchComponentInstanceId(for: r),
-                    control_id: layoutControlId
+                    component_instance_id: trackedTextMatch?.componentInstanceId ?? ""
                 )
             )
             emittedTextRects.append(r)
@@ -5955,7 +6207,6 @@ public final class LiveLayerToHtmlFragmentExporter {
             }
             if alreadyCovered { continue }
             let nodeId = nextNodeId(nil)
-            let ctrlId = matchTrackedControl(for: r, text: trimmed, isInteractive: false)?.controlId ?? ""
             emittedElementBoxes.append(
                 ProtoRenderedElementBox(
                     node_id: nodeId,
@@ -5972,331 +6223,66 @@ public final class LiveLayerToHtmlFragmentExporter {
                     font_size_pt: ProtoNumberFormatter.round2(Double(min(r.height * 0.78, 34.0))),
                     is_interactive: false,
                     horizontal_alignment_mode: classifyHorizontalAlignment(framePt: r),
-                    design_token_names: [],
+                    design_token_names: tt.designTokens,
                     source_location: nil,
                     is_clipped: false,
-                    component_instance_id: matchComponentInstanceId(for: r),
-                    control_id: ctrlId
+                    component_instance_id: tt.componentInstanceId
                 )
             )
             emittedTextRects.append(r)
         }
 
-        // A control declaration may be instantiated once per row. A label
-        // inside it, or a button in a different row, is not its hit target.
-        // Prefer the actual interactive frame when UIKit exposes one.
-        for ctrl in initialTrackedControls {
-            guard !ctrl.controlId.isEmpty else { continue }
-            let r = ctrl.framePt
-            guard r.width > 1, r.height > 1,
-                  r.maxX >= 0, r.minX <= window.bounds.width,
-                  r.maxY >= 0, r.minY <= window.bounds.height
+        // Emit unconsumed interactive accessibility controls (e.g. SwiftUI Buttons / NavigationLinks / alert actions)
+        // strictly from the foreground subtree so hit-target checks and canvas hotspots stay accurate without
+        // duplicating inner text labels as overlapping text boxes.
+        for (idx, item) in harvestedMetadata.enumerated() where !consumedHarvestedIndices.contains(idx) {
+            guard item.isInteractive || item.metadata != nil else { continue }
+            let framePt = item.frameInWindowPt
+            guard framePt.width > 1, framePt.height > 1,
+                  framePt.maxX >= 0, framePt.minX <= window.bounds.width,
+                  framePt.maxY >= 0, framePt.minY <= window.bounds.height
             else { continue }
-            if isPushedNavScreen && hasForegroundSwiftUIAccessibility {
-                let hasForegroundOverlap = harvestedMetadata.contains { item in
-                    !item.isInsideTabBar && !r.intersection(item.frameInWindowPt).isNull
-                }
-                if !hasForegroundOverlap { continue }
-            }
-            let centre = CGPoint(x: r.midX, y: r.midY)
-            if emittedElementBoxes.contains(where: { box in
-                guard box.is_interactive, box.control_id == ctrl.controlId else { return false }
-                let f = box.frame_pt
-                let native = CGRect(x: f.x, y: f.y, width: f.width, height: f.height)
-                // In a List the anchor can be the leading label but
-                // UIKit extends the same button over the entire row.
-                return native.insetBy(dx: -1, dy: -1).contains(r)
-                    || (native.contains(centre) && r.contains(CGPoint(x: native.midX, y: native.midY)))
-            }) { continue }
-            let inTopBar = isRectInsideFixedChrome(r) && r.maxY <= 124.0
-            let overlapsText = emittedTextRects.contains { existing in
-                let inter = r.intersection(existing)
+
+            let overlapsEmittedText = emittedTextRects.contains { r in
+                let inter = r.intersection(framePt)
                 return !inter.isNull && inter.width > 4 && inter.height > 4
             }
-            let ctrlText = overlapsText ? "" : ctrl.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            // A floating toolbar can cover a scrolling row. Its native
+            // spoken label is independent of the text underneath.
+            let owner = initialTrackedControls.first { $0.accessibilityIdentifier == item.accessibilityIdentifier }
+            let isToolbarButton = owner?.controlId.contains(".ToolbarButton.") == true
+            let boxText = (!isToolbarButton && (overlapsEmittedText || (item.isImageOnly && item.uiLabelText == nil)))
+                ? ""
+                : (item.uiLabelText ?? item.accessibilityLabel).trimmingCharacters(in: .whitespacesAndNewlines)
+            let nodeId = nextNodeId(item.metadata?.nodeId)
+            let itemCopyKey = boxText.isEmpty ? "" : item.metadata?.copyKey ?? ""
             emittedElementBoxes.append(
                 ProtoRenderedElementBox(
-                    node_id: nextNodeId(nil),
-                    parent_node_id: "",
-                    frame_pt: ProtoRectPoints(rect: r),
-                    swift_component_name: inTopBar ? "_UIBarButtonItem" : "SwiftUI.Control",
-                    visual_origin: "ELEMENT_VISUAL_ORIGIN_NATIVE_APPLE_CONTROL",
-                    text_source_kind: ctrlText.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED" : "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA",
-                    copy_key: "",
-                    rendered_text: ctrlText,
-                    intrinsic_text_width_pt: ProtoNumberFormatter.round2(Double(r.width)),
-                    is_text_truncated: false,
+                    node_id: nodeId,
+                    parent_node_id: item.metadata?.parentNodeId ?? "",
+                    frame_pt: ProtoRectPoints(rect: framePt),
+                    swift_component_name: item.metadata?.swiftComponentName.isEmpty == false ? item.metadata!.swiftComponentName : item.uiViewClassName,
+                    visual_origin: item.metadata?.visualOrigin ?? "ELEMENT_VISUAL_ORIGIN_NATIVE_APPLE_CONTROL",
+                    text_source_kind: boxText.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_UNSPECIFIED" : (itemCopyKey.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_SYSTEM_LABEL" : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY"),
+                    copy_key: itemCopyKey,
+                    rendered_text: boxText,
+                    intrinsic_text_width_pt: ProtoNumberFormatter.round2(item.uiLabelIntrinsicWidthPt),
+                    is_text_truncated: item.uiLabelIsTruncated,
                     corner_radius_pt: 0,
-                    font_size_pt: 0,
-                    is_interactive: true,
-                    horizontal_alignment_mode: classifyHorizontalAlignment(framePt: r),
-                    design_token_names: [],
+                    font_size_pt: ProtoNumberFormatter.round2(item.uiLabelFontSizePt),
+                    is_interactive: item.isInteractive && (item.isInsideTabBar || !hitInterceptedByTabBar(framePt)),
+                    horizontal_alignment_mode: classifyHorizontalAlignment(framePt: framePt),
+                    design_token_names: item.metadata?.designTokenNames ?? [],
                     source_location: nil,
                     is_clipped: false,
-                    component_instance_id: matchComponentInstanceId(for: r, isFixedChrome: inTopBar),
-                    control_id: ctrl.controlId
+                    component_instance_id: owner?.componentInstanceId ?? matchComponentInstanceId(for: framePt, isFixedChrome: item.isInsideTabBar),
+                    control_id: item.metadata?.controlId ?? ""
                 )
             )
         }
 
-        func coalesceComponentInstances(
-            _ bounds: [ResolvedComponentInstanceBounds],
-            scrollStepIndex: UInt32
-        ) -> [ProtoComponentInstanceBounds] {
-            var order: [String] = []
-            var grouped: [String: (name: String, recordId: String, rect: CGRect)] = [:]
-            for cb in bounds {
-                if let existing = grouped[cb.instanceId] {
-                    grouped[cb.instanceId] = (
-                        name: existing.name,
-                        recordId: existing.recordId.isEmpty ? cb.recordId : existing.recordId,
-                        rect: existing.rect.union(cb.framePt)
-                    )
-                } else {
-                    order.append(cb.instanceId)
-                    grouped[cb.instanceId] = (name: cb.componentName, recordId: cb.recordId, rect: cb.framePt)
-                }
-            }
-            return order.compactMap { id in
-                guard let g = grouped[id] else { return nil }
-                return ProtoComponentInstanceBounds(
-                    instance_id: id,
-                    component_name: g.name,
-                    record_id: g.recordId,
-                    frame_pt: ProtoRectPoints(rect: g.rect),
-                    scroll_step_index: scrollStepIndex
-                )
-            }
-        }
-
-        // Record step 0 component instance bounds and run dynamic multi-offset ScrollGeometry capture when scrollable.
-        var allComponentInstances: [ProtoComponentInstanceBounds] = coalesceComponentInstances(
-            initialComponentBounds,
-            scrollStepIndex: 0
-        )
-        var scrollRegions: [ProtoScrollRegionCapture] = []
-        var extraPngImages: [(filename: String, image: UIImage)] = []
-
-        if let sv = findPrimaryVerticalScrollView(in: foregroundRootView) {
-            let viewportInActive = sv.convert(sv.bounds, to: activeWindow)
-            let viewportFramePt = (activeWindow === window)
-                ? viewportInActive
-                : activeWindow.convert(viewportInActive, to: window)
-            let minY = -sv.adjustedContentInset.top
-            var currentOffsetY = sv.contentOffset.y
-            var dynamicMaxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-            // Cover the *visible* band, including lists that end above a
-            // separate action row. A viewport-sized stride leaves blind seams.
-            let visibleBand = viewportFramePt.inset(by: sv.adjustedContentInset)
-            let stepDelta = max(1.0, visibleBand.height * 0.85)
-            let maxScrollSteps = 20
-
-            if dynamicMaxY > minY + 4.0 {
-                var offsetFrames: [ProtoScrollOffsetFrame] = []
-                var stepImages: [(offsetY: CGFloat, image: UIImage)] = []
-                var pinnedBottom: CGRect?
-                var seenContentText = emittedElementBoxes.map { ($0.rendered_text, $0.frame_pt.y) }
-
-                let step0File = "\(job.artifactStem).reference.png"
-                if let refImg = referenceImage {
-                    stepImages.append((offsetY: currentOffsetY, image: refImg))
-                }
-                offsetFrames.append(
-                    ProtoScrollOffsetFrame(
-                        step_index: 0,
-                        offset_y_pt: ProtoNumberFormatter.round2(Double(max(0, currentOffsetY - minY))),
-                        frame_png_path: referenceImage != nil ? step0File : ""
-                    )
-                )
-
-                var stepIdx: UInt32 = 0
-                while currentOffsetY < dynamicMaxY - 1.0 && Int(stepIdx) < maxScrollSteps {
-                    stepIdx += 1
-                    let targetY = min(dynamicMaxY, currentOffsetY + stepDelta)
-                    let previousBounds = activeCollector?.componentBounds ?? []
-                    sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: targetY), animated: false)
-                    window.setNeedsLayout()
-                    window.layoutIfNeeded()
-                    CATransaction.flush()
-                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
-                    window.layoutIfNeeded()
-                    CATransaction.flush()
-
-                    // UIKit updates contentOffset before SwiftUI publishes its
-                    // anchors. A stale snapshot makes every row appear pinned.
-                    // Never infer that a particular row moved from the offset.
-                    if let activeCollector, !previousBounds.isEmpty, abs(sv.contentOffset.y - currentOffsetY) > 1 {
-                        let deadline = Date(timeIntervalSinceNow: max(0.15, job.settleDelaySeconds))
-                        while activeCollector.componentBounds == previousBounds && Date() < deadline {
-                            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
-                            window.layoutIfNeeded()
-                            CATransaction.flush()
-                        }
-                    }
-
-                    let actualY = sv.contentOffset.y
-                    dynamicMaxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-
-                    let stepFile = "\(job.artifactStem).scroll_step_\(stepIdx).png"
-                    let stepImg = job.captureReferencePng
-                        ? compositeNativeWindowsImage(primaryWindow: window, scale: nativeCaptureScale)
-                        : nil
-                    if let stepImg {
-                        stepImages.append((offsetY: actualY, image: stepImg))
-                    }
-                    offsetFrames.append(
-                        ProtoScrollOffsetFrame(
-                            step_index: stepIdx,
-                            offset_y_pt: ProtoNumberFormatter.round2(Double(max(0, actualY - minY))),
-                            frame_png_path: stepImg != nil ? stepFile : ""
-                        )
-                    )
-
-                    if let stepComponents = activeCollector?.componentBounds {
-                        let shiftedStepComponents = stepComponents.map { cb in
-                            collectorOffset == .zero
-                                ? cb
-                                : ResolvedComponentInstanceBounds(
-                                    instanceId: cb.instanceId,
-                                    componentName: cb.componentName,
-                                    recordId: cb.recordId,
-                                    framePt: shiftRect(cb.framePt)
-                                )
-                        }
-                        allComponentInstances.append(
-                            contentsOf: coalesceComponentInstances(shiftedStepComponents, scrollStepIndex: stepIdx)
-                        )
-                    }
-
-                    // Capture below-the-fold lazily virtualized text elements that materialize on scroll.
-                    let scrollDeltaY = actualY - minY
-                    if scrollDeltaY > 1.0, let stepTexts = activeCollector?.trackedTexts {
-                        for tt in stepTexts {
-                            let trimmed = tt.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !trimmed.isEmpty else { continue }
-                            let shifted = collectorOffset == .zero ? tt.framePt : shiftRect(tt.framePt)
-                            guard shifted.width > 1, shifted.height > 1,
-                                  shifted.minY >= viewportFramePt.minY - 2,
-                                  shifted.maxY <= viewportFramePt.maxY + 2
-                            else { continue }
-                            // Text fixed by safeAreaInset doesn't travel with
-                            // its list. Keep the original label and pin its
-                            // measured strip in the viewer and the stitcher.
-                            if initialTrackedTexts.contains(where: {
-                                $0.text == tt.text && abs($0.framePt.minY - shifted.minY) < 1 &&
-                                    abs($0.framePt.minX - shifted.minX) < 1
-                            }) {
-                                if shifted.minY >= visibleBand.maxY - 1, shifted.midY < viewportFramePt.maxY,
-                                   !fixedChromeRects.contains(where: { $0.minY <= visibleBand.maxY + 1 && $0.maxY >= shifted.maxY }) {
-                                    let strip = CGRect(x: viewportFramePt.minX, y: visibleBand.maxY,
-                                                       width: viewportFramePt.width, height: sv.adjustedContentInset.bottom)
-                                    pinnedBottom = strip
-                                }
-                                continue
-                            }
-                            let unscrolled = CGRect(
-                                x: shifted.minX,
-                                y: shifted.minY + scrollDeltaY,
-                                width: shifted.width,
-                                height: shifted.height
-                            )
-                            guard unscrolled.maxY >= visibleBand.maxY - 1 else { continue }
-                            let dup = seenContentText.contains { ex in
-                                ex.0 == trimmed && abs(ex.1 - Double(unscrolled.minY)) <= 8.0
-                            }
-                            if dup { continue }
-                            seenContentText.append((trimmed, Double(unscrolled.minY)))
-                            emittedElementBoxes.append(
-                                ProtoRenderedElementBox(
-                                    node_id: nextNodeId(nil),
-                                    parent_node_id: "",
-                                    frame_pt: ProtoRectPoints(rect: shifted),
-                                    swift_component_name: "SwiftUI.Text",
-                                    visual_origin: "ELEMENT_VISUAL_ORIGIN_SCREEN_LOCAL_COMPOSITION",
-                                    text_source_kind: tt.copyKey.isEmpty ? "ELEMENT_TEXT_SOURCE_KIND_SCENARIO_DATA" : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY",
-                                    copy_key: tt.copyKey,
-                                    rendered_text: trimmed,
-                                    intrinsic_text_width_pt: ProtoNumberFormatter.round2(Double(unscrolled.width)),
-                                    is_text_truncated: false,
-                                    corner_radius_pt: 0,
-                                    font_size_pt: ProtoNumberFormatter.round2(Double(min(unscrolled.height * 0.78, 34.0))),
-                                    is_interactive: false,
-                                    horizontal_alignment_mode: classifyHorizontalAlignment(framePt: unscrolled),
-                                    design_token_names: [],
-                                    source_location: nil,
-                                    is_clipped: false,
-                                    component_instance_id: "",
-                                    control_id: "",
-                                    scroll_step_index: stepIdx
-                                )
-                            )
-                        }
-                    }
-
-                    if abs(actualY - currentOffsetY) < 1.0 {
-                        break
-                    }
-                    currentOffsetY = actualY
-                }
-
-                var fullContentPngPath = ""
-                let topBar: CGFloat = fixedChromeRects
-                    .filter { $0.midY < window.bounds.height * 0.5 }
-                    .map { $0.maxY }
-                    .max() ?? 0
-                let bottomFixedChromeMinY: CGFloat? = fixedChromeRects
-                    .filter { $0.midY >= window.bounds.height * 0.5 }
-                    .map { $0.minY }
-                    .min()
-                if stepImages.count == offsetFrames.count && currentOffsetY >= dynamicMaxY - 1,
-                   let stitched = stitchScrollContentImage(
-                       stepImages: stepImages,
-                       viewportRectPt: viewportFramePt,
-                       windowSizePt: window.bounds.size,
-                       scale: nativeCaptureScale,
-                       // The inset includes native search drawers. Using just
-                       // the navigation bar stamps a new drawer on every tile.
-                       topFixedChromeMaxY: max(topBar, visibleBand.minY),
-                       bottomFixedChromeMinY: pinnedBottom?.minY ?? bottomFixedChromeMinY
-                   )
-                {
-                    fullContentPngPath = "\(job.artifactStem).scroll_full.png"
-                    extraPngImages.append((filename: fullContentPngPath, image: stitched))
-                    // The single continuous image and the recorded offsets
-                    // also supply every below-the-fold component crop.
-                    for i in offsetFrames.indices where i > 0 { offsetFrames[i].frame_png_path = "" }
-                } else {
-                    for (step, frame) in zip(stepImages.dropFirst(), offsetFrames.dropFirst().filter({ !$0.frame_png_path.isEmpty })) {
-                        extraPngImages.append((filename: frame.frame_png_path, image: step.image))
-                    }
-                }
-
-                let finalContentWidth = Double(sv.contentSize.width)
-                let finalContentHeight = Double(sv.contentSize.height)
-                let finalMaxOffsetY = Double(max(0, dynamicMaxY - minY))
-                let finalInsets = sv.adjustedContentInset
-
-                // Reset scroll position cleanly back to top.
-                sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: minY), animated: false)
-                window.layoutIfNeeded()
-                CATransaction.flush()
-
-                scrollRegions.append(
-                    ProtoScrollRegionCapture(
-                        scroll_id: "scroll-0",
-                        viewport_frame_pt: ProtoRectPoints(rect: viewportFramePt),
-                        content_width_pt: ProtoNumberFormatter.round2(finalContentWidth),
-                        content_height_pt: ProtoNumberFormatter.round2(finalContentHeight),
-                        max_offset_y_pt: ProtoNumberFormatter.round2(finalMaxOffsetY),
-                        content_insets_pt: ProtoEdgeInsetsPoints(insets: finalInsets),
-                        offset_frames: offsetFrames,
-                        full_content_png_path: fullContentPngPath,
-                        pinned_bottom_pt: pinnedBottom.map { ProtoRectPoints(rect: $0) }
-                    )
-                )
-            }
-        }
-
+        emitControls(initialTrackedControls, step: 0, viewport: window.bounds, native: harvestedMetadata)
+        emittedElementBoxes.sort { $0.scroll_step_index < $1.scroll_step_index }
         let visibleTextLayouts = initialTextLayouts.enumerated().filter { idx, _ in
             foregroundVisibleTextLayoutIndices.contains(idx)
         }
@@ -6308,7 +6294,7 @@ public final class LiveLayerToHtmlFragmentExporter {
         let expectedTextCount = max(job.expectedTextCount, UInt32(visibleTextLayouts.count))
         let textLayoutCaptured = (activeCollector?.hasReceivedTextLayoutCallback ?? false)
             || !initialTextLayouts.isEmpty
-            || (activeTarget.isModalPresentation && activeCollector == nil)
+            || (activeTarget.isModalPresentation && sheet == nil && job.expectedSheetDepth == 0)
 
         let elementBoxes = ProtoRenderedScreenElementBoxes(
             screen_site_id: job.screenSiteId,

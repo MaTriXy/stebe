@@ -1,0 +1,163 @@
+namespace stebe
+
+// A Swift predicate is opaque. Test both outcomes and remember that every
+// occurrence on this subject, including inside children, has the same value.
+// A gap is a structural counterexample, not evidence that Swift produces it.
+priv enum Truth { Known(bool), Unknown(str) }
+
+priv fn truth_of(expr: str, facts: Map<str, bool>) -> Truth {
+    let s = strip_outer_parens(expr)
+    if s.is_empty() || s == "true" { return .Known(true) }
+    if s == "false" { return .Known(false) }
+    if find_top_level_op(s, " ? ").is_none() {
+        for op in [" || ", " && "] {
+            let .Some(i) = find_top_level_op(s, op) else { continue }
+            let decisive = op == " || "
+            let left = truth_of(s[0..i], facts)
+            if left is .Known(v) && v == decisive { return .Known(v) }
+            let right = truth_of(s[i+op.len()..s.len()], facts)
+            if right is .Known(v) && v == decisive { return .Known(v) }
+            if left is .Unknown(_) { return move left }
+            return move right
+        }
+        if s.starts_with("!") && find_top_level_op(s, " ").is_none() {
+            let inner = truth_of(s[1..s.len()], facts)
+            if inner is .Known(v) { return .Known(!v) }
+            return move inner
+        }
+        if eval_const_bool(s) is .Some(v) { return .Known(v) }
+    }
+    if facts.lookup(s) is .Some(value) { return .Known(value) }
+    .Unknown(move s)
+}
+
+priv struct Coverage {
+    possible: bool = false,
+    branches: u64 = 0,
+    failure: str = "",
+}
+
+priv fn check_implication(required: str, offered: str, facts: Map<str, bool>, mut result: Coverage) {
+    if !result.failure.is_empty() { return }
+    let need = truth_of(required, facts)
+    if need is .Known(false) { return }
+    if need is .Known(true) { result.possible = true }
+    let have = truth_of(offered, facts)
+    if have is .Known(true) && result.possible { return }
+    let atom = if need is .Unknown(a) { a.clone() }
+        else if have is .Unknown(b) { b.clone() }
+        else {
+            result.failure = blocking_facts(offered, facts)
+            return
+        }
+    if result.branches >= 2048 || facts.len() >= 64 {
+        result.failure = "because the guard is too complex to verify"
+        return
+    }
+    result.branches += 1
+    let next = facts.clone()
+    for value in [false, true] {
+        next.insert(atom.clone(), value)
+        check_implication(required, offered, next, mut result)
+    }
+}
+
+// Drop assumed eligibility facts that do not explain why all entrances
+// are blocked. For example, isolate "modified = false" on the first edit.
+priv fn blocking_facts(offered: str, facts: Map<str, bool>) -> str {
+    let needed = facts.clone()
+    let keys = [k.clone() for k in facts.keys_view()]
+    keys.sort()
+    let assignments = Vec.new<str>()
+    for key in keys {
+        let .Some(value) = needed.remove(key) else { continue }
+        if truth_of(offered, needed) is .Known(false) { continue }
+        needed.insert(key.clone(), value)
+        assignments.push("$key = $value")
+    }
+    if assignments.is_empty() { "in any eligible case" } else { "when ${std.text.join(assignments, ", ")}" }
+}
+
+priv fn coverage(required: str, offered: str) -> Coverage {
+    let result = Coverage {}
+    check_implication(required, offered, Map.new<str, bool>(), mut result)
+    move result
+}
+
+priv fn guard_union(conditions: Vec<str>) -> str {
+    if conditions.is_empty() { return "false" }
+    if conditions.contains("") { return "true" }
+    let parts = ["($s)" for s in conditions]
+    std.text.join(parts, " || ")
+}
+
+// A task exercises available subjects in the sample. It cannot count a
+// hidden gesture as a tap or borrow another row's visible entrance.
+fn check_task_access(ir: FlowIR, name: str, display: Vec<DisplayBinding>, span: SourceSpan) fails { Problem } {
+    let owner = "${ir.flow_qname}.${ir.initial_phase}"
+    let subjects = Map.new<str, Vec<str>>()
+    for d in display {
+        if d.kind != "action" || d.owner != owner || d.expr != name { continue }
+        let guards = subjects.lookup(d.subject) ?? Vec.new<str>()
+        guards.push(d.available.clone())
+        subjects.insert(d.subject.clone(), move guards)
+    }
+    if subjects.is_empty() { fail err(span, "E_TASK", "no visible control for '$name' in '$owner'") }
+    for subject in subjects.keys_view() {
+        let .Some(guards) = subjects.lookup(subject) else { continue }
+        let expected = DisplayBinding {
+            owner: owner.clone(), expr: name.clone(), kind: "requirement", reveal: "",
+            subject: subject.clone(), available: guard_union(guards),
+        }
+        if access_problem(expected, display, owner, span) is .Some(problem) {
+            problem.code = "E_TASK"
+            fail move problem
+        }
+    }
+}
+
+fn verify_action(required: DisplayBinding, action: Token, input: str, display: Vec<DisplayBinding>, variant: str) -> Option<Problem> {
+    let owner = if variant == "base" { required.owner.clone() } else { "${required.owner} (variant $variant)" }
+    let call = "${action.text}(${required.subject})"
+    for d in display {
+        if d.kind != "action" || d.owner != required.owner || d.expr != required.expr { continue }
+        if d.subject != required.subject {
+            return .Some(err_fix(action.span, "E_REQUIRED_SUBJECT",
+                "'$owner' invokes '${action.text}(${d.subject})' instead of '$call'",
+                "forward the declared subject through each component"))
+        }
+        let allowed = coverage(d.available, required.available)
+        if !allowed.failure.is_empty() {
+            let failure = if !required.subject.contains("[]") { allowed.failure.clone() } else { allowed.failure.replace(required.subject, input) }
+            return .Some(err_fix(action.span, "E_INELIGIBLE_ACTION", "'$owner' can offer '${action.text}($input)' outside its requirement $failure",
+                "guard every entrance, including shortcuts, with the declared eligibility"))
+        }
+    }
+    let .Some(problem) = access_problem(required, display, owner, action.span) else { return .None }
+    if required.subject.contains("[]") {
+        problem.message = problem.message.replace(required.subject, input)
+    }
+    .Some(move problem)
+}
+
+priv fn access_problem(required: DisplayBinding, display: Vec<DisplayBinding>, owner: str, at: SourceSpan) -> Option<Problem> {
+    let ordinary = Vec.new<str>()
+    let shortcuts = Vec.new<str>()
+    let call = "${required.expr}(${required.subject})"
+    for d in display {
+        if d.kind != "action" || d.owner != required.owner || d.expr != required.expr || d.subject != required.subject { continue }
+        if d.reveal is "" | "menu" | "disclosure" { ordinary.push(d.available.clone()) }
+        else { shortcuts.push(d.reveal.clone()) }
+    }
+    let checked = coverage(required.available, guard_union(ordinary))
+    if !checked.failure.is_empty() {
+        let detail = if shortcuts.is_empty() { "" } else { ". Excluded ${std.text.join(shortcuts, ", ")}" }
+        return .Some(err_fix(at, "E_REQUIRED_ACTION",
+            "'$owner' has no verified ordinary control for '$call' ${checked.failure}$detail",
+            "offer an enabled button on this subject whenever it is eligible, including in the caller"))
+    }
+    if !checked.possible {
+        return .Some(err(at, "E_REQUIRED_ACTION", "'$owner' has no eligible case for '$call'"))
+    }
+    .None
+}

@@ -35,7 +35,7 @@ Here the application supplies the record type and copy. A callback is an event i
 
 Inside `ForEach(items) { item in … }`, a button that sends a value must take it from a row in scope. For example, `choose(item.id)` works and `choose(store.currentID)` fails with `E_EVENT_ROW`. This check follows direct field projections, local aliases and inputs to child views. A parameterless callback can carry an action already bound by the caller. The check establishes the origin of the argument. A field with the right type can still be the wrong field for a particular operation.
 
-The checked subset includes immutable view inputs, callback inputs with zero or one argument, `@Binding`, local `let` bindings, `if`, `if let`, multiple child views, and view modifiers. A ButtonStyle can style `configuration.label` with its pressed state and read-only inputs. Layout can read `displayScale` and `accessibilityReduceMotion` from the SwiftUI environment. Other environment and state dependencies need an explicit owner. A native control or modifier must also pass Apple's type checker.
+The checked subset includes immutable view inputs, callback inputs with zero or one argument, `@Binding`, local `let` bindings, `if`, `if let`, multiple child views, and view modifiers. A ButtonStyle can style `configuration.label` with its pressed state and read-only inputs. Layout can read `displayScale`, `accessibilityReduceMotion` and `dynamicTypeSize` from the SwiftUI environment. Journeys and native capture use the same requested text size. Other environment and state dependencies need an explicit owner. A native control or modifier must also pass Apple's type checker.
 
 ### Import a view
 
@@ -45,7 +45,7 @@ A nonzero exit can still produce a useful draft on standard output. Read standar
 
 Run `stebe import Sources/Phone Sources/Shared --out Drafts` to import multiple source directories into a new directory. Stebe keeps the selected Swift declarations editable, links references to other views in the batch, and refuses to overwrite an existing destination. The import reports declarations it could not translate. Warnings describe source patterns worth checking, such as a callback that runs on animation completion. A migration diagnostic means that Stebe needs a decision or lacks support for the construct. An incomplete import returns a nonzero exit status even when it wrote files.
 
-Run `stebe fmt <dir>` to format a project and `stebe fmt --check <dir>` to check formatting. UI modules allow 180 lines and data modules allow 300. Declarations are private by default. Exported names need at least four characters and imports must be acyclic.
+Run `stebe fmt <dir>` to format a project and `stebe fmt --check <dir>` to check formatting. Modules containing views, variants or flows allow 180 lines. Data and app composition modules allow 300. Declarations are private by default. Exported names need at least four characters and imports must be acyclic.
 
 ## 2. Protobuf Records, Samples & Exhaustive Palettes
 
@@ -82,9 +82,11 @@ Length and fit are separate questions. The native layout pass can catch clipping
 
 An icon can line up with the first line of a label without changing the icon’s frame. For example, `.alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + space.xs }` reads the centre of the icon and applies a spacing token. The expression can read the view’s dimensions, alignment guides and declared inputs. It cannot dispatch an event.
 
-Stebe reports two kinds of presentation risk during `check`, `build` and `map`. Redline shows these warnings once for the whole program, above the measurements for individual captures.
+Stebe reports presentation risks during `check`, `build` and `map`. Redline shows these warnings once for the whole program, above the measurements for individual captures.
 
-- `W_GESTURE_ONLY` means the declared buttons for an action that opens a sheet or pushes a screen are tucked inside context menus or row swipe actions. A visible button for the same action removes the warning. A separate action that opens the same editor with different data does not. This checks the source, so a conditional alternative may still be unavailable in a particular state.
+- `W_GESTURE_ONLY` identifies actions available solely by long press or row swipe, including commands that stay on the same screen. A visible button for the same action removes the warning. A separate action that opens the same editor with different data does not. A conditional alternative may still be unavailable in a particular state.
+- `W_UNVERIFIED_CONTRAST` flags a risky pairing of explicit foreground and solid background colours, including conditional selection styles. An unconditional text label with identical opaque foreground and background fails with `E_CONTRAST`. The compiler checks named colours in both appearances. A system label on a custom fill uses black and white as reference colours. Actual system colours, materials and photographs require native review.
+- `W_BUTTON_SURFACE` flags a button whose fill can merge with its surroundings. A border or another visible cue may still distinguish that control.
 - `W_REVERSED_ACTION_LABEL` means a spoken label and visible title for the same action choose opposite branches for the same condition. This compares expressions. Deciding whether a label should describe the current state or the next action requires judgement.
 
 Declare `tint color.accent;` inside `app` to share a design token across the live root and the captured states. A bordered content button defaults to the large system control size. For prominent buttons using a custom app tint, Stebe derives contrasting ink for each appearance. Explicit styling remains available. A native `.searchable` field defaults to preserving partial terms without autocorrection or capitalisation and allows interactive keyboard dismissal.
@@ -99,7 +101,47 @@ Legacy `native view`, `native component`, and silent `raw(...)` escape hatches a
 
 ### Row events
 
-For continuous interaction, declare `@GestureState private var offset: CGSize = .zero` on a view. A modifier such as `.swipe(offset: $offset, left: { skip(item) }, right: { choose(item) })` exposes the offset during dragging. Cancellation resets the offset. A completed swipe sends one directional event. A journey can use `swipe right choose("b3");` to check the binding. Replay covers the decision and its consequences. It does not measure the physical feel of dragging.
+<!-- Interaction checks written by AI on 2026.12.27 by GPT-6.3 Astra. -->
+
+### Make the action and its label agree
+
+Declare the copy key once on the flow action when it matters which decision a control advertises. For example, `action archive(message: Message) from inbox title: Words.archive { emit store.archive(message), stay; }` uses the title in this state. Stebe checks the keys on the button, its explicit accessibility label and its swipe, following callbacks into child views. A mismatch fails with `E_ACTION_TITLE`. The words themselves and the effect inside Swift still need review.
+
+For a drag, read the recogniser’s decision. A component with `@GestureState private var choice: Swipe = .idle` can write
+
+```swift
+Text(message.subject)
+    .overlay {
+        if let title = choice.title { Text(title).opacity(choice.progress) }
+    }
+    .offset(choice.translation)
+    .sensoryFeedback(.selection, trigger: choice.isReady)
+    .swipe($choice, left: .action(Words.archive) { onArchive(message) })
+```
+
+Translation drives motion. The gesture supplies its direction, title, readiness, drag state and progress. Cancellation returns to idle. A journey can use `swipe left archive("invoice");` to check the binding. Replay exercises the chosen operation. Physical dragging and feedback need device review.
+
+### Require an entrance
+
+In a sheet, the declared collection binds each subject. For example, a rename button must reach the right editor for every editable book.
+
+```swift
+required action rename(book: Book) when book in shelf.books, book.editable {
+    present Rename(book: book);
+}
+
+ForEach(shelf.books) { book in
+    if book.editable {
+        Button(Words.rename) { rename(book) }
+    }
+}
+```
+
+A flow can also require an action in named states. An enabled ordinary control, labelled menu or disclosure can satisfy the condition. A context menu alone cannot. A wrong subject, missing case, extra permission or condition the compiler cannot establish fails the check. Source coverage cannot establish that an actual finger can reach the control.
+
+Use explicit Swift `switch` cases over a domain enum in a view. Adding a case to the Swift enum makes `stebe check` and `stebe build` fail until the view handles it. No copy of the enum is needed. Default arms are forbidden.
+
+For a label that must remain readable, declare `role bookName { type: subhead; overflow: wrap; }`. Stebe gives it native multiline height and rejects local truncation or downscaling. The native audit still checks actual content in each captured configuration. A zero-sized frame around a control or interactive component fails with `E_ZERO_CONTROL_FRAME`. A small icon may have a larger hit shape. Put the minimum frame inside its button label before applying `.contentShape(Rectangle())`.
 
 Declare which collection an event comes from. Stebe infers the payload type from the input and supplies the row that owns the button.
 
@@ -134,6 +176,34 @@ A journey can use `edit listMode = true;` to operate a local picker with a match
 The viewer groups journeys by their provider. A journey using `provide preview` appears in Journeys. A journey using `provide test "validation"` appears in Test cases. Both run during the build. Use a test provider for deliberate invalid input and other regression cases. A passing journey establishes what happened along that sequence in its starting world. The compiler cannot tell whether the sequence is a useful task.
 
 Use `action viewBasket from list { select basket; }` to resume another tab. The selected tab keeps its own route stack and locals. Both tabs see the same application model. A journey can check this by returning to the first tab and continuing from its previous screen.
+
+### Check a task on the offered records
+
+Write the result that matters inside the app. A direct task uses a fresh sample for each available record.
+
+```swift
+task addBook from search using preview {
+    tap each add;
+    require store.contains(book.id);
+}
+
+task finishList from reading using preview {
+    while store.pending {
+        tap read where book.isNext;
+    }
+    interrupt from search {
+        tap each add;
+        require store.contains(book.id);
+    }
+    require store.finished;
+}
+```
+
+The second task follows a single next choice, letting declared timers settle after every answer. After each answer, including the last, the runner discovers enabled additions. It restarts from the same provider for each alternative, replays that prefix, adds one book and resumes with the original reading tab’s locals intact. An interruption may select a Boolean picker using `edit listMode = true;` before its tap.
+
+Use a declared Boolean query for the result. A per-record result must change from false to true. A missing choice, ambiguous next record, empty experiment, failed effect or unfinished task fails the build. A loop stops with an error after 128 answers. These checks cover one interruption at a time in the chosen provider. They do not enumerate arbitrary schedules or prove that every possible record was offered. Use a required action for that separate obligation.
+
+For a sheet callback, `save: store.file(_, account: account)` binds the selection when the sheet opens. The sheet supplies the record when saving. Child sheets can inherit that callback. The store decides how to handle a destination that has ceased to be valid.
 
 ### Returning to a presented sheet
 
@@ -216,8 +286,42 @@ To use an existing local Swift package, place `SwiftPackage.json` beside the Ste
   provide preview { seed: defaultReminders; Clock.Fixed("2026-12-25T09:41:00Z"); Persistence.InMemory; }
   provide preview "empty" { Clock.Fixed("2026-12-25T09:41:00Z"); Persistence.InMemory; }
   ```
-- **Compiled journeys & trace check:** Declare `journey <name> [from <tab>] using <world> { ... }` blocks inside `app`. `stebe build` compiles them into `StebeJourneyRunner.swift` alongside 500-step `FlowIR` differential tests per flow and requires at least one compiled journey or `Tests/` store contract test (`E_MISSING_VERIFICATION`).
+- **Compiled journeys & trace check:** Declare `journey <name> [from <tab>] using <world> { ... }` blocks inside `app`. `stebe build` compiles them into `StebeJourneyRunner.swift` alongside 500-step `FlowIR` differential tests per flow and requires at least one compiled journey, task or `Tests/` store contract test (`E_MISSING_VERIFICATION`).
 - **Isolated `Adapters/`:** Pure domain stores (`*Store.swift`) may only import `Foundation`/`Observation` and cannot call ambient OS APIs (`E_DISALLOWED_IMPORT`, `E_AMBIENT_SIDE_EFFECT`). Live service implementations (`LiveClock`, `FilePersistence`, etc.) live in `Adapters/*.swift` without `extension` blocks (`E_ADAPTER_EXTENSION`) or UI imports (`E_SWIFTUI_ESCAPE`, `E_UIKIT_ESCAPE`).
+
+### Sharing a selection
+
+<!-- Written by AI on 2026.12.27 by model GPT-6.3 Astra. -->
+
+A selection names a value the model supplies when a flow is shown. Two tabs share the choice by passing the same model property. A separate property of the same type makes an independent choice explicit.
+
+```stebe
+store MailStore {
+    selection personal: Account;
+    selection work: Account;
+    command file(_ message: Message, account: selection(Account));
+}
+
+flow Inbox(store: MailStore, account: selection(Account)) {
+    state messages;
+    action save(message: Message) from messages {
+        emit store.file(message, account: account), stay;
+    }
+    view messages {
+        List {
+            ForEach(account.messages) { item in
+                Button(item.subject, action: save(item))
+            }
+        }
+    }
+}
+```
+
+In the app, mount `Inbox(store: model, account: model.personal)` as a tab or root. The command's selection parameter names the flow input it requires. Passing another account, shadowing the selection with a row or omitting the input fails with `E_SELECTION`. Swift supplies the read-only property and implements the operation. Stebe checks the binding up to that call. A journey can check which record Swift actually changed.
+
+For a sheet callback, leave the record argument open. In `present Details(message: message, save: store.file(_, account: account))`, the first argument comes from the sheet’s `save` effect when tapped. The remaining arguments must be selections. Stebe captures their values when the sheet opens. A child sheet can forward that callback with `save: save`. If the underlying account changes, the store can reject a stale save using the supplied account.
+
+`stebe impact <project> model.personal` shows the connected flows and direct commands. The map and compiled graph record the bindings. Comparison reports a switch from one property to another.
 
 ## 7. Shift-Left Apple HIG Guardrails (`stebe check`)
 
@@ -245,3 +349,24 @@ To use an existing local Swift package, place `SwiftPackage.json` beside the Ste
 If native layout checks fail, the build exits nonzero and keeps the previous successful application. When the captures and their graph are complete, the viewer can inspect the failed result under `<outDir>.failed-layout`. It labels the failure and includes the journey frames in Redline. The total counts occurrences across the renders. A single control may account for many occurrences. A Mac Catalyst preview can differ from an iOS device in its safe areas, system bars and materials.
 
 To test a narrow layout, set `STEBE_STORYBOARD_DEVICE=iphone-12-mini` for a separate build. Set `STEBE_STORYBOARD_APPEARANCES=light,dark` for both appearances. A build can also select `STEBE_STORYBOARD_TEXT_SIZE` from `default`, `accessibility_large` or `accessibility_xxl`. Each build targets one device profile and text size. The headless Catalyst host emulates layout traits. It does not measure a physical phone.
+
+
+### Check the rendered result
+
+<!-- Written by AI on 2026.12.27 by GPT-6.3 Astra. -->
+
+The native audit checks measured control frames, clipping, overlap and truncation in the chosen captures. A control rectangle does not establish how its gesture recogniser handles a physical tap. Redline keeps findings from a later scroll position with that observation.
+
+`LOW_VISIBLE_CONTRAST` is a review warning. For eligible painted text in the first viewport, even the lightest and darkest pixels inside the label differ by less than 2∶1. The check excludes native field prompts and areas under fixed bars. A busy background can conceal a contrast problem. A warning-free screen still needs visual judgement.
+
+### Compare a change
+
+<!-- Written by AI on 2026.12.27 by GPT-6.3 Astra. -->
+
+A rendered build compares against the previous publication at the same output. Pin a saved build with `stebe build Project --out Candidate --before Baseline`. The compiler includes the aligned journeys and original native captures in the output, plus `comparison.txt` for agents. The viewer can play the paired visits, and lets you choose a single screen or a whole journey. It shows a gap for a visit on just one side.
+
+Stebe matches journeys by name and provider and aligns actions by source site, action and record. A changed input method stays visible at the same decision. An older bundle may lack record IDs or a sample fingerprint. In that case the correspondence is provisional. Compare results on the same renderer, device, text size and appearance. Layout counts include repeated observations and can change when measurement improves.
+
+Open Changes to see the conditions each build checked and jump to the visit that established them. A condition belongs to the point where it ran. For example, removing a book and undoing that removal produce different checks on different visits. Older bundles may lack this detail. A recorded assertion describes execution against the chosen sample, without proving physical touch or keyboard behaviour.
+
+Use `stebe compare OriginalProject CandidateProject` for the structural check on two source trees. It reports dropped requirements even if the remaining controls compile.

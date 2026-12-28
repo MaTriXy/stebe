@@ -6,14 +6,31 @@ fn Parser.parse_gesture_state(mut p: Parser) -> Token fails { Problem } {
     p.expect("private")?
     p.expect("var")?
     let field = p.expect_ident()?
-    for word in [":", "CGSize", "=", ".", "zero"] {
-        if !p.eat(word) {
-            fail err_fix(field.span, "E_SWIPE_OFFSET", "a swipe starts at zero translation",
-                "write '@GestureState private var ${field.text}: CGSize = .zero'")
-        }
+    p.expect(":")?
+    if !p.eat("Swipe") || !p.eat("=") || !p.eat(".") || !p.eat("idle") {
+        fail err_fix(field.span, "E_SWIPE_OFFSET", "a raw offset cannot describe which action will fire",
+            "write '@GestureState private var ${field.text}: Swipe = .idle' and '.swipe($$${field.text}, left: .action(Words.title) { onChoose(item) })'. Use ${field.text}.translation for motion and ${field.text}.title and ${field.text}.progress for feedback")
     }
     p.end_view_statement()?
     move field
+}
+
+fn motion_only(use: ViewUse) -> Problem {
+    err_fix(use.span, "E_SWIPE_MOTION", "'${use.path}' depends on raw drag distance",
+        "use translation only for movement, and the swipe's title, direction, progress and isReady for feedback")
+}
+
+fn check_gesture_read(root: str, use: ViewUse, position: UsePosition) fails { Problem } {
+    let member = split_dot_root(use.path).1
+    if !use.called && !use.projected {
+        if member.is_empty() && position is .SwipeInput { return }
+        if member is "title" | "direction" | "progress" | "isReady" | "isDragging" { return }
+        if member is "translation" | "translation.width" | "translation.height" {
+            if position is .Motion { return }
+            fail motion_only(use)
+        }
+    }
+    fail err(use.span, "E_SWIPE_OFFSET", "read '$root' or its title, direction, progress, isReady or translation")
 }
 
 fn Parser.swipe_direction(mut p: Parser) -> str fails { Problem } {
@@ -29,18 +46,26 @@ fn Parser.parse_swipe(mut p: Parser, node: ViewNode) -> Vec<ViewArg> fails { Pro
         fail err(node.name.span, "E_SWIPE_OWNER", "attach one swipe to a concrete view")
     }
     p.expect("(")?
-    let offset = p.parse_view_arg()?
-    if offset.is_raw || offset.label != "offset" || offset.expr != "$$${offset.root_ident}" || !p.unbound_gestures.remove(offset.root_ident) {
-        fail err(offset.span, "E_SWIPE_OFFSET", "offset requires the projection of an unused @GestureState in this view")
+    let state = p.parse_view_arg()?
+    if state.is_raw || !state.label.is_empty() || state.expr != "$$${state.root_ident}" || !p.unbound_gestures.remove(state.root_ident) {
+        fail err_fix(state.span, "E_SWIPE_OFFSET", "a swipe needs an unused @GestureState in this view",
+            "bind it directly, for example '.swipe($$choice, left: .action(Words.title) { onChoose(item) })'")
     }
     let args = Vec.new<ViewArg>()
-    args.push(move offset)
+    args.push(move state)
     let seen = Set.new<str>()
     while p.eat(",") && p.at().text != ")" {
         let dir = p.swipe_direction()?
         if !seen.insert(dir.clone()) { fail err(p.at().span, "E_SWIPE_DIRECTION", "duplicate swipe '$dir'") }
         p.expect(":")?
+        if !p.eat(".") || !p.eat("action") || !p.eat("(") || p.at().kind != .Ident {
+            fail err_fix(p.at().span, "E_SWIPE_TITLE", "swipe $dir needs a titled action",
+                "write '$dir: .action(Words.title) { onChoose(item) }'")
+        }
+        let title = p.parse_dotted_path()?.0
+        p.expect(")")?
         let handler = p.parse_handler(dir)?
+        handler.swipe_title = move title
         if handler.action_dismiss || handler.action_target == "dismiss" {
             fail err(handler.span, "E_HANDLER_BODY", "a swipe sends one event to its owner")
         }
@@ -61,12 +86,26 @@ fn check_swipe_shadowing(node: ViewNode, scope: ViewScope) fails { Problem } {
     }
 }
 
-fn check_swipe(md: ModifierCall, scope: ViewScope) fails { Problem } {
+fn check_swipe(md: ModifierCall, scope: ViewScope, modules: Vec<StebeModule>) fails { Problem } {
     if scope.in_loop {
         fail err(md.name.span, "E_SWIPE_OWNER", "give each row its own gesture state by moving the swipe into the row view")
     }
+    let copies = build_copy_text_map(modules)
+    let titles = Map.new<str, str>()
     for a in md.args {
         if !a.is_handler { continue }
+        let title = (copies.lookup(a.swipe_title) ?? "").trim()
+        if title.is_empty() || !scope.names.contains(first_ident_segment(a.swipe_title)) {
+            fail err(a.span, "E_SWIPE_TITLE", "swipe ${a.label} needs a non-empty copy key, got '${a.swipe_title}'")
+        }
+        if titles.lookup(title) is .Some(other) {
+            if other != a.expr { fail err(a.span, "E_SWIPE_TITLE", "'$title' names both '$other' and '${a.expr}'") }
+        } else { titles.insert(title.clone(), a.expr.clone()) }
+        for other in md.args {
+            if other.is_handler && other.expr == a.expr && other.swipe_title != a.swipe_title {
+                fail err(a.span, "E_SWIPE_TITLE", "use one copy key for '${a.expr}' on both ${a.label} and ${other.label}")
+            }
+        }
         let expected = for p in scope.swipe_params {
             if p.is_effect && p.name.text == a.action_target { break p.effect_arg_ty.clone() }
         } else { fail err(a.span, "E_UNRESOLVED_ACTION", "no declared output '${a.action_target}' for swipe ${a.label}") }

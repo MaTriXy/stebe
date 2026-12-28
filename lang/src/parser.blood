@@ -174,7 +174,7 @@ pub fn Parser.parse_local_var(mut p: Parser) -> LocalVarDecl fails { Problem } {
 
 priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) -> ComponentDecl fails { Problem } {
     let name = p.expect_ident()?
-    let params = p.parse_params()?
+    let params = p.parse_params(false)?
     if !is_sheet && p.eat("emits") {
         p.parse_component_events(mut params)?
         p.collect_value_refs = true
@@ -194,12 +194,24 @@ priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) ->
         if p.eat("local") { locals.push(p.parse_local_var()?) }
         else { p.pos += 1; locals.push(p.parse_focus_var()?) }
     }
+    let environment = Vec.new<(str, Token)>()
+    if !is_sheet && p.at().text == "@" {
+        let seen = Set.new<str>()
+        for param in params { let _ = seen.insert(param.name.text.clone()) }
+        for local in locals { let _ = seen.insert(local.name.text.clone()) }
+        while p.eat("@") {
+            p.expect("Environment")?
+            environment.push(p.layout_environment_input(mut seen)?)
+        }
+    }
     let children = Vec.new<SheetAction>()
-    if is_sheet { while p.eat("action") { children.push(p.sheet_action()?) } }
+    if is_sheet {
+        while p.at().text is "required" | "action" { children.push(p.sheet_action()?) }
+    }
     let body = p.parse_view_body()?
     p.expect("}")?
     ComponentDecl {
-        presentations: move children,
+        presentations: move children, environment: move environment,
         exported, is_sheet, name: move name, params: move params,
         locals: move locals, required_slots: move slots, value_refs: p.take_value_refs(), body: move body,
     }
@@ -245,4 +257,19 @@ priv fn Parser.parse_variant(mut p: Parser, exported: bool) -> VariantDecl fails
         exported, name: move name, target_name: move target, is_flow_variant: false,
         demoted_slots: move demoted, value_refs: p.take_value_refs(), body: move body, flow_views: Vec.new<StateViewDecl>(),
     }
+}
+
+// Use the same alternative for checks and native emission, including
+// when a variant changes a nested component in several flows at once.
+fn selected_variant(modules: Vec<StebeModule>, name: str, target: str, flow: bool) -> Option<VariantDecl> {
+    if name == "base" { return .None }
+    let chosen: Option<VariantDecl> = .None
+    for m in modules {
+        for v in m.variants {
+            if v.name.text == name && v.target_name.text == target && v.is_flow_variant == flow {
+                chosen = .Some(v.clone())
+            }
+        }
+    }
+    move chosen
 }

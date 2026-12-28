@@ -18,10 +18,13 @@ priv fn read_build_status(output: str) -> Option<BuildStatus> needs { std.sys.Fs
 
 // Assets are installed beside the executable. Never run exporters discovered
 // by walking up from an untrusted app directory.
-priv fn resource_root(exe: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, ProblemList } {
+priv fn package_root(exe: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(std.path.resolve(exe)?) ?? ""
-    let home = std.sys.Env.var("STEBE_RESOURCES") ?? dir
-    let root = std.path.resolve(home)?
+    std.path.resolve(std.sys.Env.var("STEBE_RESOURCES") ?? dir)?
+}
+
+priv fn resource_root(exe: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, ProblemList } {
+    let root = package_root(exe)?
     if !std.sys.Fs.exists(std.path.join(root, "canvas/index.html"))? ||
        !std.sys.Fs.exists(std.path.join(root, "lang/optical_redline.swift"))? {
         fail ProblemList { items: [err_fix(span_of(root, 1, 1), "E_RESOURCES",

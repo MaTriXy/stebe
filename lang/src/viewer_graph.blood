@@ -144,7 +144,7 @@ priv fn add_transitions(
 
 fn viewer_graph(
     proj: CompiledProject, app: AppDecl, scenarios: SampleDataScenarioManifest,
-) -> ApplicationScreenGraph fails { Problem } {
+) -> ApplicationScreenGraph {
     let graph = ApplicationScreenGraph {
         schema_version: 3, app_display_name: app.name.text.clone(),
         app_identifier: "dev.stebe.${std.text.ascii_lower_str(app.name.text)}",
@@ -155,6 +155,8 @@ fn viewer_graph(
         let title = match issue.code {
             "W_GESTURE_ONLY" => "An action requires a hidden gesture",
             "W_REVERSED_ACTION_LABEL" => "VoiceOver and a button offer opposite actions",
+            "W_UNVERIFIED_CONTRAST" => "Text contrast depends on the appearance",
+            "W_BUTTON_SURFACE" => "A button can blend into its background",
             _ => issue.code.clone(),
         }
         graph.presentation_warnings.push(PresentationWarning {
@@ -163,7 +165,6 @@ fn viewer_graph(
         })
     }
     let copies = build_copy_text_map(proj.modules)
-    let components = index_components(proj, mut graph)
     for world in scenarios.scenarios { graph.available_scenario_ids.push(world.scenario_id.clone()) }
     let tabs = !app.tabs.is_empty()
     for binding in proj.app.bindings {
@@ -203,13 +204,13 @@ fn viewer_graph(
                     caller_screen_site_id: if plan.caller_screen_site_ids.is_empty() { "" } else { plan.caller_screen_site_ids[0].clone() },
                 })
             }
-            record_screen_usage(proj, binding, plan, components, mut site, mut graph)?
             flow.ordered_screen_site_ids.push(site.screen_site_id.clone())
             graph.screen_sites.push(move site)
         }
         add_transitions(proj, ir, copies, mut flow, mut graph)
-        add_nested_sheets(proj, binding, components, copies, mut flow, mut graph)
+        add_nested_sheets(proj, binding, copies, mut flow, mut graph)
         graph.named_flows.push(move flow)
     }
+    record_view_usage(proj, mut graph)
     move graph
 }

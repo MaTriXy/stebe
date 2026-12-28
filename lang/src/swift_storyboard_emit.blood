@@ -102,10 +102,9 @@ pub fn emit_storyboard_host(app: AppDecl, project: CompiledProject) -> str {
         let env = ProcessInfo.processInfo.environment
         let profiles: [RenderDeviceProfile] = [.iphone17Pro, .iphone12Mini, .iphone13Mini, .iphoneSe3rdGen]
         let requestedDevice = env["STEBE_STORYBOARD_DEVICE"] ?? RenderDeviceProfile.iphone17Pro.profileId
-        let requestedSize = env["STEBE_STORYBOARD_TEXT_SIZE"] ?? RenderDynamicTypePreset.default.rawValue
-        guard let device = profiles.first(where: { $0.profileId == requestedDevice }),
-              let textSize = RenderDynamicTypePreset(rawValue: requestedSize) else {
-            FileHandle.standardError.write(Data("Unknown storyboard device or text size.\n".utf8))
+        let textSize = RenderDynamicTypePreset.requested
+        guard let device = profiles.first(where: { $0.profileId == requestedDevice }) else {
+            FileHandle.standardError.write(Data("Unknown storyboard device.\n".utf8))
             exit(1)
         }
 "#)
@@ -162,7 +161,7 @@ pub fn emit_storyboard_host(app: AppDecl, project: CompiledProject) -> str {
     move out
 }
 
-pub fn encode_flow_storyboard_decls_pb(f: FlowDecl, m: StebeModule, idx: SymbolIndex, mut fb: std.bytes.Bytes) {
+pub fn encode_flow_storyboard_decls_pb(f: FlowDecl, flow: str, usage: ViewUsage, mut fb: std.bytes.Bytes) {
     for s in f.states {
         let sb = std.bytes.Bytes.new()
         pb_string(mut sb, 1, s.name.text)
@@ -170,15 +169,9 @@ pub fn encode_flow_storyboard_decls_pb(f: FlowDecl, m: StebeModule, idx: SymbolI
         pb_string(mut sb, 3, s.param_ty)
         pb_string(mut sb, 4, s.sample_expr)
         pb_uint64(mut sb, 5, s.name.span.line)
-        let st_comps = Set.new<str>()
-        let st_roles = Set.new<str>()
-        for vw in f.views {
-            if vw.state_name.text == s.name.text {
-                collect_view_refs(vw.body, m, idx, mut st_comps, mut st_roles)
-            }
-        }
-        for cc in st_comps.items_view() { pb_string(mut sb, 6, cc) }
-        for rr in st_roles.items_view() { pb_string(mut sb, 7, rr) }
+        let refs = usage.references("$flow.${s.name.text}")
+        for cc in refs.components.items_view() { pb_string(mut sb, 6, cc) }
+        for rr in refs.roles.items_view() { pb_string(mut sb, 7, rr) }
         pb_msg(mut fb, 11, sb)
     }
     for al in f.alerts {

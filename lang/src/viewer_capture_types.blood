@@ -24,6 +24,7 @@ pub struct RenderedElementBox {
     @std.Json(alias: "component_instance_id") component_instance_id: str = "",
     @std.Json(alias: "control_id") control_id: str = "",
     @std.Json(alias: "scroll_step_index") scroll_step_index: u32 = 0,
+    @std.Json(alias: "record_id") record_id: str = "",
 }
 
 @derive(std.Json)
@@ -42,6 +43,9 @@ pub struct ScrollOffsetFrame {
     @std.Json(alias: "step_index") step_index: u32 = 0,
     @std.Json(alias: "offset_y_pt") offset_y_pt: f64 = 0.0,
     @std.Json(alias: "frame_png_path") frame_png_path: str = "",
+    @std.Json(alias: "pinned_top_pt") pinned_top_pt: Option<RectPoints> = .None,
+    @std.Json(alias: "pinned_top_png_path") pinned_top_png_path: str = "",
+    @std.Json(alias: "pinned_instance_id") pinned_instance_id: str = "",
 }
 
 @derive(std.Json)
@@ -143,6 +147,11 @@ pub struct CompiledJourneyStepRecord {
     @std.Json(alias: "rendered_png_path") rendered_png_path: str = "",
     @std.Json(alias: "state_summary") state_summary: str = "",
     captures: Vec<JourneyStepCaptureRef> = [],
+    @std.Json(alias: "delay_ms") delay_ms: u32 = 0,
+    @std.Json(alias: "record_id") record_id: str = "",
+    interaction: str = "",
+    @std.Json(alias: "verified_conditions") verified_conditions: Vec<str> = [],
+    @std.Json(alias: "alternative_control_ids") alternative_control_ids: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -156,6 +165,7 @@ pub struct CompiledJourneyRecord {
     @std.Json(alias: "start_rendered_png_path") start_rendered_png_path: str = "",
     @std.Json(alias: "start_captures") start_captures: Vec<JourneyStepCaptureRef> = [],
     @std.Json(alias: "is_test") is_test: bool = false,
+    @std.Json(alias: "initial_conditions") initial_conditions: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -180,6 +190,8 @@ pub struct OpticalAuditFinding {
     expected_value: str = "",
     suggested_fix: str = "",
     scroll_step_index: u32 = 0,
+    control_id: str = "",
+    human_label: str = "",
 }
 
 @derive(std.Json)
@@ -219,6 +231,50 @@ pub struct PresentationWarning {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
+pub struct TaskResult {
+    name: str = "",
+    world: str = "",
+    answers: u32 = 0,
+    interruptions: u32 = 0,
+    completed: u32 = 0,
+    failure: str = "",
+    requirement: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ComparedStep {
+    before: Option<CompiledJourneyStepRecord> = .None,
+    after: Option<CompiledJourneyStepRecord> = .None,
+    difference: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ComparedPath {
+    name: str = "",
+    title: str = "",
+    world: str = "",
+    kind: str = "",
+    steps: Vec<ComparedStep> = [],
+    outcome: Option<ComparedStep> = .None,
+    @std.Json(alias: "before_summary") before_summary: str = "",
+    @std.Json(alias: "after_summary") after_summary: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BuildComparison {
+    @std.Json(alias: "before_id") before_id: str = "",
+    @std.Json(alias: "before_backend") before_backend: str = "",
+    inputs: str = "",
+    @std.Json(alias: "previous_tasks") previous_tasks: Vec<TaskResult> = [],
+    paths: Vec<ComparedPath> = [],
+    changes: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct ApplicationScreenGraph {
     @std.Json(alias: "schema_version") schema_version: u32 = 0,
     @std.Json(alias: "app_identifier") app_identifier: str = "",
@@ -249,4 +305,9 @@ pub struct ApplicationScreenGraph {
     @std.Json(alias: "layout_audit_pb_path") layout_audit_pb_path: str = "",
     @std.Json(alias: "entry_screen_site_id") entry_screen_site_id: str = "",
     @std.Json(alias: "presentation_warnings") presentation_warnings: Vec<PresentationWarning> = [],
+    tasks: Vec<TaskResult> = [],
+    @std.Json(alias: "sample_hash") sample_hash: str = "",
+    comparison: Option<BuildComparison> = .None,
+    requirements: Vec<str> = [],
+    selections: Vec<str> = [],
 }

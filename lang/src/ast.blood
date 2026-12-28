@@ -46,6 +46,9 @@ pub struct TokensDecl {
     icons: Vec<IconToken>,
 }
 
+@derive(Copy, Eq)
+pub enum RoleOverflow { Inherit, Wrap, Lines(u64) }
+
 pub struct RoleDecl {
     exported: bool,
     name: Token,
@@ -64,7 +67,7 @@ pub struct RoleDecl {
     uppercase: bool,
     tabular: bool,
     strikethrough: bool,
-    line_limit: u64,
+    overflow: RoleOverflow,
 }
 
 pub struct CopyEntry {
@@ -84,6 +87,7 @@ pub struct ParamDecl {
     is_effect: bool,
     effect_arg_ty: str,
     is_binding: bool,
+    is_selection: bool = false,
     is_commit: bool = false,
     commit_failures: Vec<str> = [],
     commit_errors: Vec<str> = [],
@@ -109,6 +113,8 @@ pub struct ViewUse {
 }
 
 pub struct ViewArg {
+    colors: Vec<ColorBranch> = [],
+    sheet_command: Option<SheetCommand> = .None,
     choice: Option<ConditionalValue> = .None,
     label: str,
     expr: str,
@@ -125,6 +131,7 @@ pub struct ViewArg {
     feedback: Vec<FailureFeedback> = [],
     uses: Vec<ViewUse> = [],
     is_handler: bool = false,
+    swipe_title: str = "",
 }
 
 pub struct NamedClosure {
@@ -141,6 +148,7 @@ pub struct ModifierCall {
 }
 
 pub struct ViewNode {
+    pattern: Option<ViewCase> = .None,
     kind: str, // "view" | "slot" | "when" | "unless" | "foreach" | "peerChoices"
     name: Token,
     slot_name: str,
@@ -194,6 +202,8 @@ pub struct OutcomeArm {
 }
 
 pub struct ActionDecl {
+    title: str = "",
+    requirement: Option<ActionRequirement> = .None,
     name: Token,
     is_event: bool,
     when_idle: bool,
@@ -205,7 +215,7 @@ pub struct ActionDecl {
     target_state: Token,
     target_arg: str,
     emit_effect: str,
-    emit_arg: str,
+    emit_args: Vec<ViewArg> = [],
     set_var: str,
     set_op: str,
     set_expr: str,
@@ -226,7 +236,7 @@ pub struct AlertButtonDecl {
     set_op: str,
     set_expr: str,
     emit_effect: str,
-    emit_arg: str,
+    emit_args: Vec<ViewArg> = [],
     span: SourceSpan,
 }
 
@@ -288,21 +298,6 @@ pub struct SheetDecl {
     flow_ref: Token,
 }
 
-pub struct JourneyStep {
-    kind: Token, // tap | swipe | reply | tab | dismiss | capture
-    direction: str = "",
-    target: str,
-    value: str,
-    expected_failure: str = "",
-}
-
-pub struct JourneyDecl {
-    name: Token,
-    start_tab: Token,
-    world_name: Token,
-    steps: Vec<JourneyStep>,
-}
-
 pub struct AppDecl {
     name: Token,
     model_type: Token,
@@ -316,6 +311,7 @@ pub struct AppDecl {
     sheets: Vec<SheetDecl>,
     provides: Vec<ProvideBlock>,
     journeys: Vec<JourneyDecl>,
+    tasks: Vec<TaskDecl> = [],
 }
 
 pub struct StebeModule {

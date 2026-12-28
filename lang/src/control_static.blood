@@ -192,7 +192,8 @@ pub fn node_disabled_expr(node: ViewNode) -> str {
     move out
 }
 
-pub fn node_visibility_guard(node: ViewNode) -> str {
+// A visible label is still part of the display when its parent ignores touches.
+pub fn node_render_guard(node: ViewNode) -> str {
     let out = ""
     for md in node.mods {
         if md.name.text == "hidden" {
@@ -201,6 +202,13 @@ pub fn node_visibility_guard(node: ViewNode) -> str {
         if md.name.text == "opacity" && !md.args.is_empty() {
             out = combine_guards(out, "(${md.args[0].expr}) > 0")
         }
+    }
+    move out
+}
+
+pub fn node_visibility_guard(node: ViewNode) -> str {
+    let out = node_render_guard(node)
+    for md in node.mods {
         if md.name.text == "allowsHitTesting" && !md.args.is_empty() {
             out = combine_guards(out, "(${md.args[0].expr})")
         }

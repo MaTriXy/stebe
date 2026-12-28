@@ -18,7 +18,8 @@ cp "$root/lang/optical_redline.swift" "$dest/lang/"
 xcrun swiftc -O "$dest/lang/optical_redline.swift" -o "$dest/lang/optical_redline"
 cd "$root/swift/StebeLayerExporter"
 cp Info.plist InvisibleCatalystHost.swift IphoneSystemColourPalette.swift \
-    IosCoreTextDynamicTypeInterposer.c LiveLayerToHtmlFragmentExporter.swift \
+    IosCoreTextDynamicTypeInterposer.c RenderDynamicTypePreset.swift ScrollObservation.swift \
+    LiveLayerToHtmlFragmentExporter.swift \
     StebeComponentBoundsBridge.swift StebeExporterHarnessMain.swift \
     retag_ios_macho_to_catalyst.sh run_stebe_storyboard.sh run_stebe_sim_storyboard.sh \
     "$dest/swift/StebeLayerExporter/"

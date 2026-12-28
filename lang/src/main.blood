@@ -1,6 +1,7 @@
 namespace stebe
 
 pub struct CompiledProject {
+    usage: ViewUsage,
     modules: Vec<StebeModule>,
     index: SymbolIndex,
     design: DesignTable,
@@ -81,10 +82,10 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
     let wired_edges = extract_wired_controls(modules)
     bind_sheet_targets(modules, mut wired_edges, mut errors)
     let bindings = view_bindings(modules)
-    errors.append_move(move bindings.problems)
     check_draft_commits(mut modules, mut wired_edges, bindings.fields, mut errors)
     let flow_irs = lower_project_flow_irs(modules, wired_edges)
-    let app = check_flows_and_apps(modules, idx, wired_edges, bindings.fields, mut flow_irs, mut errors)
+    let app = check_flows_and_apps(modules, idx, wired_edges, bindings, mut flow_irs, mut errors)
+    errors.append_move(move bindings.problems)
     for ir in flow_irs {
         check_wired_actions_for_flow(ir, mut errors)
     }
@@ -104,8 +105,11 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
         Problem { at, code, message, fix } => fail ProblemList { items: [Problem { at, code, message, fix }] }
     }
     let warnings = presentation_warnings(modules, bindings.display, bindings.labels)
+    check_view_colors(bindings.color_pairs, design, mut warnings, mut errors)
+    if !errors.is_empty() { fail ProblemList { items: move errors } }
+    let usage = compile_view_usage(modules, idx, app, sheet_sites)
     CompiledProject {
-        warnings: move warnings, sheet_sites: move sheet_sites,
+        usage: move usage, warnings: move warnings, sheet_sites: move sheet_sites,
         modules: move modules, index: move idx, design: move design, flow_irs: move flow_irs,
         controls: move wired_edges, app: move app, display: move bindings.display,
     }
@@ -137,7 +141,7 @@ pub fn main() -> u8 {
             }
             if cli.action == "build" {
                 let output = output_directory(source, cli.output)?
-                build_application(source, output, cli.skip_render)?
+                build_application(source, output, cli.skip_render, cli.before)?
                 return 0
             }
             run_query(cli, source)?

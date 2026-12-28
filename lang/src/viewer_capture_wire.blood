@@ -23,6 +23,7 @@ fn RenderedElementBox.encode(m: RenderedElementBox) -> Vec<u8> {
     w.string(18, m.component_instance_id)
     w.string(19, m.control_id)
     w.uint32(20, m.scroll_step_index)
+    w.string(21, m.record_id)
     w.finish()
 }
 
@@ -41,6 +42,9 @@ fn ScrollOffsetFrame.encode(m: ScrollOffsetFrame) -> Vec<u8> {
     w.uint32(1, m.step_index)
     w.double(2, m.offset_y_pt)
     w.string(3, m.frame_png_path)
+    if m.pinned_top_pt is .Some(item) { w.message(4, item.encode().view_of()) }
+    w.string(5, m.pinned_top_png_path)
+    w.string(6, m.pinned_instance_id)
     w.finish()
 }
 
@@ -142,6 +146,11 @@ fn CompiledJourneyStepRecord.encode(m: CompiledJourneyStepRecord) -> Vec<u8> {
     w.string(8, m.rendered_png_path)
     w.string(9, m.state_summary)
     for item in m.captures { w.message(10, item.encode().view_of()) }
+    w.uint32(11, m.delay_ms)
+    w.string(12, m.record_id)
+    w.string(13, m.interaction)
+    for item in m.verified_conditions { w.present_string(14, item) }
+    for item in m.alternative_control_ids { w.present_string(15, item) }
     w.finish()
 }
 
@@ -155,6 +164,7 @@ fn CompiledJourneyRecord.encode(m: CompiledJourneyRecord) -> Vec<u8> {
     w.string(6, m.start_rendered_png_path)
     for item in m.start_captures { w.message(7, item.encode().view_of()) }
     w.bool(8, m.is_test)
+    for item in m.initial_conditions { w.present_string(9, item) }
     w.finish()
 }
 
@@ -181,6 +191,8 @@ fn OpticalAuditFinding.encode(m: OpticalAuditFinding) -> Vec<u8> {
     w.string(9, m.expected_value)
     w.string(10, m.suggested_fix)
     w.uint32(11, m.scroll_step_index)
+    w.string(12, m.control_id)
+    w.string(13, m.human_label)
     w.finish()
 }
 
@@ -221,6 +233,50 @@ fn PresentationWarning.encode(m: PresentationWarning) -> Vec<u8> {
     w.finish()
 }
 
+fn TaskResult.encode(m: TaskResult) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, m.name)
+    w.string(2, m.world)
+    w.uint32(3, m.answers)
+    w.uint32(4, m.interruptions)
+    w.uint32(5, m.completed)
+    w.string(6, m.failure)
+    w.string(7, m.requirement)
+    w.finish()
+}
+
+fn ComparedStep.encode(m: ComparedStep) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if m.before is .Some(item) { w.message(1, item.encode().view_of()) }
+    if m.after is .Some(item) { w.message(2, item.encode().view_of()) }
+    w.string(3, m.difference)
+    w.finish()
+}
+
+fn ComparedPath.encode(m: ComparedPath) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, m.name)
+    w.string(2, m.title)
+    w.string(3, m.world)
+    w.string(4, m.kind)
+    for item in m.steps { w.message(5, item.encode().view_of()) }
+    if m.outcome is .Some(item) { w.message(6, item.encode().view_of()) }
+    w.string(7, m.before_summary)
+    w.string(8, m.after_summary)
+    w.finish()
+}
+
+fn BuildComparison.encode(m: BuildComparison) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, m.before_id)
+    w.string(2, m.before_backend)
+    w.string(3, m.inputs)
+    for item in m.previous_tasks { w.message(4, item.encode().view_of()) }
+    for item in m.paths { w.message(5, item.encode().view_of()) }
+    for item in m.changes { w.present_string(6, item) }
+    w.finish()
+}
+
 fn ApplicationScreenGraph.encode(m: ApplicationScreenGraph) -> Vec<u8> {
     let w = proto.Writer.new()
     w.uint32(1, m.schema_version)
@@ -252,5 +308,10 @@ fn ApplicationScreenGraph.encode(m: ApplicationScreenGraph) -> Vec<u8> {
     w.string(27, m.layout_audit_pb_path)
     w.string(28, m.entry_screen_site_id)
     for item in m.presentation_warnings { w.message(29, item.encode().view_of()) }
+    for item in m.tasks { w.message(30, item.encode().view_of()) }
+    w.string(31, m.sample_hash)
+    if m.comparison is .Some(item) { w.message(32, item.encode().view_of()) }
+    for item in m.requirements { w.present_string(33, item) }
+    for item in m.selections { w.present_string(34, item) }
     w.finish()
 }

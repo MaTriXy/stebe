@@ -19,6 +19,7 @@ priv struct RunnerControl {
     step_index: u64,
     control_id: str,
     human_label: str,
+    alternatives: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -37,6 +38,24 @@ enum CaptureTarget {
 }
 
 fn capture_key(site: str, world: str) -> str { "$site|$world" }
+
+priv struct Entrances {
+    owners: Map<str, str> = Map.new<str, str>(),
+    controls: Map<str, str> = Map.new<str, str>(),
+    paths: Map<str, str>,
+}
+
+priv fn Entrances.reveal(e: Entrances, site: str, action: str, id: str) -> str {
+    if e.controls.lookup(id) is .Some(how) { return how.clone() }
+    let .Some(owner) = e.owners.lookup(site) else { return "" }
+    match e.paths.lookup("$owner|$action") ?? "" {
+        "contextMenu" => "Long press",
+        "swipeActions" => "Swipe",
+        "menu" => "Menu",
+        "disclosure" => "Expand",
+        _ => "",
+    }
+}
 
 priv fn expect_capture(mut targets: Map<str, CaptureTarget>, site: str, world: str, target: CaptureTarget)
     fails { ProblemList }
@@ -81,13 +100,21 @@ priv fn bind_journeys(
     }
     // A caller can forward several buttons to the same action. Describe
     // the control selected by replay, using its original declaration.
-    let gestures = Map.new<str, str>()
+    let entrances = Entrances { paths: action_reveals(proj.display) }
+    for binding in proj.app.bindings {
+        for v in binding.flow.views {
+            let state = v.state_name.text
+            entrances.owners.insert("${binding.ir.name}.$state", "${binding.flow_qname}.$state")
+        }
+    }
+    for sheet in proj.sheet_sites { entrances.owners.insert(sheet.site.clone(), sheet.owner.clone()) }
     for wc in proj.controls {
-        if wc.control_kind == "ContextMenu" { gestures.insert(wc.control_id.clone(), "Long press") }
-        if wc.control_kind == "SwipeAction" { gestures.insert(wc.control_id.clone(), "Swipe") }
+        if wc.control_kind == "ContextMenu" { entrances.controls.insert(wc.control_id.clone(), "Long press") }
+        if wc.control_kind == "SwipeAction" { entrances.controls.insert(wc.control_id.clone(), "Swipe") }
     }
     for edge in mut graph.transition_edges {
-        if gestures.lookup(edge.trigger_node_id) is .Some(how) { edge.human_label = "$how → ${edge.human_label}" }
+        let how = entrances.reveal(edge.source_screen_site_id, edge.action_name, edge.trigger_node_id)
+        if !how.is_empty() { edge.human_label = "$how → ${edge.human_label}" }
         let site = capture_key(edge.source_screen_site_id, edge.source_state_id)
         let control = sample_control_key(edge.action_name, edge.trigger_node_id)
         edge.unavailable_in_sample = unavailable.contains("$site|$control")
@@ -104,8 +131,19 @@ priv fn bind_journeys(
             expect_capture(mut targets, "journey.${j.name}.start", j.world_name, .JourneyStart(ji))?
         }
         for rs in j.steps {
-            if rs.kind == "capture" || rs.kind == "assert" { continue }
+            if rs.kind == "capture" { continue }
+            // This bundle is emitted only after the compiled runner succeeded.
+            // Preserve when a fact was checked. A later input can reverse it.
+            if rs.kind == "assert" {
+                let count = record.steps.len()
+                if count == 0 { record.initial_conditions.push(rs.step_value.clone()) }
+                else { record.steps[count-1].verified_conditions.push(rs.step_value.clone()) }
+                continue
+            }
             let step = CompiledJourneyStepRecord {
+                delay_ms: rs.delay_ms,
+                record_id: if rs.kind is "tap" | "sheet_tap" | "swipe" { strip_quotes(rs.step_value) } else { "" },
+                interaction: if rs.direction.is_empty() { rs.kind.clone() } else { "swipe ${rs.direction}" },
                 screen_site_id: rs.screen_site_id.clone(), state_id: rs.state_id.clone(),
                 action_name: rs.action_name.clone(), human_label: rs.human_label.clone(),
                 control_id: rs.control_id.clone(), target_screen_site_id: rs.target_screen_site_id.clone(),
@@ -114,6 +152,10 @@ priv fn bind_journeys(
             let i = record.steps.len()
             if controls.remove("${j.name}|$i") is .Some(c) {
                 if !c.control_id.is_empty() { step.control_id = c.control_id.clone() }
+                for id in c.alternatives {
+                    if entrances.controls.lookup(id) != entrances.controls.lookup(step.control_id) { continue }
+                    push_unique_str(mut step.alternative_control_ids, id)
+                }
                 // The runner identifies the button actually used. Resolve its
                 // label in this flow, where a child callback has a real action.
                 for candidate in rs.candidates {
@@ -124,7 +166,11 @@ priv fn bind_journeys(
                 }
                 if !c.human_label.is_empty() { step.human_label = c.human_label.clone() }
             }
-            if gestures.lookup(step.control_id) is .Some(how) { step.human_label = "$how → ${step.human_label}" }
+            let how = entrances.reveal(step.screen_site_id, step.action_name, step.control_id)
+            if !how.is_empty() && (rs.kind is "tap" | "sheet_tap" | "dismiss") {
+                step.human_label = "$how → ${step.human_label}"
+                step.interaction = if how == "Long press" { "longPress" } else { std.text.ascii_lower_str(how) }
+            }
             if dedicated {
                 let site = "journey.${j.name}.step_$i"
                 let preview: Option<u64> = if record.is_test { .None } else { claim_sheet_preview(rs, j.world_name, graph, mut pending) }
@@ -166,13 +212,23 @@ fn viewer_scenarios(app: AppDecl, modules: Vec<StebeModule>) -> SampleDataScenar
 pub enum ViewerRender { Skipped, Simulator, Catalyst }
 
 pub fn write_viewer_bundle(
-    proj: CompiledProject, out_dir: str, build_id: str, source_hash: str, render: ViewerRender,
+    proj: CompiledProject, out_dir: str, build_id: str, source_hash: str, render: ViewerRender, results: Vec<TaskResult>, base: str,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ProblemList, std.sys.IoError } {
     for m in proj.modules {
         for app in m.apps {
             let scenes = viewer_scenarios(app, proj.modules)
-            let graph = try { viewer_graph(proj, app, scenes)? } catch {
-                Problem { at, code, message, fix } => fail ProblemList { items: [Problem { at, code, message, fix }] }
+            let graph = viewer_graph(proj, app, scenes)
+            graph.tasks = results.clone()
+            for item in proj.display {
+                if item.kind == "action title" { graph.requirements.push("${item.owner}.${item.expr}") }
+                if item.kind == "requirement" {
+                    graph.requirements.push("${item.owner}.${item.expr}(${item.subject}) when ${item.available}")
+                }
+            }
+            for b in proj.app.bindings {
+                for selection in b.ir.selections {
+                    graph.selections.push("${b.ir.name}.${selection.input} = ${selection.source}")
+                }
             }
             graph.build_id = build_id.clone()
             graph.source_tree_hash = source_hash.clone()
@@ -183,6 +239,8 @@ pub fn write_viewer_bundle(
                 attach_renders(out_dir, targets, expected_appearances(app.appearance), mut graph)?
             }
             mark_uncaptured_sheets(mut graph)
+            graph.sample_hash = sample_hash(proj, app)
+            graph.comparison = build_comparison(base, out_dir, graph, !(render is .Skipped))?
             std.sys.Fs.write("$out_dir/application_screen_graph.pb", graph.encode())?
             std.sys.write_text("$out_dir/application_screen_graph.json", std.json.encode(graph))?
             std.sys.Fs.write("$out_dir/sample_data_scenarios.pb", scenes.encode())?

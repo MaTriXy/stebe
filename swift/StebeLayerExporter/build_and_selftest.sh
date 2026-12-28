@@ -49,6 +49,8 @@ xcrun --sdk iphoneos swiftc \
     "$REPO_ROOT/swift/StebeFramework/ApplicationContract.swift" \
     "$SCRIPT_DIR/InvisibleCatalystHost.swift" \
     "$SCRIPT_DIR/IphoneSystemColourPalette.swift" \
+    "$SCRIPT_DIR/ScrollObservation.swift" \
+    "$SCRIPT_DIR/RenderDynamicTypePreset.swift" \
     "$SCRIPT_DIR/LiveLayerToHtmlFragmentExporter.swift" \
     "$SCRIPT_DIR/StebeExporterHarnessMain.swift" \
     "$SCRIPT_DIR/SelfTest/SelfTestScreenRegistry.swift" \

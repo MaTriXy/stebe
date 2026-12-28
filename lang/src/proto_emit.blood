@@ -45,51 +45,8 @@ pub fn pb_msg(mut b: std.bytes.Bytes, field_no: u64, child: std.bytes.Bytes) {
     b.push_bytes(child.view_of())
 }
 
-pub fn collect_view_refs(
-    node: ViewNode,
-    m: StebeModule,
-    idx: SymbolIndex,
-    mut comps: Set<str>,
-    mut roles: Set<str>,
-) {
-    if node.kind == "view" {
-        let local_key = "${m.name.text}.${node.name.text}"
-        if idx.symbol_kinds.lookup(local_key) is .Some(k) {
-            if k == "component" || k == "sheet" { let _ = comps.insert(move local_key) }
-        } else {
-            for imp in m.imports {
-                let cand = "${imp.text}.${node.name.text}"
-                if idx.symbol_kinds.lookup(cand) is .Some(k) {
-                    if k == "component" || k == "sheet" { let _ = comps.insert(move cand) }
-                }
-            }
-        }
-    }
-    if node.kind == "peerChoices" {
-        let _ = roles.insert(node.peer_role.text.clone())
-    }
-    for md in node.mods {
-        if md.name.text == "role" && md.args.len() == 1 {
-            let _ = roles.insert(md.args[0].expr.clone())
-        }
-        for mc in md.children {
-            collect_view_refs(mc, m, idx, mut comps, mut roles)
-        }
-    }
-    for ch in node.children {
-        collect_view_refs(ch, m, idx, mut comps, mut roles)
-    }
-    for ec in node.else_children {
-        collect_view_refs(ec, m, idx, mut comps, mut roles)
-    }
-    for cl in node.extra_closures {
-        for ch in cl.children { collect_view_refs(ch, m, idx, mut comps, mut roles) }
-    }
-}
-
 pub fn encode_graph_protobuf(project: CompiledProject, active_variant: str) -> Vec<u8> {
     let modules = project.modules
-    let idx = project.index
     let design = project.design
     let root = std.bytes.Bytes.new()
     let copy_map = build_copy_text_map(modules)
@@ -128,11 +85,9 @@ pub fn encode_graph_protobuf(project: CompiledProject, active_variant: str) -> V
             pb_string(mut cb, 2, m.name.text)
             pb_bool(mut cb, 3, c.exported)
             for s in c.required_slots { pb_string(mut cb, 4, s.text) }
-            let used_c = Set.new<str>()
-            let used_r = Set.new<str>()
-            collect_view_refs(c.body, m, idx, mut used_c, mut used_r)
-            for r in used_r.items_view() { pb_string(mut cb, 5, r) }
-            for cc in used_c.items_view() { pb_string(mut cb, 6, cc) }
+            let refs = project.usage.references(qname)
+            for r in refs.roles.items_view() { pb_string(mut cb, 5, r) }
+            for cc in refs.components.items_view() { pb_string(mut cb, 6, cc) }
             for om in modules {
                 for v in om.variants {
                     if !v.is_flow_variant && v.target_name.text == c.name.text { pb_string(mut cb, 7, v.name.text) }
@@ -194,6 +149,14 @@ pub fn encode_graph_protobuf(project: CompiledProject, active_variant: str) -> V
                     pb_string(mut tb, 2, "${ev_pre}sheet")
                     for fs in act.from_states { pb_string(mut tb, 3, fs.text) }
                     pb_string(mut tb, 4, sh.text)
+                    for arg in act.present_args {
+                        let .Some(command) = arg.sheet_command else { continue }
+                        let binding = std.bytes.Bytes.new()
+                        pb_string(mut binding, 1, arg.label)
+                        pb_string(mut binding, 2, command.path)
+                        for i in 1..command.args.len() { pb_string(mut binding, 3, command.args[i].expr) }
+                        pb_msg(mut tb, 9, binding)
+                    }
                 } else if !act.nav_op.is_empty() {
                     pb_string(mut tb, 2, "${ev_pre}${act.nav_op}")
                     for fs in act.from_states { pb_string(mut tb, 3, fs.text) }
@@ -204,6 +167,7 @@ pub fn encode_graph_protobuf(project: CompiledProject, active_variant: str) -> V
                     pb_string(mut tb, 4, act.target_state.text)
                 }
                 pb_uint64(mut tb, 6, act.name.span.line)
+                encode_command(f, act.param_name, act.emit_effect, act.emit_args, mut tb)
                 pb_msg(mut fb, 6, tb)
             }
             encode_alert_button_transitions_pb(f, copy_map, mut fb)
@@ -227,11 +191,9 @@ pub fn encode_graph_protobuf(project: CompiledProject, active_variant: str) -> V
                     pb_msg(mut fb, 6, tb)
                 }
             }
-            let used_c = Set.new<str>()
-            let used_r = Set.new<str>()
-            for vw in f.views { collect_view_refs(vw.body, m, idx, mut used_c, mut used_r) }
-            for cc in used_c.items_view() { pb_string(mut fb, 7, cc) }
-            for r in used_r.items_view() { pb_string(mut fb, 8, r) }
+            let refs = project.usage.references(fq)
+            for cc in refs.components.items_view() { pb_string(mut fb, 7, cc) }
+            for r in refs.roles.items_view() { pb_string(mut fb, 8, r) }
             pb_uint64(mut fb, 9, f.name.span.line)
             for wc in all_wired {
                 if wc.flow_qname != fq { continue }
@@ -251,7 +213,16 @@ pub fn encode_graph_protobuf(project: CompiledProject, active_variant: str) -> V
                 pb_string(mut wcb, 13, wc.present_summary)
                 pb_msg(mut fb, 10, wcb)
             }
-            encode_flow_storyboard_decls_pb(f, m, idx, mut fb)
+            encode_flow_storyboard_decls_pb(f, fq, project.usage, mut fb)
+            if find_flow_ir(project.flow_irs, fq) is .Some(ir) {
+                for selection in ir.selections {
+                    let sb = std.bytes.Bytes.new()
+                    pb_string(mut sb, 1, selection.input)
+                    pb_string(mut sb, 2, selection.ty)
+                    pb_string(mut sb, 3, selection.source)
+                    pb_msg(mut fb, 14, sb)
+                }
+            }
             pb_msg(mut root, 5, fb)
         }
     }
@@ -267,6 +238,8 @@ pub fn encode_graph_protobuf(project: CompiledProject, active_variant: str) -> V
         pb_string(mut rb, 5, rr.color_token)
         pb_string(mut rb, 6, rr.fill_token)
         pb_uint64(mut rb, 7, rr.min_hit_pt)
+        if rr.overflow == .Wrap { pb_bool(mut rb, 8, true) }
+        if rr.overflow is .Lines(limit) { pb_uint64(mut rb, 9, limit) }
         pb_msg(mut root, 6, rb)
     }
 
@@ -300,6 +273,7 @@ pub fn encode_graph_protobuf(project: CompiledProject, active_variant: str) -> V
 
     encode_app_storyboard_pb(project, mut root)
     encode_display(project.display, mut root)
+    encode_tasks(project.app.tasks, mut root)
 
     // Field 15 & 16: tokenised palettes and declared services
     for m in modules {

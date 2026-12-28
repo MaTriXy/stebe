@@ -94,7 +94,7 @@ pub fn resolve_and_verify_journey(
             let was_new = modal_is_new.clone()
             let travel: SheetStep = .Stay
             if sheet_named(modules, modal_sheet_q) is .Some(owner) && owner.presentation(action) is .Some(call) {
-                let child = enter_sheet(modules, call, modal_name)?
+                let child = enter_sheet(modules, call, modal_name, modal_present_args)?
                 parents.push(SheetCaller { name: move modal_name, qualified: move modal_sheet_q,
                     args: move modal_present_args, bools: move modal_bools, is_new: move modal_is_new })
                 modal_sheet_q = move child.qualified; modal_name = move child.name
@@ -269,6 +269,7 @@ pub fn resolve_and_verify_journey(
             if phase != st.target { fail err(st.kind.span, "E_JOURNEY_ILLEGAL", "journey '${j.name.text}' calls 'timeout ${st.target}' while in state '$phase'") }
             phase = move mt; nav = Vec.new<str>(); pending_req = ""
             out_steps.push(mk_step(StepBase { kind: "timeout", before: before_site, after: "${cur_ir.name}.$phase", world: wname.clone(), act: "timeout_${st.target}", lbl: "After $delay ms", exp_scr: phase.clone(), rec_id: sel_id.clone(), summary: humanize_ident(phase) }))
+            out_steps[out_steps.len() - 1].delay_ms = delay.to_u32()
         } else if st.kind.text == "confirm" || st.kind.text == "run" {
             let sim = JourneySimMut {
                 phase: phase.clone(), nav: nav.clone(), active_modal: active_modal.clone(),

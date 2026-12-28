@@ -14,6 +14,7 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
     let sheets = Vec.new<SheetDecl>()
     let provides = Vec.new<ProvideBlock>()
     let journeys = Vec.new<JourneyDecl>()
+    let tasks = Vec.new<TaskDecl>()
 
     while !p.eat("}") {
         if p.at().text == ";" { p.reject_block_semi()?; continue }
@@ -105,6 +106,8 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
                 "legacy 'app { world ... }' declaration has been removed",
                 "replace `world` with `provide live { ... }` and `provide preview { ... }` blocks",
             )
+        } else if kw.text == "task" {
+            tasks.push(p.parse_task()?)
         } else if kw.text == "journey" {
             let jname = p.expect_ident()?
             let start_tab = Token { kind: TokenKind.Ident, text: "root", span: jname.span.clone() }
@@ -159,7 +162,7 @@ pub fn Parser.parse_app(mut p: Parser) -> AppDecl fails { Problem } {
         name: move name, model_type: move model_tok, model_needs: move model_needs, appearance: move appearance, tint: move tint,
         root_flow: move root_flow, root_flow_arg: move root_flow_arg,
         root_flow_args: move root_flow_args,
-        tabs: move tabs, sheets: move sheets, provides: move provides, journeys: move journeys,
+        tabs: move tabs, sheets: move sheets, provides: move provides, journeys: move journeys, tasks: move tasks,
     }
 }
 

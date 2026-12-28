@@ -8,9 +8,14 @@ pub struct DisplayBinding {
     expr: str,
     kind: str,
     reveal: str,
+    subject: str = "",
+    available: str = "",
 }
 
 pub struct ViewBindings {
+    color_pairs: Vec<ViewColorPair> = [],
+    paint: PaintDefaults = PaintDefaults {},
+    layouts: u64 = 0,
     fields: Vec<WiredFieldControl> = [],
     display: Vec<DisplayBinding> = [],
     problems: Vec<Problem> = [],
@@ -18,10 +23,16 @@ pub struct ViewBindings {
 }
 
 priv struct DisplayContext {
+    ink: Vec<ColorBranch> = [],
+    appearance: str = "",
+    surface: Vec<ColorBranch> = [],
+    button_label: bool = false,
     origins: Map<str, str> = Map.new<str, str>(),
     reveal: str = "",
     hidden: bool = false,
     row: str = "",
+    collections: Map<str, u64> = Map.new<str, u64>(),
+    bound_args: Map<str, str> = Map.new<str, str>(),
     row_inputs: Set<str> = Set.new<str>(),
 }
 
@@ -65,28 +76,45 @@ priv fn check_row_arguments(args: Vec<ViewArg>, ctx: FieldWalkCtx, mut problems:
     }
 }
 
-priv fn bind_display_origin(mut d: DisplayContext, name: str, expr: str, suffix: str) {
-    let source = subst_guard_params(expr, d.origins)
-    d.origins.insert(name.clone(), "$source$suffix")
+// Distinguish two nested loops over the same collection, even when a
+// component boundary separates the loops and their local names differ.
+fn bind_display_origin(mut d: DisplayContext, name: str, expr: str, kind: ControlLocalKind) -> str {
+    let source = scoped_value(expr, d.origins)
+    if kind is .Row {
+        let index = d.collections.lookup(source) ?? 0u64
+        d.collections.insert(source.clone(), index + 1)
+        let row = if index == 0 { "$source[]" } else { "$source[#$index]" }
+        d.origins.insert(name.clone(), move row)
+        return "!${source}.isEmpty"
+    }
+    d.origins.insert(name.clone(), source.clone())
+    if kind is .Unwrap { "($source) != nil" } else { "" }
 }
 
 priv fn child_display_context(d: DisplayContext, node: ViewNode) -> DisplayContext {
-    let child = DisplayContext { reveal: d.reveal.clone(), hidden: d.hidden, row: d.row.clone() }
+    let child = DisplayContext { reveal: d.reveal.clone(), hidden: d.hidden, row: d.row.clone(), collections: d.collections.clone(),
+        surface: d.surface.clone(), ink: d.ink.clone(), appearance: d.appearance.clone(), button_label: d.button_label }
     for a in node.args {
         if a.label.is_empty() { continue }
         if a.is_action {
             child.origins.insert(a.label.clone(), subst_guard_params(a.action_target, d.origins))
+            child.bound_args.insert(a.label.clone(), action_subject(d, a))
             continue
         }
         if from_row(d, a) { let _ = child.row_inputs.insert(a.label.clone()) }
-        child.origins.insert(a.label.clone(), subst_guard_params(strip_dollar(a.expr), d.origins))
+        child.origins.insert(a.label.clone(), scoped_value(strip_dollar(a.expr), d.origins))
+        if d.bound_args.lookup(a.expr) is .Some(bound) { child.bound_args.insert(a.label.clone(), move bound) }
     }
     move child
 }
 
-priv fn record_display(node: ViewNode, mut ctx: FieldWalkCtx, mut out: Vec<DisplayBinding>) {
+priv fn record_display(node: ViewNode, comps: Map<str, ComponentDecl>, mut ctx: FieldWalkCtx, mut out: Vec<DisplayBinding>) {
     if ctx.display.hidden { return }
     for md in node.mods {
+        if md.name.text == "accessibilityHidden" && !md.args.is_empty() {
+            let hidden = subst_guard_params(md.args[0].expr, ctx.display.origins)
+            if !is_const_false(hidden) { ctx.display.reveal = "accessibilityHidden" }
+        }
         if md.name.text == "hidden" || (md.name.text == "opacity" && !md.args.is_empty() && md.args[0].expr is "0" | "0.0") {
             ctx.display.hidden = true
             return
@@ -99,7 +127,7 @@ priv fn record_display(node: ViewNode, mut ctx: FieldWalkCtx, mut out: Vec<Displ
             for a in md.args {
                 if !a.is_handler { continue }
                 gesture.display.reveal = "swipe ${a.label}"
-                add_display(gesture, a.action_target, "action", mut out)
+                add_action(gesture, a.action_target, action_subject(gesture.display, a), mut out)
             }
         } else if md.name.text is "navigationTitle" | "navigationSubtitle" | "badge" {
             for a in md.args { if a.label.is_empty() { add_display(ctx, a.expr, "text", mut out) } }
@@ -111,12 +139,17 @@ priv fn record_display(node: ViewNode, mut ctx: FieldWalkCtx, mut out: Vec<Displ
         }
     }
     let nm = node.name.text
+    if ctx.display.reveal.is_empty() || ctx.display.reveal is "menu" | "disclosure" {
+        if nm is "Button" | "NavigationLink" | "Menu" | "DisclosureGroup" {
+            if !has_control_label(node, comps) { ctx.display.reveal = "unverified label" }
+        }
+    }
     for a in node.args {
         if a.is_action {
             // A callback passed to a child is not itself a visible button.
-            if nm == "Button" { add_display(ctx, a.action_target, "action", mut out) }
+            if nm == "Button" { add_action(ctx, a.action_target, action_subject(ctx.display, a), mut out) }
         } else if nm == "NavigationLink" && a.label == "to" {
-            add_display(ctx, a.root_ident, "action", mut out)
+            add_action(ctx, a.root_ident, subst_guard_params(extract_call_arg(a.expr), ctx.display.origins), mut out)
         } else if nm == "LabeledContent" && a.label == "value" {
             add_display(ctx, a.expr, "text", mut out)
         } else if is_binding_arg_label(nm, a.label) {
@@ -130,6 +163,19 @@ priv fn record_display(node: ViewNode, mut ctx: FieldWalkCtx, mut out: Vec<Displ
     }
 }
 
+priv fn action_subject(d: DisplayContext, a: ViewArg) -> str {
+    d.bound_args.lookup(a.action_target) ?? subst_guard_params(a.action_arg, d.origins)
+}
+
+priv fn add_action(ctx: FieldWalkCtx, action: str, move subject: str, mut out: Vec<DisplayBinding>) {
+    let enabled = ctx.guard_expr.clone()
+    if !ctx.disabled_expr.is_empty() { enabled = combine_guards(enabled, "!(${ctx.disabled_expr})") }
+    out.push(DisplayBinding {
+        owner: ctx.owner_qname.clone(), expr: subst_guard_params(action, ctx.display.origins),
+        kind: "action", reveal: ctx.display.reveal.clone(), subject: move subject, available: move enabled,
+    })
+}
+
 priv fn add_display(ctx: FieldWalkCtx, expr: str, kind: str, mut out: Vec<DisplayBinding>) {
     let value = subst_guard_params(expr, ctx.display.origins)
     if value.is_empty() { return }
@@ -140,7 +186,10 @@ priv fn add_display(ctx: FieldWalkCtx, expr: str, kind: str, mut out: Vec<Displa
 
 // Compare the easiest way to reach each input or action. Keeping an extra
 // menu shortcut is harmless if the inline control still exists.
-priv fn display_key(d: DisplayBinding) -> str { "${d.owner}|${d.kind}|${d.expr}" }
+priv fn display_key(d: DisplayBinding) -> str {
+    let key = "${d.owner}|${d.kind}|${d.expr}"
+    if d.kind == "requirement" { "$key|${d.subject}|${d.available}" } else { move key }
+}
 
 priv fn compare_display(before: Vec<DisplayBinding>, after: Vec<DisplayBinding>, mut report: str) -> bool {
     let places = Map.new<str, str>()
@@ -156,6 +205,9 @@ priv fn compare_display(before: Vec<DisplayBinding>, after: Vec<DisplayBinding>,
             if changes.insert(move key) {
                 report.push("- ${d.owner} moved ${d.kind} '${d.expr}' behind $reveal\n")
             }
+        } else if d.kind == "requirement" {
+            report.push("- changed or dropped required action ${d.owner}.${d.expr}(${d.subject}) when ${d.available}\n")
+            let _ = changes.insert(move key)
         } else if changes.insert(move key) {
             report.push("- ${d.owner} no longer presents ${d.kind} '${d.expr}'\n")
         }
@@ -168,13 +220,15 @@ priv fn append_display_map(bindings: Vec<DisplayBinding>, mut out: str) {
     let last = ""
     let seen = Set.new<str>()
     for d in bindings {
-        if !seen.insert("${display_key(d)}|${d.reveal}") { continue }
+        if !seen.insert("${display_key(d)}|${d.reveal}|${d.subject}") { continue }
         if d.owner != last {
             out.push("\n  ${d.owner}\n   ")
             last = d.owner.clone()
         } else { out.push(",") }
         let where = if d.reveal.is_empty() { "" } else { " (${d.reveal})" }
-        out.push(" ${d.kind} ${d.expr}$where")
+        out.push(" ${d.kind} ${d.expr}")
+        if !d.subject.is_empty() { out.push("(${d.subject})") }
+        out.push(where)
     }
     out.push("\n")
 }
@@ -186,6 +240,8 @@ priv fn encode_display(bindings: Vec<DisplayBinding>, mut root: std.bytes.Bytes)
         pb_string(mut b, 2, d.expr)
         pb_string(mut b, 3, d.kind)
         pb_string(mut b, 4, d.reveal)
+        if !d.subject.is_empty() { pb_string(mut b, 5, d.subject) }
+        if !d.available.is_empty() { pb_string(mut b, 6, d.available) }
         pb_msg(mut root, 18, b)
     }
 }
@@ -203,6 +259,8 @@ priv fn read_display(data: [u8]) -> Vec<DisplayBinding> fails { proto.Error } {
                 2 => d.expr = b.string(data, f)?,
                 3 => d.kind = b.string(data, f)?,
                 4 => d.reveal = b.string(data, f)?,
+                5 => d.subject = b.string(data, f)?,
+                6 => d.available = b.string(data, f)?,
                 _ => {},
             }
         }

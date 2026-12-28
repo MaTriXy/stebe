@@ -1,0 +1,150 @@
+namespace stebe
+
+// Swift owns the enum, its associated values and exhaustiveness. Keep
+// explicit arms through every pass, including collectors with empty arms.
+pub struct ViewCase {
+    member: Token,
+    payloads: Vec<Token> = [],
+}
+
+fn Parser.parse_view_switch(mut p: Parser, mut node: ViewNode, depth: u64) fails { Problem } {
+    node.kind = "switch"
+    node.has_block = true
+    let subject = p.parse_view_arg()?
+    if !subject.label.is_empty() || subject.is_raw {
+        fail err(subject.span, "E_VIEW_SWITCH", "switch needs a checked value")
+    }
+    node.args.push(move subject)
+    p.expect("{")?
+    let seen = Set.new<str>()
+    while !p.eat("}") {
+        let start = p.at()
+        if !p.eat("case") {
+            fail err_fix(start.span, "E_VIEW_SWITCH", "a view switch must name every case",
+                "replace the default with explicit cases so Swift checks new states")
+        }
+        let bind = p.eat("let")
+        p.expect(".")?
+        let member = p.expect_ident()?
+        if !seen.insert(member.text.clone()) {
+            fail err(member.span, "E_DUP_CASE", "duplicate switch case '.${member.text}'")
+        }
+        let pattern = ViewCase { member: move member }
+        if p.eat("(") {
+            while true {
+                if !bind && p.at().text != "_" { p.expect("let")? }
+                pattern.payloads.push(p.expect_ident()?)
+                if !p.eat(",") { break }
+            }
+            p.expect(")")?
+        } else if bind { fail err(start.span, "E_VIEW_SWITCH", "'case let' needs an associated value") }
+        p.expect(":")?
+        let arm = empty_node(start)
+        arm.kind = "case"
+        arm.pattern = .Some(move pattern)
+        while !p.ends_view_branch() { arm.children.push(p.parse_view_node(depth + 1)?) }
+        if arm.children.is_empty() { fail err(start.span, "E_VIEW_SWITCH", "expected a view for this case") }
+        node.children.push(move arm)
+    }
+    if node.children.is_empty() { fail err(node.name.span, "E_VIEW_SWITCH", "expected at least one case") }
+    p.reject_block_semi()?
+}
+
+fn Parser.ends_view_branch(p: Parser) -> bool { p.at().text is "case" | "default" | "}" }
+
+fn case_header(arm: ViewNode) -> str {
+    let .Some(pattern) = arm.pattern else { assert false; return "" }
+    let names = Vec.new<str>()
+    for binding in pattern.payloads {
+        names.push(if binding.text == "_" { "_" } else { "let ${binding.text}" })
+    }
+    let args = if names.is_empty() { "" } else { "(${std.text.join(names, ", ")})" }
+    "case .${pattern.member.text}$args:"
+}
+
+fn switch_header(node: ViewNode) -> str {
+    "switch ${map_token_expr(node.args[0].expr)} {"
+}
+
+// The runner emits ordinary Swift, where even a display-only case needs
+// a statement. A SwiftUI result builder instead receives the view itself.
+fn open_collector_scope(node: ViewNode, pad: str, mut out: str) -> str {
+    if node.kind == "switch" { out.push("$pad${switch_header(node)}\n") }
+    else if node.pattern is .Some(pattern) {
+        out.push("$pad${case_header(node)}\n")
+        for binding in pattern.payloads {
+            if binding.text != "_" { out.push("${pad}    _ = ${binding.text}\n") }
+        }
+        return "$pad    "
+    } else { emit_local_value(node, pad, mut out) }
+    pad.clone()
+}
+
+fn close_collector_scope(node: ViewNode, pad: str, mut out: str) {
+    if node.kind == "switch" { out.push("$pad}\n") }
+    else if node.kind == "case" { out.push("${pad}break\n") }
+}
+
+// Pattern tests are symbolic, never Swift equality comparisons. The
+// previous arms have failed when the final, exhaustive arm is reached.
+priv struct CaseScope {
+    name: str,
+    condition: str,
+    bindings: Vec<ControlLocal> = [],
+}
+
+priv fn case_scopes(node: ViewNode, subject: str) -> Vec<CaseScope> {
+    let remaining = ""
+    let scopes = Vec.new<CaseScope>()
+    for arm in node.children {
+        let .Some(pattern) = arm.pattern else { assert false; continue }
+        let name = pattern.member.text
+        let predicate = "matches($subject, .$name)"
+        let condition = if scopes.len() + 1 == node.children.len() { remaining.clone() }
+            else { combine_guards(remaining, predicate) }
+        remaining = combine_guards(remaining, "!$predicate")
+        let scope = CaseScope { name: name.clone(), condition: move condition }
+        for i in 0..pattern.payloads.len() {
+            let binding = pattern.payloads[i]
+            if binding.text == "_" { continue }
+            scope.bindings.push(ControlLocal { kind: .Value, name: binding.text.clone(), expr: "$subject.$name[$i]" })
+        }
+        scopes.push(move scope)
+    }
+    move scopes
+}
+
+fn walk_switch_controls(node: ViewNode, ctx: WalkCtx, acts: Map<str, ActionDecl>, reqs: Map<str, RequestDecl>,
+                        dialogs: Map<str, bool>, effects: Set<str>, mut edges: Vec<WiredControlEdge>) {
+    let scopes = case_scopes(node, node.args[0].expr)
+    for i in 0..scopes.len() {
+        let branch = ctx.clone()
+        branch.guard_expr = combine_guards(ctx.guard_expr, scopes[i].condition)
+        branch.bindings.append_cloned(scopes[i].bindings)
+        walk_wired_node(node.children[i], branch, acts, reqs, dialogs, effects, mut edges)
+    }
+}
+
+fn walk_switch_fields(node: ViewNode, ctx: FieldWalkCtx, comps: Map<str, ComponentDecl>,
+                      visited: Set<str>, mut out: ViewBindings) {
+    let subject = scoped_value(node.args[0].expr, ctx.display.origins)
+    let scopes = case_scopes(node, subject)
+    let row = from_row(ctx.display, node.args[0])
+    for i in 0..scopes.len() {
+        let branch = ctx.clone()
+        let scope = scopes[i]
+        branch.guard_expr = combine_guards(ctx.guard_expr, scope.condition)
+        for binding in scope.bindings {
+            branch.display.origins.insert(binding.name.clone(), binding.expr.clone())
+            branch.subst.insert(binding.name.clone(), binding.expr.clone())
+            if row { let _ = branch.display.row_inputs.insert(binding.name.clone()) }
+        }
+        if !branch.display.hidden {
+            out.display.push(DisplayBinding {
+                owner: ctx.owner_qname.clone(), kind: "case", expr: "$subject.${scope.name}",
+                reveal: ctx.display.reveal.clone(), available: branch.guard_expr.clone(),
+            })
+        }
+        walk_field_node(node.children[i], branch, comps, visited, mut out)
+    }
+}

@@ -31,18 +31,12 @@ pub fn emit_journey_replay_steps(
     let cur_state_var = ""
     let cur_sheet_name = ""
     let cur_sheet_init_args = ""
+    let selection_prefix = ""
     let cur_modal_case = ""
     let last_ticket = ""
     let mvar = "m_0"
 
-    out.push("${pad}var $mvar = ${cur_ir.name}Machine()\n")
-    for lv in cur_ir.locals {
-        if !lv.is_focus {
-            let kw = if journey_mutates_local(rj, cur_ir, lv.name.text) { "var" } else { "let" }
-            out.push("${pad}$kw ${swift_ident(lv.name.text)}: ${lv.ty} = ${lv.init_expr}\n")
-            out.push("${pad}_ = ${swift_ident(lv.name.text)}\n")
-        }
-    }
+    emit_replay_initial_state(cur_ir, rj, pad, mut out)
     if record_expectations && journey_needs_step_captures(app, rj, all_irs) && !is_preview_world_name(app, rj.world_name) {
         let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, SheetStateOverride { sheet_name: "", swift_var: "" })
         out.push("${pad}recordExpectation(\"journey.${rj.name}.start\", \"${rj.world_name}\", $ecall)\n")
@@ -68,8 +62,9 @@ pub fn emit_journey_replay_steps(
             }, mut out)
         } else if rs.kind == "assert" {
             if check_guards {
-                let esc = escape_swift_str(rs.step_value)
+                let esc = escape_swift_lit(rs.step_value)
                 out.push("${pad}do {\n")
+                emit_replay_selections(cur_ir, "$pad    ", mut out)
                 if m_idx > 0 {
                     for lv in cur_ir.locals {
                         if lv.is_focus { continue }
@@ -90,6 +85,7 @@ pub fn emit_journey_replay_steps(
             if callers.is_empty() { cur_state_var = ""; cur_sheet_name = ""; cur_sheet_init_args = ""; cur_modal_case = "" }
         } else if rs.kind == "sheet_tap" {
             emit_sheet_tap_candidates(pad, SheetOpCtx {
+                selection_prefix: selection_prefix.clone(),
                 jname: rj.name.clone(), mvar: mvar.clone(), sheet_name: cur_sheet_name.clone(),
                 state_var: cur_state_var.clone(), sheet_init_args: cur_sheet_init_args.clone(), check_guards: check_guards,
                 record_controls: record_expectations, resolved_step_idx: resolved_seen,
@@ -117,6 +113,8 @@ pub fn emit_journey_replay_steps(
                     next_sheet_name = t1.target_modal_name.clone()
                     next_modal_has_payload = !t1.param_ty.is_empty()
                     if cur_ir.find_modal_by_case(t1.target_modal_case) is .Some(md) {
+                        selection_prefix = "stebeInput_${step_idx}_"
+                        emit_sheet_captures(cur_ir, md, selection_prefix, pad, mut out)
                         next_modal_param_name = md.param_name.clone()
                         next_modal_opt = .Some(md.clone())
                     }
@@ -141,6 +139,8 @@ pub fn emit_journey_replay_steps(
                     cur_ir: cur_ir.clone(), rs: rs.clone(), tr_opt: tr_opt.clone(), rq_opt: rq_opt.clone(), modules: modules.clone(),
                 }, mut out)
             } else if tr_opt is .Some(tr) {
+                out.push("${pad}do {\n")
+                emit_replay_selections(cur_ir, pad, mut out)
                 let arg = if tr.param_ty == "String" && !rs.record_id.is_empty() {
                     "\"${rs.record_id}\""
                 } else {
@@ -164,6 +164,7 @@ pub fn emit_journey_replay_steps(
                         out.push("${pad}${tr.emit_effect}(${tr.emit_arg})\n")
                     }
                 }
+                out.push("${pad}}\n")
             } else if rq_opt is .Some(rq) {
                 let tvar = "ticket_${step_idx}_${rq.name}"
                 out.push("${pad}guard let $tvar = $mvar.start_${rq.name}() else { preconditionFailure(\"journey ${rj.name}: start_${rq.name} failed\") }\n")
@@ -307,5 +308,16 @@ pub fn emit_journey_replay_steps(
     ReplayResult {
         final_ir: move cur_ir, machine_var: move mvar, sheet_override_sheet: move root.sheet_name,
         sheet_override_var: move root.swift_var, active_tab: move active_tab,
+    }
+}
+
+fn emit_replay_initial_state(cur_ir: FlowIR, rj: ResolvedJourney, pad: str, mut out: str) {
+    out.push("${pad}var m_0 = ${cur_ir.name}Machine()\n")
+    for lv in cur_ir.locals {
+        if !lv.is_focus {
+            let kw = if journey_mutates_local(rj, cur_ir, lv.name.text) { "var" } else { "let" }
+            out.push("${pad}$kw ${swift_ident(lv.name.text)}: ${lv.ty} = ${lv.init_expr}\n")
+            out.push("${pad}_ = ${swift_ident(lv.name.text)}\n")
+        }
     }
 }

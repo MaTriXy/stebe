@@ -140,6 +140,8 @@ pub fn emit_view_support_swift() -> str {
     out.push("public struct StebeTextBoundsEntry: Equatable {\n")
     out.push("    public let text: String\n")
     out.push("    public let copyKey: String\n")
+    out.push("    public var role = \"\"\n")
+    out.push("    public var componentInstanceID = \"\"\n")
     out.push("    public let anchor: Anchor<CGRect>\n")
     out.push("    public init(text: String, copyKey: String = \"\", anchor: Anchor<CGRect>) {\n")
     out.push("        self.text = text\n")
@@ -155,14 +157,30 @@ pub fn emit_view_support_swift() -> str {
     out.push("}\n\n")
     out.push("public struct StebeControlBoundsEntry: Equatable {\n")
     out.push("    public let controlID: String\n")
-    out.push("    public let label: String\n")
+    out.push("    public var recordID: String\n")
+    out.push("    public let accessibilityIdentifier: String\n")
+    out.push("    public var isEnabled: Bool\n")
+    out.push("    public var componentInstanceID = \"\"\n")
     out.push("    public let anchor: Anchor<CGRect>\n")
-    out.push("    public init(controlID: String, label: String = \"\", anchor: Anchor<CGRect>) {\n")
-    out.push("        self.controlID = controlID\n")
-    out.push("        self.label = label\n")
-    out.push("        self.anchor = anchor\n")
-    out.push("    }\n")
     out.push("}\n\n")
+    out.push(r#"private struct StebeControlBounds: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+    // Join the anchor to this mounted instance only. The temporary ID
+    // never leaves the renderer, even for repeated rows of the same control.
+    @State private var identifier = UUID().uuidString
+    let controlID: String
+    let recordID: String
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityIdentifier(identifier)
+            .transformAnchorPreference(key: StebeControlBoundsKey.self, value: .bounds) { value, anchor in
+                value.append(StebeControlBoundsEntry(controlID: controlID, recordID: recordID, accessibilityIdentifier: identifier, isEnabled: isEnabled, anchor: anchor))
+            }
+    }
+}
+
+"#)
     out.push("public struct StebeControlBoundsKey: PreferenceKey {\n")
     out.push("    public static var defaultValue: [StebeControlBoundsEntry] { [] }\n")
     out.push("    public static func reduce(value: inout [StebeControlBoundsEntry], nextValue: () -> [StebeControlBoundsEntry]) {\n")
@@ -191,6 +209,20 @@ pub fn emit_view_support_swift() -> str {
     out.push("            value = value.map { StebeComponentBoundsEntry(instanceID: \"\\(instanceID)/\\($$0.instanceID)\", componentName: $$0.componentName, recordID: $$0.recordID.isEmpty ? recordID : $$0.recordID, anchor: $$0.anchor) }\n")
     out.push("            value.append(StebeComponentBoundsEntry(instanceID: instanceID, componentName: componentName, recordID: recordID, anchor: anchor))\n")
     out.push("        }\n")
+    out.push(r#"        .transformPreference(StebeTextBoundsKey.self) { texts in
+            for i in texts.indices {
+                let child = texts[i].componentInstanceID
+                texts[i].componentInstanceID = child.isEmpty ? instanceID : instanceID + "/" + child
+            }
+        }
+        .transformPreference(StebeControlBoundsKey.self) { controls in
+            for i in controls.indices {
+                let child = controls[i].componentInstanceID
+                controls[i].componentInstanceID = child.isEmpty ? instanceID : instanceID + "/" + child
+                if controls[i].recordID.isEmpty { controls[i].recordID = recordID }
+            }
+        }
+"#)
     out.push("        #else\n")
     out.push("        self\n")
     out.push("        #endif\n")
@@ -206,15 +238,29 @@ pub fn emit_view_support_swift() -> str {
     out.push("        #endif\n")
     out.push("    }\n\n")
     out.push("    @ViewBuilder\n")
-    out.push("    func stebeTrackControl(_ controlID: String, label: String = \"\") -> some View {\n")
+    out.push("    func stebeTrackControl(_ controlID: String, recordID: @autoclosure () -> String = \"\") -> some View {\n")
     out.push("        #if STEBE_EXPORT_HOST\n")
-    out.push("        transformAnchorPreference(key: StebeControlBoundsKey.self, value: .bounds) { value, anchor in\n")
-    out.push("            value.append(StebeControlBoundsEntry(controlID: controlID, label: label, anchor: anchor))\n")
-    out.push("        }\n")
+    out.push("        modifier(StebeControlBounds(controlID: controlID, recordID: recordID()))\n")
     out.push("        #else\n")
     out.push("        self\n")
     out.push("        #endif\n")
     out.push("    }\n")
+    out.push(r#"    func stebeOpacity(_ value: Double) -> some View {
+        opacity(value).stebeSuppressTracking(value <= 0)
+    }
+
+    func stebeAllowsHitTesting(_ enabled: Bool) -> some View {
+        allowsHitTesting(enabled)
+            #if STEBE_EXPORT_HOST
+            .transformPreference(StebeControlBoundsKey.self) { controls in
+                if !enabled {
+                    for i in controls.indices { controls[i].isEnabled = false }
+                }
+            }
+            #endif
+    }
+
+"#)
     out.push("    @ViewBuilder\n")
     out.push("    func stebeSuppressTracking(_ suppressed: Bool) -> some View {\n")
     out.push("        #if STEBE_EXPORT_HOST\n")
@@ -228,6 +274,15 @@ pub fn emit_view_support_swift() -> str {
     out.push("        #endif\n")
     out.push("    }\n")
     out.push("    #if STEBE_EXPORT_HOST\n")
+    out.push(r#"    func stebeBindRecord(_ controlID: String, to record: String) -> some View {
+        transformPreference(StebeControlBoundsKey.self) { entries in
+            for i in entries.indices where entries[i].controlID == controlID && entries[i].recordID.isEmpty {
+                entries[i].recordID = record
+            }
+        }
+    }
+
+"#)
     out.push("    @MainActor\n")
     out.push("    func stebeWrapExportSheet() -> AnyView {\n")
     out.push("        let base = AnyView(self)\n")
@@ -263,16 +318,7 @@ pub fn build_control_track_map(all_wired: Vec<WiredControlEdge>, copy_map: Map<s
 }
 
 pub fn escape_swift_lit(s: str) -> str {
-    let out = ""
-    let i = 0u64
-    while i < s.len() {
-        let c = s.byte(i)
-        if c == 92 { out.push("\\\\") }
-        else if c == 34 { out.push("\\\"") }
-        else { out.push(s[i..i + 1]) }
-        i += 1
-    }
-    move out
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
 }
 
 pub fn map_token_expr(expr: str) -> str {
@@ -291,57 +337,4 @@ pub fn view_uses_dismiss(node: ViewNode) -> bool {
     for ec in node.else_children { if view_uses_dismiss(ec) { return true } }
     for cl in node.extra_closures { for ch in cl.children { if view_uses_dismiss(ch) { return true } } }
     false
-}
-
-pub fn is_text_tracked_primitive(name: str) -> bool {
-    name == "Text" || name == "Picker" || name == "TextField" || name == "Toggle" || name == "DatePicker"
-}
-
-pub fn has_visible_stepper_title(node: ViewNode) -> bool {
-    if node.name.text != "Stepper" || node.args.is_empty() || !node.args[0].label.is_empty() || !node.children.is_empty() { return false }
-    has_visible_label(node)
-}
-
-pub fn format_stebe_text_track(raw_expr: str, mapped_expr: str, copy_keys: Set<str>) -> str {
-    let ck = if copy_keys.contains(raw_expr) { ", copyKey: \"${escape_swift_lit(raw_expr)}\"" } else { "" }
-    ".stebeTrackText(stebeTextString($mapped_expr)$ck)"
-}
-
-pub fn format_node_text_track(node: ViewNode, copy_keys: Set<str>) -> str {
-    if node.name.text == "Text" && node.args.len() >= 2 && node.args[1].label == "format" {
-        let v = map_token_expr(node.args[0].expr)
-        let f = map_token_expr(node.args[1].expr)
-        return ".stebeTrackText(stebeFormattedText($v, format: $f))"
-    }
-    if node.name.text == "Text" && node.args.len() >= 2 && node.args[1].label == "style" {
-        let v = map_token_expr(node.args[0].expr)
-        let is_time = if node.args[1].expr == ".time" || node.args[1].expr == "Text.DateStyle.time" { "true" } else { "false" }
-        return ".stebeTrackText(stebeStyledDateText($v, isTime: $is_time))"
-    }
-    if node.name.text == "TextField" || node.name.text == "SecureField" {
-        for a in node.args {
-            if a.label == "text" && a.expr.starts_with("$") {
-                let raw_val = a.expr[1..a.expr.len()].clone()
-                let ph = map_token_expr(node.args[0].expr)
-                let ck = if copy_keys.contains(node.args[0].expr) { ", copyKey: \"${escape_swift_lit(node.args[0].expr)}\"" } else { "" }
-                return ".stebeTrackText(($raw_val).isEmpty ? stebeTextString($ph) : ($raw_val)$ck)"
-            }
-        }
-    }
-    format_stebe_text_track(node.args[0].expr, map_token_expr(node.args[0].expr), copy_keys)
-}
-
-pub fn format_label_with_icon_swift(node: ViewNode, pad: str, copy_keys: Set<str>) -> str {
-    let raw_title = node.args[0].expr
-    let mapped_title = map_token_expr(raw_title)
-    let mapped_icon = map_token_expr(node.args[1].expr)
-    let ttrack = format_stebe_text_track(raw_title, mapped_title, copy_keys)
-    "${pad}Label { Text($mapped_title)$ttrack } icon: { Image(systemName: $mapped_icon) }"
-}
-
-pub fn format_section_header_swift(node: ViewNode, pad: str, copy_keys: Set<str>) -> str {
-    let raw_title = node.args[0].expr
-    let mapped_title = map_token_expr(raw_title)
-    let ttrack = format_stebe_text_track(raw_title, mapped_title, copy_keys)
-    " header: {\n${pad}    Text($mapped_title)$ttrack\n${pad}}"
 }

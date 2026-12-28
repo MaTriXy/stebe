@@ -1,155 +1,221 @@
-import { $, mobile, escape } from './ui.js'
-import { device, inspect } from './device.js'
-import { bounds, branchColumns, routePath } from './storyboard.js'
+import { $, mobile, escape, count } from './ui.js'
+import { actionTarget, device, inspect } from './device.js'
+import { bounds, layout, routePath } from './storyboard.js'
+import { layVisits } from './journey.js'
 
 const stage = $('#stage'), world = $('#world'), phones = $('#phones')
 const points = new Map()
 let tx = 0, ty = 0, scale = 1, dragged = false
 let drawnRoutes = []
 
-function move(x,y,z) {
+export function move(x,y,z) {
   tx = x
   ty = y
   scale = z
   world.style.transform = `translate3d(${x}px,${y}px,0) scale(${z})`
   world.style.setProperty('--canvas-zoom', z)
-  world.classList.toggle('tiny', z < (world.classList.contains('columns') ? .032 : .05))
-  world.classList.toggle('dense', z < .135)
-  world.classList.toggle('compact', z < .19)
+  world.classList.toggle('tiny', z < .062)
+  world.classList.toggle('small', z < .115)
+  world.classList.toggle('narrow', z < .22)
+  world.classList.toggle('compact', z < .28)
 }
 
-function routes(extent, routes) {
+export function fitBounds({left,top,right,bottom}, {padding=32,header=padding,maxZoom=1}={}) {
+  const w = stage.clientWidth, h = stage.clientHeight
+  const z = Math.max(.001,Math.min(maxZoom,(w-2*padding)/(right-left),(h-header-padding)/(bottom-top)))
+  move((w-(left+right)*z)/2,(h+header-padding-(top+bottom)*z)/2,z)
+}
+
+export function camera() {
+  return {w:stage.clientWidth,h:stage.clientHeight,position:[tx,ty,scale]}
+}
+
+function routes({left,top,right,bottom}, routes, path) {
   const edges = $('#edges')
   drawnRoutes = routes
-  if (!routes.length) {
-    edges.replaceChildren()
-    $('#labels').replaceChildren()
-    return
-  }
-  const {left, top, right, bottom} = extent
   const w = right-left+100, h = bottom-top+100
   edges.setAttribute('viewBox', [left-50,top-50,w,h].join(' '))
   edges.setAttribute('width',w)
   edges.setAttribute('height',h)
   edges.style.left = left-50+'px'
   edges.style.top = top-50+'px'
-  edges.innerHTML = routes.map(r =>
-    `<path class="${r.direction==='down'?'':'primary'}" d="${routePath(r.points)}"/>`).join('')
-  const at = ([x,y], extra = '') => `style="left:${x}px;top:${y}px;${extra}"`
-  $('#labels').innerHTML = routes.map(r => `<span>
-    <span class="tip ${r.direction}" ${at(r.points.at(-1))}></span>
-    <span class="actionLabel ${r.direction}" ${at(r.tag,'--span:'+r.span+'px')}>${escape(r.text)}</span></span>`).join('')
+  edges.innerHTML = routes.map(r => {
+    const active = r.visit !== undefined || path.some((s,i) => s.screen === r.b && path[i-1]?.screen === r.a)
+    return `<path class="${active?'path':''} ${r.edge?.unavailableInSample?'unavailable':''}" d="${routePath(r.points)}"/>`
+  }).join('')
+  $('#labels').innerHTML = routes.map(r => {
+    const [x,y] = r.points.at(-1), [px] = r.points.at(-2)
+    const direction = x === px ? 'down' : x > px ? 'right' : 'left'
+    return `<span class="tip ${direction} ${r.visit!==undefined?'path':''}" style="left:${x}px;top:${y}px"></span>`
+  }).join('')
 }
 
 export function trace(screen) {
-  const related = new Set([screen?.index])
+  const related = new Set((screen?.group || screen?.uses)?.map(s => s.index))
+  for (const use of screen?.group || []) related.add(use.parent.index)
   drawnRoutes.forEach(({a,b},i) => {
     const active = a === screen || b === screen
     $('#edges').children[i].classList.toggle('active',active)
     $('#labels').children[i].classList.toggle('active',active)
   })
-  for (const link of [...screen?.outgoing || [], ...screen?.incoming || []]) {
-    related.add(link.source.index)
-    related.add(link.target.index)
-  }
   for (const el of document.querySelectorAll('#outline [data-screen], .phone')) {
     el.classList.toggle('related', related.has(+el.dataset.screen))
   }
 }
 
-function phone(s, current, entry, redline, frame = s) {
-  // Only keep the active device when resizing or toggling the inspector.
-  // Caching nodes by screen pins every previously inspected scroll capture.
-  let node = current && phones.querySelector('.phone.current')
-  if (!node || node.frame !== frame || node.scrolls !== frame.scrolls) {
-    node = document.createElement('article')
-    node.frame = frame
-    node.scrolls = frame.scrolls
-    node.dataset.screen = s.index
-    node.tabIndex = 0
-    node.title = s.title
-    node.setAttribute('aria-label',s.title)
-    node.innerHTML = `${entry ? '<span class="origin">→ Start</span>' : ''}
-      <div class="caption"><span>${escape(s.title)}</span><i class="partial" title="Unverified measurements"></i></div>
-      ${device(frame,current)}<div class="callouts"></div>`
+function phone(node, current, entry, path, state) {
+  const {screen:s, frame, i, title, size} = node
+  const visit = i !== undefined
+  const attention = node.subject || node.next
+  const reveal = !current && visit && !state.mode && !mobile() && attention?.recordId &&
+    actionTarget(frame,attention)?.scrollStepIndex
+  let el = current && phones.querySelector('.phone.current')
+  if (!el || el.frame !== frame || el.scrolls !== frame.scrolls) {
+    el = document.createElement('article')
+    el.frame = frame
+    el.scrolls = frame.scrolls
+    el.tabIndex = 0
+    el.innerHTML = `<div class="caption"></div>${device(frame,current || reveal)}<div class="callouts"></div>`
+    if (!frame.image && !visit) {
+      const gap = el.querySelector('.missing')
+      const example = s.uses.find(use => use.image && use.link?.actionName === s.link?.actionName)
+      const status = s.unvisited ? 'Not visited' : 'No preview'
+      const reason = s.unvisited?.reason || 'This state has no preview in the selected sample.'
+      gap.innerHTML = current ? `<strong>${status}</strong><span>${escape(reason)}</span>
+        ${example ? `<button data-screen="${example.index}">See ${escape(example.path)} →</button>` : ''}` : status
+    }
   }
-  const style = `left:${s.x}px;top:${s.y}px;width:${s.width+20}px;height:${s.height+20}px;--size:${s.size}`
-  node.style.cssText = style
-  node.className = current ? 'phone current' : 'phone'
-  node.querySelector('.partial').hidden = !(redline && s.incomplete)
-  node.querySelector('.callouts').replaceChildren()
-  return node
+  el.action = (reveal || current) && !state.mode ? attention : null
+  const numbers = visit ? [i+1] : path.filter(n => n.screen === s).map(n => n.i+1)
+  const shared = state.component?.sites.has(s?.site.screenSiteId)
+  const match = state.component?.instances.has(s)
+  const muted = state.component ? !match && !shared : state.region ?
+    s !== state.region && !state.region.states.includes(s) : path.length && !numbers.length
+  el.className = ['phone',current && 'current',s?.role,visit && 'visit',node.common && 'common',numbers.length && 'onPath',
+    state.region?.states.includes(s) && 'match',s === entry && !visit && 'entry',muted && 'muted',match && 'match',!frame.image && 'gap'].filter(Boolean).join(' ')
+  el.style.cssText = `left:${node.x}px;top:${node.y}px;width:${node.w/size}px;height:${node.h/size}px;--size:${size}`
+  if (visit) el.dataset.visit = node.index
+  else if (numbers.length) el.dataset.visit = path[numbers[0]-1].index
+  else delete el.dataset.visit
+  if (s) el.dataset.screen = s.index
+  const action = s?.link?.humanLabel || s?.link?.actionName
+  const subtitle = visit ? [title !== node.label && title, node.elapsed && node.elapsed+' ms'].filter(Boolean).join(' · ') :
+    node.common ? '' :
+    shared && !match ? 'Declared only' : s.link?.unavailableInSample ? 'Unavailable in sample' :
+    action && action.toLowerCase() !== title.toLowerCase() ? action : ''
+  const caption = visit ? node.label : title
+  const heading = [numbers.join(', '),caption,subtitle, !frame.image ? 'No capture' : ''].filter(Boolean).join(' · ')
+  el.title = heading
+  el.setAttribute('aria-label',heading)
+  const badge = numbers.length ? `<b>${numbers.length>2 ? numbers[0]+' +'+(numbers.length-1) : numbers.join(', ')}</b>` : s===entry ? '<b>Start</b>' : ''
+  const toggle = !visit && s.role!=='state' && s.states.length ? `<button data-states="${s.index}" aria-expanded="${state.expanded.has(s)}">${count(s.states.length,'state')}</button>` : ''
+  const next = visit && current && !state.mode && node.next
+  const callers = node.common && !current ? `<label class="choice callerChoice"><b>${count(s.group.length,'tab')}</b>
+    <select aria-label="${escape(title)} callers">
+      <option selected disabled>Open from…</option>
+      ${s.group.map(use => {
+        const findings = state.mode === 'redline' && use.issues.length ? ' · '+count(use.issues.length,'finding') : ''
+        return new Option(use.root.title+findings,use.index).outerHTML
+      }).join('')}
+    </select></label>` : ''
+  el.querySelector('.caption').innerHTML = `<div>${badge}<span>${escape(caption)}</span>${toggle}</div>
+    ${callers}
+    ${subtitle ? '<small>'+escape(subtitle)+'</small>' : ''}
+    ${next ? `<button data-do="next">Next · ${escape(next.humanLabel || next.actionName)} →</button>` : ''}`
+  el.querySelector('.unvisited')?.remove()
+  if (node.folded) el.insertAdjacentHTML('beforeend',`<button class="unvisited"
+    data-branch="${s.root.index}" title="${escape(s.children.map(c => c.title).join(', '))}">
+    ${s.children.length} unvisited</button>`)
+  el.querySelector('.callouts').replaceChildren()
+  return el
 }
 
-function comparison(screens, width, height) {
-  const dx = Math.max(...screens.map(s => s.width))+90
-  const dy = Math.max(...screens.map(s => s.height))+176
-  const columns = Math.max(1, Math.min(screens.length, Math.round(Math.sqrt(screens.length*width*dy/(height*dx)))))
-  return screens.map((s,i) => ({...s, size:1, x:i%columns*dx, y:Math.floor(i/columns)*dy,
-    w:s.width+20, h:s.height+20}))
+function frameView({nodes}, path, tree, state) {
+  const {branch, component, journey, fit, mode} = state
+  const whole = nodes.filter(n => n.i === undefined)
+  const active = nodes.find(n => n.current)
+  const padding = mobile() ? 16 : 32
+  const header = journey && active ? 104 : mobile() ? 60 : 78
+  if (state.camera?.w === stage.clientWidth && state.camera?.h === stage.clientHeight) {
+    return move(...state.camera.position)
+  }
+  if (active && !fit && !state.path) {
+    return fitBounds(bounds([active]),{padding:mode==='redline'?38:padding,header,maxZoom:1.04/active.size})
+  }
+  if (journey && !state.path) {
+    return fitBounds(bounds(path),{padding,header,maxZoom:.94})
+  }
+  if (component) {
+    const matches = whole.filter(n => component.instances.has(n.screen) || component.sites.has(n.screen.site.screenSiteId))
+    if (matches.length) return fitBounds(bounds(matches),{padding,header})
+  }
+  const group = branch ? whole.filter(n => n.screen.root === branch) : whole
+  if (state.path && !fit) {
+    const relevant = group.filter(n => path.some(p => p.screen === n.screen || p.screen?.root === n.screen))
+    if (relevant.length) return fitBounds(bounds(relevant),{padding,header})
+  }
+  if (fit || branch || state.path || (!mobile() && tree.roots.length===1 && !state.region)) return fitBounds(bounds(group),{padding,header:54})
+  if (state.region) {
+    const neighbours = group.filter(n => state.region.states.includes(n.screen))
+    if (neighbours.length) return fitBounds(bounds(neighbours),{padding,header,maxZoom:.72})
+  }
+  const roots = mobile() ? [tree.entry] : tree.roots
+  const first = whole.filter(n => roots.includes(n.screen))
+  const region = bounds(first)
+  if (!mobile()) {
+    region.left = Math.min(...whole.map(n => n.x))
+    region.right = Math.max(...whole.map(n => n.x+n.w))
+  }
+  const children = whole.filter(n => roots.includes(n.screen.parent))
+  if (children.length) region.bottom = Math.min(Math.max(...children.map(n => n.y+n.h)),region.bottom+1350)
+  fitBounds(region,{padding,header:60,maxZoom:.42})
+  if (children.length) move(tx,Math.min(ty,64),scale)
 }
 
 export function drawCanvas(model, state) {
-  const {tree, screens} = model
-  const {focus, component, selected, journey, mode} = state
-  const redline = mode === 'redline'
-  const matches = component ? [...component.instances.keys()] : []
-  const branch = state.branch || (!mode && !state.fit && tree.home)
-  const group = focus ? [focus] : matches.length ? (mobile() ? matches.slice(0,1) : matches) : branch || screens
-  const single = group.length === 1
-  const subset = !!(focus || matches.length || redline)
-  stage.classList.toggle('subset', subset)
-  stage.classList.toggle('isolate', single)
-  stage.classList.toggle('start', mobile() && single && !mode && group[0] === tree.entry)
-  const w = stage.clientWidth, h = stage.clientHeight
-  const portrait = mobile() ? innerWidth < innerHeight : w < h
-  const columns = branch && !single && portrait ? branchColumns(group,w,h-94) : null
-  world.classList.toggle('columns', !!columns)
-  if (columns) world.style.setProperty('--pitch',columns.pitch+'px')
-  const visible = columns?.screens || (subset && !single ? comparison(group,w,h) : group)
-  const extent = bounds(visible)
-  const {left, right, top, bottom} = extent
-  const reserve = journey ? $('#sequence').offsetHeight : 0
-  const margin = (redline && single) || columns ? 86 : mobile() ? (single ? 24 : 18) : 74
-  const header = journey ? 10 : single ? 59 : mobile() ? 66 : 85
-  const z = Math.max(.001, Math.min(1.05/group[0].size, (w-margin)/(right-left),
-    (h-reserve-header-28)/(bottom-top)))
-  if (state.restoreOverview && tree.camera?.w === w && tree.camera.h === h) {
-    move(...tree.camera.position)
-  } else move((w-(left+right)*z)/2, (h+reserve+header-28-(top+bottom)*z)/2, z)
-  const links = columns?.routes || tree.routes
-  routes(extent, single || subset ? [] : links.filter(({a,b}) => group.includes(a) && group.includes(b)))
-  phones.replaceChildren(...visible.map((s,i) => phone(s,single,group[i] === tree.entry,redline,
-    journey?.stops[state.step].frame || group[i])))
-  for (const child of phones.children) {
-    const screen = model.inspections[child.dataset.screen]
-    inspect(child, journey?.stops[state.step].frame || screen,
-      {redline, component, current:single, selected:selected?.screen === screen ? selected : null})
+  const {tree} = model
+  const redline = state.mode === 'redline'
+  // At Fit scale use spare width for legible labels between the siblings.
+  const columns = mobile() ? 2 : Math.max(2, 2*Math.floor(6/tree.roots.length))
+  let spacing = 720
+  let scene = layout(tree,state,spacing,columns,mobile())
+  if (!mobile() && (tree.roots.length === 1 || state.fit || state.path || state.component)) {
+    const {left,right,top,bottom} = bounds(scene.nodes)
+    const stretch = (bottom-top)*stage.clientWidth/((right-left)*stage.clientHeight)
+    if (stretch > 1) {
+      spacing *= Math.min(stretch,2.4)
+      scene = layout(tree,state,spacing,columns,false)
+    }
   }
-  // An explicit selection centres the measured element after native scrolling.
-  // Leave the numbered callout on screen even in a narrow inspector.
-  const mark = phones.querySelector('rect.active')
-  if (state.center && mark) {
-    const r = mark.getBoundingClientRect(), viewport = stage.getBoundingClientRect()
-    const dx = viewport.left + w/2 - r.left - r.width/2
-    const limit = Math.max(0,(w-(right-left)*z)/2 - 36)
-    const dy = viewport.top + h/2 - r.top - r.height/2
-    move(tx + Math.max(-limit,Math.min(limit,dx)),ty + dy,z)
+  world.style.setProperty('--pitch',spacing+'px')
+  const path = state.journey ? layVisits(scene,state) : []
+  const {nodes} = scene
+  for (const node of nodes) {
+    node.current = state.journey ? !state.path && node.index === state.step && !!state.focus :
+      node.screen === state.focus
+  }
+  frameView(scene,path,tree,state)
+  routes(bounds(nodes),scene.routes,path)
+  phones.replaceChildren(...nodes.map(n => phone(n,n.current,tree.entry,path,state)))
+  for (const el of phones.children) {
+    const current = el.classList.contains('current')
+    if (!current && !el.action && !redline && !state.component) continue
+    inspect(el, el.frame, {redline, component:state.component, current,
+      action:el.action,
+      selected:state.selected?.screen === el.frame ? state.selected : null})
   }
 }
 
 export function clearCanvas() {
   phones.replaceChildren()
-  routes(null, [])
+  $('#edges').replaceChildren()
+  $('#labels').replaceChildren()
+  drawnRoutes = []
 }
 
 function zoom(next,x,y,dx=0,dy=0) {
   next = Math.max(.001,Math.min(3,next))
   move(x+dx-(x-tx)*next/scale, y+dy-(y-ty)*next/scale, next)
-}
-
-export function rememberOverview(tree) {
-  tree.camera = {w:stage.clientWidth,h:stage.clientHeight,position:[tx,ty,scale]}
 }
 
 export function zoomBy(factor) {
@@ -159,7 +225,6 @@ export function zoomBy(factor) {
 let activeScroller = null
 
 stage.onwheel = e => {
-  if (e.target.closest('#sequence,#overview')) return
   const rect = stage.getBoundingClientRect()
   if (e.ctrlKey || e.metaKey) {
     e.preventDefault()
@@ -167,12 +232,24 @@ stage.onwheel = e => {
     return
   }
   e.preventDefault()
-  const port = e.target.closest('.scroller') || e.target.closest('.phone.current')?.querySelector('.scroller')
-  if (port?._setScroll) port._setScroll((port._scrollY || 0) + e.deltaY)
+  const port = e.target.closest('.phone.current .scroller')
+  if (port?._setScroll && Math.abs(e.deltaY)>Math.abs(e.deltaX)) port._setScroll((port._scrollY || 0) + e.deltaY)
   else move(tx-e.deltaX,ty-e.deltaY,scale)
 }
+// Safari reports trackpad magnification as a gesture rather than ctrl-wheel.
+let gestureScale
+stage.addEventListener('gesturestart', e => {
+  e.preventDefault()
+  gestureScale = scale
+})
+stage.addEventListener('gesturechange', e => {
+  e.preventDefault()
+  if (points.size) return
+  const r = stage.getBoundingClientRect()
+  zoom(gestureScale*e.scale,e.clientX-r.left,e.clientY-r.top)
+})
 stage.onpointerdown = e => {
-  if (e.target.closest('#sequence,#overview,button') || e.button !== 0) {
+  if (e.target.closest('button,select') || e.button !== 0) {
     if (!points.size) dragged = false
     return
   }

@@ -84,6 +84,10 @@ priv fn walk_wired_node(
     comp_effs: Set<str>,
     mut edges: Vec<WiredControlEdge>,
 ) {
+    if node.kind == "switch" {
+        walk_switch_controls(node, ctx, act_map, req_map, alert_is_dialog, comp_effs, mut edges)
+        return
+    }
     let cur_surface = if node.name.text == "ToolbarItem" || node.name.text == "ToolbarItemGroup" {
         "ToolbarButton"
     } else {
@@ -169,7 +173,7 @@ priv fn walk_wired_node(
         if md.name.text == "swipe" {
             for a in md.args {
                 if !a.is_handler { continue }
-                edges.push(wire_action(a, swipe_kind(a.label), "\"Swipe ${a.label}\"", cur_ctx, act_map, req_map, alert_is_dialog))
+                edges.push(wire_action(a, swipe_kind(a.label), a.swipe_title, cur_ctx, act_map, req_map, alert_is_dialog))
             }
             continue
         }
@@ -282,24 +286,6 @@ pub fn extract_call_arg(expr: str) -> str {
     expr[lp + 1..expr.len() - 1].clone()
 }
 
-fn button_title(node: ViewNode) -> str {
-    for a in node.args {
-        if !a.is_action && a.label.is_empty() { return a.expr.clone() }
-    }
-    for md in node.mods {
-        if md.name.text == "accessibilityLabel" && md.args.len() == 1 {
-            return md.args[0].expr.clone()
-        }
-    }
-    for ch in node.children {
-        if ch.kind != "view" { continue }
-        for a in ch.args {
-            if a.label == "title" || (a.label.is_empty() && (ch.name.text is "Label" | "Text")) { return a.expr.clone() }
-        }
-    }
-    ""
-}
-
 priv fn button_label_expr(node: ViewNode) -> str {
     let title = button_title(node)
     if title.is_empty() { first_child_label(node) } else { move title }
@@ -314,6 +300,7 @@ priv fn first_child_label(node: ViewNode) -> str {
     let icon_fallback = ""
     let comp_fallback = ""
     for ch in node.children {
+        if !visible_caption(ch) { continue }
         if ch.kind == "view" && (ch.name.text == "Label" || ch.name.text == "Text") {
             for a in ch.args {
                 if a.label.is_empty() { return a.expr.clone() }

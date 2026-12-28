@@ -37,6 +37,8 @@ final class StebeComponentBoundsBridge: NSObject {
                             return ResolvedTextBounds(
                                 text: entry.text,
                                 copyKey: entry.copyKey,
+                                role: entry.role,
+                                componentInstanceId: entry.componentInstanceID,
                                 framePt: rect
                             )
                         }
@@ -54,7 +56,10 @@ final class StebeComponentBoundsBridge: NSObject {
                             let rect = proxy[entry.anchor].offsetBy(dx: rootOrigin.x, dy: rootOrigin.y)
                             return ResolvedControlBounds(
                                 controlId: entry.controlID,
-                                label: entry.label,
+                                recordId: entry.recordID,
+                                accessibilityIdentifier: entry.accessibilityIdentifier,
+                                isEnabled: entry.isEnabled,
+                                componentInstanceId: entry.componentInstanceID,
                                 framePt: rect
                             )
                         }

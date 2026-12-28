@@ -69,6 +69,11 @@ pub fn emit_flow_swift(
     let sheet_states = collect_flow_sheet_states(ir, all_modules)
     emit_flow_export_modal_fields(ir, sheet_states, mut out)
 
+    for p in f.params {
+        if p.is_selection && for md in ir.modals { if md.captured_inputs().contains(p.name.text) { break true } } else { false } {
+            out.push("    @State private var stebePresented_${p.name.text}: Optional<${p.ty}> = nil\n")
+        }
+    }
     let init_params = Vec.new<str>()
     for p in f.params {
         let pn = swift_ident(p.name.text)
@@ -102,6 +107,10 @@ pub fn emit_flow_swift(
         // A late tap or session callback cannot switch away from a different tab.
         let source_guard = if tr.select_tab.is_some() { "stebeTab == .tab_${ir.tab_name}, " } else { "" }
         let guard_body = "guard ${source_guard}machine.${swift_ident(tr.name)}($call_arg) else { return };${clear_pendings}${set_stmt}${emit_stmt}"
+        if tr.kind == "present_sheet" && ir.find_modal_by_case(tr.target_modal_case) is .Some(modal) {
+            if !emit_stmt.is_empty() { guard_body.push(";") }
+            for name in modal.captured_inputs() { guard_body.push(" stebePresented_$name = ${swift_ident(name)};") }
+        }
         if tr.select_tab is .Some(tab) {
             if !emit_stmt.is_empty() { guard_body.push(";") }
             guard_body.push(" stebeTab = .tab_${tab.text}")
@@ -191,6 +200,9 @@ pub fn emit_flow_swift(
             let p_bind = if md.param_ty.is_empty() { "" } else { "(let ${md.param_name})" }
             let sargs = format_present_args_ir(md, if md.param_ty.is_empty() { "" } else { md.param_name.clone() }, flow_acts)
             out.push("            case .${swift_ident(md.swift_case)}$p_bind:\n")
+            for name in md.captured_inputs() {
+                out.push("                let stebeInput_$name = stebePresented_$name ?? self.${swift_ident(name)}\n")
+            }
             out.push("                #if STEBE_EXPORT_HOST\n")
             if has_state {
                 let st_args = format_present_args_from_state(md, all_modules, flow_acts, "stebeSt")
@@ -218,6 +230,9 @@ pub fn emit_flow_swift(
     }
     emit_flow_alerts_ir_swift(ir.modals, mut out)
     if ir.has_after_timers() {
+        // Replay advances the same machine at explicit timeout steps. A wall clock
+        // here could change phase halfway through a multi-offset capture.
+        out.push("\n        #if !STEBE_EXPORT_HOST")
         out.push("\n        .task(id: machine) {\n")
         if ir.has_modals() { out.push("            guard machine.activeModal == nil else { return }\n") }
         if ir.has_routes() { out.push("            guard machine.path.isEmpty else { return }\n") }
@@ -230,7 +245,7 @@ pub fn emit_flow_swift(
             out.push("                _ = machine.timeout_${p.name}()\n                return\n")
             out.push("            }\n")
         }
-        out.push("        }")
+        out.push("        }\n        #endif")
     }
     for rq in ir.requests {
         let pass = if rq.param_ty.is_empty() { "" } else { "pending.arg" }

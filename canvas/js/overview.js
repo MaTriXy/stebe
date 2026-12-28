@@ -1,71 +1,113 @@
-import { $, escape, icon, mobile } from './ui.js'
-import { device } from './device.js'
-import { branch } from './storyboard.js'
+import { visits } from './journey.js'
+import { $, button, count, escape, icon, mobile } from './ui.js'
 
-function destinations(screen) {
-  if (!screen.children.length) return ''
-  return '<ul>' + screen.children.map(child =>
-    `<li><button data-screen="${child.index}" title="${escape(child.link.humanLabel || child.title)}">
-      ${escape(child.title)}</button>${destinations(child)}</li>`).join('') + '</ul>'
+function choice(id, title, label, options) {
+  return `<label class="choice"><b>${escape(label)}</b>
+    <select aria-label="${escape(title)}" id="${id}">${options}</select></label>`
 }
 
-function column(root, width, entry) {
-  const scale = width/(root.width+20)
-  const name = escape(root.title)
-  return `<section class="treeBranch">
-    <button class="branchName" data-branch="${root.index}" title="Open ${name} branch">
-      <strong>${name}</strong>${entry ? '<span>Start</span>' : ''}${icon('next')}
-    </button>
-    <button class="rootFrame" data-screen="${root.index}" aria-label="Inspect ${name}"
-      style="height:${scale*(root.height+20)}px;--scale:${scale}">${device(root)}</button>
-    ${destinations(root)}
-  </section>`
-}
-
-function otherPreviews(previews) {
-  return `<section class="treeBranch previews"><strong>Other previews</strong>
-    ${previews.map(s => `<button data-screen="${s.index}">${escape(s.previewTitle || s.title)}</button>${destinations(s)}`).join('')}
-  </section>`
-}
-
-function samplePicker(model) {
-  if (model.worlds.length < 2) return ''
+function samplePicker(model, journey) {
+  const {device:profile, ref} = model.tree.entry
+  const size = model.graph.dynamicTypePresets.find(p => p.presetId === ref.dynamicTypeSize)
+  const detail = [profile?.displayName, size?.presetId !== 'default' && size?.displayName].filter(Boolean)
+  const device = `<span class="profile">${escape(detail.join(' · '))}</span>`
+  if (journey) return device
+  if (model.worlds.length < 2) return device
   const worldLabel = id => model.tree.entry.site.stackedStates.find(s => s.scenarioId === id)?.displayTitle || id
   const options = model.worlds.map(id => new Option(worldLabel(id), id, id === model.world).outerHTML)
-  return `<label class="choice sampleChoice"><b>${escape(worldLabel(model.world))}</b>
-    <select aria-label="Sample data" id="sample">${options.join('')}</select></label>`
+  return device + choice('sample','Sample data',worldLabel(model.world),options.join(''))
 }
 
-export function overview(model, state) {
-  const stage = $('#stage'), grid = $('#overview'), context = $('#context')
-  const {roots, previews} = model.tree
-  const atHome = !state.mode && !state.journey && !state.focus && !state.branch && !state.fit
-  const show = atHome && !model.tree.home
-  const path = state.branch || (state.focus && [...roots,...previews].map(branch).find(list => list.includes(state.focus)))
-  const back = !state.journey && !state.mode && (path || state.fit)
-  const title = back && path?.[0]
-  const profile = model.tree.entry.device?.displayName
-  context.hidden = !back && !model.worlds.slice(1).length && !profile
-  context.innerHTML = `<div class="location">${back ? '<button data-do="home">'+icon('back')+'App Tree</button>' : ''}
-    ${title ? `<button data-branch="${title.index}">${escape(title.title)}</button>` : ''}
-    ${show ? `<strong>${model.screens.length} screens</strong>` : ''}</div>
-    <span class="profile">${escape(profile || '')}</span>${samplePicker(model)}`
-  grid.hidden = !show
-  stage.classList.toggle('atHome',show)
-  if (!show) {
-    grid.replaceChildren()
-    return false
+function routes(screen) {
+  const groups = []
+  function add(name, rows) {
+    if (!rows.length) return
+    groups.push(`<optgroup label="${escape(name)}">${[...new Set(rows)].join('')}</optgroup>`)
   }
-  $('#world').hidden = true
-  const gap = mobile() ? 28 : 24
-  const inset = mobile() ? 24 : 30
-  const space = stage.clientWidth - 2*inset
-  const columns = roots.length + (previews.length ? 1 : 0)
-  const n = Math.min(columns, Math.max(1, Math.floor((space+gap)/(154+gap))))
-  const target = mobile() ? Math.min(space*.82, stage.clientHeight*.365) : (space+gap)/n-gap
-  const width = Math.max(132, Math.min(272, Math.floor(target)))
-  grid.style.cssText = `--col:${width}px;--gap:${gap}px;--inset:${inset}px`
-  grid.innerHTML = roots.map(s => column(s,width,s===model.tree.entry)).join('') +
-    (previews.length ? otherPreviews(previews) : '')
-  return true
+  const link = (screen, title) => new Option(title, screen.index).outerHTML
+  const label = edge => edge.humanLabel || edge.actionName
+  const outgoing = screen.outgoing
+  const to = ({target,edge}) => link(target, label(edge) === target.title ? target.title : label(edge)+' → '+target.title)
+  add('Destinations', outgoing.filter(l => !l.edge.unavailableInSample).map(to))
+  add('Unavailable in this sample', outgoing.filter(l => l.edge.unavailableInSample).map(to))
+  add('From', screen.incoming.map(({source}) => link(source,source.path)))
+  if (!groups.length) return ''
+  return choice('routes','Routes','Routes','<option value="" disabled selected>Routes</option>'+groups.join(''))
+}
+
+export function context(model, state) {
+  const {focus, branch, journey, step, component} = state
+  const root = focus?.root || branch || state.region?.root
+  let label = ''
+  if (journey) {
+    const stops = visits(state)
+    const index = stops.findIndex(s => s.index === step)
+    const options = stops.map((s,i) => new Option(`${i+1} · ${s.label} → ${s.title}`, s.index, i === index).outerHTML)
+    label = `<button data-do="closeJourney" aria-label="Close journey">${icon('close')}</button>
+      <strong>${escape(journey.title)}</strong>
+      ${choice('visit','Journey step',`${index+1} / ${stops.length}`, options.join(''))}
+      ${journey.stops.some(s => s.delayMs) ? `<button data-do="timing" aria-pressed="${!!state.timing}">Timing</button>` : ''}
+      <button data-do="path">${state.path?'Steps':'In tree'}</button>`
+  } else if (component) {
+    const options = model.components.map((c,i) => new Option(c.name,i,c===component).outerHTML)
+    label = choice('components','Choose component',component.name,options.join('')) +
+      `<span>${count(component.instances.size,'capture')}</span>`
+  } else if (root) {
+    label = `<button data-do="home">${icon('back')}Tree</button>
+      <button data-branch="${root.index}">${escape(root.title)}</button>`
+    if (focus) {
+      label += routes(focus)
+      const callers = focus.group || focus.uses
+      if (callers.length > 1) {
+        const uses = callers.map(s => new Option(s.path,s.index,s===focus).outerHTML)
+        label += choice('uses','Uses of '+focus.site.swiftTypeName,count(uses.length,'use'),uses.join(''))
+      }
+    }
+  } else {
+    const {roots, order} = model.tree
+    const parts = []
+    const tabs = roots.filter(s => s.site.presentationKind === 'root_tab')
+    if (tabs.length) parts.push(count(tabs.length,'tab'))
+    const screens = order.filter(s => s.role === 'destination' || s.role === 'root' && !tabs.includes(s))
+    if (screens.length) parts.push(count(screens.length,'screen'))
+    const states = order.filter(s => s.role === 'state')
+    const modals = order.filter(s => s.role === 'modal')
+    const sheets = new Set(modals.filter(s => s.site.presentationKind === 'modal_sheet').map(s => s.site.swiftTypeName || s.site.screenSiteId))
+    const alerts = modals.filter(s => s.site.presentationKind !== 'modal_sheet')
+    if (sheets.size) parts.push(count(sheets.size,'sheet'))
+    if (alerts.length) parts.push(count(alerts.length,'alert'))
+    if (states.length) parts.push(count(states.length,'state'))
+    label = `<strong>${parts.join(' · ') || count(order.length,'screen')}</strong>`
+    if (model.tree.shared.length) {
+      label += `<button data-do="allUses">${state.allUses?'Group sheets':'Show each use'}</button>`
+    }
+  }
+  const controls = !mobile() && (focus || journey || component) ?
+    button('back','Previous','prev')+button('next','Next','next') : ''
+  $('#context').innerHTML = `<div class="location">${label}</div>${controls}${samplePicker(model,journey)}`
+}
+
+export function outlineRows(model,state) {
+  const {focus, component, journey, mode} = state
+  const active = s => focus === s || component?.instances.has(s)
+  const onPath = s => journey?.stops.some(stop => stop.screen === s)
+  function row(s, level) {
+    const related = component?.sites.has(s.site.screenSiteId)
+    const hint = s.unvisited ? 'Not visited' : !s.image ? 'No preview' : mode === 'redline' && s.issues.length ? s.issues.length :
+      related && !component.instances.has(s) ? 'Declared' : s.role === 'state' ? 'State' : ''
+    return `<button class="outlineItem ${s.role} ${onPath(s)?'onPath':''}" data-screen="${s.index}"
+        style="--level:${Math.min(level,6)}" title="${escape(s.path)}" aria-current="${!!active(s)}">
+      <span>${escape(s.title)}</span>${hint?'<small>'+hint+'</small>':''}</button>`
+  }
+  function list(s,level) {
+    return row(s,level) + s.children.map(c => list(c,level+1)).join('')
+  }
+  const {roots,previews,order} = model.tree
+  return [...roots,...previews].map(s => {
+    if (!s.children.length) return row(s,0)
+    const open = roots.length === 1 || focus?.root === s || state.branch === s || state.region?.root === s || order.some(c => c.root === s && active(c))
+    return `<details class="branch" data-root="${s.index}" ${open?'open':''}>
+      <summary>${escape(s.title)}</summary>
+      <button class="frameBranch" data-branch="${s.index}">Fit branch</button>${list(s,0)}</details>`
+  }).join('')
 }

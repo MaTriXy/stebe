@@ -4,8 +4,10 @@ namespace stebe
 // or state view. Rendering an expression is never an event dispatch.
 struct ViewScope {
     names: Set<str>,
+    selections: Set<str> = Set.new<str>(),
     local_flags: Set<str> = Set.new<str>(),
     gestures: Set<str> = Set.new<str>(),
+    motion_values: Set<str> = Set.new<str>(),
     swipe_params: Vec<ParamDecl> = [],
     in_loop: bool = false,
     effects: Set<str> = Set.new<str>(),
@@ -15,12 +17,15 @@ struct ViewScope {
 fn view_scope(m: StebeModule, modules: Vec<StebeModule>, params: Vec<ParamDecl>, locals: Vec<LocalVarDecl>) -> ViewScope fails { Problem } {
     let scope = ViewScope { names: build_component_allowed_roots(m, modules, params, locals) }
     for p in params {
+        if p.ty == "Swipe" { let _ = scope.gestures.insert(p.name.text.clone()) }
+        if p.is_selection { let _ = scope.selections.insert(p.name.text.clone()) }
         if p.is_effect { let _ = scope.effects.insert(p.name.text.clone()) }
         if find_store_by_name(modules, p.ty) is .Some(store) {
             scope.stores.insert(p.name.text.clone(), move store)
         }
     }
     for local in locals {
+        if scope.selections.contains(local.name.text) { fail err(local.name.span, "E_SELECTION", "local shadows selection '${local.name.text}'") }
         if !local.is_focus && local.ty == "Bool" { let _ = scope.local_flags.insert(local.name.text.clone()) }
         for use in local.uses { check_read(use, local.name.text, scope, .Render)? }
     }
@@ -32,6 +37,13 @@ fn check_flow_scope(f: FlowDecl, views: Vec<StateViewDecl>, m: StebeModule, modu
 {
     let base = view_scope(m, modules, f.params, f.locals)?
     for act in f.actions {
+        if !act.title.is_empty() {
+            let deck = first_ident_segment(act.title)
+            if resolve_visible_symbol(idx, m, deck, "copy", act.name.span)?.is_none() ||
+                (build_copy_text_map(modules).lookup(act.title) ?? "").trim().is_empty() {
+                fail err(act.name.span, "E_ACTION_TITLE", "'${act.name.text}' needs a visible, non-empty copy key, got '${act.title}'")
+            }
+        }
         let _ = base.names.insert(act.name.text.clone())
         let _ = base.effects.insert(act.name.text.clone())
     }
@@ -43,7 +55,13 @@ fn check_flow_scope(f: FlowDecl, views: Vec<StateViewDecl>, m: StebeModule, modu
         let scope = base.clone()
         for state in f.states {
             if state.name.text == vw.state_name.text && !state.param_name.is_empty() {
+                if scope.selections.contains(state.param_name) { fail err(state.name.span, "E_SELECTION", "state payload shadows selection '${state.param_name}'") }
                 let _ = scope.names.insert(state.param_name.clone())
+            }
+        }
+        for a in f.actions {
+            for state in a.from_states {
+                if state.text == vw.state_name.text { check_requirement_scope(a.requirement, a.name.text, scope)? }
             }
         }
         check_view_scope(vw.body, "${f.name.text}.${vw.state_name.text}", scope, m, modules, idx)?
@@ -56,7 +74,7 @@ fn check_root_allowed(root: str, full_expr: str, at: SourceSpan, owner: str, all
 }
 
 @derive(Copy)
-enum UsePosition { Render, Forward, StoreInput, Route, Delete }
+enum UsePosition { Render, Forward, StoreInput, Route, Delete, Motion, SwipeInput }
 
 priv fn matches_query(member: StoreMember, use: ViewUse, path_length: u64) -> bool {
     if member.is_property { return path_length > 2 || !use.called }
@@ -81,9 +99,8 @@ priv fn check_read(use: ViewUse, owner: str, scope: ViewScope, position: UsePosi
             "provide a value from the flow or a declared service")
     }
     check_root_allowed(root, path, use.span, owner, scope.names)?
-    if scope.gestures.contains(root) && (use.called || use.projected || !(path == root || path == "$root.width" || path == "$root.height")) {
-        fail err(use.span, "E_SWIPE_OFFSET", "read '$root' as a CGSize or use its width or height")
-    }
+    if scope.gestures.contains(root) { check_gesture_read(root, use, position)? }
+    if !(position is .Motion) && scope.motion_values.contains(root) { fail motion_only(use) }
     if scope.effects.contains(root) && !(position is .Forward | .Route) {
         fail err_fix(use.span, "E_RENDER_EFFECT", "'$owner' cannot use event '$root' while drawing",
             "bind the event to an interactive control")
@@ -95,11 +112,11 @@ priv fn check_read(use: ViewUse, owner: str, scope: ViewScope, position: UsePosi
     }
     for member in store.members {
         if member.name.text != parts[1] { continue }
-        if member.kind == "query" {
+        if member.kind is "query" | "selection" {
             if matches_query(member, use, parts.len()) { return }
             fail err(use.span, "E_UNDECLARED_QUERY", "'$path' does not match '${format_store_member(member)}'")
         }
-        if member.kind == "command" && member.fails_cases.is_empty() &&
+        if member.kind == "command" && member.fails_cases.is_empty() && !has_selection_operand(member) &&
            (position is .Delete || (position is .Forward && !use.called)) { return }
         fail err_fix(use.span, "E_RENDER_EFFECT", "rendering '$owner' cannot run ${member.kind} '$path'",
             "emit it from the flow and give the view a query result")
@@ -111,7 +128,9 @@ priv fn check_read(use: ViewUse, owner: str, scope: ViewScope, position: UsePosi
 fn check_value(a: ViewArg, owner: str, scope: ViewScope, position: UsePosition) fails { Problem } {
     for i in 0..a.uses.len() {
         let use = a.uses[i]
-        let outer = if position is .Forward | .StoreInput { a.expr == use.path } else { i == 0 && first_ident_segment(use.path) == a.root_ident }
+        let outer = if position is .Motion { true }
+            else if position is .Forward | .StoreInput | .SwipeInput { a.expr == use.path }
+            else { i == 0 && first_ident_segment(use.path) == a.root_ident }
         check_read(use, owner, scope, if outer { position } else { .Render })?
     }
 }
@@ -119,10 +138,12 @@ fn check_value(a: ViewArg, owner: str, scope: ViewScope, position: UsePosition) 
 fn check_view_scope(node: ViewNode, owner: str, scope: ViewScope, m: StebeModule, modules: Vec<StebeModule>, idx: SymbolIndex) fails { Problem } {
     let slots = Set.new<str>()
     let stores = Set.new<str>()
+    let swipes = Set.new<str>()
     if node.kind == "view" {
         if resolve_visible_symbol(idx, m, node.name.text, "component", node.name.span)? is .Some(q) {
             for param in find_component_params(modules, q) {
                 if param.is_effect { let _ = slots.insert(param.name.text.clone()) }
+                else if param.ty == "Swipe" { let _ = swipes.insert(param.name.text.clone()) }
                 else if find_store_by_name(modules, param.ty).is_some() { let _ = stores.insert(param.name.text.clone()) }
             }
         }
@@ -144,7 +165,9 @@ fn check_view_scope(node: ViewNode, owner: str, scope: ViewScope, m: StebeModule
                 check_read(ViewUse { path: a.action_arg.clone(), span: a.span.clone(), called: false }, owner, scope, .Render)?
             }
         } else if !a.is_raw {
-            let position: UsePosition = if slots.contains(a.label) { .Forward }
+            let position: UsePosition = if node.kind == "let" { .Motion }
+                else if swipes.contains(a.label) { .SwipeInput }
+                else if slots.contains(a.label) { .Forward }
                 else if stores.contains(a.label) { .StoreInput }
                 else if node.name.text == "NavigationLink" && a.label == "to" { .Route }
                 else { .Render }
@@ -157,6 +180,24 @@ fn check_view_scope(node: ViewNode, owner: str, scope: ViewScope, m: StebeModule
         if node.kind == "peerChoices" { check_root_allowed(node.peer_action.text, node.peer_action.text, node.peer_action.span, owner, scope.names)? }
     }
     let body = scope.clone()
+    if node.kind == "let" && !scope.gestures.is_empty() {
+        for use in node.args[0].uses {
+            let root = first_ident_segment(use.path)
+            if scope.motion_values.contains(root) || (scope.gestures.contains(root) && use.path.starts_with("$root.translation")) {
+                let _ = body.motion_values.insert(node.let_name.clone())
+            }
+        }
+    }
+    if node.pattern is .Some(pattern) {
+        for binding in pattern.payloads {
+            if binding.text != "_" && !body.names.insert(binding.text.clone()) {
+                fail err(binding.span, "E_EVENT_SHADOW", "case binding '${binding.text}' shadows an existing name in '$owner'")
+            }
+        }
+    }
+    if scope.selections.contains(node.let_name) || scope.selections.contains(strip_leading_dollar(node.loop_item)) {
+        fail err(node.name.span, "E_SELECTION", "a row or local value cannot shadow a flow selection")
+    }
     if !node.let_name.is_empty() { let _ = body.names.insert(node.let_name.clone()) }
     if node.kind == "foreach" {
         body.in_loop = true
@@ -166,7 +207,7 @@ fn check_view_scope(node: ViewNode, owner: str, scope: ViewScope, m: StebeModule
     for md in node.mods {
         if md.scroll is .Some(change) { check_scroll_observation(change, scope, owner)?; continue }
         if md.name.text == "swipe" {
-            check_swipe(md, scope)?
+            check_swipe(md, scope, modules)?
             continue
         }
         for a in md.args {
@@ -181,7 +222,8 @@ fn check_view_scope(node: ViewNode, owner: str, scope: ViewScope, m: StebeModule
             // The onDelete adapter is executed inside Swift's deletion
             // callback. Its nested arguments still belong to the view.
             let deletion = md.name.text == "onDelete" && a.label == "perform" && md.args.len() == 1
-            check_value(a, owner, scope, if deletion { .Delete } else { .Render })?
+            let movement = md.name.text is "offset" | "rotationEffect" | "rotation3DEffect" | "scaleEffect" | "transformEffect" | "position" | "projectionEffect"
+            check_value(a, owner, scope, if deletion { .Delete } else if movement { .Motion } else { .Render })?
         }
         for mc in md.children { check_view_scope(mc, owner, scope, m, modules, idx)? }
     }

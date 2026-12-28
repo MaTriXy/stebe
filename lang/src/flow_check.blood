@@ -1,7 +1,7 @@
 namespace stebe
 
 pub fn check_flows_and_apps(
-    modules: Vec<StebeModule>, idx: SymbolIndex, controls: Vec<WiredControlEdge>, fields: Vec<WiredFieldControl>,
+    modules: Vec<StebeModule>, idx: SymbolIndex, controls: Vec<WiredControlEdge>, bindings: ViewBindings,
     mut flow_irs: Vec<FlowIR>, mut errors: Vec<Problem>,
 ) -> CheckedApp {
     for m in modules {
@@ -20,7 +20,7 @@ pub fn check_flows_and_apps(
         for a in m.apps {
             if found { errors.push(err(a.name.span, "E_APP", "only one app may be declared per project")); continue }
             found = true
-            try { app = check_single_app(a, m, modules, idx, mut flow_irs, controls, fields)? }
+            try { app = check_single_app(a, m, modules, idx, mut flow_irs, controls, bindings)? }
             catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
         }
     }

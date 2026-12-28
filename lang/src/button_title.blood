@@ -1,13 +1,36 @@
 namespace stebe
 
+priv fn visible_caption(node: ViewNode) -> bool {
+    let guard = node_render_guard(node)
+    guard.is_empty() || is_const_true(guard)
+}
+
+fn button_title(node: ViewNode) -> str {
+    for a in node.args {
+        if !a.is_action && a.label.is_empty() { return a.expr.clone() }
+    }
+    for md in node.mods {
+        if md.name.text == "accessibilityLabel" && md.args.len() == 1 {
+            return md.args[0].expr.clone()
+        }
+    }
+    for ch in node.children {
+        if ch.kind != "view" || !visible_caption(ch) { continue }
+        for a in ch.args {
+            if a.label == "title" || (a.label.is_empty() && (ch.name.text is "Label" | "Text")) { return a.expr.clone() }
+        }
+    }
+    ""
+}
+
 // Resolve a button's label back to values at the call site. A quantity
 // on its own is not the title of a combined row. In a ViewThatFits only
 // text common to every alternative is known before layout.
 priv fn caption_paths(node: ViewNode, comps: Map<str, ComponentDecl>, seen: Set<str>, combine: bool) -> Vec<str> {
-    if node.kind != "view" || !has_visible_label(node) { return [] }
+    if node.kind != "view" || !has_visible_label(node) || !visible_caption(node) { return [] }
     let all = combine
     for md in node.mods {
-        if md.name.text is "hidden" | "privacySensitive" | "redacted" { return [] }
+        if md.name.text is "privacySensitive" | "redacted" { return [] }
         if md.name.text == "accessibilityElement" && md.args.len() == 1 && md.args[0].expr == ".combine" { all = true }
     }
     if node.name.text is "Text" | "Label" {
@@ -61,4 +84,25 @@ fn nested_button_title(node: ViewNode, comps: Map<str, ComponentDecl>) -> str {
         }
     }
     ""
+}
+
+// A menu's contents do not label its entrance. Count only its own title,
+// explicit accessibility label or the label builder a person sees first.
+fn has_control_label(node: ViewNode, comps: Map<str, ComponentDecl>) -> bool {
+    for a in node.args {
+        if !a.is_action && a.label.is_empty() { return true }
+    }
+    for md in node.mods {
+        if md.name.text == "accessibilityLabel" && md.args.len() == 1 { return true }
+    }
+    if node.name.text is "Menu" | "DisclosureGroup" {
+        for cl in node.extra_closures {
+            if cl.label != "label" { continue }
+            for child in cl.children {
+                if !caption_paths(child, comps, Set.new<str>(), false).is_empty() { return true }
+            }
+        }
+        return false
+    }
+    !nested_button_title(node, comps).is_empty()
 }

@@ -5,6 +5,7 @@ namespace stebe
 pub struct CheckedApp {
     tab_flows: Map<str, str> = Map.new<str, str>(),
     journeys: Vec<ResolvedJourney> = [],
+    tasks: Vec<CheckedTask> = [],
     bindings: Vec<AppFlowBinding> = [],
 }
 
@@ -15,7 +16,7 @@ pub fn check_single_app(
     idx: SymbolIndex,
     mut flow_irs: Vec<FlowIR>,
     all_controls: Vec<WiredControlEdge>,
-    fields: Vec<WiredFieldControl>,
+    views: ViewBindings,
 ) -> CheckedApp fails { Problem } {
     if app.tabs.is_empty() && app.root_flow.is_none() {
         fail err(app.name.span, "E_APP", "app '${app.name.text}' must declare either 'root -> Flow' or at least one 'tab'")
@@ -47,6 +48,8 @@ pub fn check_single_app(
         tab_flows.insert(t.name.text.clone(), move qflow)
     }
     check_tab_selections(mut flow_irs, mounted, tab_flows)?
+    let bindings = bind_app_flows(app, m, modules, flow_irs)
+    bind_selections(app, mut bindings, modules, mut flow_irs)?
     for sh in app.sheets {
         let resolved = resolve_visible_symbol(idx, m, sh.flow_ref.text, "flow", sh.flow_ref.span)?
         let sh_comp = resolve_visible_symbol(idx, m, sh.flow_ref.text, "sheet", sh.flow_ref.span)?
@@ -86,11 +89,18 @@ pub fn check_single_app(
         let .Some(fir) = find_flow_ir(flow_irs, qflow) else {
             fail err(j.start_tab.span, "E_FLOW_REF", "no checked flow '$qflow' for journey '${j.name.text}'")
         }
-        journeys.push(resolve_and_verify_journey(app, j, fir, tab_flows, flow_irs, all_controls, modules, fields)?)
+        journeys.push(resolve_and_verify_journey(app, j, fir, tab_flows, flow_irs, all_controls, modules, views.fields)?)
+    }
+    let tasks = Vec.new<CheckedTask>()
+    for task in app.tasks {
+        if !names.insert(task.name.text.clone()) { fail err(task.name.span, "E_TASK", "duplicate task or journey '${task.name.text}'") }
+        if !world_names.contains(task.world.text) { fail err(task.world.span, "E_TASK", "expected a preview or test provider") }
+        tasks.push(check_task(app, task, tab_flows, flow_irs, all_controls, modules, views)?)
     }
     CheckedApp {
+        tasks: move tasks,
         tab_flows: move tab_flows, journeys: move journeys,
-        bindings: bind_app_flows(app, m, modules, flow_irs),
+        bindings: move bindings,
     }
 }
 

@@ -10,6 +10,10 @@ priv fn slot_has_content(node: ViewNode) -> bool {
 
 priv fn node_has_real_content(node: ViewNode) -> bool {
     if node.kind == "slot" { return slot_has_content(node) }
+    if node.kind == "switch" {
+        for arm in node.children { if !slot_has_content(arm) { return false } }
+        return true
+    }
     if node.kind == "when" {
         let cond = if node.let_name.is_empty() && !node.args.is_empty() { node.args[0].expr } else { "" }
         if !is_const_false(cond) { for ch in node.children { if node_has_real_content(ch) { return true } } }

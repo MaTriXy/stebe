@@ -20,11 +20,19 @@ priv fn serve_project(source: str, output: str, cli: Arguments) -> u8
     let command = std.sys.command(compiler)
     command.args = ["build", source.clone(), "--out", output.clone()]
     if skip_render { command.args.push("--no-render") }
+    if !cli.before.is_empty() { command.args.append_move(["--before", cli.before.clone()]) }
     command.stdout = .Inherit
     command.stderr = .Inherit
 
     let hash = source_digest(source)?
     let publication = matching_preview(output, hash, skip_render)
+    if !cli.before.is_empty() && publication is .Some(current) {
+        let prior = comparison_base(output, cli.before)?
+        let path = if current.status == "failed-layout" { "$output.failed-layout" } else { output.clone() }
+        let .Some(status) = read_build_status(prior) else { fail bundle_error(prior, "missing comparison source") }
+        let graph = viewer_input<ApplicationScreenGraph>("$path/application_screen_graph.json")?
+        if !(graph.comparison is .Some(diff) && diff.before_id == status.build_id) { publication = .None }
+    }
     if publication.is_none() {
         publication = compile_preview(command, source, output, skip_render)
     }
@@ -120,7 +128,8 @@ priv fn preview_file(req: http.Request, path: str, canvas: str, output: str, cur
     }
 
     if (try std.text.strip_prefix(path, "/artifacts/")) is .Ok(name) {
-        let capture = name.starts_with("renders/") && name.split("/").len() == 2 &&
+        let depth = if name.starts_with("renders/before/") { 3u64 } else { 2u64 }
+        let capture = name.starts_with("renders/") && name.split("/").len() == depth &&
             (name.ends_with(".element_boxes.pb") || name.ends_with(".geometry.pb") || name.ends_with(".png"))
         if capture || name == "application_screen_graph.pb" || name == "sample_data_scenarios.pb" ||
             name == "layout_audit.pb" || name == "layout.png" {

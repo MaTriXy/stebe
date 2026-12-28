@@ -23,7 +23,7 @@ priv fn emit_single_journey_fn(
 
     out.push("    @MainActor private static func journey_${swift_ident(rj.name)}() async {\n")
     if !app.model_type.text.is_empty() && !wexpr.is_empty() {
-        out.push("        let store = $wexpr\n")
+        out.push("        let model = $wexpr\n        let store = model\n")
         out.push("        _ = store\n")
     }
     let _ = emit_journey_replay_steps(app, bindings, rj, start_ir, tab_flows, project, "        ", ReplayEmitOpts { check_guards: true, record_expectations: true, stop_after_resolved_idx: -1i64 }, mut out)
@@ -200,9 +200,10 @@ pub fn emit_journey_runner_swift(app: AppDecl, project: CompiledProject) -> str 
     let tab_flows = project.app.tab_flows
     let resolved_js = project.app.journeys
     let bindings = project.app.bindings
-    out.push("@main\nstruct StebeJourneyRunner {\n")
+    out.push("#if !STEBE_TYPECHECK\n@main\n#endif\nstruct StebeJourneyRunner {\n")
     emit_component_control_collectors(project, mut out)
     emit_expectation_runtime_helpers(app, project, mut out)
+    emit_task_functions(app, project, mut out)
     for rj in resolved_js {
         emit_single_journey_fn(app, bindings, rj, tab_flows, project, mut out)
     }
@@ -211,6 +212,7 @@ pub fn emit_journey_runner_swift(app: AppDecl, project: CompiledProject) -> str 
     }
     out.push("    @MainActor static func main() async {\n")
     out.push("        collectDeclaredScreenExpectations()\n")
+    emit_task_invocations(project.app.tasks, mut out)
     for j in app.journeys {
         out.push("        await journey_${swift_ident(j.name.text)}()\n")
     }

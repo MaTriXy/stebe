@@ -64,6 +64,25 @@ export sheet ModernSheet(onConfirm: effect()) {
     assert compile_error([("DesignSystem.stebe", base_design_module()), ("BadBtnRole.stebe", bad_role)]).contains("E_UNKNOWN_BUTTON_ROLE")
 }
 
+test "native Label and icon shorthand track the same copy and dynamic status" {
+    let source = r#"module Actions;
+tokens { icon plus "plus"; icon check "checkmark"; }
+copy Words { add = "Add"; }
+component Choices(status: String) {
+    VStack {
+        Label(Words.add, systemImage: icon.plus)
+        Label(status, systemImage: icon.check)
+    }
+}
+"#
+    let native = compile_modules([parse_module("Actions.stebe", source)?])?
+    let shorthand = compile_modules([parse_module("Actions.stebe", source.replace("systemImage:", "icon:"))?])?
+    let swift = emit_module_swift(native.modules[0], native, "base")
+    assert swift == emit_module_swift(shorthand.modules[0], shorthand, "base")
+    assert swift.contains(".stebeTrackText(stebeTextString(Words.add), copyKey: \"Words.add\")")
+    assert swift.contains(".stebeTrackText(stebeTextString(status))")
+}
+
 test "gate1: catalogue bug fix rejects empty required slot and unwired effect parameter when Delete button is removed or replaced with Text" {
     let empty_slot = r#"module EmptyDeleteSlot;
 import DesignSystem;

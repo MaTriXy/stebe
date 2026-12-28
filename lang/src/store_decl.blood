@@ -5,6 +5,7 @@ namespace stebe
 // Swift 6 typed-throw error enums so stores never reference generated FlowMachine types.
 
 pub struct StoreParam {
+    is_selection: bool = false,
     label: str, // "" when Swift unlabeled `_ name: Type`, else external label == name
     name: Token,
     ty: str,
@@ -41,17 +42,18 @@ pub fn Parser.parse_store(mut p: Parser, exported: bool) -> StoreDecl fails { Pr
     while !p.eat("}") {
         if p.at().text == ";" { p.reject_block_semi()?; continue }
         let kw = p.expect_ident()?
-        if kw.text != "query" && kw.text != "command" && kw.text != "request" {
+        if kw.text != "query" && kw.text != "selection" && kw.text != "command" && kw.text != "request" {
             fail err_fix(kw.span, "E_PARSE",
                 "unexpected store member kind '${kw.text}' in store '${name.text}'",
-                "use `query`, `command`, or `request` inside a `store` declaration")
+                "use `selection`, `query`, `command`, or `request` inside a `store` declaration")
         }
         let mname = p.expect_ident()?
         let is_property = false
         let params = Vec.new<StoreParam>()
         let return_ty = "Void"
         let fails_cases = Vec.new<Token>()
-        if kw.text == "query" && p.eat(":") {
+        if kw.text == "selection" || (kw.text == "query" && p.at().text == ":") {
+            p.expect(":")?
             is_property = true
             return_ty = p.parse_type_name()?
         } else {
@@ -66,8 +68,11 @@ pub fn Parser.parse_store(mut p: Parser, exported: bool) -> StoreDecl fails { Pr
                     lbl = pn.text.clone()
                 }
                 p.expect(":")?
+                let selected = kw.text == "command" && p.eat("selection")
+                if selected { p.expect("(")? }
                 let pty = p.parse_type_name()?
-                params.push(StoreParam { label: move lbl, name: move pn, ty: move pty })
+                if selected { p.expect(")")? }
+                params.push(StoreParam { label: move lbl, name: move pn, ty: move pty, is_selection: selected })
                 if !p.eat(",") { p.expect(")")?; break }
             }
             if p.eat("->") {
@@ -121,7 +126,8 @@ pub fn format_store_member(m: StoreMember) -> str {
     let ps = Vec.new<str>()
     for p in m.params {
         let prefix = if p.label == "_" { "_ " } else { "" }
-        ps.push("$prefix${p.name.text}: ${p.ty}")
+        let ty = if p.is_selection { "selection(${p.ty})" } else { p.ty.clone() }
+        ps.push("$prefix${p.name.text}: $ty")
     }
     let line = "${m.kind} ${m.name.text}(${std.text.join(ps, ", ")})"
     if m.return_ty != "Void" && !m.return_ty.is_empty() { line.push(" -> ${m.return_ty}") }
@@ -176,13 +182,15 @@ pub fn split_dotted_member(expr: str) -> (str, str) {
     (expr.clone(), "")
 }
 
-priv fn check_emitted_command(stores: Map<str, StoreDecl>, at: SourceSpan, owner: str, expr: str, mut errors: Vec<Problem>) {
+priv fn check_emitted_command(stores: Map<str, StoreDecl>, at: SourceSpan, owner: str, expr: str,
+                              args: Vec<ViewArg>, flow: FlowDecl, payload: str, mut errors: Vec<Problem>) {
     if expr.is_empty() { return }
     let pair = split_dotted_member(expr)
     if pair.1.is_empty() { return }
     let .Some(st) = stores.lookup(pair.0) else { return }
     for mem in st.members {
         if mem.name.text != pair.1 || mem.kind != "command" { continue }
+        check_command_selections(mem, args, flow, payload, at, mut errors)
         if !mem.fails_cases.is_empty() {
             errors.push(err_fix(at, "E_COMMIT_BINDING", "$owner cannot discard failures from '$expr'",
                 "bind '$expr' to a sheet commit parameter with onFailure feedback"))
@@ -228,11 +236,12 @@ pub fn check_stores(modules: Vec<StebeModule>, idx: SymbolIndex, mut errors: Vec
                 }
             }
             for act in f.actions {
-                check_emitted_command(param_stores, act.name.span, "action '${act.name.text}'", act.emit_effect, mut errors)
+                check_sheet_commands(modules, param_stores, f, act, mut errors)
+                check_emitted_command(param_stores, act.name.span, "action '${act.name.text}'", act.emit_effect, act.emit_args, f, act.param_name, mut errors)
             }
             for al in f.alerts {
                 for btn in al.buttons {
-                    check_emitted_command(param_stores, btn.span, "alert '${al.name.text}'", btn.emit_effect, mut errors)
+                    check_emitted_command(param_stores, btn.span, "alert '${al.name.text}'", btn.emit_effect, btn.emit_args, f, al.param_name, mut errors)
                 }
             }
             // Check request fails alignment if the flow uses a store declaring that request.

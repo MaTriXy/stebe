@@ -1,69 +1,24 @@
+import { locationState, restore } from './navigation.js'
 import { $, button, count, escape, icon, mobile } from './ui.js'
 import { discoverApps, journeys, loadBundle } from './bundle.js'
-import { branch, storyboard } from './storyboard.js'
-import { overview } from './overview.js'
+import { storyboard } from './storyboard.js'
+import { context, outlineRows } from './overview.js'
 import { gallery, indexInspections, redline } from './inspection.js'
-import { journeyMenu, sequence, stepList, revealStep } from './journey.js'
-import { clearCanvas, drawCanvas, rememberOverview, trace, zoomBy } from './viewport.js'
+import { journeyMenu, stepList, visits } from './journey.js'
+import { clearCanvas, drawCanvas, camera, trace, zoomBy } from './viewport.js'
+import { loadComparison, renderComparison } from './comparison.js'
 import { observePreviews } from './device.js'
 
 const app = $('#app'), panel = $('#panel'), outline = $('#outline'), notice = $('#notice')
 const query = new URLSearchParams(location.search)
 let catalog, model, pending, events, live
 let railOpen = true, preference = query.get('theme') || 'light'
-const initial = () => ({mode:'', focus:null, journey:null, step:0, selected:null, component:null, sheet:''})
-let state = initial()
+const initial = () => ({mode:'', expanded:new Set(), focus:null, journey:null, step:0, selected:null, component:null, sheet:''})
+let state = initial(), previous
 
 function desk(dark) {
   document.documentElement.classList.toggle('dark',dark)
   $('#desk').innerHTML = icon(dark?'sun':'moon')
-}
-
-function locationState() {
-  const params = new URLSearchParams()
-  if (app.value) params.set('app',app.value)
-  if (model.world && model.world !== model.worlds[0]) params.set('sample',model.world)
-  if (state.branch) params.set('tab',state.branch[0].site.screenSiteId)
-  if (state.fit) params.set('fit','all')
-  if (state.journey) params.set('journey',state.journey.id)
-  if (state.focus) {
-    params.set('screen',state.focus.site.screenSiteId)
-    if (state.focus.ref.stateId) params.set('state',state.focus.ref.stateId)
-    if (state.journey) params.set('step',state.step)
-  }
-  if (state.mode) params.set('view',state.mode)
-  if (state.selected) params.set('issue',state.selected.number)
-  if (state.component) params.set('component',state.component.name)
-  if (model.appearance === 'dark') params.set('theme','dark')
-  if (document.documentElement.classList.contains('dark')) params.set('desk','dark')
-  const search = params.size ? '?'+params : ''
-  if (location.search !== search) history.replaceState(null,'',location.pathname+search)
-}
-
-function restore(params) {
-  state = initial()
-  const root = [...model.tree.roots,...model.tree.previews].find(s => s.site.screenSiteId === params.get('tab'))
-  if (root) state.branch = branch(root)
-  state.fit = params.has('fit')
-  const targets = params.get('view') === 'redline' ? model.inspections : model.screens
-  state.focus = targets.find(s => s.site.screenSiteId === params.get('screen') &&
-    (!params.has('state') || s.ref.stateId === params.get('state')))
-  const journey = model.journeys.find(j => j.id === params.get('journey'))
-  if (journey) {
-    state.journey = journey
-    const index = Number(params.get('step'))
-    state.step = journey.stops[index] ? index : 0
-    state.focus = params.has('step') ? journey.stops[state.step].screen : null
-  } else if (params.get('view') === 'components') {
-    state.mode = 'components'
-    state.component = model.components.find(c => c.name === params.get('component')) || model.components[0]
-    if (!state.component?.instances.has(state.focus)) state.focus = null
-    state.sheet = mobile() ? 'inspector' : ''
-  } else if (params.get('view') === 'redline') {
-    state.mode = 'redline'
-    state.selected = model.issues[Number(params.get('issue'))-1]
-    state.focus = state.selected?.screen || state.focus || model.issues[0]?.screen || model.incomplete[0] || model.tree.entry
-  }
 }
 
 function showBuildStatus() {
@@ -103,10 +58,14 @@ async function load(params = new URLSearchParams(location.search)) {
     const next = await loadBundle(entry?.basePath,preference,controller.signal,params,catalog?.live)
     if (controller.signal.aborted) return
     next.tree = storyboard(next)
-    next.order = next.tree.outline.filter(r => r.screen).map(r => r.screen)
+    next.order = next.tree.order
     next.journeys = journeys(next)
     indexInspections(next)
+    next.comparison = await loadComparison(next,params,controller.signal)
+    if (controller.signal.aborted) return
     model = next
+    previous = null
+    $('#compare').hidden = !model.comparison?.available
     showBuildStatus()
     const title = entry?.name || model.graph.appDisplayName || model.graph.appIdentifier
     const name = $('#appMenu b')
@@ -124,7 +83,8 @@ async function load(params = new URLSearchParams(location.search)) {
     $('#appearance').disabled = model.locked
     $('#appearance').title = model.locked ? 'Single appearance' : 'Change app appearance (D)'
     notice.hidden = true
-    restore(params)
+    state = initial()
+    restore(params,model,state,focusInspection)
     draw()
   } catch (error) {
     if (!controller.signal.aborted) fail(error)
@@ -133,33 +93,19 @@ async function load(params = new URLSearchParams(location.search)) {
   }
 }
 
-function outlineRows() {
-  return model.tree.outline.map(({screen:s,level,label}) => {
-    if (!s) return `<div class="sectionName">${escape(label)}</div>`
-    const callers = [...new Set(s.incoming.map(l => l.source.title))]
-    const trace = callers.length ? 'From '+callers.join(', ') : s.title
-    const active = state.focus === s || state.component?.instances.has(s)
-    const onPath = state.journey?.stops.some(stop => stop.screen === s)
-    const extras = [
-      callers.length > 1 && s.role==='modal' ? callers.length+' screens' : '',
-      s.scrolls.length ? 'Scroll' : '',
-    ].filter(Boolean).join(' · ')
-    return `<button class="outlineItem ${s.role} ${onPath?'onPath':''}" data-screen="${s.index}"
-        style="--level:${Math.min(level,6)}" title="${escape(trace)}" aria-current="${!!active}">
-      <span>${escape(s.previewTitle || s.title)}</span>${extras?'<small>'+extras+'</small>':''}
-      ${s.issues.length ? '<i class="findingDot"></i>' : ''}</button>`
-  }).join('')
-}
-
 function renderOutline() {
   outline.hidden = mobile() || !railOpen
   $('#screensToggle').setAttribute('aria-expanded',!outline.hidden)
   if (outline.hidden) return outline.replaceChildren()
   const scroll = outline.scrollTop
-  outline.innerHTML = journeyMenu(model,state.journey) +
-    `<div class="outlineTitle">Screens <span>${model.screens.length}</span></div>` + outlineRows()
+  const open = [...outline.querySelectorAll('details[open]')].map(el => el.dataset.root)
+  outline.innerHTML = stepList(state) + journeyMenu(model,state.journey) +
+    '<div class="outlineTitle">Screens</div>' + outlineRows(model,state)
+  for (const el of outline.querySelectorAll('details')) {
+    if (open.includes(el.dataset.root)) el.open = true
+  }
   outline.scrollTop = scroll
-  if (state.focus) outline.querySelector('[aria-current=true]')?.scrollIntoView({block:'nearest'})
+  outline.querySelector('[aria-current=step],.outlineItem[aria-current=true]')?.scrollIntoView({block:'nearest'})
 }
 
 function renderPanel() {
@@ -168,22 +114,23 @@ function renderPanel() {
   if (panel.hidden) return panel.replaceChildren()
   panel.classList.toggle('expanded', !!sheet)
   const audit = mode === 'redline'
-  const title = audit ? 'Redline' : mode ? 'Components' : focus?.title || journey?.title || 'App Tree'
+  const title = audit ? 'Redline' : mode ? 'Components' : journey?.title || focus?.title || 'App Tree'
   const auditSummary = model.auditError || selected?.measuredValue || count(model.issues.length,'finding') + ' in this view'
   const detail = audit ? [auditSummary, model.incomplete.length ? 'Unverified' : ''].filter(Boolean).join(' · ') : component?.name
   const heading = mode ? 'inspector' : journey ? 'journeys' : 'screens'
   const toggle = (id,name) => `<button class="${id}Switch" data-do="${id}" aria-expanded="${sheet===id}">${name}</button>`
   let html = ''
   if (mobile()) {
-    html = `<div class="bar">${toggle('screens','Screens ('+model.screens.length+')')}
+    html = `<div class="bar">${toggle('screens','Screens')}
       ${!mode && model.journeys.length ? toggle('journeys','Journeys') : ''}
-      <button class="label" data-do="${heading}"><strong>${escape(title)}</strong><small>${escape(detail || '')}</small></button>
+      ${mode ? `<button class="label" data-do="${heading}"><strong>${escape(title)}</strong><small>${escape(detail || '')}</small></button>` :
+        '<button class="label" data-do="fit">Fit</button>'}
       ${button('back','Previous screen','prev')}${button('next','Next screen','next')}
       ${mode ? button(sheet?'down':'up','Toggle inspector','inspector') : ''}</div>`
   } else html = `<div class="panelTitle"><strong>${title}</strong>${button('close','Close','close')}</div>`
   if (sheet || !mobile()) {
-    const body = sheet === 'journeys' ? stepList(journey)+journeyMenu(model,journey) :
-      sheet === 'screens' ? outlineRows() : audit ? redline(model,selected) : gallery(model,component)
+    const body = sheet === 'journeys' ? stepList(state)+journeyMenu(model,journey) :
+      sheet === 'screens' ? outlineRows(model,state) : audit ? redline(model,selected,focus) : gallery(model,component)
     html += '<div class="contents">'+body+'</div>'
   }
   const scroll = panel.querySelector('.contents')?.scrollTop || 0
@@ -191,139 +138,226 @@ function renderPanel() {
   const contents = panel.querySelector('.contents')
   if (contents) {
     contents.scrollTop = scroll
-    contents.querySelector('.measurement,.sample.active,[aria-current=true]')?.scrollIntoView({block:'nearest'})
+    const active = contents.querySelector('.measurement,.sample.active,[aria-current=step],[aria-current=true]')
+    active?.scrollIntoView({block:active.classList.contains('sample')?'start':'nearest'})
   }
 }
 
 function draw() {
   if (!model) return
+  const compare = state.mode === 'compare'
   $('#tree').setAttribute('aria-pressed',!state.mode && !state.journey)
   $('#audit').setAttribute('aria-pressed',state.mode==='redline')
   $('#gallery').setAttribute('aria-pressed',state.mode==='components')
-  renderOutline()
-  renderPanel()
-  sequence(state)
-  if (overview(model,state) || (state.journey && !state.focus)) clearCanvas()
-  else {
-    drawCanvas(model,state)
-    const frame = state.journey?.stops[state.step].frame || state.focus
-    if (frame?.prepare) {
-      frame.prepare().then(() => {
-        if (state.focus && (state.journey?.stops[state.step].frame || state.focus) === frame) drawCanvas(model,state)
-      }).catch(error => {
-        if (error.name !== 'AbortError') fail(error)
-      })
-      frame.prepare = null
+  $('#compare').setAttribute('aria-pressed',compare)
+  $('#context').hidden = $('#world').hidden = false
+  if ($('#stage').classList.contains('comparing') !== compare) {
+    $('#stage').classList.toggle('comparing',compare)
+    clearCanvas()
+    for (const el of [outline,panel,$('#context')]) el.replaceChildren()
+    outline.hidden = panel.hidden = true
+    panel.classList.remove('expanded','compareNotes')
+  }
+  if (compare) {
+    renderComparison(model,state,draw)
+  } else {
+    if (state.fit || state.branch || state.component || state.journey) {
+      for (const s of model.screens) if (s.states.length) state.expanded.add(s)
     }
+    for (let s = state.focus; s?.parent; s = s.parent) {
+      if (s.role === 'state') state.expanded.add(s.parent)
+    }
+    renderOutline()
+    renderPanel()
+    context(model,state)
+    drawCanvas(model,state)
+    prepareFrames()
+    state.camera = null
   }
   observePreviews()
-  state.restoreOverview = false
-  locationState()
+  locationState(model,state,app)
 }
 
-function reset(fit = false) {
-  const restoreOverview = !!state.journey && !fit
+function prepareFrames() {
+  const {focus,journey} = state
+  const frames = new Set([focus])
+  if (journey && !mobile() && !state.mode && !state.path) {
+    for (const stop of visits(state)) if (stop.next?.recordId || stop.subject) frames.add(stop.frame)
+  }
+  const pending = []
+  for (const frame of frames) {
+    if (!frame?.prepare) continue
+    pending.push(frame.prepare())
+    frame.prepare = null
+  }
+  if (!pending.length) return
+  Promise.all(pending).then(() => {
+    if (!model || state.mode === 'compare' || (journey !== state.journey && !frames.has(state.focus))) return
+    if (state.mode === 'redline' && frames.has(state.focus)) renderPanel()
+    drawCanvas(model,{...state,camera:camera()})
+    observePreviews()
+  }).catch(error => {
+    if (error.name !== 'AbortError') fail(error)
+  })
+}
+
+function reset() {
   state = initial()
-  state.restoreOverview = restoreOverview
+  previous = null
   draw()
 }
 
-function chooseIssue(issue) {
-  state = {...initial(),mode:'redline',selected:issue,focus:issue.screen,center:true}
-  if (mobile()) state.sheet = 'inspector'
-  draw()
+function focusInspection(frame) {
+  const stop = frame.visit
+  if (stop) {
+    state.journey = stop.journey
+    state.step = stop.index
+    state.path = false
+    if (!visits(state).some(s => s.index === state.step)) state.timing = true
+  } else if (state.journey?.stops[state.step].frame !== frame) state.journey = null
+  state.focus = frame
+  state.fit = false
+  state.sheet = ''
 }
 
 function toggle(mode) {
   if (!model) return
-  if (state.mode === mode) return reset()
-  const step = state.journey?.stops[state.step].frame
-  const focus = state.journey ? step?.audit && step : state.focus
-  state = {...initial(),mode}
-  if (mode === 'redline') {
-    state.focus = focus || model.issues[0]?.screen || model.incomplete[0] || model.tree.entry
-    state.selected = state.focus?.issues[0]
+  if (state.mode === mode) {
+    if (mode === 'compare') return reset()
+    state.mode = ''
+    state.selected = state.component = null
+    state.sheet = ''
+  } else if (mode === 'redline') {
+    state.mode = mode
+    state.component = null
+    state.selected = state.focus?.issues?.[0]
+    state.sheet = mobile() ? 'inspector' : ''
+  } else if (mode === 'compare') {
+    const compareParams = new URLSearchParams('compare=1')
+    const journey = state.journey
+    const site = state.focus?.site?.screenSiteId
+    if (journey) {
+      compareParams.set('comparePath',journey.id)
+      compareParams.set('compareWorld',journey.world)
+      const path = model.comparison.paths.find(p=>p.name===journey.id && p.world===journey.world)
+      let n = 0
+      const step = path?.steps.findIndex(s=>s.after && n++===state.step)
+      if (step>=0) {
+        compareParams.set('compareStep',step)
+        if (path.outcome && path.steps.some(p=>!p.after || !p.before)) compareParams.set('compareAll','1')
+      }
+    } else if (site) {
+      compareParams.set('comparePath',site)
+      compareParams.set('compareWorld',model.world)
+    }
+    state = {...initial(),mode,compareParams}
   } else {
-    state.component = model.components[0]
-    if (mobile()) state.sheet = 'inspector'
+    const component = model.components.find(c => c.instances.has(state.focus)) || model.components[0]
+    const focus = component?.instances.has(state.focus) ? state.focus : null
+    state = {...initial(),mode,component,focus,sheet:mobile()?'inspector':''}
   }
   draw()
 }
 
-function visit(i, zoom = true) {
-  const {journey} = state
-  if (!zoom && !state.focus) {
-    state.step = i
-    return revealStep(i, true)
-  }
-  const screen = journey.stops[i].screen
-  state.focus = state.focus && state.step === i ? null : screen
-  state.step = i
+function visit(index) {
+  state.step = index
+  state.focus = state.journey.stops[index].frame
+  state.selected = null
   state.sheet = ''
+  state.path = state.fit = false
   draw()
 }
 
 function selectScreen(screen) {
-  if (state.component?.instances.has(screen)) {
-    state.focus = screen
-    state.sheet = ''
-    return draw()
+  if (state.mode === 'redline') {
+    state.selected = null
+    focusInspection(screen)
+  } else {
+    const component = state.component
+    const keep = component && (component.instances.has(screen) || component.sites.has(screen.site.screenSiteId))
+    state = {...initial(),focus:screen,expanded:state.expanded}
+    if (keep) Object.assign(state,{mode:'components',component})
   }
-  const audit = state.mode === 'redline'
-  state = {...initial(),focus:screen}
-  if (audit) state.mode = 'redline'
   draw()
 }
 
 function cycle(delta) {
-  const {journey, focus} = state
-  if (state.component) {
-    const matches = [...state.component.instances.keys()]
-    const index = focus ? matches.indexOf(focus) : mobile() ? 0 : delta > 0 ? -1 : 0
-    state.focus = matches[(index+delta+matches.length)%matches.length]
-    state.sheet = ''
-    return draw()
+  const {journey, focus, component} = state
+  if (journey) {
+    const steps = visits(state)
+    const index = steps.findIndex(s => s.index === state.step)
+    return visit(steps[(index+delta+steps.length)%steps.length].index)
   }
-  const order = state.mode === 'redline' ? model.inspections : model.order
-  const n = journey ? journey.stops.length : order.length
-  const index = journey ? state.step : focus ? order.indexOf(focus) : delta > 0 ? -1 : 0
-  const next = (index+delta+n)%n
-  if (journey) visit(next, false)
-  else selectScreen(order[next])
+  const order = component ? model.order.filter(s => component.instances.has(s) || component.sites.has(s.site.screenSiteId)) :
+    state.mode === 'redline' ? model.inspections : model.order
+  if (!order.length) return
+  const index = focus ? order.indexOf(focus) : delta > 0 ? -1 : 0
+  selectScreen(order[(index+delta+order.length)%order.length])
+}
+
+function openJourney(journey) {
+  if (model.worlds.includes(journey.world) && journey.world !== model.world) {
+    return load(new URLSearchParams({journey:journey.id}))
+  }
+  if (!state.journey) previous = {...state,camera:camera(),sheet:'',expanded:new Set(state.expanded)}
+  state = {...initial(),journey}
+  state.step = visits(state)[0].index
+  if (mobile()) state.focus = journey.stops[state.step].frame
+  draw()
+}
+
+function closeJourney() {
+  state = previous || initial()
+  previous = null
+  draw()
 }
 
 document.querySelector('main').onclick = event => {
   if (!model) return
-  const target = event.target.closest('[data-issue],button,.phone')
-  if (!target) {
-    if (event.target.closest('#world')) reset()
-    return
-  }
+  if (event.target.closest('.choice')) return
+  const target = event.target.closest('[data-issue],[data-do],button,.phone')
+  if (!target) return
   const d = target.dataset
-  if (d.do === 'home') return reset(true)
-  if (d.branch !== undefined) {
-    state = {...initial(),branch:branch(model.screens[d.branch])}
+  if (d.do === 'fit') return $('#fit').click()
+  if (state.mode === 'compare') return
+  if (d.do === 'home') return reset()
+  if (d.do === 'allUses') {
+    state.allUses = !state.allUses
     return draw()
   }
-  if (d.issue !== undefined) return chooseIssue(model.issues[+d.issue-1])
-  if (d.screen !== undefined) {
-    const screen = model.inspections[d.screen]
-    if (target.matches('.phone.current')) return
-    return selectScreen(screen)
-  }
-  if (d.journey !== undefined) {
-    const next = model.journeys[d.journey]
-    if (model.worlds.includes(next.world) && next.world !== model.world) {
-      return load(new URLSearchParams({journey:next.id}))
+  if (d.branch !== undefined) {
+    state = {...initial(),mode:state.mode==='redline'?'redline':'',allUses:state.allUses,branch:model.screens[d.branch]}
+  } else if (d.states !== undefined) {
+    const parent = model.screens[d.states]
+    const expanded = state.expanded
+    const close = expanded.has(parent)
+    for (const screen of [parent,...parent.states]) {
+      if (close) expanded.delete(screen)
+      else expanded.add(screen)
     }
-    if (!state.journey && !state.mode && !state.focus && !state.branch && !state.fit) rememberOverview(model.tree)
-    state = {...initial(),journey:model.journeys[d.journey]}
-  } else if (d.component !== undefined) {
+    state = {...initial(),mode:state.mode==='redline'?'redline':'',allUses:state.allUses,expanded,region:close?null:parent}
+  } else if (d.issue !== undefined) {
+    state.selected = model.issues[+d.issue-1]
+    focusInspection(state.selected.screen)
+    if (mobile()) state.sheet = 'inspector'
+  } else if (d.visit !== undefined) {
+    if (!target.matches('.current')) return visit(+d.visit)
+    return
+  } else if (d.screen !== undefined) {
+    if (!target.matches('.phone.current')) return selectScreen(model.inspections[d.screen])
+    return
+  } else if (d.journey !== undefined) return openJourney(model.journeys[d.journey])
+  else if (d.component !== undefined) {
     state = {...initial(),mode:'components',component:model.components[d.component]}
-  } else if (d.visit !== undefined) return visit(+d.visit, !target.matches('.waypoint'))
-  else if (d.do === 'prev' || d.do === 'next') return cycle(d.do === 'prev'?-1:1)
-  else if (d.do === 'close') return reset()
+  } else if (d.do === 'prev' || d.do === 'next') return cycle(d.do === 'prev'?-1:1)
+  else if (d.do === 'path') state.path = !state.path
+  else if (d.do === 'timing') {
+    state.timing = !state.timing
+    return visit(visits(state).find(s => s.index >= state.step).index)
+  } else if (d.do === 'closeJourney') return closeJourney()
+  else if (d.do === 'close') return toggle(state.mode)
   else if (d.do) state.sheet = state.sheet === d.do ? '' : d.do
+  else return
   draw()
 }
 
@@ -333,16 +367,23 @@ function options(open) {
 }
 $('#more').onclick = () => options(!$('header').classList.contains('options'))
 document.addEventListener('click',e => { if (!e.target.closest('#more')) options(false) })
-$('#home').onclick = $('#tree').onclick = () => reset(true)
+$('[data-do=out]').onclick = () => zoomBy(.8)
+$('[data-do=in]').onclick = () => zoomBy(1.25)
+$('#home').onclick = reset
+$('#tree').onclick = reset
 $('#fit').onclick = () => {
-  if (state.mode === 'redline') {
-    state = {...initial(),mode:'redline'}
-    draw()
-  } else { state = {...initial(),fit:true}; draw() }
+  if (!model) return
+  if (state.mode !== 'compare') {
+    state.fit = true
+    state.focus = state.branch = state.selected = state.region = null
+    state.sheet = ''
+  }
+  draw()
 }
+$('#compare').onclick = () => toggle('compare')
 $('#audit').onclick = () => toggle('redline')
 $('#gallery').onclick = () => toggle('components')
-$('#desk').onclick = () => { desk(!document.documentElement.classList.contains('dark')); if (model) locationState() }
+$('#desk').onclick = () => { desk(!document.documentElement.classList.contains('dark')); if (model) locationState(model,state,app) }
 $('#appearance').onclick = () => {
   if (!model) return
   preference = model.appearance === 'dark' ? 'light' : 'dark'
@@ -352,24 +393,41 @@ $('#appearance').onclick = () => {
 }
 app.onchange = () => load(new URLSearchParams())
 $('#context').onchange = e => {
+  if (state.mode === 'compare') return
+  if (e.target.id === 'routes' || e.target.id === 'uses') return selectScreen(model.screens[e.target.value])
+  if (e.target.id === 'components') {
+    state = {...initial(),mode:'components',component:model.components[e.target.value]}
+    return draw()
+  }
+  if (e.target.id === 'visit') return visit(+e.target.value)
+  if (e.target.id !== 'sample') return
   const params = new URLSearchParams(location.search)
   params.set('sample',e.target.value)
   for (const param of ['state','step','journey','issue']) params.delete(param)
   load(params)
 }
 $('#screensToggle').onclick = () => { railOpen = !railOpen; draw() }
+$('#phones').onchange = e => {
+  if (e.target.closest('.callerChoice')) selectScreen(model.screens[e.target.value])
+}
 for (const el of [outline,$('#phones')]) {
   el.onmouseover = e => {
-    if (!model || !$('#overview').hidden || state.journey || state.mode || state.focus || mobile()) return
+    if (!model || state.journey || state.mode || state.focus || mobile()) return
     trace(model.screens[e.target.closest('[data-screen]')?.dataset.screen])
   }
-  el.onmouseleave = () => { if (model && !state.journey && $('#overview').hidden) trace(null) }
+  el.onmouseleave = () => { if (model && !state.journey && !state.mode) trace(null) }
 }
 window.onkeydown = e => {
   if (!model || e.altKey || e.ctrlKey || e.metaKey || e.target.matches('select')) return
   const key = e.key.toLowerCase()
   if (key === 'enter' && e.target.matches('.phone')) e.target.click()
-  if (key === 'escape') reset()
+  if (key === 'escape') return state.mode ? toggle(state.mode) : state.journey ? closeJourney() : reset()
+  if (state.mode === 'compare') {
+    if (key === 'arrowright' || key === 'arrowleft') state.compare.cycle(key === 'arrowright'?1:-1)
+    if (['+','=','-'].includes(key)) zoomBy(key === '-'?.8:1.25)
+    if (key === 'f') $('#fit').click()
+    return
+  }
   if (key === 'arrowright' || key === 'arrowleft') cycle(key === 'arrowleft'?-1:1)
   if (['+','=','-'].includes(key)) zoomBy(key === '-'?.8:1.25)
   const control = {f:'#fit', r:'#audit', c:'#gallery', d:'#appearance'}[key]
@@ -387,9 +445,9 @@ function fail(error) {
   console.error(error)
   notice.hidden = false
   notice.textContent = error.message
-  for (const element of [$('#world'), $('#overview'), panel, outline, $('#sequence'), $('#context')]) element.hidden = true
+  for (const element of [$('#world'), panel, outline, $('#context')]) element.hidden = true
   clearCanvas()
-  for (const element of [$('#overview'), panel, outline, $('#sequence'), $('#context')]) element.replaceChildren()
+  for (const element of [panel, outline, $('#context')]) element.replaceChildren()
   observePreviews()
   model = null
   showBuildStatus()

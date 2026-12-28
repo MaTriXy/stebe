@@ -51,16 +51,12 @@ priv fn Parser.parse_alert(mut p: Parser, is_dialog: bool) -> AlertDecl fails { 
             }
             p.expect("->")?
             let set_var = ""; let set_op = ""; let set_expr = ""
-            let emit_eff = ""; let emit_arg = ""
+            let emit_eff = ""; let emit_args = Vec.new<ViewArg>()
             let target_st = ""; let target_arg = ""; let nav_op = ""
             if p.eat("set") { let sc = p.parse_set_clause()?; set_var = sc.0; set_op = sc.1; set_expr = sc.2 }
             if p.eat("emit") {
                 emit_eff = p.parse_dotted_path()?.0
-                if p.eat("(") && !p.eat(")") {
-                    let a = p.parse_view_arg()?
-                    emit_arg = if a.label.is_empty() { a.expr } else { "${a.label}: ${a.expr}" }
-                    p.expect(")")?
-                }
+                if p.at().text == "(" { emit_args = p.parse_arg_list()? }
                 let _ = p.eat(",")
             }
             if p.eat("become") { target_st = p.expect_ident()?.text }
@@ -76,7 +72,7 @@ priv fn Parser.parse_alert(mut p: Parser, is_dialog: bool) -> AlertDecl fails { 
                 label_expr: move lbl, role_kind: move role_kind, nav_op: move nav_op,
                 target_state: move target_st, target_arg: move target_arg,
                 set_var: move set_var, set_op: move set_op, set_expr: move set_expr,
-                emit_effect: move emit_eff, emit_arg: move emit_arg, span: kw.span,
+                emit_effect: move emit_eff, emit_args: move emit_args, span: kw.span,
             })
         } else {
             fail err(kw.span, "E_PARSE", "unexpected alert field '${kw.text}'")
@@ -91,7 +87,7 @@ priv fn Parser.parse_alert(mut p: Parser, is_dialog: bool) -> AlertDecl fails { 
 
 pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Problem } {
     let name = p.expect_ident()?
-    let params = p.parse_params()?
+    let params = p.parse_params(true)?
     let use_nav_stack = false
     if p.eat("navigation") {
         p.expect(":")?
@@ -175,7 +171,9 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
             })
         } else if kw.text == "alert" { alerts.push(p.parse_alert(false)?) }
         else if kw.text == "dialog" { alerts.push(p.parse_alert(true)?) }
-        else if kw.text == "action" || kw.text == "event" {
+        else if kw.text is "action" | "event" | "required" {
+            let required = kw.text == "required"
+            if required { p.expect("action")? }
             let is_event = kw.text == "event"
             let aname = p.expect_ident()?
             let param_name = ""
@@ -188,6 +186,8 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
             }
             p.expect("from")?
             let from_states = p.parse_ident_csv()?
+            let title = if !is_event && p.eat("title") { p.expect(":")?; p.parse_dotted_path()?.0 } else { "" }
+            let requirement = p.action_requirement(required, param_name)?
             let when_idle = if is_event { p.eat("whenIdle") } else { false }
             let sample_expr = p.parse_optional_sample()?
             p.expect("{")?
@@ -195,7 +195,7 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
             let target_arg = ""
             let nav_op = ""
             let emit_eff = ""
-            let emit_arg = ""
+            let emit_args = Vec.new<ViewArg>()
             let set_var = ""
             let set_op = ""
             let set_expr = ""
@@ -210,15 +210,7 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
             }
             if p.eat("emit") {
                 emit_eff = p.parse_dotted_path()?.0
-                if p.at().text == "(" {
-                    let eargs = p.parse_arg_list()?
-                    let rendered = Vec.new<str>()
-                    for ea in eargs {
-                        if ea.label.is_empty() { rendered.push(ea.expr.clone()) }
-                        else { rendered.push("${ea.label}: ${ea.expr}") }
-                    }
-                    emit_arg = std.text.join(rendered, ", ")
-                }
+                if p.at().text == "(" { emit_args = p.parse_arg_list()? }
                 let _ = p.eat(",")
             }
             if set_var.is_empty() && p.eat("set") {
@@ -234,7 +226,7 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
                     }
                 } else {
                     present_sheet = .Some(p.expect_ident()?)
-                    present_args = p.parse_arg_list()?
+                    present_args = p.parse_node_args(.Presentation)?
                 }
             } else if p.eat("push") {
                 nav_op = "push"
@@ -266,10 +258,11 @@ pub fn Parser.parse_flow(mut p: Parser, exported: bool) -> FlowDecl fails { Prob
             p.expect_semi()?
             p.expect("}")?
             actions.push(ActionDecl {
+                title: move title, requirement: move requirement,
                 name: move aname, is_event, when_idle, param_name: move param_name, param_ty: move param_ty,
                 sample_expr: move sample_expr,
                 from_states: move from_states, nav_op: move nav_op, target_state: move target, target_arg: move target_arg,
-                emit_effect: move emit_eff, emit_arg: move emit_arg,
+                emit_effect: move emit_eff, emit_args: move emit_args,
                 set_var: move set_var, set_op: move set_op, set_expr: move set_expr,
                 motion_token: move motion_token,
                 present_sheet: move present_sheet, present_args: move present_args,

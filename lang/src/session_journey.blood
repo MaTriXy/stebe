@@ -132,6 +132,7 @@ pub fn emit_journey_alert_confirm(pad: str, jname: str, mvar: str, m_idx: u64, c
             if "${btn.index}" != bidx_str { continue }
             let has_pay = !md.param_ty.is_empty() && !md.param_name.is_empty()
             out.push("${pad}do {\n")
+            emit_replay_selections(cur_ir, "$pad    ", mut out)
             if has_pay {
                 out.push("${pad}    guard case .${swift_ident(md.swift_case)}(let ${md.param_name}) = $mvar.activeModal else { preconditionFailure(\"journey $jname: expected alert ${md.name}\") }\n")
                 out.push("${pad}    _ = ${md.param_name}\n")
@@ -158,6 +159,7 @@ pub fn emit_journey_run_session(pad: str, jname: str, mvar: str, m_idx: u64, cur
     if is_rt { for r in cur_ir.routes { if r.name == st { pname = r.param_name.clone() } } }
     else { for p in cur_ir.phases { if p.name == st { pname = p.param_name.clone() } } }
     out.push("${pad}do {\n")
+    emit_replay_selections(cur_ir, "$pad    ", mut out)
     if is_rt && !pname.is_empty() {
         out.push("${pad}    guard case .${swift_ident(st)}(let $pname) = $mvar.path.last else { preconditionFailure(\"journey $jname: expected route $st for session ${ses.name.text}\") }\n")
     } else if !is_rt && !pname.is_empty() {

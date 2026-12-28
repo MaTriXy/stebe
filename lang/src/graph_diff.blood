@@ -10,7 +10,8 @@ priv fn format_wired_arg_display(wc: WiredControlEdge) -> str {
 priv fn describe_sheet_action(a: SheetAction) -> str {
     let args = Vec.new<str>()
     for arg in a.args { args.push(fmt_view_arg(arg)) }
-    "${a.name.text}(${a.input.text}: ${a.ty}) -> ${a.target.text}(${std.text.join(args, ", ")})"
+    let prefix = if a.requirement.is_some() { "required " } else { "" }
+    "$prefix${a.name.text}(${a.input.text}: ${a.ty})${requirement_text(a.requirement)} -> ${a.target.text}(${std.text.join(args, ", ")})"
 }
 
 pub fn format_text_map(project: CompiledProject, variant: str) -> str {
@@ -54,8 +55,7 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
     for m in modules {
         let imps = Vec.new<str>()
         for i in m.imports { imps.push(i.text.clone()) }
-        let is_ui = !m.components.is_empty() || !m.flows.is_empty() || !m.apps.is_empty() || !m.variants.is_empty()
-        let limit = if is_ui { max_module_lines() } else { 300u64 }
+        let limit = module_limit(m)
         out.push("  - ${m.name.text} (${m.line_count}/$limit lines) imports=[${std.text.join(imps, ", ")}]\n")
     }
 
@@ -79,6 +79,11 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
         }
     }
 
+    if !project.app.tasks.is_empty() {
+        out.push("\nTASK REQUIREMENTS (executed on build)\n")
+        for t in project.app.tasks { out.push(format_task(t.task)) }
+    }
+    append_selection_map(project.flow_irs, mut out)
     append_display_map(project.display, mut out)
     out.push("\nFLOWS & FINITE STATES\n")
     for m in modules {
@@ -93,11 +98,11 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
                 let fr = Vec.new<str>()
                 for s in act.from_states { fr.push(s.text.clone()) }
                 let ev_tag = if act.is_event { " [UNVERIFIED EXTERNAL EVENT]" } else { "" }
-                let lbl = if act.is_event { "event" }
+                let lbl = if act.is_event { "event" } else if act.requirement.is_some() { "required action" }
                     else if act.present_alert.is_some() { "alert" }
                     else if act.present_sheet.is_some() { "present" }
                     else { "action" }
-                out.push("      $lbl ${act.name.text}$ev_tag: [${std.text.join(fr, ",")}] -> ${describe_action_target(act)}\n")
+                out.push("      $lbl ${act.name.text}$ev_tag: [${std.text.join(fr, ",")}]${act.title_clause()}${requirement_text(act.requirement)} -> ${describe_action_target(act)}\n")
             }
             for req in f.requests {
                 let fr = Vec.new<str>()
@@ -153,7 +158,7 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
     out.push("\nVISUAL ROLES\n")
     for rk in design.roles.keys_view() {
         let .Some(rr) = design.roles.lookup(rk) else { continue }
-        out.push("  - ${rr.qualified_name}: type=${rr.type_token}(rank ${rr.type_rank}, ${rr.point_size}pt) color=${rr.color_token} fill=${rr.fill_token} minHit=${rr.min_hit_pt}pt\n")
+        out.push("  - ${rr.qualified_name}: type=${rr.type_token}(rank ${rr.type_rank}, ${rr.point_size}pt) color=${rr.color_token} fill=${rr.fill_token} minHit=${rr.min_hit_pt}pt${rr.overflow.summary()}\n")
     }
 
     move out
@@ -217,6 +222,13 @@ pub fn compare_projects(before: CompiledProject, after: CompiledProject) -> (str
     let after_design = after.design
     let report = ""
     let regressed = compare_display(before.display, after.display, mut report)
+    for t in before.app.tasks {
+        let found = for other in after.app.tasks { if format_task(t.task) == format_task(other.task) { break true } } else { false }
+        if !found {
+            regressed = true
+            report.push("- removed or changed task requirement:\n${format_task(t.task)}")
+        }
+    }
 
     let after_comp_slots = Map.new<str, Set<str>>()
     for m in after_mods {
@@ -279,10 +291,15 @@ pub fn compare_projects(before: CompiledProject, after: CompiledProject) -> (str
             report.push("~ weakened visual role $rk (${br.point_size}pt rank ${br.type_rank} -> ${ar.point_size}pt rank ${ar.type_rank})\n")
             regressed = true
         }
+        if br.overflow == .Wrap && ar.overflow != .Wrap {
+            report.push("~ removed overflow=wrap from visual role $rk\n")
+            regressed = true
+        }
     }
 
     for ir in before.flow_irs {
         if find_flow_ir(after.flow_irs, ir.flow_qname) is .Some(next) {
+            if compare_selections(ir, next, mut report) { regressed = true }
             if compare_commands(ir, next, mut report) { regressed = true }
         }
     }

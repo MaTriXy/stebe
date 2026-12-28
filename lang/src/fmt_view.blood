@@ -38,6 +38,7 @@ pub fn FmtWriter.flush_remaining_comments(mut w: FmtWriter, indent: u64) {
 }
 
 pub fn fmt_param(p: ParamDecl) -> str {
+    if p.is_selection { return "${p.name.text}: selection(${p.ty})" }
     if p.is_commit { return "${p.name.text}: commit(${p.effect_arg_ty})" }
     if p.is_effect {
         return "${p.name.text}: effect(${p.effect_arg_ty})"
@@ -71,6 +72,7 @@ priv fn handler_body(a: ViewArg) -> str {
 }
 
 pub fn fmt_view_arg(a: ViewArg) -> str {
+    if !a.swipe_title.is_empty() { return "${a.label}: .action(${a.swipe_title}) { ${handler_body(a)} }" }
     if a.is_handler { return "${a.label}: { ${handler_body(a)} }" }
     if a.is_action {
         let body = if a.action_dismiss { "${a.expr}, dismiss" } else { a.expr.clone() }
@@ -172,6 +174,16 @@ pub fn fmt_view_node(mut w: FmtWriter, node: ViewNode, indent: u64) {
     let pad = fmt_pad(indent)
     w.flush_comments_to(node.name.span.line, indent)
 
+    if node.kind == "switch" {
+        w.out.push("${pad}switch ${node.args[0].expr} {\n")
+        for arm in node.children {
+            w.flush_comments_to(arm.name.span.line, indent)
+            w.out.push("$pad${case_header(arm)}\n")
+            for ch in arm.children { fmt_view_node(mut w, ch, indent + 1) }
+        }
+        w.out.push("$pad}\n")
+        return
+    }
     if node.kind == "let" || node.kind == "block" {
         if node.kind == "let" { w.out.push("${pad}let ${node.let_name} = ${node.let_expr}\n") }
         for ch in node.children { fmt_view_node(mut w, ch, indent) }

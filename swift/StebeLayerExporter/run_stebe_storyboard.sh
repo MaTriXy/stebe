@@ -59,6 +59,8 @@ app_swift_files.append(str(exp_dir / "StebeComponentBoundsBridge.swift"))
 exp_files = [
     str(exp_dir / "InvisibleCatalystHost.swift"),
     str(exp_dir / "IphoneSystemColourPalette.swift"),
+    str(exp_dir / "RenderDynamicTypePreset.swift"),
+    str(exp_dir / "ScrollObservation.swift"),
     str(exp_dir / "LiveLayerToHtmlFragmentExporter.swift"),
     str(exp_dir / "StebeExporterHarnessMain.swift"),
 ]

@@ -1,0 +1,72 @@
+namespace stebe
+
+fn ActionDecl.title_clause(act: ActionDecl) -> str {
+    if act.title.is_empty() { "" } else { " title: ${act.title}" }
+}
+
+// Titles belong to actions in the declaring state. A reused button in
+// another flow can legitimately carry the same words for a different task.
+fn bind_action_titles(f: FlowDecl, state: str, mut ctx: FieldWalkCtx, mut display: Vec<DisplayBinding>) {
+    for act in f.actions {
+        if act.title.is_empty() { continue }
+        for source in act.from_states {
+            if source.text != state { continue }
+            ctx.titles.insert(act.name.text.clone(), act.title.clone())
+            display.push(DisplayBinding {
+                owner: ctx.owner_qname.clone(), kind: "action title", reveal: "",
+                expr: "${act.name.text} = ${act.title}",
+            })
+        }
+    }
+}
+
+priv fn check_bound_title(ctx: FieldWalkCtx, target: str, label: str, at: SourceSpan, mut problems: Vec<Problem>) {
+    let action = subst_guard_params(target, ctx.display.origins)
+    let title = subst_guard_params(label, ctx.display.origins)
+    if ctx.titles.lookup(action) is .Some(expected) {
+        if expected != title {
+            let actual = if title.is_empty() { "an unverified label" } else { "'$title'" }
+            problems.push(err_fix(at, "E_ACTION_TITLE",
+                "'${ctx.owner_qname}.$action' declares '$expected' but this control uses $actual",
+                "use '$expected' on the control or correct its callback"))
+        }
+        return
+    }
+    let owners = [name.clone() for name in ctx.titles.keys_view() if ctx.titles.lookup(name) == .Some(title.clone())]
+    if !owners.is_empty() {
+        owners.sort()
+        problems.push(err_fix(at, "E_ACTION_TITLE",
+            "'${ctx.owner_qname}' declares '$title' for ${std.text.join(owners, ", ")} but this control sends '$action'",
+            "bind the intended action or declare this title on '$action' too if shared deliberately"))
+    }
+}
+
+fn check_action_titles(node: ViewNode, ctx: FieldWalkCtx, comps: Map<str, ComponentDecl>, mut problems: Vec<Problem>) {
+    for md in node.mods {
+        if md.name.text != "swipe" { continue }
+        for a in md.args {
+            if a.is_handler { check_bound_title(ctx, a.action_target, a.swipe_title, a.span, mut problems) }
+        }
+    }
+    if node.name.text == "peerChoices" {
+        check_bound_title(ctx, node.peer_action.text, "", node.peer_action.span, mut problems)
+    }
+    if !(node.name.text is "Button" | "NavigationLink") { return }
+    let visible = for a in node.args {
+        if !a.is_action && a.label.is_empty() { break a.expr.clone() }
+    } else { nested_button_title(node, comps) }
+    for a in node.args {
+        if !a.is_action && !(node.name.text == "NavigationLink" && a.label == "to") { continue }
+        let target = if a.is_action { a.action_target.clone() } else { a.root_ident.clone() }
+        let spoken = false
+        for md in node.mods {
+            if md.name.text == "accessibilityLabel" && md.args.len() == 1 {
+                spoken = true
+                check_bound_title(ctx, target, md.args[0].expr, md.args[0].span, mut problems)
+            }
+        }
+        if !visible.is_empty() || !spoken {
+            check_bound_title(ctx, target, visible, a.span, mut problems)
+        }
+    }
+}

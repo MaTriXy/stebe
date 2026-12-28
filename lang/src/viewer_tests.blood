@@ -1,5 +1,27 @@
 namespace stebe
 
+test "viewer: one visible row does not make a repeated action unique" {
+    let open = RenderedElementBox {
+        node_id: "first", control_id: "Book.open", record_id: "volume-1", is_interactive: true,
+        frame_pt: .Some(RectPoints { x: 315.0, y: 743.0, width: 44.0, height: 44.0 }),
+    }
+    let scrolled = open.clone()
+    scrolled.node_id = "second"
+    scrolled.scroll_step_index = 1
+    let boxes = RenderedScreenElementBoxes {
+        logical_width_pt: 375.0, logical_height_pt: 812.0, elements: [open, scrolled],
+    }
+    let edge = NavigationTransitionEdge { trigger_node_id: "Book.open" }
+    let edges: Vec<NavigationTransitionEdge> = [edge.clone()]
+    attach_frames(boxes, mut edges)
+    assert edges[0].trigger_node_id == "first" && edges[0].trigger_frame_pt.is_some()
+
+    boxes.elements[1].record_id = "volume-2"
+    edges = [edge]
+    attach_frames(boxes, mut edges)
+    assert edges[0].trigger_node_id == "Book.open" && edges[0].trigger_frame_pt.is_none()
+}
+
 test "viewer: a command that clears the list needs a new frame even without an argument" {
     let src = r#"module Library;
 flow Catalogue(store: LibraryStore) {
@@ -78,7 +100,7 @@ app LessonsApp {
     ])?
     let m = project.modules[1]
     let app = m.apps[0]
-    let graph = viewer_graph(project, app, viewer_scenarios(app, project.modules))?
+    let graph = viewer_graph(project, app, viewer_scenarios(app, project.modules))
     let returns = Vec.new<str>()
     let record_buttons = 0u64
     for edge in graph.transition_edges {

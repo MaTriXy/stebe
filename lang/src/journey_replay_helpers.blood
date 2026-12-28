@@ -126,19 +126,6 @@ pub fn sample_arg_for_transition(ir: FlowIR, tr: IRTransition) -> str {
     ""
 }
 
-pub fn escape_swift_str(s: str) -> str {
-    let out = ""
-    let i = 0u64
-    while i < s.len() {
-        let c = s.byte(i)
-        if c == 92 { out.push("\\\\") }
-        else if c == 34 { out.push("\\\"") }
-        else { out.push(s[i..i + 1]) }
-        i += 1
-    }
-    move out
-}
-
 pub fn split_record_binding_eq(rb: str) -> (str, str) {
     let i = 0u64
     if rb.len() < 3 { return ("", "") }
@@ -243,7 +230,7 @@ pub fn emit_post_push_binding_check(
     if wl.0.is_empty() || wl.1.is_empty() { return }
     let .Some(rt) = find_route_by_name(cur_ir, tr.target_state) else { return }
     if rt.param_ty.is_empty() || rt.param_name.is_empty() { return }
-    let esc_expr = escape_swift_str(wl.1)
+    let esc_expr = escape_swift_lit(wl.1)
     out.push("${pad}if case .${swift_ident(tr.target_state)}(let ${rt.param_name}) = $mvar.path.last {\n")
     out.push("${pad}    precondition(${wl.1} != nil, \"journey $jname: pushed route '${tr.target_state}' binding '$esc_expr' resolved nil for '\\(${rt.param_name})'\")\n")
     out.push("${pad}}\n")

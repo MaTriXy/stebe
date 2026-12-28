@@ -5,9 +5,26 @@ namespace stebe.viewer_codegen
 // proto.gen's standard bindings don't derive std.Json.
 priv struct Unsupported { detail: str }
 
+priv fn browser_key(field: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let upper = false
+    for i in 0..field.len() {
+        let c = field.byte(i)
+        if c == 95 { upper = true; continue }
+        b.push_byte(if upper { std.text.ascii_upper(c) } else { c })
+        upper = false
+    }
+    b.to_str() catch { std.Malformed { .. } => field.clone() }
+}
+
+priv fn binding_path(stem: str) -> str {
+    if stem == "bundle_schema" { "../canvas/js/bundle_schema.js" } else { "src/$stem.blood" }
+}
+
 priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported } {
     let files = Map.new<str, str>()
     let banner = "// Generated from stebe_build_artifacts.proto by blood run stebe.viewer_codegen.main.\nnamespace stebe\n"
+    let js = "// Generated from stebe_build_artifacts.proto by blood run stebe.viewer_codegen.main.\n"
     let types = banner.clone()
     let wire = banner.clone()
     let defaults = Map.new<str, str>()
@@ -17,7 +34,9 @@ priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported
         defaults.insert(e.full_name.clone(), ".${e.values[0].blood_name}")
         types.push("\n@derive(Copy, Eq, std.Json)\npub enum ${e.name} {\n")
         wire.push("\nfn ${e.name}.number(value: ${e.name}) -> i32 {\n    match value {\n")
+        js.push("\nconst ${e.name} = []\n")
         for v in e.values {
+            js.push("${e.name}[${v.number}] = '${v.name}'\n")
             types.push("    @std.Json(rename: \"${v.name}\") ${v.blood_name},\n")
             wire.push("        .${v.blood_name} => ${v.number},\n")
         }
@@ -40,6 +59,7 @@ priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported
         if !audit { types.push("@std.Json(rename_all: \"camelCase\")\n") }
         types.push("pub struct ${msg.name} {\n")
         wire.push("\nfn ${msg.name}.encode(m: ${msg.name}) -> Vec<u8> {\n    let w = proto.Writer.new()\n")
+        js.push("\nexport const ${msg.name} = {\n")
         for member in msg.members {
             let .Field { field } = member else { fail Unsupported { detail: "unsupported oneof in ${msg.name}" } }
             let .Plain { typ } = field.typ else { fail Unsupported { detail: "unsupported map in ${msg.name}" } }
@@ -50,8 +70,10 @@ priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported
             let t = ""
             let default_value = ""
             let write = ""
+            let js_type = ""
             match typ {
                 .Scalar { scalar } => {
+                    js_type = "'${scalar.proto_name()}'"
                     t = scalar.blood_type()
                     default_value = scalar.default_literal()
                     if many && !(scalar is .String) { fail Unsupported { detail: "unsupported repeated scalar $key" } }
@@ -60,6 +82,7 @@ priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported
                 },
                 .Message { name } => {
                     let child = names.lookup(name) ?? ""
+                    js_type = child.clone()
                     t = if many { child.clone() } else { "Option<$child>" }
                     default_value = ".None"
                     let send = "w.message($n, item.encode().view_of())"
@@ -67,6 +90,7 @@ priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported
                 },
                 .Enum { name } => {
                     t = names.lookup(name) ?? ""
+                    js_type = t.clone()
                     default_value = defaults.lookup(name) ?? ""
                     write = "w.enum_i32($n, $x.number())"
                 },
@@ -76,13 +100,17 @@ priv fn bindings(file: proto.gen.FileModel) -> Map<str, str> fails { Unsupported
                 default_value = "[]"
                 write = "for item in m.$key { $write }"
             }
+            let repeated = if many { ", true" } else { "" }
+            js.push("  $n: ['${browser_key(key)}', $js_type$repeated],\n")
             let attr = if !audit && key.contains("_") { "@std.Json(alias: \"$key\") " } else { "" }
             types.push("    ${attr}$key: $t = $default_value,\n")
             wire.push("    $write\n")
         }
         types.push("}\n")
+        js.push("}\n")
         wire.push("    w.finish()\n}\n")
     }
+    files.insert("bundle_schema", move js)
     files.insert("viewer_capture_types", move types)
     files.insert("viewer_capture_wire", move wire)
     move files
@@ -103,7 +131,7 @@ pub fn main() -> u8 {
             let output = generated_files()?
             for stem in output.keys_view() {
                 let .Some(contents) = output.lookup(stem) else { continue }
-                std.sys.write_text("src/$stem.blood", contents)?
+                std.sys.write_text(binding_path(stem), contents)?
             }
             0
         } catch {
@@ -118,7 +146,7 @@ test "viewer: generated JSON and protobuf bindings match the viewer schema" {
     provide { std.sys.Host } {
         let files = generated_files()?
         for stem in files.keys_view() {
-            assert std.sys.Fs.read_text("src/$stem.blood")? == files.get(stem)?
+            assert std.sys.Fs.read_text(binding_path(stem))? == files.get(stem)?
         }
     }
 }

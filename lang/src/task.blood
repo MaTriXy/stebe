@@ -1,0 +1,202 @@
+namespace stebe
+
+// A task describes how to answer one outstanding question and what must
+// be true when finished. Interruptions are discovered from enabled controls.
+pub struct TaskDecl {
+    name: Token, world: Token, start: Token, pending: str,
+    action: Token, predicate: str,
+    interrupt: Option<JourneyDecl> = .None,
+    effect: str = "", subject: str = "",
+    finish: str,
+}
+
+pub struct CheckedTask {
+    task: TaskDecl, progression: ResolvedJourney, interrupt: Option<ResolvedJourney> = .None,
+}
+
+priv fn Parser.task_condition(mut p: Parser) -> str fails { Problem } {
+    let sign = if p.eat("!") { "!" } else { "" }
+    p.expect("store")?
+    p.expect(".")?
+    let path = p.parse_dotted_path()?.0
+    "${sign}store.$path"
+}
+
+priv fn Parser.task_effect(mut p: Parser) -> (str, str) fails { Problem } {
+    p.expect("require")?
+    p.expect("store")?
+    p.expect(".")?
+    let effect = p.expect_ident()?.text
+    p.expect("(")?
+    let subject = p.parse_dotted_path()?.0
+    p.expect(")")?
+    p.expect_semi()?
+    (move effect, move subject)
+}
+
+fn Parser.parse_task(mut p: Parser) -> TaskDecl fails { Problem } {
+    let name = p.expect_ident()?
+    let start = if p.eat("from") { p.expect_ident()? } else {
+        Token { kind: TokenKind.Ident, text: "root", span: name.span.clone() }
+    }
+    p.expect("using")?
+    let world = p.expect_ident()?
+    p.expect("{")?
+    if p.eat("tap") {
+        p.expect("each")?
+        let target = p.expect_ident()?
+        p.expect_semi()?
+        let check = p.task_effect()?
+        p.expect("}")?
+        let finish = "store.${check.0}(${check.1})"
+        return TaskDecl { name: move name, world: move world, start: move start, pending: "",
+            action: move target, predicate: "", effect: move check.0, subject: move check.1, finish: move finish }
+    }
+    p.expect("while")?
+    let pending = p.task_condition()?
+    p.expect("{")?
+    p.expect("tap")?
+    let action = p.expect_ident()?
+    p.expect("where")?
+    let predicate = p.parse_dotted_path()?.0
+    p.expect_semi()?
+    p.expect("}")?
+    let interrupt: Option<JourneyDecl> = .None
+    let effect = ""
+    let subject = ""
+    if p.eat("interrupt") {
+        p.expect("from")?
+        let tab = p.expect_ident()?
+        p.expect("{")?
+        let steps = Vec.new<JourneyStep>()
+        while p.at().text == "edit" {
+            let kind = p.expect_ident()?
+            let target = p.expect_ident()?
+            p.expect("=")?
+            let value = p.expect_ident()?
+            if !(value.text is "true" | "false") { fail err(value.span, "E_TASK", "expected a Boolean selection") }
+            p.expect_semi()?
+            steps.push(JourneyStep { kind: move kind, target: move target.text, value: move value.text })
+        }
+        let tap = p.at().clone()
+        p.expect("tap")?
+        p.expect("each")?
+        let other = p.expect_ident()?
+        p.expect_semi()?
+        steps.push(JourneyStep { kind: move tap, target: move other.text, value: "" })
+        let required = p.task_effect()?
+        effect = move required.0
+        subject = move required.1
+        p.expect("}")?
+        interrupt = .Some(JourneyDecl { name: name.clone(), start_tab: move tab, world_name: world.clone(), steps: move steps })
+    }
+    p.expect("require")?
+    let finish = p.task_condition()?
+    p.expect_semi()?
+    p.expect("}")?
+    TaskDecl { name: move name, world: move world, start: move start, pending: move pending,
+        action: move action, predicate: move predicate, interrupt: move interrupt,
+        effect: move effect, subject: move subject, finish: move finish }
+}
+
+fn format_task(t: TaskDecl) -> str {
+    let from = if t.start.text == "root" { "" } else { " from ${t.start.text}" }
+    let out = "    task ${t.name.text}$from using ${t.world.text} {\n"
+    if t.pending.is_empty() {
+        out.push("        tap each ${t.action.text};\n        require ${t.finish};\n    }\n")
+        return move out
+    }
+    out.push("        while ${t.pending} {\n            tap ${t.action.text} where ${t.predicate};\n        }\n")
+    if t.interrupt is .Some(j) {
+        out.push("        interrupt from ${j.start_tab.text} {\n")
+        for step in j.steps {
+            if step.kind.text == "edit" { out.push("            edit ${step.target} = ${step.value};\n") }
+            else { out.push("            tap each ${step.target};\n") }
+        }
+        out.push("            require store.${t.effect}(${t.subject});\n        }\n")
+    }
+    out.push("        require ${t.finish};\n    }\n")
+    move out
+}
+
+priv fn task_flow(tab: Token, tabs: Map<str, str>, irs: Vec<FlowIR>) -> FlowIR fails { Problem } {
+    if tabs.lookup(tab.text) is .Some(name) && find_flow_ir(irs, name) is .Some(ir) { return ir.clone() }
+    fail err(tab.span, "E_TASK", "no flow mounted at '${tab.text}'")
+}
+
+priv fn task_action(ir: FlowIR, name: str, span: SourceSpan) -> IRTransition fails { Problem } {
+    if ir.find_transition(name) is .Some(tr) && !tr.is_event && !tr.param_ty.is_empty()
+        && tr.select_tab.is_none() && (tr.kind is "stay" | "become") {
+        return tr.clone()
+    }
+    fail err(span, "E_TASK", "expected a typed, local action on ${ir.name} for '$name'")
+}
+
+priv fn check_task_queries(t: TaskDecl, store: StoreDecl) fails { Problem } {
+    for condition in [t.pending.clone(), t.finish.clone()] {
+        if t.pending.is_empty() { break }
+        let path = split_dot_root(condition).1
+        let member = split_dot_root(path)
+        let valid = for q in store.members {
+            if q.name.text == member.0 && q.kind == "query" && q.is_property
+                && (!member.1.is_empty() || q.return_ty == "Bool") { break true }
+        } else { false }
+        if !valid { fail err(t.name.span, "E_TASK", "'$condition' must read a Boolean store query") }
+    }
+    if t.effect.is_empty() { return }
+    for q in store.members {
+        if q.name.text == t.effect && q.kind == "query" && q.return_ty == "Bool"
+            && q.params.len() == 1 && q.params[0].label == "_" { return }
+    }
+    fail err(t.name.span, "E_TASK", "expected a Boolean store query for '${t.effect}' with one unlabelled argument")
+}
+
+fn check_task(app: AppDecl, t: TaskDecl, tabs: Map<str, str>, irs: Vec<FlowIR>,
+              controls: Vec<WiredControlEdge>, modules: Vec<StebeModule>, views: ViewBindings)
+    -> CheckedTask fails { Problem } {
+    let .Some(store) = find_store_by_name(modules, app.model_type.text) else {
+        fail err(t.name.span, "E_TASK", "task requires a declared store")
+    }
+    check_task_queries(t, store)?
+    let ir = task_flow(t.start, tabs, irs)?
+    let tr = task_action(ir, t.action.text, t.action.span)?
+    check_task_access(ir, tr.name, views.display, t.action.span)?
+    if t.pending.is_empty() {
+        if t.subject != tr.param_name && !t.subject.starts_with("${tr.param_name}.") {
+            fail err(t.action.span, "E_TASK", "check the effect on ${tr.param_name}: ${tr.param_ty}")
+        }
+    } else if !t.predicate.starts_with("${tr.param_name}.") {
+        fail err(t.action.span, "E_TASK", "choose a Boolean property of ${tr.param_name}: ${tr.param_ty}")
+    }
+    let tap = Token { kind: TokenKind.Ident, text: "tap", span: t.action.span.clone() }
+    let steps = Vec.new<JourneyStep>()
+    steps.push(JourneyStep { kind: move tap, target: t.action.text.clone(), value: "" })
+    let phase = if tr.kind == "stay" { ir.initial_phase.clone() } else { tr.target_state.clone() }
+    while phase != ir.initial_phase {
+        let next = for p in ir.phases {
+            if p.name == phase && p.after_ms > 0 { break p.after_target.clone() }
+        } else { "" }
+        if next.is_empty() || steps.len() > ir.phases.len() {
+            fail err(t.action.span, "E_TASK", "${tr.name} must settle back at ${ir.initial_phase} before the next answer")
+        }
+        let timeout = Token { kind: TokenKind.Ident, text: "timeout", span: t.action.span.clone() }
+        steps.push(JourneyStep { kind: move timeout, target: phase.clone(), value: "" })
+        phase = move next
+    }
+    let j = JourneyDecl { name: t.name.clone(), start_tab: t.start.clone(), world_name: t.world.clone(), steps: move steps }
+    let checked = resolve_and_verify_journey(app, j, ir, tabs, irs, controls, modules, views.fields)?
+    let result = CheckedTask { task: t.clone(), progression: move checked }
+    if t.interrupt is .Some(other) {
+        let target = task_flow(other.start_tab, tabs, irs)?
+        let operation = task_action(target, other.steps[other.steps.len() - 1].target, other.start_tab.span)?
+        check_task_access(target, operation.name, views.display, other.start_tab.span)?
+        if target.flow_qname == ir.flow_qname || operation.kind != "stay" {
+            fail err(other.start_tab.span, "E_TASK", "choose an action that stays on a different tab")
+        }
+        if !t.subject.starts_with("${operation.param_name}.") && t.subject != operation.param_name {
+            fail err(other.start_tab.span, "E_TASK", "check the effect on ${operation.param_name}: ${operation.param_ty}")
+        }
+        result.interrupt = .Some(resolve_and_verify_journey(app, other, target, tabs, irs, controls, modules, views.fields)?)
+    }
+    move result
+}

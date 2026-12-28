@@ -22,6 +22,27 @@ message CompiledApplicationGraph {
   repeated CompiledService services = 16;
   repeated CompiledStoryboardScreen journey_capture_expectations = 17;
   repeated DisplayBinding display = 18;
+  repeated TaskRequirement tasks = 19;
+}
+
+message TaskRequirement {
+  string name = 1;
+  string world = 2;
+  string start_tab = 3;
+  string pending = 4;
+  string action = 5;
+  string predicate = 6;
+  string finish = 7;
+  string interrupt_tab = 8;
+  string interrupt_action = 9;
+  string interrupt_query = 10;
+  string interrupt_subject = 11;
+  repeated TaskSelection selections = 12;
+}
+
+message TaskSelection {
+  string name = 1;
+  bool value = 2;
 }
 
 // Derived from the UI, including possible branches. Device visibility
@@ -31,6 +52,8 @@ message DisplayBinding {
   string expression = 2;
   string kind = 3;
   string reveal = 4;
+  string subject = 5;
+  string available_when = 6;
 }
 
 message CompiledPalette {
@@ -100,6 +123,13 @@ message CompiledFlow {
   repeated CompiledStateDecl state_decls = 11;
   repeated CompiledAlertDecl alert_decls = 12;
   repeated CompiledSheetActionDecl sheet_decls = 13;
+  repeated CompiledSelection selections = 14;
+}
+
+message CompiledSelection {
+  string input = 1;
+  string value_type = 2;
+  string source = 3;
 }
 
 message CompiledStateDecl {
@@ -156,6 +186,25 @@ message CompiledTransition {
   string target_state = 4;
   string outcome_case = 5;
   uint64 line = 6;
+  string command = 7;
+  repeated CommandArgument arguments = 8;
+  repeated SheetCommand sheet_commands = 9;
+}
+
+// The sheet supplies the first argument when the user acts.
+// The remaining inputs belong to the presentation that opened it.
+message SheetCommand {
+  string callback = 1;
+  string command = 2;
+  repeated string selection_inputs = 3;
+}
+
+message CommandArgument {
+  string label = 1;
+  oneof value {
+    string expression = 2;
+    string selection_input = 3;
+  }
 }
 
 message CompiledRole {
@@ -166,6 +215,10 @@ message CompiledRole {
   string color_token = 5;
   string fill_token = 6;
   uint64 min_hit_pt = 7;
+  oneof overflow {
+    bool wrap = 8;
+    uint64 line_limit = 9;
+  }
 }
 
 message CompiledWorld {

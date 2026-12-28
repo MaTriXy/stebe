@@ -1,0 +1,179 @@
+namespace stebe
+
+// A journey is an ordered sequence, not a bag of screen IDs. Align the
+// actions that brought the user here. Never use copy, filenames or pixels
+// as identifiers. Equal-looking rows can have different consequences.
+priv fn same_visit(a: CompiledJourneyStepRecord, b: CompiledJourneyStepRecord) -> bool {
+    if a.screen_site_id != b.screen_site_id || a.action_name != b.action_name { return false }
+    if a.interaction.is_empty() || b.interaction.is_empty() { return true }
+    a.record_id == b.record_id
+}
+
+priv fn step_change(a: CompiledJourneyStepRecord, b: CompiledJourneyStepRecord) -> str {
+    if a.target_screen_site_id != b.target_screen_site_id { return "Destination changed" }
+    if !a.interaction.is_empty() && !b.interaction.is_empty() && a.interaction != b.interaction {
+        return "${humanize_ident(a.interaction)} → ${humanize_ident(b.interaction)}"
+    }
+    if a.human_label != b.human_label { return "Label changed" }
+    if a.interaction.is_empty() || b.interaction.is_empty() { return "Earlier input unverified" }
+    if a.delay_ms != b.delay_ms { return "Timing changed" }
+    if a.state_summary != b.state_summary { return "State changed" }
+    ""
+}
+
+fn align_visits(before: Vec<CompiledJourneyStepRecord>, after: Vec<CompiledJourneyStepRecord>) -> Vec<ComparedStep> {
+    let n = before.len()
+    let m = after.len()
+    let stride = m + 1
+    let scores = Vec.filled<u64>((n + 1) * stride, 0)
+    for x in 0..n {
+        let i = n - x - 1
+        for y in 0..m {
+            let j = m - y - 1
+            let k = i * stride + j
+            if same_visit(before[i], after[j]) { scores[k] = scores[k + stride + 1] + 1 }
+            else if scores[k + stride] > scores[k + 1] { scores[k] = scores[k + stride] }
+            else { scores[k] = scores[k + 1] }
+        }
+    }
+    let visits = Vec.new<ComparedStep>()
+    let i = 0u64
+    let j = 0u64
+    while i < n || j < m {
+        let k = i * stride + j
+        if i < n && j < m && same_visit(before[i], after[j]) {
+            visits.push(ComparedStep { before: .Some(before[i].clone()), after: .Some(after[j].clone()),
+                difference: step_change(before[i], after[j]) })
+            i += 1
+            j += 1
+        } else if j == m || (i < n && scores[k + stride] >= scores[k + 1]) {
+            visits.push(ComparedStep { before: .Some(before[i].clone()), difference: "Before only" })
+            i += 1
+        } else {
+            visits.push(ComparedStep { after: .Some(after[j].clone()), difference: "After only" })
+            j += 1
+        }
+    }
+    move visits
+}
+
+priv fn captures_for(graph: ApplicationScreenGraph, site: str, world: str) -> Vec<JourneyStepCaptureRef> {
+    let frames = Vec.new<JourneyStepCaptureRef>()
+    for f in graph.rendered_fragments {
+        if f.screen_site_id == site && f.scenario_id == world && f.state_id == world {
+            frames.push(JourneyStepCaptureRef { appearance: f.appearance.clone(),
+                rendered_png_path: f.reference_png_path.clone(), screen_site_id: site.clone(),
+                thumbnail_png_path: f.thumbnail_png_path.clone(), element_boxes_pb_path: f.element_boxes_pb_path.clone() })
+        }
+    }
+    move frames
+}
+
+priv fn opening(site: str, world: str, move captures: Vec<JourneyStepCaptureRef>) -> CompiledJourneyStepRecord {
+    CompiledJourneyStepRecord {
+        screen_site_id: site.clone(), state_id: world.clone(), human_label: "Start", interaction: "start",
+        target_screen_site_id: site.clone(), target_state_id: world.clone(), captures: move captures,
+    }
+}
+
+priv fn journey_visits(graph: ApplicationScreenGraph, j: CompiledJourneyRecord) -> Vec<CompiledJourneyStepRecord> {
+    let first = j.start_captures.clone()
+    if first.is_empty() { first = captures_for(graph, j.start_screen_site_id, j.world_name) }
+    let visits = Vec.new<CompiledJourneyStepRecord>()
+    let start = opening(j.start_screen_site_id, j.world_name, move first)
+    start.verified_conditions = j.initial_conditions.clone()
+    visits.push(move start)
+    let dedicated = for step in j.steps { if !step.captures.is_empty() { break true } } else { false }
+    for s in j.steps {
+        let step = s.clone()
+        if !dedicated {
+            step.captures = captures_for(graph, s.target_screen_site_id, s.target_state_id)
+        }
+        visits.push(move step)
+    }
+    move visits
+}
+
+priv fn outcome_summary(graph: ApplicationScreenGraph, j: CompiledJourneyRecord) -> str {
+    let count = 0u64
+    let untyped = false
+    let final_site = j.start_screen_site_id.clone()
+    for s in j.steps {
+        if s.interaction.is_empty() { untyped = true }
+        if s.delay_ms == 0 { count += 1 }
+        final_site = s.target_screen_site_id.clone()
+    }
+    let label = for r in graph.regions {
+        if r.root_screen_site_ids.contains(final_site) { break r.display_title.clone() }
+    } else {
+        for s in graph.screen_sites {
+            if s.screen_site_id == final_site { break s.display_title.clone() }
+        } else { humanize_ident(last_segment(final_site)) }
+    }
+    let noun = if untyped {
+        if count == 1 { "step" } else { "steps" }
+    } else if count == 1 { "action" } else { "actions" }
+    "$count $noun · $label"
+}
+
+priv fn collect_paths(graph: ApplicationScreenGraph) -> Vec<ComparedPath> {
+    let paths = Vec.new<ComparedPath>()
+    for j in graph.journeys {
+        let path = ComparedPath { name: j.journey_id.clone(), title: j.display_title.clone(),
+            world: j.world_name.clone(), kind: if j.is_test { "test" } else { "journey" } }
+        path.after_summary = outcome_summary(graph, j)
+        for step in journey_visits(graph, j) { path.steps.push(ComparedStep { after: .Some(step.clone()) }) }
+        paths.push(move path)
+    }
+    for site in graph.screen_sites {
+        let region_title = for r in graph.regions { if r.region_id == site.region_id { break r.display_title.clone() } } else { "" }
+        let title = if site.presentation_kind == "root_tab" { region_title.clone() }
+            else if region_title.is_empty() { site.display_title.clone() } else { "$region_title · ${site.display_title}" }
+        for state in site.stacked_states {
+            let world = state.scenario_id
+            let frames = captures_for(graph, site.screen_site_id, world)
+            let step = opening(site.screen_site_id, world, move frames)
+            paths.push(ComparedPath { name: site.screen_site_id.clone(), title: title.clone(), world: world.clone(),
+                kind: "screen", steps: [ComparedStep { after: .Some(move step) }] })
+        }
+    }
+    move paths
+}
+
+priv fn path_key(p: ComparedPath) -> str { "${p.kind}|${p.world}|${p.name}" }
+
+priv fn visits(p: ComparedPath) -> Vec<CompiledJourneyStepRecord> {
+    let sequence = Vec.new<CompiledJourneyStepRecord>()
+    for entry in p.steps { if entry.after is .Some(s) { sequence.push(s.clone()) } }
+    move sequence
+}
+
+fn comparison_paths(before: ApplicationScreenGraph, after: ApplicationScreenGraph) -> Vec<ComparedPath> {
+    let base = collect_paths(before)
+    let old = Map.new<str, u64>()
+    for i in 0..base.len() { old.insert(path_key(base[i]), i) }
+    let paths = collect_paths(after)
+    for p in mut paths {
+        let .Some(i) = old.remove(path_key(p)) else {
+            for step in mut p.steps { step.difference = "After only" }
+            continue
+        }
+        let left = visits(base[i])
+        let right = visits(p)
+        p.before_summary = base[i].after_summary.clone()
+        p.steps = align_visits(left, right)
+        if p.kind != "screen" && !left.is_empty() && !right.is_empty() {
+            p.outcome = .Some(ComparedStep { before: .Some(left[left.len()-1].clone()),
+                after: .Some(right[right.len()-1].clone()), difference: "Outcome" })
+        }
+    }
+    for p in base {
+        if !old.contains(path_key(p)) { continue }
+        let removed = p.clone()
+        removed.before_summary = p.after_summary.clone()
+        removed.after_summary = ""
+        removed.steps = align_visits(visits(p), [])
+        paths.push(move removed)
+    }
+    move paths
+}

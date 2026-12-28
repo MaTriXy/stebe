@@ -260,6 +260,27 @@ struct Preview: View {
     assert !adaptive_stack(changed.components[0].body)
 }
 
+test "adaptive buttons count once only with matching style and action" {
+    let source = r#"module Choices;
+struct Answers: View {
+    let title: String
+    let choose: () -> Void
+    var body: some View {
+        ViewThatFits {
+            HStack { Later(); Button(title) { choose(); dismiss() }.buttonStyle(KeyStyle(kind: .main)) }
+            VStack { HStack { Later() } Button(title) { choose(); dismiss() }.buttonStyle(KeyStyle(kind: .main)) }
+            VStack { Later(); Button(title) { choose(); dismiss() }.buttonStyle(KeyStyle(kind: .main)) }
+        }
+    }
+}
+"#
+    assert adaptive_stack(parse_module("Choices.stebe", source)?.components[0].body)
+    let first = "HStack { Later(); Button(title) { choose(); dismiss() }.buttonStyle(KeyStyle(kind: .main)) }"
+    for replacement in [first.replace("choose()", "cancel()"), first.replace("; dismiss()", ""), first.replace(".main", ".plain")] {
+        assert !adaptive_stack(parse_module("Choices.stebe", source.replace(first, replacement))?.components[0].body)
+    }
+}
+
 test "a press style can read system motion and its configuration but cannot acquire an effect" {
     let source = r#"module Press;
 motion quick spring(duration: 0.26, bounce: 0.14) reduced: easeOut(0.16);

@@ -3,9 +3,11 @@ namespace stebe
 pub fn max_module_lines() -> u64 { 180 }
 pub fn max_data_module_lines() -> u64 { 300 }
 
-fn is_pure_data_module(m: StebeModule) -> bool {
-    let has_data = !m.tokens_decls.is_empty() || !m.motions.is_empty() || !m.palettes.is_empty() || !m.copies.is_empty() || !m.services.is_empty() || !m.stores.is_empty()
-    has_data && m.components.is_empty() && m.variants.is_empty() && m.flows.is_empty() && m.apps.is_empty()
+fn module_limit(m: StebeModule) -> u64 {
+    let data = !m.tokens_decls.is_empty() || !m.motions.is_empty() || !m.palettes.is_empty()
+        || !m.copies.is_empty() || !m.services.is_empty() || !m.stores.is_empty() || !m.apps.is_empty()
+    if data && m.components.is_empty() && m.variants.is_empty() && m.flows.is_empty() { return max_data_module_lines() }
+    max_module_lines()
 }
 
 pub struct SymbolIndex {
@@ -41,7 +43,7 @@ pub fn build_symbol_index(modules: Vec<StebeModule>) -> SymbolIndex fails { Prob
     while mi < modules.len() {
         let m = modules[mi]
         let mname = m.name.text
-        let limit = if is_pure_data_module(m) { max_data_module_lines() } else { max_module_lines() }
+        let limit = module_limit(m)
         if m.line_count > limit {
             fail err(m.name.span, "E_MODULE_SIZE",
                 "module '$mname' has ${m.line_count} lines (limit $limit); split into deep Ousterhout UI modules")

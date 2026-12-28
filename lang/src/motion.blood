@@ -175,7 +175,9 @@ pub fn emit_motions_swift(m: StebeModule, all_modules: Vec<StebeModule>, mut out
         let r_sw = swift_motion_curve(mt.reduced)
         let expr = if p_sw == "nil" && r_sw == "nil" { "nil" } else { "reduceMotion ? $r_sw : $p_sw" }
         out.push("    ${vis}static func ${swift_ident(mt.name.text)}(reduceMotion: Bool) -> Animation? {\n")
-        out.push("        $expr\n")
+        // A storyboard samples the settled phase. Implicit SwiftUI animations
+        // can still run after UIKit animations have been disabled.
+        out.push("        #if STEBE_EXPORT_HOST\n        nil\n        #else\n        $expr\n        #endif\n")
         out.push("    }\n")
     }
     out.push("}\n\n")

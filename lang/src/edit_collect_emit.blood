@@ -38,9 +38,10 @@ priv fn emit_edit_walk_node(
     if !vis.is_empty() { out.push("${cur_pad}if (${map_token_expr(vis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
     if !dis.is_empty() { out.push("${cur_pad}if !(${map_token_expr(dis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
 
-    if node.kind is "slot" | "block" | "let" {
-        emit_local_value(node, cur_pad, mut out)
-        for ch in node.children { emit_edit_walk_node(ch, owner_qname, bparams, comps, edit_comps, cur_pad, mut out) }
+    if node.kind is "slot" | "block" | "let" | "switch" | "case" {
+        let inner = open_collector_scope(node, cur_pad, mut out)
+        for ch in node.children { emit_edit_walk_node(ch, owner_qname, bparams, comps, edit_comps, inner, mut out) }
+        close_collector_scope(node, inner, mut out)
     } else if node.kind == "when" {
         if !node.let_name.is_empty() {
             let rhs = map_token_expr(node.let_expr)
@@ -88,7 +89,7 @@ priv fn emit_edit_walk_node(
                 let sp = split_dot_root(strip_leading_dollar(a.expr))
                 if bparams.contains(sp.0) {
                     let cid = "$owner_qname.$nm.${if sp.1.is_empty() { sp.0 } else { sp.1 }}@L${a.span.line}"
-                    out.push("${cur_pad}stebeEdit_${swift_ident(sp.0)}(\"${escape_swift_str(cid)}\", \"${escape_swift_str(sp.1)}\", $r_opt, $s_opt)\n")
+                    out.push("${cur_pad}stebeEdit_${swift_ident(sp.0)}(\"${escape_swift_lit(cid)}\", \"${escape_swift_lit(sp.1)}\", $r_opt, $s_opt)\n")
                 }
             }
         } else if edit_comps.contains(nm) {
@@ -108,7 +109,7 @@ priv fn emit_edit_walk_node(
                     if !a.expr.starts_with("$") { continue }
                     let sp = split_dot_root(strip_leading_dollar(a.expr))
                     if bparams.contains(sp.0) {
-                        let sub = escape_swift_str(sp.1)
+                        let sub = escape_swift_lit(sp.1)
                         let join_expr = if sp.1.is_empty() { "t" } else { "t.isEmpty ? \"$sub\" : \"$sub.\\(t)\"" }
                         parts.push("stebeEdit_${swift_ident(p.name.text)}: { c, t, r, s in stebeEdit_${swift_ident(sp.0)}(c, $join_expr, r, s) }")
                     }
@@ -161,11 +162,11 @@ pub fn emit_component_edit_collectors(modules: Vec<StebeModule>, comps: Map<str,
 priv struct EditAppendSpec { cid_expr: str, bpath: str, r_expr: str, s_expr: str }
 
 priv fn emit_edit_append(pad: str, ctx: SheetOpCtx, sp: EditAppendSpec, mut out: str) {
-    let b_esc = escape_swift_str(sp.bpath)
-    let label = if ctx.rs.kind == "selection" { escape_swift_str(ctx.rs.human_label) } else { "Edit ${ctx.rs.action_name}" }
+    let b_esc = escape_swift_lit(sp.bpath)
+    let label = if ctx.rs.kind == "selection" { escape_swift_lit(ctx.rs.human_label) } else { "Edit ${ctx.rs.action_name}" }
     out.push("${pad}stebeMatched.append((${sp.cid_expr}, \"$label\", \"$b_esc\", {\n")
     if ctx.check_guards && (sp.r_expr != "nil" || sp.s_expr != "nil") {
-        let val_esc = escape_swift_str(ctx.rs.step_value)
+        let val_esc = escape_swift_lit(ctx.rs.step_value)
         out.push("${pad}    let stebeR: ClosedRange<Double>? = ${sp.r_expr}\n")
         out.push("${pad}    let stebeS: Double? = ${sp.s_expr}\n")
         out.push("${pad}    if (stebeR != nil || stebeS != nil), let stebeVal = Double(\"\\(${ctx.rs.step_value})\") {\n")
@@ -218,7 +219,7 @@ priv fn emit_sheet_edit_child_call(node: ViewNode, chc: ComponentDecl, ctx: Shee
         wired_any = true
         let cb = "stebeEdit_${swift_ident(p.name.text)}: { stebeCid, stebeTail, stebeR_in, stebeS_in in\n"
         for mp in match_paths {
-            cb.push("${pad}    if stebeTail == \"${escape_swift_str(mp.0)}\" {\n")
+            cb.push("${pad}    if stebeTail == \"${escape_swift_lit(mp.0)}\" {\n")
             emit_edit_append("$pad        ", ctx, EditAppendSpec { cid_expr: "stebeCid", bpath: mp.1.clone(), r_expr: "stebeR_in", s_expr: "stebeS_in" }, mut cb)
             cb.push("${pad}    }\n")
         }
@@ -244,9 +245,10 @@ priv fn emit_sheet_edit_walk(
     if !vis.is_empty() { out.push("${cur_pad}if (${map_token_expr(vis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
     if !dis.is_empty() { out.push("${cur_pad}if !(${map_token_expr(dis)}) {\n"); cur_pad = "$cur_pad    "; closes += 1 }
     let target = ctx.rs.action_name
-    if node.kind is "slot" | "block" | "let" {
-        emit_local_value(node, cur_pad, mut out)
-        for ch in node.children { emit_sheet_edit_walk(ch, ctx, comps, edit_comps, cur_pad, mut out) }
+    if node.kind is "slot" | "block" | "let" | "switch" | "case" {
+        let inner = open_collector_scope(node, cur_pad, mut out)
+        for ch in node.children { emit_sheet_edit_walk(ch, ctx, comps, edit_comps, inner, mut out) }
+        close_collector_scope(node, inner, mut out)
     } else if node.kind == "when" {
         if !node.let_name.is_empty() {
             let rhs = map_token_expr(node.let_expr)
@@ -285,7 +287,7 @@ priv fn emit_sheet_edit_walk(
                 let bpath = strip_leading_dollar(a.expr)
                 if bpath == target || bpath.ends_with(".$target") {
                     let cid = "${ctx.sheet_name}.$nm.$target@L${a.span.line}"
-                    emit_edit_append(cur_pad, ctx, EditAppendSpec { cid_expr: "\"${escape_swift_str(cid)}\"", bpath: move bpath, r_expr: r_opt.clone(), s_expr: s_opt.clone() }, mut out)
+                    emit_edit_append(cur_pad, ctx, EditAppendSpec { cid_expr: "\"${escape_swift_lit(cid)}\"", bpath: move bpath, r_expr: r_opt.clone(), s_expr: s_opt.clone() }, mut out)
                 }
             }
         } else if edit_comps.contains(nm) {

@@ -1,6 +1,8 @@
 namespace stebe
 
 pub struct TokenCheckEnv {
+    interactive_components: Set<str>,
+    roles: Map<str, ResolvedRole>,
     colors: Set<str>,
     spaces: Map<str, u64>,
     radii: Map<str, u64>,
@@ -118,6 +120,7 @@ priv fn is_cancel_toolbar_item(node: ViewNode) -> bool {
 
 priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, env: TokenCheckEnv, in_toolbar: bool, in_cancel_tb: bool, in_sheet: bool) fails { Problem } {
     if node.name.text == "Photo" { check_photo_layout(node)? }
+    if !in_toolbar { check_control_frame(node, env)? }
     let child_tb = in_toolbar || node.name.text == "ToolbarItem" || node.name.text == "ToolbarItemGroup"
     let child_cancel = in_cancel_tb || is_cancel_toolbar_item(node)
     if child_cancel && node.kind == "view" && node.name.text == "Button" {
@@ -188,9 +191,10 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
             }
             let rname = md.args[0].expr
             let resolved = resolve_visible_symbol(idx, m, rname, "role", md.args[0].span)?
-            if resolved.is_none() {
+            let .Some(qualified) = resolved else {
                 fail err(md.args[0].span, "E_ROLE", "unknown visual role '$rname'")
             }
+            if env.roles.lookup(qualified) is .Some(role) { check_overflow(node, role)? }
         }
     }
     let has_role = role_count > 0
@@ -241,15 +245,6 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
                         "silent `raw(...)` escape hatch in .frame(...) has been removed",
                         "use a named hitTarget/space token or plain dimension on non-Button views")
                 }
-                if (a.label == "width" || a.label == "height" || a.label == "minWidth" || a.label == "minHeight") && a.is_number_lit {
-                    let parsed = try { std.num.parse_u64(a.expr)? } catch {
-                        std.Malformed { .. } => fail err(a.span, "E_FRAME_NUMBER", "invalid numeric frame value '${a.expr}'"),
-                        std.Overflow { .. } => fail err(a.span, "E_FRAME_NUMBER", "frame value '${a.expr}' overflows u64"),
-                    }
-                    if node.name.text == "Button" && parsed < 44 {
-                        fail err(a.span, "E_HIT_TARGET", "Button .frame(${a.label}: $parsed) is below the 44pt touch target floor")
-                    }
-                }
             }
         }
         for a in md.args {
@@ -299,5 +294,25 @@ priv fn check_view_design_ctx(node: ViewNode, m: StebeModule, idx: SymbolIndex, 
     }
     for cl in node.extra_closures {
         for ch in cl.children { check_view_design_ctx(ch, m, idx, env, child_tb, child_cancel, in_sheet)? }
+    }
+}
+
+priv fn check_overflow(node: ViewNode, role: ResolvedRole) fails { Problem } {
+    if role.overflow == .Inherit { return }
+    for md in node.mods {
+        let name = md.name.text
+        let conflicts = name == "lineLimit"
+        if role.overflow == .Wrap {
+            if name is "truncationMode" | "minimumScaleFactor" { conflicts = true }
+            if name == "fixedSize" {
+                conflicts = md.args.is_empty()
+                for a in md.args { if a.label == "horizontal" && a.expr != "false" { conflicts = true } }
+            }
+        }
+        if conflicts {
+            fail err_fix(md.name.span, "E_ROLE_OVERFLOW",
+                ".$name(...) conflicts with${role.overflow.summary()} on '${role.qualified_name}'",
+                "remove .$name(...) and let the visual role control text overflow")
+        }
     }
 }

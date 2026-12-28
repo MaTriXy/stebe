@@ -24,24 +24,33 @@ priv fn render_file(file: str, suffix: str) -> str fails { ProblemList } {
     "renders/$file"
 }
 
+// A graph edge names a control, not a row. Check every viewport for
+// distinct instances before assigning it a position on the initial image.
+priv fn initial_control(boxes: RenderedScreenElementBoxes, id: str) -> Option<u64> {
+    let first = for i in 0..boxes.elements.len() {
+        let el = boxes.elements[i]
+        if el.scroll_step_index == 0 && el.is_interactive && (el.control_id == id || el.node_id == id) { break i }
+    } else { return .None }
+    let initial = boxes.elements[first]
+    let .Some(rect) = initial.frame_pt else { return .None }
+    if rect.width <= 0.0 || rect.height <= 0.0 || rect.x < 0.0 || rect.y < 0.0 ||
+       rect.x + rect.width > boxes.logical_width_pt || rect.y + rect.height > boxes.logical_height_pt { return .None }
+    for i in 0..boxes.elements.len() {
+        let el = boxes.elements[i]
+        if i == first || !el.is_interactive || (el.control_id != id && el.node_id != id) { continue }
+        if el.scroll_step_index == 0 || (el.record_id.is_empty() && el.component_instance_id.is_empty()) ||
+           el.record_id != initial.record_id || el.component_instance_id != initial.component_instance_id { return .None }
+    }
+    .Some(first)
+}
+
 priv fn attach_frames(boxes: RenderedScreenElementBoxes, mut edges: Vec<NavigationTransitionEdge>) {
     for i in 0..edges.len() {
         if edges[i].unavailable_in_sample { continue }
         if edges[i].source_screen_site_id != boxes.screen_site_id || edges[i].source_state_id != boxes.state_id { continue }
         let id = edges[i].trigger_node_id.clone()
         if id.is_empty() { continue }
-        let match_index: Option<u64> = .None
-        for bi in 0..boxes.elements.len() {
-            let el = boxes.elements[bi]
-            if !el.is_interactive || (el.control_id != id && el.node_id != id) { continue }
-            let .Some(rect) = el.frame_pt else { continue }
-            if rect.width <= 0.0 || rect.height <= 0.0 || rect.x < 0.0 || rect.y < 0.0 ||
-               rect.x + rect.width > boxes.logical_width_pt || rect.y + rect.height > boxes.logical_height_pt { continue }
-            // Repeated rows can share a control. Leave those unpositioned.
-            if match_index.is_some() { match_index = .None; break }
-            match_index = .Some(bi)
-        }
-        if match_index is .Some(bi) {
+        if initial_control(boxes, id) is .Some(bi) {
             edges[i].trigger_node_id = boxes.elements[bi].node_id.clone()
             edges[i].trigger_frame_pt = boxes.elements[bi].frame_pt
         }

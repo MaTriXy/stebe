@@ -1,0 +1,101 @@
+namespace stebe
+
+test "copy and role impact traces every caller of a nested sheet without leaking into its presenter" {
+    let shared = r#"module Reading;
+tokens { type heading .headline rank 3; }
+role bookTitle { type: heading; }
+role tapLabel { type: heading; }
+struct LoanKey: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.role(tapLabel)
+    }
+}
+copy Titles { chapter = "Chapter"; appendix = "Appendix"; back = "Back"; unused = "Back"; }
+struct ChapterHeading: View {
+    let book: Book
+    var body: some View {
+        Text(book.appendix ? Titles.appendix : Titles.chapter)
+            .role(bookTitle)
+            .accessibilityLabel(Titles.chapter)
+    }
+}
+sheet Chapter(book: Book, title: String) {
+    VStack {
+        ChapterHeading(book: book)
+        Button(Titles.back) { dismiss() }.buttonStyle(LoanKey())
+    }.navigationTitle(title)
+}
+export sheet Contents(book: Book, title: String) {
+    action read(item: Book) { present Chapter(book: item, title: title); }
+    Button(book.name) { read(book) }
+    Button(Titles.back) { dismiss() }
+}
+"#
+    let tabs = r#"module Browse;
+import Reading;
+tokens { icon books "books.vertical"; icon search "magnifyingglass"; }
+copy Labels { library = "Library"; search = "Search"; find = "Find"; shelf = "Shelf"; }
+flow Library(store: Store) {
+    state home;
+    action inspect from home { present Contents(book: store.book, title: Labels.shelf); }
+    view home { Button(store.title) { inspect() } }
+}
+flow Search(store: Store) {
+    state results;
+    action inspect from results { present Contents(book: store.book, title: Labels.find); }
+    view results { Button(store.title) { inspect() } }
+}
+app BookApp {
+    model Store;
+    tab books(Labels.library, icon.books) -> Library(store: model);
+    tab find(Labels.search, icon.search) -> Search(store: model);
+    provide preview {}
+    provide live {}
+}
+"#
+    let project = compile_modules([parse_module("Reading.stebe", shared)?, parse_module("Browse.stebe", tabs)?])?
+    let app = project.modules[1].apps[0]
+    let graph = viewer_graph(project, app, viewer_scenarios(app, project.modules))
+    let sites: Vec<str> = ["Library.sheet.inspect.sheet.read", "Search.sheet.inspect.sheet.read"]
+    let role = graph.design_tokens[0]
+    assert role.token_name == "Reading.bookTitle"
+    assert role.used_in_component_names == ["ChapterHeading"]
+    assert role.used_in_flow_ids == ["Library", "Search"]
+    assert role.used_in_screen_site_ids == sites
+    assert graph.design_tokens[1].used_in_component_names == ["LoanKey"]
+    assert graph.design_tokens[1].used_in_screen_site_ids == sites
+    assert sheet_callers(project.modules, "Chapter") == ["Contents.read", "Library.inspect", "Search.inspect"]
+    for symbol in ["Reading.bookTitle", "Titles.chapter", "Titles.appendix"] {
+        let impact = format_impact(project, symbol)
+        assert impact.contains("component Reading.ChapterHeading")
+        assert impact.contains("AFFECTED SCREENS (2)") && impact.contains(sites[0]) && impact.contains(sites[1])
+    }
+    for key in graph.copy_symbols {
+        if key.copy_symbol == "Titles.chapter" || key.copy_symbol == "Titles.appendix" {
+            assert key.used_in_component_names == ["ChapterHeading"]
+            assert key.used_in_screen_site_ids == sites && key.used_in_flow_ids == role.used_in_flow_ids
+        }
+        if key.copy_symbol == "Titles.unused" { assert key.used_in_component_names.is_empty() && key.used_in_screen_site_ids.is_empty() }
+        if key.copy_symbol == "Labels.shelf" { assert key.used_in_screen_site_ids == ["Library.sheet.inspect", sites[0].clone()] }
+        if key.copy_symbol == "Labels.find" { assert key.used_in_screen_site_ids == ["Search.sheet.inspect", sites[1].clone()] }
+        if key.copy_symbol == "Labels.library" { assert key.used_in_screen_site_ids == ["Library.home"] }
+    }
+    for site in graph.screen_sites {
+        let chapter = sites.contains(site.screen_site_id)
+        assert site.used_design_token_names.contains("Reading.bookTitle") == chapter
+        assert site.used_copy_symbols.contains("Titles.chapter") == chapter
+    }
+    assert format_impact(project, "Labels.library").contains("tab BookApp.books")
+    assert format_impact(project, "Titles.unused").contains("0 direct callers")
+    assert format_impact(project, "Titles.unknown").is_empty()
+}
+
+test "copy used only for a failed save or a swipe is discoverable before execution" {
+    let todo = compile_modules([parse_module("Style.stebe", base_design_module())?,
+                                parse_module("Task.stebe", task_editor_source())?])?
+    let save = format_impact(todo, "TaskCopy.offline")
+    assert save.contains("sheet Tasks.TaskEditor") && save.contains("TaskFlow.sheet.openEditor")
+    let inbox = compile_modules([parse_module("Mail.stebe", swipe_source())?])?
+    let archive = format_impact(inbox, "Messages.archive")
+    assert archive.contains("component Inbox.MessageView") && archive.contains("InboxFlow.list")
+}

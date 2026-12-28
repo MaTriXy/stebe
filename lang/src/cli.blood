@@ -4,8 +4,8 @@ priv fn usage() -> str {
     let help = "Usage:\n"
     help.push("  stebe import <source.swift> <Type.member>  (writes an editable component to stdout)\n")
     help.push("  stebe import <directory> [more directories] --out <new directory>  (recursively imports view structs)\n")
-    help.push("  stebe build <project> [--out <dir>] [--no-render]\n")
-    help.push("  stebe serve <project> [--out <dir>] [--listen <host:port>] [--no-render]\n")
+    help.push("  stebe build <project> [--out <dir>] [--before <bundle>] [--no-render]\n")
+    help.push("  stebe serve <project> [--out <dir>] [--before <bundle>] [--listen <host:port>] [--no-render]\n")
     help.push("  stebe check <project>\n")
     help.push("  stebe fmt [--check] <project|file>\n")
     help.push("  stebe map <project>\n")
@@ -25,6 +25,7 @@ priv struct Arguments {
     listen: str,
     check_format: bool,
     skip_render: bool,
+    before: str = "",
     import_dirs: Vec<str> = [],
 }
 
@@ -61,11 +62,12 @@ priv fn parse_arguments(args: Vec<str>) -> Arguments fails { UsageError } {
             opts.check_format = true
         } else if publishes && (arg == "--no-render" || arg == "--skip-render") {
             opts.skip_render = true
-        } else if (publishes && arg == "--out") || (action == "serve" && arg == "--listen") {
+        } else if (publishes && (arg == "--out" || arg == "--before")) || (action == "serve" && arg == "--listen") {
             if i == args.len() || args[i].is_empty() || args[i].starts_with("-") {
                 fail UsageError { detail: "missing value for '$arg'" }
             }
             if arg == "--out" { opts.output = args[i].clone() }
+            else if arg == "--before" { opts.before = args[i].clone() }
             else { opts.listen = args[i].clone() }
             i += 1
         } else if arg.starts_with("-") || arg.is_empty() {

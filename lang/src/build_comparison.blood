@@ -1,0 +1,213 @@
+namespace stebe
+
+// Use the last published revision unless a reviewer pins a saved build.
+// A rejected first build can also be the basis of the first correction.
+fn comparison_base(output: str, pinned: str) -> str needs { std.sys.Fs } fails { ProblemList, std.sys.IoError } {
+    if !pinned.is_empty() {
+        let path = std.path.resolve(pinned)?
+        if read_build_status(path).is_none() {
+            fail bundle_error(path, "--before needs a compiled Stebe bundle")
+        }
+        return move path
+    }
+    for path in [output.clone(), "$output.failed-layout"] {
+        if read_build_status(path).is_some() && std.sys.Fs.exists("$path/application_screen_graph.json")? { return path.clone() }
+    }
+    ""
+}
+
+fn sample_hash(project: CompiledProject, app: AppDecl) -> str {
+    let h = std.hash.Blake3.new()
+    let found = false
+    for m in project.modules {
+        for s in m.sample_files {
+            h.update("${s.name}:${s.message}:${s.digest};")
+            found = true
+        }
+    }
+    if !found { return "" }
+    for p in app.provides {
+        if p.env_name.text != "live" { h.update("${p.world_name()}:${p.seed_sample};") }
+    }
+    std.enc.hex_str(h.finish())
+}
+
+priv fn comparison_inputs(before: ApplicationScreenGraph, after: ApplicationScreenGraph) -> str {
+    let notes = Vec.new<str>()
+    if before.source_tree_hash != after.source_tree_hash { notes.push("Source changed") }
+    if before.sample_hash.is_empty() || after.sample_hash.is_empty() { notes.push("Earlier sample unverified") }
+    else if before.sample_hash != after.sample_hash { notes.push("Sample data changed") }
+    else { notes.push("Same sample data") }
+    if after.render_backend != before.render_backend { notes.push("Renderer changed") }
+    if std.json.encode(before.device_profiles) != std.json.encode(after.device_profiles) { notes.push("Device changed") }
+    if std.json.encode(before.dynamic_type_presets) != std.json.encode(after.dynamic_type_presets) { notes.push("Text size changed") }
+    std.text.join(notes, " · ")
+}
+
+// Include exactly one generation. Scrolling geometry contains relative
+// sibling names, so keep each revision's render files together.
+priv fn snapshot_renders(base: str, stage: str) needs { std.sys.Fs } fails { std.sys.IoError, ProblemList } {
+    let from = "$base/renders"
+    if std.sys.Fs.stat(from)?.kind != .Dir { fail bundle_error(from, "missing render directory") }
+    let to = "$stage/renders/before"
+    std.sys.Fs.create_dir(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let name = entry.name
+        if entry.kind != .File || name.starts_with(".") { continue }
+        if name.ends_with(".png") || name.ends_with(".element_boxes.pb") {
+            let _ = std.sys.Fs.copy_file("$from/$name", "$to/$name")?
+        }
+    }
+}
+
+priv fn decision_title(requirement: str) -> str {
+    let path = requirement.split("(")[0].split(" = ")[0].clone()
+    humanize_ident(last_segment(path))
+}
+
+priv fn comparison_changes(before: ApplicationScreenGraph, after: ApplicationScreenGraph) -> Vec<str> {
+    let changes = Vec.new<str>()
+    for requirement in before.requirements {
+        if !after.requirements.contains(requirement) { changes.push("Review removed requirement · ${decision_title(requirement)}") }
+    }
+    for requirement in after.requirements {
+        if !before.requirements.contains(requirement) && requirement.contains("(") {
+            changes.push("Required action · ${decision_title(requirement)}")
+        }
+    }
+    for selection in before.selections {
+        if !after.selections.contains(selection) { changes.push("Previous selection removed · $selection") }
+    }
+    let inputs = Set.new<str>()
+    for s in after.selections {
+        let binding = s.split(" = ")
+        if binding.len() != 2 || !inputs.insert(binding[1].clone()) { continue }
+        let source = binding[1]
+        let titles = Vec.new<str>()
+        let changed = false
+        for other in after.selections {
+            if !other.ends_with(" = $source") { continue }
+            let owner = split_dot_root(other).0
+            for r in after.regions {
+                if r.region_id == owner { push_unique_str(mut titles, r.display_title) }
+            }
+            if !before.selections.contains(other) { changed = true }
+        }
+        if changed { changes.push("${humanize_ident(last_segment(source))} · ${std.text.join(titles, ", ")}") }
+    }
+    for old in before.presentation_warnings {
+        let kept = for w in after.presentation_warnings {
+            if w.code == old.code && w.detail == old.detail { break true }
+        } else { false }
+        if !kept { changes.push("No longer reported · ${old.title}") }
+    }
+    for w in after.presentation_warnings { changes.push("Review · ${w.title}") }
+    for old in before.tasks {
+        let match_found = for task in after.tasks {
+            if old.name == task.name && old.world == task.world && old.requirement == task.requirement { break true }
+        } else { false }
+        if !match_found { changes.push("Removed or changed requirement: ${old.name}") }
+    }
+    for t in after.tasks {
+        let old = for prior in before.tasks {
+            if prior.name == t.name && prior.world == t.world && prior.requirement == t.requirement {
+                break "${prior.completed}/${prior.interruptions}"
+            }
+        } else { "Not run" }
+        if t.interruptions > 0 { changes.push("${humanize_ident(t.name)} · interruptions: $old → ${t.completed}/${t.interruptions}") }
+        else { changes.push("${humanize_ident(t.name)} · ${t.answers} choices checked") }
+    }
+    move changes
+}
+
+priv fn path_report(path: ComparedPath) -> str {
+    let line = "${path.title} [${path.world}]"
+    if !path.before_summary.is_empty() && !path.after_summary.is_empty() {
+        line.push("\n    Outcome: ${path.before_summary} → ${path.after_summary}")
+    }
+    for pair in path.steps {
+        let a = if pair.before is .Some(step) { step.human_label.clone() } else { "—" }
+        let b = if pair.after is .Some(step) { step.human_label.clone() } else { "—" }
+        if pair.before.is_none() { line.push("\n    Added: $b") }
+        else if pair.after.is_none() { line.push("\n    Removed: $a") }
+        else if a != b { line.push("\n    $a  ⇒  $b") }
+        else if !pair.difference.is_empty() && pair.difference != "Earlier input unverified" {
+            line.push("\n    $a · ${pair.difference}")
+        }
+        if pair.before is .Some(prior) {
+            for check in prior.verified_conditions {
+                if pair.after is .Some(now) && now.verified_conditions.contains(check) { continue }
+                line.push("\n    Previously checked at $a: $check")
+            }
+        }
+        if pair.after is .Some(now) {
+            for check in now.verified_conditions { line.push("\n    Checked at $b: $check") }
+        }
+    }
+    move line
+}
+
+fn build_comparison(base: str, stage: str, graph: ApplicationScreenGraph, rendered: bool)
+    -> Option<BuildComparison> needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
+{
+    if base.is_empty() { return .None }
+    let .Some(status) = read_build_status(base) else { fail bundle_error(base, "missing earlier build") }
+    let before = viewer_input<ApplicationScreenGraph>("$base/application_screen_graph.json")?
+    if status.build_id != before.build_id || status.source_tree_hash != before.source_tree_hash
+        || before.app_identifier != graph.app_identifier {
+        fail bundle_error(base, "comparison requires a consistent build of the same application")
+    }
+    let diff = BuildComparison {
+        before_id: before.build_id.clone(), before_backend: before.render_backend.clone(),
+        inputs: comparison_inputs(before, graph), previous_tasks: before.tasks.clone(),
+        changes: comparison_changes(before, graph), paths: comparison_paths(before, graph),
+    }
+    if rendered && !before.rendered_fragments.is_empty() {
+        snapshot_renders(base, stage)?
+        let a = viewer_input<LayoutAuditReport>("$base/layout_audit.json")?
+        let b = viewer_input<LayoutAuditReport>("$stage/layout_audit.json")?
+        if a.build_id != before.build_id || b.build_id != graph.build_id {
+            fail bundle_error(base, "layout reports belong to different builds")
+        }
+        append_layout_change(a, b, mut diff.changes)
+    }
+    if !(read_build_status(base) is .Some(latest) && latest.build_id == before.build_id) {
+        fail bundle_error(base, "earlier build changed during comparison")
+    }
+    let report = "${before.build_id} → ${graph.build_id}\n${diff.inputs}\n"
+    for change in diff.changes { report.push("$change\n") }
+    for requirement in graph.requirements { report.push("  $requirement\n") }
+    for selection in graph.selections { report.push("  $selection\n") }
+    for path in diff.paths {
+        if path.kind != "screen" { report.push("\n${path_report(path)}\n") }
+    }
+    std.sys.write_text("$stage/comparison.txt", report)?
+    .Some(move diff)
+}
+
+priv fn finding_counts(report: LayoutAuditReport, mut codes: Set<str>) -> Map<str, u64> {
+    let counts = Map.new<str, u64>()
+    for screen in report.screens {
+        for f in screen.findings {
+            let _ = codes.insert(f.code.clone())
+            let count = counts.lookup(f.code) ?? 0
+            counts.insert(f.code.clone(), count + 1)
+        }
+    }
+    move counts
+}
+
+priv fn append_layout_change(a: LayoutAuditReport, b: LayoutAuditReport, mut changes: Vec<str>) {
+    let codes = Set.new<str>()
+    let before = finding_counts(a, mut codes)
+    let after = finding_counts(b, mut codes)
+    changes.push("Captures: ${a.total_screens} → ${b.total_screens} · incomplete: ${a.incomplete_count} → ${b.incomplete_count}")
+    changes.push("Reported occurrences across all captures. Counts include repeat visits and can change with the measuring tool.")
+    let order = [c.clone() for c in codes.items_view()]
+    order.sort()
+    for c in order {
+        let left = before.lookup(c) ?? 0
+        let right = after.lookup(c) ?? 0
+        if left != right { changes.push("${humanize_ident(std.text.ascii_lower_str(c))}: $left → $right") }
+    }
+}

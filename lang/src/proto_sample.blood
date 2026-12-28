@@ -150,7 +150,10 @@ priv fn read_record(types: AppDataTypes, message_index: MessageIndex, data: [u8]
 
 priv fn project_sample(types: AppDataTypes, decl: SampleImportDecl, message_index: MessageIndex, data: [u8], mut out: str)
     -> ParsedSampleFile fails { ProblemList } {
+    let digest = std.hash.Blake3.new()
+    digest.update(data)
     let sample = ParsedSampleFile {
+        digest: std.enc.hex_str(digest.finish()),
         name: decl.name.text.clone(), message: decl.message_name.text.clone(), path: decl.rel_path.text.clone(),
         summaries: [], refs: [], child_counts: [], titles: Map.new<str, str>(),
     }

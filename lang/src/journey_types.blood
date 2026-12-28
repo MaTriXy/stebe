@@ -3,6 +3,21 @@ namespace stebe
 // Resolved journey IR types and helper functions shared by `journey_verify.blood`,
 // `swift_journey_emit.blood`, `journey_storyboard_emit.blood`, and `swift_storyboard_emit.blood`.
 
+pub struct JourneyStep {
+    kind: Token, // tap | swipe | reply | tab | dismiss | capture
+    direction: str = "",
+    target: str,
+    value: str,
+    expected_failure: str = "",
+}
+
+pub struct JourneyDecl {
+    name: Token,
+    start_tab: Token,
+    world_name: Token,
+    steps: Vec<JourneyStep>,
+}
+
 pub struct ControlCandidate {
     control_id: str,
     human_label: str,
@@ -12,6 +27,7 @@ pub struct ControlCandidate {
 }
 
 pub struct ResolvedJourneyStep {
+    delay_ms: u32 = 0,
     sheet_step: SheetStep = .Stay,
     selected_tab: str = "",
     direction: str = "",
@@ -28,6 +44,7 @@ pub struct ResolvedJourneyStep {
     record_id: str,
     step_value: str,
     sheet_save_effect: str,
+    sheet_command: Option<SheetCommand> = .None,
     expected_failure: str = "",
     control_guard_expr: str,
     control_disabled_expr: str,

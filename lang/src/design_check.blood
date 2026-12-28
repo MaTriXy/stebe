@@ -11,6 +11,15 @@ pub struct ResolvedRole {
     min_hit_pt: u64,
     full_width: bool,
     button_style: str,
+    overflow: RoleOverflow,
+}
+
+fn RoleOverflow.summary(policy: RoleOverflow) -> str {
+    match policy {
+        .Inherit => "",
+        .Wrap => " overflow=wrap",
+        .Lines(limit) => " lineLimit=$limit",
+    }
 }
 
 pub struct DesignTable {
@@ -168,12 +177,14 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
                 qualified_name: qname, short_name: r.name.text.clone(), type_token: r.type_token.text.clone(),
                 type_rank: rk, point_size: pt, color_token: move color_name,
                 fill_token: move fill_name, min_hit_pt: min_hit,
-                full_width: r.full_width, button_style: r.button_style.clone(),
+                full_width: r.full_width, button_style: r.button_style.clone(), overflow: r.overflow,
             })
         }
     }
 
     let env = TokenCheckEnv {
+        interactive_components: collect_active_collector_comps(modules),
+        roles: roles.clone(),
         colors: move color_names,
         spaces: spaces.clone(),
         radii: radii.clone(),
@@ -273,7 +284,7 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
 }
 
 fn collect_unconditional_slots(node: ViewNode, menu_depth: u64, mut out: Map<str, u64>) {
-    if node.kind == "when" || node.kind == "unless" { return }
+    if node.kind is "when" | "unless" | "switch" { return }
     let next_depth = if node.kind == "view" && (node.name.text == "Menu" || node.name.text == "ContextMenu") {
         menu_depth + 1
     } else {

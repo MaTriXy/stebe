@@ -136,7 +136,7 @@ pub fn Parser.parse_type_name(mut p: Parser) -> str fails { Problem } {
     if p.eat("?") { "$base?" } else { move base }
 }
 
-pub fn Parser.parse_params(mut p: Parser) -> Vec<ParamDecl> fails { Problem } {
+pub fn Parser.parse_params(mut p: Parser, flow: bool) -> Vec<ParamDecl> fails { Problem } {
     let params = Vec.new<ParamDecl>()
     if !p.eat("(") { return move params }
     if p.eat(")") { return move params }
@@ -160,6 +160,11 @@ pub fn Parser.parse_params(mut p: Parser) -> Vec<ParamDecl> fails { Problem } {
             p.expect(")")?
             params.push(ParamDecl { name: move pname, ty: "($draft) throws -> Void",
                 is_effect: true, is_commit: true, effect_arg_ty: move draft, is_binding: false })
+        } else if flow && p.eat("selection") {
+            p.expect("(")?
+            let ty = p.parse_type_name()?
+            p.expect(")")?
+            params.push(ParamDecl { name: move pname, ty: move ty, is_effect: false, effect_arg_ty: "", is_binding: false, is_selection: true })
         } else if p.eat("binding") {
             p.expect("(")?
             let inner = p.parse_type_name()?
@@ -183,6 +188,10 @@ pub fn Parser.parse_view_node(mut p: Parser, depth: u64) -> ViewNode fails { Pro
     }
     let head = p.expect_ident()?
     let node = empty_node(head)
+    if head.text == "switch" {
+        p.parse_view_switch(mut node, depth)?
+        return move node
+    }
     if head.text == "let" {
         p.parse_local_value(mut node, depth)?
         return move node
@@ -315,7 +324,7 @@ pub fn Parser.parse_view_node(mut p: Parser, depth: u64) -> ViewNode fails { Pro
     }
     if ended_with_block { p.reject_block_semi()? } else {
         node.has_semi = p.eat(";")
-        if !node.has_semi && p.at().text != "}" && p.at().span.line == p.tokens[p.pos-1].span.line {
+        if !node.has_semi && !p.ends_view_branch() && p.at().span.line == p.tokens[p.pos-1].span.line {
             fail err(p.at().span, "E_VIEW_SEPARATOR", "start the next view on a new line or separate the calls with ';'")
         }
     }

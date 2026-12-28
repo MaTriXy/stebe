@@ -149,6 +149,10 @@ pub fn build_swift_product(source: str, out_dir: str, name: str, check_only: boo
     cmd.args.append_cloned(files)
     if !name.is_empty() { cmd.args.push(app.clone()) }
     if check_only {
+        let runner = std.path.join(out, "StebeJourneyRunner.swift")
+        if std.sys.Fs.exists(runner)? {
+            cmd.args.append_move(["-D", "STEBE_JOURNEY_TEST", "-D", "STEBE_TYPECHECK", move runner])
+        }
         cmd.args.push("-typecheck")
         let _ = swift_run_tool(cmd, source, "swiftc -typecheck")?
         return ""

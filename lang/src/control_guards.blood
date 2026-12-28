@@ -47,7 +47,9 @@ pub fn combine_guards(a: str, b: str) -> str {
     if a.is_empty() { return b.clone() }
     if b.is_empty() { return a.clone() }
     if a == b { return a.clone() }
-    "$a && $b"
+    let left = if find_top_level_op(a, " || ").is_some() { "($a)" } else { a.clone() }
+    let right = if find_top_level_op(b, " || ").is_some() { "($b)" } else { b.clone() }
+    "$left && $right"
 }
 
 priv fn split_dot_pair(s: str) -> (str, str) {

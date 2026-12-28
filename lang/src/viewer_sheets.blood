@@ -2,7 +2,7 @@ namespace stebe
 
 priv fn sheet_control_edge(wc: WiredControlEdge, sheet: SheetSite, destination: str, copy: Map<str, str>,
                            kind: NavigationTransitionKind, flow: str) -> NavigationTransitionEdge {
-    let label = sheet.inputs.lookup(wc.label_expr) ?? wc.label_expr.clone()
+    let label = if sheet.inputs.lookup(wc.label_expr) is .Some(arg) { move arg.expr } else { wc.label_expr.clone() }
     NavigationTransitionEdge {
         source_screen_site_id: sheet.site.clone(), target_screen_site_id: destination.clone(),
         action_name: wc.action_name.clone(), trigger_node_id: wc.control_id.clone(),
@@ -41,8 +41,7 @@ priv fn add_sheet_edges(proj: CompiledProject, parent: SheetSite, child: SheetSi
     }
 }
 
-fn add_nested_sheets(proj: CompiledProject, binding: AppFlowBinding, components: ComponentUsageIndex,
-                     copies: Map<str, str>, mut flow: NamedUserFlow, mut graph: ApplicationScreenGraph) {
+fn add_nested_sheets(proj: CompiledProject, binding: AppFlowBinding, copies: Map<str, str>, mut flow: NamedUserFlow, mut graph: ApplicationScreenGraph) {
     for child in proj.sheet_sites {
         if child.flow_qname != binding.flow_qname { continue }
         let .Child { parent: pi, action: ai } = child.origin else { continue }
@@ -56,9 +55,6 @@ fn add_nested_sheets(proj: CompiledProject, binding: AppFlowBinding, components:
             source_location: source_location(owner.file_path, action.name.span.line),
             caller_screen_site_ids: [parent.site.clone()], coverage_status: .Unverified,
         }
-        let roots = Set.new<str>()
-        let _ = roots.insert(child.owner.clone())
-        record_component_tree(move roots, Set.new<str>(), components, mut site, mut graph)
         flow.ordered_screen_site_ids.push(child.site.clone())
         graph.screen_sites.push(move site)
         add_sheet_edges(proj, parent, child, action, copies, mut flow, mut graph)

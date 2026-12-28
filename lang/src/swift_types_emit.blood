@@ -184,7 +184,7 @@ pub fn emit_tokens_swift(td: TokensDecl, tint: str, mut out: str) {
     out.push("    }\n}\n\n")
 }
 
-pub fn emit_role_swift(r: RoleDecl, modules: Vec<StebeModule>, mut out: str) {
+pub fn emit_role_swift(r: RoleDecl, module_name: str, modules: Vec<StebeModule>, mut out: str) {
     let vis = if r.exported { "public " } else { "internal " }
     out.push("${vis}struct StebeRole_${r.name.text}: ViewModifier {\n")
     let leading = emit_line_metrics(r, modules, mut out)
@@ -199,7 +199,7 @@ pub fn emit_role_swift(r: RoleDecl, modules: Vec<StebeModule>, mut out: str) {
     if r.uppercase { out.push("            .textCase(.uppercase)\n") }
     if r.tabular { out.push("            .monospacedDigit()\n") }
     if r.strikethrough { out.push("            .strikethrough(true)\n") }
-    if r.line_limit > 0 { out.push("            .lineLimit(${r.line_limit})\n") }
+    emit_role_text(r, module_name, mut out)
     if r.align_kind == "leading" { out.push("            .multilineTextAlignment(.leading)\n") }
     else if r.align_kind == "center" { out.push("            .multilineTextAlignment(.center)\n") }
     else if r.align_kind == "trailing" { out.push("            .multilineTextAlignment(.trailing)\n") }

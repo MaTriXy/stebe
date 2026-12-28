@@ -105,13 +105,13 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
     }
     return (await geometry.get(path)).get(key(ref))
   }
-  async function loadScreen(screen) {
+  async function loadScreen(screen, full = false) {
     const { ref, device } = screen
     // The exporter emits sibling filenames inside element_boxes.pb and
     // bundle-relative paths in the graph.
     screen.asset = path => asset(path, path.includes('/') ? root : asset(ref.elementBoxesPbPath))
     if (ref.elementBoxesPbPath) {
-      const boxes = await indexedBoxes(ref) ??
+      const boxes = (full ? null : await indexedBoxes(ref)) ??
         await measurement(asset(ref.elementBoxesPbPath), decodeRenderedScreenElementBoxes, signal)
       if (boxes && (ref.screenSiteId ? matches(ref, boxes) : boxes.appearance === ref.appearance)) screen.boxes = boxes
     }
@@ -165,27 +165,35 @@ export function journeys({graph, screens, asset, appearance, loadScreen, measure
   const mode = (appearance || 'light').toLowerCase()
   return graph.journeys.map(j => {
     const stops = []
-    function add(site, state, label, ref, hasDedicatedCapture, summary = '') {
+    function add(site, state, label, ref, hasDedicatedCapture, summary = '', delayMs = 0) {
       const match = resolveScreen(screens, site, state, j.worldName)
       // A captured state need not have a preview. Borrow only the site's device geometry.
-      const screen = match || (hasDedicatedCapture ? resolveScreen(screens, site) : undefined)
-      const title = match?.title || screen?.site.displayTitle || [site, state].filter(Boolean).join(' · ')
-      // Only a focused step needs scroll geometry. Its content can differ
-      // from the screen's initial state, even on a self-transition.
+      const screen = match || resolveScreen(screens, site)
+      const title = screen?.title || [site, state].filter(Boolean).join(' · ')
+      // Fetch each visit's geometry when revealing or inspecting its content.
+      // A self-transition can change the row to reveal.
       let frame = screen
-      if (hasDedicatedCapture && (!ref || ref.renderedPngPath !== screen?.ref.referencePngPath)) {
+      if (!match || (hasDedicatedCapture && (!ref || ref.renderedPngPath !== screen?.ref.referencePngPath))) {
         const audit = measurements?.get(JSON.stringify([ref?.screenSiteId, j.worldName]))
         const width = screen?.width || 402, height = screen?.height || 874
         frame = {
-          site: {screenSiteId: ref?.screenSiteId}, ref: {...ref, stateId:j.worldName}, audit,
+          site: {screenSiteId: ref?.screenSiteId || site}, ref: {...ref, stateId:j.worldName}, audit,
           title: (j.displayTitle || j.journeyId) + ' · ' + (stops.length + 1) + ' · ' + title,
           image: asset(ref?.renderedPngPath), thumbnail: asset(ref?.thumbnailPngPath),
           device: screen?.device, width, height, scrolls: [],
-          x:0, y:0, size:1, w:width+20, h:height+20,
         }
         if (ref?.elementBoxesPbPath) frame.prepare = () => loadScreen(frame)
       }
-      stops.push({screen, frame, title, label, summary})
+      const next = j.steps[stops.length]
+      const previous = j.steps[stops.length-1]
+      // When the next action leaves the tab, keep the result of the last
+      // in-place edit in view. This is record context, never a button.
+      const subject = previous?.recordId && previous.screenSiteId === site &&
+        previous.targetScreenSiteId === site && !next?.controlId ? {recordId:previous.recordId, result:true} : null
+      if (next?.controlId && frame.ref.elementBoxesPbPath && !frame.boxes?.elements.length) {
+        frame.prepare = () => loadScreen(frame,true)
+      }
+      stops.push({screen, frame, title, label, summary, delayMs, next, subject, index:stops.length})
     }
     const startHasCapture = Boolean(j.startCaptures?.length || j.startRenderedPngPath)
     const start = pickJourneyCapture(j.startCaptures, j.startRenderedPngPath, mode)
@@ -194,7 +202,7 @@ export function journeys({graph, screens, asset, appearance, loadScreen, measure
       const stepHasCapture = Boolean(step.captures?.length || step.renderedPngPath)
       const capture = pickJourneyCapture(step.captures, step.renderedPngPath, mode)
       add(step.targetScreenSiteId, step.targetStateId || j.steps[i + 1]?.stateId,
-        step.humanLabel || step.actionName, capture, stepHasCapture, step.stateSummary)
+        step.humanLabel || step.actionName, capture, stepHasCapture, step.stateSummary, step.delayMs)
     }
     return { id: j.journeyId, title: j.displayTitle || j.journeyId, world:j.worldName, isTest:j.isTest, stops }
   })

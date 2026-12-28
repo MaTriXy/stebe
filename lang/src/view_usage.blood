@@ -1,0 +1,167 @@
+namespace stebe
+
+// Direct dependencies belong to a declaration. A screen includes the
+// dependencies of every component it draws, stopping at presentations.
+struct ViewReferences {
+    components: Set<str> = Set.new<str>(),
+    roles: Set<str> = Set.new<str>(),
+    copies: Set<str> = Set.new<str>(),
+}
+
+struct ViewUsage {
+    direct: Map<str, ViewReferences> = Map.new<str, ViewReferences>(),
+    sites: Map<str, ViewReferences> = Map.new<str, ViewReferences>(),
+}
+
+fn ViewUsage.references(usage: ViewUsage, owner: str) -> ViewReferences {
+    usage.direct.lookup(owner) ?? ViewReferences {}
+}
+
+priv fn ViewReferences.include(mut refs: ViewReferences, other: ViewReferences) {
+    for name in other.components.items_view() { let _ = refs.components.insert(name.clone()) }
+    for role in other.roles.items_view() { let _ = refs.roles.insert(role.clone()) }
+    for key in other.copies.items_view() { let _ = refs.copies.insert(key.clone()) }
+}
+
+priv fn ViewReferences.copy_key(mut refs: ViewReferences, path: str, copies: Map<str, str>) {
+    if copies.contains(path) { let _ = refs.copies.insert(path.clone()); return }
+    let parts = path.split(".")
+    if parts.len() > 2 {
+        let key = "${parts[0]}.${parts[1]}"
+        if copies.contains(key) { let _ = refs.copies.insert(move key) }
+    }
+}
+
+fn ViewReferences.arguments(mut refs: ViewReferences, args: Vec<ViewArg>, copies: Map<str, str>) {
+    for arg in args { refs.argument(arg, copies) }
+}
+
+priv fn ViewReferences.argument(mut refs: ViewReferences, arg: ViewArg, copies: Map<str, str>) {
+    for use in arg.uses { refs.copy_key(use.path, copies) }
+    if !arg.swipe_title.is_empty() { refs.copy_key(arg.swipe_title, copies) }
+    for message in arg.feedback { refs.copy_key(message.copy, copies) }
+}
+
+priv fn ViewReferences.call(mut refs: ViewReferences, m: StebeModule, idx: SymbolIndex, name: str, at: SourceSpan) {
+    for kind in ["component", "sheet"] {
+        let q = try { resolve_visible_symbol(idx, m, name, kind, at)? } catch { Problem { .. } => .None }
+        if q is .Some(target) { let _ = refs.components.insert(move target); return }
+    }
+}
+
+priv fn ViewReferences.role(mut refs: ViewReferences, m: StebeModule, idx: SymbolIndex, name: str, at: SourceSpan) {
+    let resolved = try { resolve_visible_symbol(idx, m, name, "role", at)? } catch { Problem { .. } => .None }
+    let _ = refs.roles.insert(resolved ?? name.clone())
+}
+
+priv fn collect_view_refs(node: ViewNode, m: StebeModule, idx: SymbolIndex, copies: Map<str, str>, mut refs: ViewReferences) {
+    if node.kind == "view" { refs.call(m, idx, node.name.text, node.name.span) }
+    if node.kind == "peerChoices" { refs.role(m, idx, node.peer_role.text, node.peer_role.span) }
+    refs.arguments(node.args, copies)
+    for md in node.mods {
+        if md.name.text == "role" && md.args.len() == 1 {
+            refs.role(m, idx, md.args[0].expr, md.args[0].span)
+        } else {
+            refs.arguments(md.args, copies)
+            if md.name.text == "buttonStyle" {
+                for arg in md.args {
+                    for use in arg.uses {
+                        if use.called { refs.call(m, idx, use.path, use.span) }
+                    }
+                }
+            }
+        }
+        for mc in md.children { collect_view_refs(mc, m, idx, copies, mut refs) }
+    }
+    for ch in node.children { collect_view_refs(ch, m, idx, copies, mut refs) }
+    for ec in node.else_children { collect_view_refs(ec, m, idx, copies, mut refs) }
+    for cl in node.extra_closures {
+        for ch in cl.children { collect_view_refs(ch, m, idx, copies, mut refs) }
+    }
+}
+
+priv fn ViewUsage.add_site(mut usage: ViewUsage, site: str, move refs: ViewReferences) {
+    let todo = [q.clone() for q in refs.components.items_view()]
+    let i = 0u64
+    while i < todo.len() {
+        let children = usage.references(todo[i])
+        i += 1
+        for child in children.components.items_view() {
+            if !refs.components.contains(child) { todo.push(child.clone()) }
+        }
+        refs.include(children)
+    }
+    usage.sites.insert(site.clone(), move refs)
+}
+
+fn compile_view_usage(modules: Vec<StebeModule>, idx: SymbolIndex, app: CheckedApp, sheets: Vec<SheetSite>) -> ViewUsage {
+    let usage = ViewUsage {}
+    let copies = build_copy_text_map(modules)
+    let tab_titles = Map.new<str, str>()
+    for m in modules {
+        for a in m.apps {
+            for tab in a.tabs { tab_titles.insert(tab.flow_ref.text.clone(), tab.title_expr.clone()) }
+        }
+        for c in m.components {
+            let refs = ViewReferences {}
+            collect_view_refs(c.body, m, idx, copies, mut refs)
+            for local in c.locals {
+                for use in local.uses { refs.copy_key(use.path, copies) }
+            }
+            usage.direct.insert("${m.name.text}.${c.name.text}", move refs)
+        }
+        for f in m.flows {
+            let flow = "${m.name.text}.${f.name.text}"
+            let refs = ViewReferences {}
+            for view in f.views {
+                let state = ViewReferences {}
+                collect_view_refs(view.body, m, idx, copies, mut state)
+                for act in f.actions {
+                    if act.title.is_empty() { continue }
+                    for source in act.from_states {
+                        if source.text == view.state_name.text { state.copy_key(act.title, copies) }
+                    }
+                }
+                refs.include(state)
+                usage.direct.insert("$flow.${view.state_name.text}", move state)
+            }
+            for alert in f.alerts {
+                refs.copy_key(alert.title_expr, copies)
+                refs.copy_key(alert.message_expr, copies)
+                for b in alert.buttons { refs.copy_key(b.label_expr, copies) }
+            }
+            usage.direct.insert(move flow, move refs)
+        }
+    }
+    for binding in app.bindings {
+        let ir = binding.ir
+        for view in binding.flow.views {
+            let state = view.state_name.text
+            let refs = usage.references("${binding.flow_qname}.$state")
+            refs.arguments(binding.args, copies)
+            if state == ir.initial_phase && tab_titles.lookup(ir.name) is .Some(title) {
+                refs.copy_key(title, copies)
+            }
+            usage.add_site("${ir.name}.$state", move refs)
+        }
+        for md in ir.modals {
+            if md.kind == "sheet" { continue }
+            let refs = ViewReferences {}
+            refs.copy_key(md.title_expr, copies)
+            refs.copy_key(md.message_expr, copies)
+            for b in md.buttons { refs.copy_key(b.label_expr, copies) }
+            usage.add_site(md.site_id(ir.name), move refs)
+        }
+    }
+    // A nested sheet can have a different title on every path. Attribute
+    // arguments to this invocation, not every screen using the same sheet.
+    for sheet in sheets {
+        let refs = ViewReferences {}
+        let _ = refs.components.insert(sheet.owner.clone())
+        for key in sheet.inputs.keys_view() {
+            if sheet.inputs.lookup(key) is .Some(value) { refs.argument(value, copies) }
+        }
+        usage.add_site(sheet.site, move refs)
+    }
+    move usage
+}

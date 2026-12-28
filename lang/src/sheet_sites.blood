@@ -15,7 +15,7 @@ struct SheetSite {
     module_index: u64,
     component_index: u64,
     origin: SheetOrigin,
-    inputs: Map<str, str> = Map.new<str, str>(),
+    inputs: Map<str, ViewArg> = Map.new<str, ViewArg>(),
 }
 
 priv fn resolve_sheet_site(index: SymbolIndex, m: StebeModule, name: str, at: SourceSpan,
@@ -48,7 +48,7 @@ fn compile_sheet_sites(modules: Vec<StebeModule>, index: SymbolIndex, app: Check
             // A flow may also present another flow, which has no sheet-local actions.
             let .Some(root) = resolve_sheet_site(index, modules[mi], md.target_component, binding.flow.name.span,
                                                   md.site_id(ir.name), ir.flow_qname, .Flow)? else { continue }
-            for arg in md.present_args { root.inputs.insert(arg.label.clone(), arg.expr.clone()) }
+            for arg in md.present_args { root.inputs.insert(arg.label.clone(), arg.clone()) }
             sites.push(move root)
         }
     }
@@ -76,7 +76,7 @@ fn compile_sheet_sites(modules: Vec<StebeModule>, index: SymbolIndex, app: Check
                 fail err(action.target.span, "E_SHEET_REF", "unknown sheet '${action.target.text}'")
             }
             for arg in action.args {
-                let value = if arg.expr == action.input.text { arg.expr.clone() } else { parent.inputs.lookup(arg.expr) ?? arg.expr.clone() }
+                let value = if arg.expr == action.input.text { arg.clone() } else { parent.inputs.lookup(arg.expr) ?? arg.clone() }
                 child.inputs.insert(arg.label.clone(), move value)
             }
             sites.push(move child)
