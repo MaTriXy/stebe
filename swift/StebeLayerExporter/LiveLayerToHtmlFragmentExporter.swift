@@ -325,6 +325,19 @@ public struct ResolvedComponentInstanceBounds: Sendable, Equatable {
     }
 }
 
+public struct ResolvedSemanticAnchor: Sendable, Equatable {
+    public let semanticId: String
+    public let framePt: CGRect
+
+    public init(
+        semanticId: String,
+        framePt: CGRect
+    ) {
+        self.semanticId = semanticId
+        self.framePt = framePt
+    }
+}
+
 public struct ResolvedTextBounds: Sendable, Equatable {
     public let text: String
     public let copyKey: String
@@ -384,6 +397,7 @@ public final class LiveCaptureCollectorBox {
     public var componentBounds: [ResolvedComponentInstanceBounds] = []
     public var trackedTexts: [ResolvedTextBounds] = []
     public var trackedControls: [ResolvedControlBounds] = []
+    public var semanticAnchors: [ResolvedSemanticAnchor] = []
     public var lastRootOriginPt: CGPoint = .zero
     public init() {}
 
@@ -393,6 +407,7 @@ public final class LiveCaptureCollectorBox {
         componentBounds = []
         trackedTexts = []
         trackedControls = []
+        semanticAnchors = []
         lastRootOriginPt = .zero
     }
 
@@ -415,6 +430,10 @@ public final class LiveCaptureCollectorBox {
 
     public func updateTrackedControls(_ controls: [ResolvedControlBounds]) {
         trackedControls = controls
+    }
+
+    public func updateSemanticAnchors(_ anchors: [ResolvedSemanticAnchor]) {
+        semanticAnchors = anchors
     }
 }
 
@@ -1586,6 +1605,12 @@ public final class LiveLayerToHtmlFragmentExporter {
             return text
         }
         var initialTrackedControls = activeCollector?.trackedControls ?? []
+        let initialSemanticAnchors: [ResolvedSemanticAnchor] = (activeCollector?.semanticAnchors ?? []).map { anchor in
+            guard sheet != nil else { return anchor }
+            return ResolvedSemanticAnchor(semanticId: anchor.semanticId, framePt: windowRect(anchor.framePt))
+        }
+        var activeSemanticAnchors = initialSemanticAnchors
+        var consumedSemanticAnchors = Set<Int>()
         var consumedTextLayoutIndices = Set<Int>()
         var clippedTextLayoutIndices = Set<Int>()
         let primaryScroll = findPrimaryVerticalScrollView(in: foregroundRootView)
@@ -1653,6 +1678,45 @@ public final class LiveLayerToHtmlFragmentExporter {
                 }
             }
             return false
+        }
+
+        func takeSemanticAnchorId(for rectPt: CGRect) -> String? {
+            guard !rectPt.isEmpty, !activeSemanticAnchors.isEmpty else { return nil }
+            var bestIdx: Int?
+            var bestScore: Double = 0
+            let rectArea = max(1.0, Double(rectPt.width * rectPt.height))
+            let rectCenter = CGPoint(x: rectPt.midX, y: rectPt.midY)
+            for (idx, anchor) in activeSemanticAnchors.enumerated() {
+                if consumedSemanticAnchors.contains(idx) { continue }
+                let candidate = anchor.framePt
+                if candidate.isEmpty { continue }
+                let intersection = rectPt.intersection(candidate)
+                let intersectionArea = intersection.isNull ? 0.0 : max(0.0, Double(intersection.width * intersection.height))
+                let candidateArea = max(1.0, Double(candidate.width * candidate.height))
+                let iou = intersectionArea / max(1.0, rectArea + candidateArea - intersectionArea)
+                let areaRatio = min(rectArea, candidateArea) / max(rectArea, candidateArea)
+                let containsCenter = candidate.insetBy(dx: -2.0, dy: -2.0).contains(rectCenter)
+                let centerAligned = abs(rectPt.midX - candidate.midX) <= 2.0 && abs(rectPt.midY - candidate.midY) <= 2.0
+                let score: Double
+                if iou >= 0.50 {
+                    score = iou
+                } else if containsCenter && areaRatio >= 0.65 {
+                    score = 0.45 + iou * 0.5
+                } else if centerAligned && areaRatio >= 0.50 {
+                    score = 0.50 + areaRatio * 0.4
+                } else {
+                    continue
+                }
+                if score > bestScore {
+                    bestScore = score
+                    bestIdx = idx
+                }
+            }
+            if let bestIdx {
+                consumedSemanticAnchors.insert(bestIdx)
+                return activeSemanticAnchors[bestIdx].semanticId
+            }
+            return nil
         }
 
         func matchComponentInstanceId(for rectPt: CGRect, isFixedChrome: Bool = false) -> String {
@@ -2046,9 +2110,10 @@ public final class LiveLayerToHtmlFragmentExporter {
                         : "ELEMENT_TEXT_SOURCE_KIND_EDITABLE_COPY"
                 }()
 
+                let resolvedNodeId = takeSemanticAnchorId(for: reportedBoxRect) ?? nodeId
                 emittedElementBoxes.append(
                     ProtoRenderedElementBox(
-                        node_id: nodeId,
+                        node_id: resolvedNodeId,
                         parent_node_id: (meta?.parentNodeId.isEmpty == false) ? meta!.parentNodeId : parentNodeId,
                         frame_pt: ProtoRectPoints(rect: reportedBoxRect),
                         swift_component_name: componentName,
@@ -2128,9 +2193,10 @@ public final class LiveLayerToHtmlFragmentExporter {
                 let centre = CGPoint(x: r.midX, y: r.midY)
                 guard r.width > 1, r.height > 1, viewport.intersects(r) else { continue }
                 let interactive = ctrl.isEnabled && viewport.contains(centre) && !hitInterceptedByTabBar(r)
+                let resolvedControlId = takeSemanticAnchorId(for: r) ?? nextNodeId(nil)
                 emittedElementBoxes.append(
                     ProtoRenderedElementBox(
-                        node_id: nextNodeId(nil),
+                        node_id: resolvedControlId,
                         parent_node_id: "",
                         frame_pt: ProtoRectPoints(rect: r),
                         swift_component_name: inToolbar ? "_UIBarButtonItem" : "SwiftUI.Control",
@@ -2192,6 +2258,7 @@ public final class LiveLayerToHtmlFragmentExporter {
         )
         var scrollRegions: [ProtoScrollRegionCapture] = []
         var extraPngImages: [(filename: String, image: UIImage)] = []
+        let initialConsumedSemanticAnchors = consumedSemanticAnchors
 
         if let sv = primaryScroll {
             let viewportInActive = sv.convert(sv.bounds, to: activeWindow)
@@ -2311,6 +2378,12 @@ public final class LiveLayerToHtmlFragmentExporter {
                     )
 
                     if let activeCollector {
+                        activeSemanticAnchors = activeCollector.semanticAnchors.map { anchor in
+                            sheet == nil
+                                ? anchor
+                                : ResolvedSemanticAnchor(semanticId: anchor.semanticId, framePt: windowRect(anchor.framePt))
+                        }
+                        consumedSemanticAnchors = []
                         // Root preferences flatten the scroll content and its siblings.
                         // Outside the scroll clip only keep anchors that stayed put
                         // when we observed the next viewport. Do this before using
@@ -2428,7 +2501,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                             seenContentText.append((trimmed, tt.componentInstanceId, unscrolled.minX, unscrolled.minY))
                             emittedElementBoxes.append(
                                 ProtoRenderedElementBox(
-                                    node_id: nextNodeId(nil),
+                                    node_id: takeSemanticAnchorId(for: observation.frame) ?? nextNodeId(nil),
                                     parent_node_id: "",
                                     frame_pt: ProtoRectPoints(rect: observation.frame),
                                     swift_component_name: "SwiftUI.Text",
@@ -2516,6 +2589,9 @@ public final class LiveLayerToHtmlFragmentExporter {
                 )
             }
         }
+
+        activeSemanticAnchors = initialSemanticAnchors
+        consumedSemanticAnchors = initialConsumedSemanticAnchors
 
         let topSafeFloorPt: CGFloat = job.deviceProfile.safeAreaInsetsPt.top > 0
             ? CGFloat(max(0, job.deviceProfile.safeAreaInsetsPt.top - 8.0))
@@ -2612,7 +2688,7 @@ public final class LiveLayerToHtmlFragmentExporter {
 
             foregroundVisibleTextLayoutIndices.insert(idx)
             consumedTextLayoutIndices.insert(idx)
-            let nodeId = nextNodeId(nil)
+            let nodeId = takeSemanticAnchorId(for: r) ?? nextNodeId(nil)
             let boxText = !finalText.isEmpty
                 ? finalText
                 : (entry.isTruncated ? "…" : (entryClipped ? "[clipped text]" : "SwiftUI.Text"))
@@ -2667,7 +2743,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 return iou >= 0.35 || (interArea / rArea) >= 0.70 || (interArea / exArea) >= 0.70
             }
             if alreadyCovered { continue }
-            let nodeId = nextNodeId(nil)
+            let nodeId = takeSemanticAnchorId(for: r) ?? nextNodeId(nil)
             emittedElementBoxes.append(
                 ProtoRenderedElementBox(
                     node_id: nodeId,
@@ -2715,7 +2791,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             let boxText = (!isToolbarButton && (overlapsEmittedText || (item.isImageOnly && item.uiLabelText == nil)))
                 ? ""
                 : (item.uiLabelText ?? item.accessibilityLabel).trimmingCharacters(in: .whitespacesAndNewlines)
-            let nodeId = nextNodeId(item.metadata?.nodeId)
+            let nodeId = takeSemanticAnchorId(for: framePt) ?? nextNodeId(item.metadata?.nodeId)
             let itemCopyKey = boxText.isEmpty ? "" : item.metadata?.copyKey ?? ""
             emittedElementBoxes.append(
                 ProtoRenderedElementBox(

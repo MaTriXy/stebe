@@ -1,0 +1,845 @@
+/// Executable iOS Simulator build, Swift typecheck, optical redline, and copy-catalog hot-patch pipeline.
+/// Every external tool call returns a typed result struct; no stringly status parsing and no regexes.
+namespace stebe.swift
+
+/// Closed failure classification for an external tool invocation.
+@derive(Copy, Eq, Show)
+pub enum ToolFailureKind {
+    None
+    Spawn
+    NonZero
+    TimedOut
+    FileSystem
+}
+
+/// Closed failure classification for copy-catalog hot patching.
+@derive(Copy, Eq, Show)
+pub enum CopyCatalogFailureKind {
+    None
+    Io
+    InvalidJson
+}
+
+/// Typed outcome of one spawned process invocation.
+struct ProcessRunResult {
+    priv started: bool
+    priv succeeded: bool
+    priv timed_out: bool
+    priv exit: std.sys.Exit
+    priv stdout: str
+    priv stderr: str
+    priv elapsed_ms: u64
+    priv elapsed_ns: u64
+    priv failure: ToolFailureKind
+    priv failure_message: str
+}
+
+/// Run a captured command and classify its outcome without parsing exit strings.
+priv fn run_tool_process(cmd: std.sys.Command) -> ProcessRunResult needs { std.sys.Process } {
+    let start_ns = std.perf.now_ns()
+    let outcome = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => {
+            let failure = if output.timed_out { ToolFailureKind.TimedOut } else { ToolFailureKind.NonZero }
+            let message = if output.timed_out { "process timed out" } else { "process exited with a non-zero status" }
+            return ProcessRunResult {
+                started: true,
+                succeeded: false,
+                timed_out: output.timed_out,
+                exit: output.status,
+                stdout: output.stdout.clone(),
+                stderr: output.stderr.clone(),
+                elapsed_ms: output.elapsed_ms,
+                elapsed_ns: std.perf.now_ns() - start_ns,
+                failure: failure,
+                failure_message: message,
+            }
+        }
+        std.sys.IoError { path, kind } => {
+            let message = "${path}: ${std.sys.IoKind.message(kind)}"
+            return ProcessRunResult {
+                started: false,
+                succeeded: false,
+                timed_out: false,
+                exit: std.sys.Exit.Unknown,
+                stdout: "",
+                stderr: message.clone(),
+                elapsed_ms: 0u64,
+                elapsed_ns: std.perf.now_ns() - start_ns,
+                failure: ToolFailureKind.Spawn,
+                failure_message: message,
+            }
+        }
+    }
+    ProcessRunResult {
+        started: true,
+        succeeded: true,
+        timed_out: outcome.timed_out,
+        exit: outcome.status,
+        stdout: outcome.stdout.clone(),
+        stderr: outcome.stderr.clone(),
+        elapsed_ms: outcome.elapsed_ms,
+        elapsed_ns: std.perf.now_ns() - start_ns,
+        failure: ToolFailureKind.None,
+        failure_message: "",
+    }
+}
+
+/// Resolve the installed iOS Simulator SDK path via xcrun.
+priv fn resolve_ios_simulator_sdk() -> ProcessRunResult needs { std.sys.Process } {
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "--sdk")
+    std.sys.arg(mut cmd, "iphonesimulator")
+    std.sys.arg(mut cmd, "--show-sdk-path")
+    run_tool_process(cmd)
+}
+
+/// Typed configuration for iOS Simulator Swift typechecking.
+@derive(Eq)
+pub struct TypecheckConfig {
+    pub module_name: str
+    pub deployment_target: str
+    pub swift_version: str
+    pub parse_as_library: bool
+    pub defines: Vec<str>
+    pub include_paths: Vec<str>
+    pub working_directory: str
+    pub timeout_ms: u64
+}
+
+/// Default iOS 27 Simulator typecheck configuration for one Swift module.
+pub fn TypecheckConfig.ios_simulator(module_name: str) -> TypecheckConfig {
+    TypecheckConfig {
+        module_name: module_name.clone(),
+        deployment_target: "27.0",
+        swift_version: "6",
+        parse_as_library: true,
+        defines: Vec.new<str>(),
+        include_paths: Vec.new<str>(),
+        working_directory: "",
+        timeout_ms: 0u64,
+    }
+}
+
+/// Typed result of `xcrun swiftc -typecheck` against the iOS Simulator SDK.
+pub struct TypecheckResult {
+    pub succeeded: bool
+    pub started: bool
+    pub timed_out: bool
+    pub exit: std.sys.Exit
+    pub failure: ToolFailureKind
+    pub failure_message: str
+    pub stdout: str
+    pub stderr: str
+    pub elapsed_ms: u64
+    pub elapsed_ns: u64
+    pub source_count: u64
+    pub module_name: str
+    pub sdk_path: str
+    pub target_triple: str
+}
+
+/// Typecheck Swift sources for arm64 iOS 27 Simulator using real `xcrun swiftc`.
+pub fn typecheck_swift_sources(sources: Vec<str>, config: TypecheckConfig) -> TypecheckResult needs { std.sys.Process } {
+    let start_ns = std.perf.now_ns()
+    let target = "arm64-apple-ios${config.deployment_target}-simulator"
+    let source_count = sources.len()
+    if source_count == 0u64 {
+        return TypecheckResult {
+            succeeded: false,
+            started: false,
+            timed_out: false,
+            exit: std.sys.Exit.Unknown,
+            failure: ToolFailureKind.Spawn,
+            failure_message: "no Swift sources supplied",
+            stdout: "",
+            stderr: "",
+            elapsed_ms: 0u64,
+            elapsed_ns: std.perf.now_ns() - start_ns,
+            source_count: 0u64,
+            module_name: config.module_name.clone(),
+            sdk_path: "",
+            target_triple: target.clone(),
+        }
+    }
+    let sdk_run = resolve_ios_simulator_sdk()
+    if !sdk_run.succeeded {
+        let reason = "failed to resolve iOS Simulator SDK: ${sdk_run.failure_message}"
+        return TypecheckResult {
+            succeeded: false,
+            started: sdk_run.started,
+            timed_out: sdk_run.timed_out,
+            exit: sdk_run.exit,
+            failure: sdk_run.failure,
+            failure_message: move reason,
+            stdout: sdk_run.stdout.clone(),
+            stderr: sdk_run.stderr.clone(),
+            elapsed_ms: sdk_run.elapsed_ms,
+            elapsed_ns: std.perf.now_ns() - start_ns,
+            source_count: source_count,
+            module_name: config.module_name.clone(),
+            sdk_path: "",
+            target_triple: target.clone(),
+        }
+    }
+    let sdk_path = sdk_run.stdout.trim().clone()
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "--sdk")
+    std.sys.arg(mut cmd, "iphonesimulator")
+    std.sys.arg(mut cmd, "swiftc")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, sdk_path)
+    std.sys.arg(mut cmd, "-target")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, "-swift-version")
+    std.sys.arg(mut cmd, config.swift_version)
+    if config.parse_as_library {
+        std.sys.arg(mut cmd, "-parse-as-library")
+    }
+    for define in config.defines {
+        std.sys.arg(mut cmd, "-D")
+        std.sys.arg(mut cmd, define)
+    }
+    for include_path in config.include_paths {
+        std.sys.arg(mut cmd, "-I")
+        std.sys.arg(mut cmd, include_path)
+    }
+    if !config.working_directory.is_empty() {
+        std.sys.in_dir(mut cmd, config.working_directory)
+    }
+    if config.timeout_ms > 0u64 {
+        std.sys.timeout(mut cmd, config.timeout_ms * 1000000u64)
+    }
+    std.sys.arg(mut cmd, "-module-name")
+    std.sys.arg(mut cmd, config.module_name)
+    std.sys.arg(mut cmd, "-typecheck")
+    for source in sources {
+        std.sys.arg(mut cmd, source)
+    }
+    let run = run_tool_process(cmd)
+    TypecheckResult {
+        succeeded: run.succeeded,
+        started: run.started,
+        timed_out: run.timed_out,
+        exit: run.exit,
+        failure: run.failure,
+        failure_message: run.failure_message.clone(),
+        stdout: run.stdout.clone(),
+        stderr: run.stderr.clone(),
+        elapsed_ms: run.elapsed_ms,
+        elapsed_ns: std.perf.now_ns() - start_ns,
+        source_count: source_count,
+        module_name: config.module_name.clone(),
+        sdk_path: move sdk_path,
+        target_triple: target.clone(),
+    }
+}
+
+/// Typed result of compiling the standalone optical redline binary.
+pub struct OpticalCompileResult {
+    pub succeeded: bool
+    pub started: bool
+    pub timed_out: bool
+    pub exit: std.sys.Exit
+    pub failure: ToolFailureKind
+    pub failure_message: str
+    pub stdout: str
+    pub stderr: str
+    pub elapsed_ms: u64
+    pub elapsed_ns: u64
+    pub source_path: str
+    pub output_binary: str
+}
+
+/// Compile `optical_redline.swift` to a native macOS binary with `xcrun swiftc -O`.
+pub fn compile_optical_redline(source_path: str, output_binary: str) -> OpticalCompileResult needs { std.sys.Process, std.sys.Fs } {
+    let start_ns = std.perf.now_ns()
+    let parent = std.path.parent(output_binary) ?? ""
+    if !parent.is_empty() {
+        let create_failure: Option<str> = try {
+            let _ = std.sys.Fs.make_dir_all(parent)?
+            std.Option.None
+        } catch {
+            std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+        }
+        if create_failure is .Some(reason) {
+            return OpticalCompileResult {
+                succeeded: false,
+                started: false,
+                timed_out: false,
+                exit: std.sys.Exit.Unknown,
+                failure: ToolFailureKind.FileSystem,
+                failure_message: move reason,
+                stdout: "",
+                stderr: "",
+                elapsed_ms: 0u64,
+                elapsed_ns: std.perf.now_ns() - start_ns,
+                source_path: source_path.clone(),
+                output_binary: output_binary.clone(),
+            }
+        }
+    }
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "swiftc")
+    std.sys.arg(mut cmd, "-O")
+    std.sys.arg(mut cmd, source_path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, output_binary)
+    let run = run_tool_process(cmd)
+    OpticalCompileResult {
+        succeeded: run.succeeded,
+        started: run.started,
+        timed_out: run.timed_out,
+        exit: run.exit,
+        failure: run.failure,
+        failure_message: run.failure_message.clone(),
+        stdout: run.stdout.clone(),
+        stderr: run.stderr.clone(),
+        elapsed_ms: run.elapsed_ms,
+        elapsed_ns: std.perf.now_ns() - start_ns,
+        source_path: source_path.clone(),
+        output_binary: output_binary.clone(),
+    }
+}
+
+/// Typed request for running the optical redline over an export directory.
+@derive(Eq)
+pub struct OpticalRedlineRequest {
+    pub binary_path: str
+    pub export_dir: str
+    pub output_png_path: str
+    pub columns: u64
+    pub report_json_path: str
+    pub build_id: str
+    pub expected_screens_path: str
+    pub expected_appearances: str
+    pub timeout_ms: u64
+}
+
+/// Standard optical redline request with four columns and no optional reports.
+pub fn OpticalRedlineRequest.standard(
+    binary_path: str,
+    export_dir: str,
+    output_png_path: str,
+) -> OpticalRedlineRequest {
+    OpticalRedlineRequest {
+        binary_path: binary_path.clone(),
+        export_dir: export_dir.clone(),
+        output_png_path: output_png_path.clone(),
+        columns: 4u64,
+        report_json_path: "",
+        build_id: "",
+        expected_screens_path: "",
+        expected_appearances: "",
+        timeout_ms: 0u64,
+    }
+}
+
+/// Typed result of executing the optical redline binary.
+pub struct OpticalRedlineResult {
+    pub succeeded: bool
+    pub started: bool
+    pub timed_out: bool
+    pub exit: std.sys.Exit
+    pub failure: ToolFailureKind
+    pub failure_message: str
+    pub stdout: str
+    pub stderr: str
+    pub elapsed_ms: u64
+    pub elapsed_ns: u64
+    pub output_png_path: str
+    pub report_json_path: str
+}
+
+/// Execute the native optical redline and return its typed process result.
+pub fn run_optical_redline(request: OpticalRedlineRequest) -> OpticalRedlineResult needs { std.sys.Process } {
+    let start_ns = std.perf.now_ns()
+    let cmd = std.sys.command(request.binary_path)
+    std.sys.arg(mut cmd, request.export_dir)
+    std.sys.arg(mut cmd, request.output_png_path)
+    std.sys.arg(mut cmd, "${request.columns}")
+    if !request.report_json_path.is_empty() {
+        std.sys.arg(mut cmd, "--report-json")
+        std.sys.arg(mut cmd, request.report_json_path)
+    }
+    if !request.build_id.is_empty() {
+        std.sys.arg(mut cmd, "--build-id")
+        std.sys.arg(mut cmd, request.build_id)
+    }
+    if !request.expected_screens_path.is_empty() {
+        std.sys.arg(mut cmd, "--expected-screens")
+        std.sys.arg(mut cmd, request.expected_screens_path)
+    }
+    if !request.expected_appearances.is_empty() {
+        std.sys.arg(mut cmd, "--expected-appearances")
+        std.sys.arg(mut cmd, request.expected_appearances)
+    }
+    if request.timeout_ms > 0u64 {
+        std.sys.timeout(mut cmd, request.timeout_ms * 1000000u64)
+    }
+    let run = run_tool_process(cmd)
+    OpticalRedlineResult {
+        succeeded: run.succeeded,
+        started: run.started,
+        timed_out: run.timed_out,
+        exit: run.exit,
+        failure: run.failure,
+        failure_message: run.failure_message.clone(),
+        stdout: run.stdout.clone(),
+        stderr: run.stderr.clone(),
+        elapsed_ms: run.elapsed_ms,
+        elapsed_ns: std.perf.now_ns() - start_ns,
+        output_png_path: request.output_png_path.clone(),
+        report_json_path: request.report_json_path.clone(),
+    }
+}
+
+/// Typed request for compiling a runnable iOS Simulator `.app` bundle.
+@derive(Eq)
+pub struct IosSimAppRequest {
+    pub swift_sources: Vec<str>
+    pub module_name: str
+    pub bundle_identifier: str
+    pub output_app_path: str
+    pub deployment_target: str
+    pub swift_version: str
+    pub parse_as_library: bool
+    pub defines: Vec<str>
+    pub include_paths: Vec<str>
+    pub extra_flags: Vec<str>
+    pub working_directory: str
+    pub timeout_ms: u64
+}
+
+/// Default iOS 27 Simulator app build request for one module.
+pub fn IosSimAppRequest.ios27(
+    module_name: str,
+    bundle_identifier: str,
+    output_app_path: str,
+    swift_sources: Vec<str>,
+) -> IosSimAppRequest {
+    IosSimAppRequest {
+        swift_sources: swift_sources.clone(),
+        module_name: module_name.clone(),
+        bundle_identifier: bundle_identifier.clone(),
+        output_app_path: output_app_path.clone(),
+        deployment_target: "27.0",
+        swift_version: "6",
+        parse_as_library: true,
+        defines: Vec.new<str>(),
+        include_paths: Vec.new<str>(),
+        extra_flags: Vec.new<str>(),
+        working_directory: "",
+        timeout_ms: 0u64,
+    }
+}
+
+/// Typed result of building and signing an iOS Simulator `.app` bundle.
+pub struct IosSimAppResult {
+    pub succeeded: bool
+    pub started: bool
+    pub timed_out: bool
+    pub exit: std.sys.Exit
+    pub failure: ToolFailureKind
+    pub failure_message: str
+    pub stdout: str
+    pub stderr: str
+    pub elapsed_ms: u64
+    pub elapsed_ns: u64
+    pub compile_elapsed_ms: u64
+    pub sign_elapsed_ms: u64
+    pub app_path: str
+    pub executable_path: str
+    pub bundle_identifier: str
+    pub signed: bool
+    pub source_count: u64
+}
+
+priv fn ios_sim_info_plist(module_name: str, bundle_identifier: str, deployment_target: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleExecutable</key><string>${module_name}</string>\n<key>CFBundleIdentifier</key><string>${bundle_identifier}</string>\n<key>CFBundleName</key><string>${module_name}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n<key>CFBundleShortVersionString</key><string>1.0</string>\n<key>MinimumOSVersion</key><string>${deployment_target}</string>\n<key>UIDeviceFamily</key><array><integer>1</integer></array>\n<key>UILaunchScreen</key><dict/>\n<key>UIApplicationSceneManifest</key><dict>\n<key>UIApplicationSupportsMultipleScenes</key><false/>\n</dict>\n</dict></plist>\n"
+}
+
+priv fn ios_sim_app_failure_result(
+    request: IosSimAppRequest,
+    start_ns: u64,
+    started: bool,
+    timed_out: bool,
+    exit: std.sys.Exit,
+    failure: ToolFailureKind,
+    failure_message: str,
+    stdout: str,
+    stderr: str,
+    compile_elapsed_ms: u64,
+    sign_elapsed_ms: u64,
+    executable_path: str,
+    signed: bool,
+) -> IosSimAppResult {
+    IosSimAppResult {
+        succeeded: false,
+        started: started,
+        timed_out: timed_out,
+        exit: exit,
+        failure: failure,
+        failure_message: failure_message.clone(),
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        elapsed_ms: (std.perf.now_ns() - start_ns) / 1000000u64,
+        elapsed_ns: std.perf.now_ns() - start_ns,
+        compile_elapsed_ms: compile_elapsed_ms,
+        sign_elapsed_ms: sign_elapsed_ms,
+        app_path: request.output_app_path.clone(),
+        executable_path: executable_path.clone(),
+        bundle_identifier: request.bundle_identifier.clone(),
+        signed: signed,
+        source_count: request.swift_sources.len(),
+    }
+}
+
+/// Compile Swift sources into a signed iOS 27 Simulator `.app` bundle without booting a simulator.
+pub fn build_ios_sim_app(request: IosSimAppRequest) -> IosSimAppResult needs { std.sys.Process, std.sys.Fs } {
+    let start_ns = std.perf.now_ns()
+    let source_count = request.swift_sources.len()
+    if source_count == 0u64 || request.module_name.is_empty() || request.output_app_path.is_empty() {
+        return ios_sim_app_failure_result(
+            request,
+            start_ns,
+            false,
+            false,
+            std.sys.Exit.Unknown,
+            ToolFailureKind.Spawn,
+            "source list, module name, and output app path are required",
+            "",
+            "",
+            0u64,
+            0u64,
+            "",
+            false,
+        )
+    }
+    let mkdir_failure: Option<str> = try {
+        let _ = std.sys.Fs.make_dir_all(request.output_app_path)?
+        std.Option.None
+    } catch {
+        std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+    }
+    if mkdir_failure is .Some(reason) {
+        return ios_sim_app_failure_result(
+            request,
+            start_ns,
+            false,
+            false,
+            std.sys.Exit.Unknown,
+            ToolFailureKind.FileSystem,
+            reason,
+            "",
+            "",
+            0u64,
+            0u64,
+            "",
+            false,
+        )
+    }
+    let executable_path = std.path.join(request.output_app_path, request.module_name)
+    let plist_path = std.path.join(request.output_app_path, "Info.plist")
+    let plist = ios_sim_info_plist(request.module_name, request.bundle_identifier, request.deployment_target)
+    let write_failure: Option<str> = try {
+        let _ = std.sys.Fs.write(plist_path, std.bytes.of_str(plist))?
+        std.Option.None
+    } catch {
+        std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+    }
+    if write_failure is .Some(reason) {
+        return ios_sim_app_failure_result(
+            request,
+            start_ns,
+            false,
+            false,
+            std.sys.Exit.Unknown,
+            ToolFailureKind.FileSystem,
+            reason,
+            "",
+            "",
+            0u64,
+            0u64,
+            executable_path,
+            false,
+        )
+    }
+    let sdk_run = resolve_ios_simulator_sdk()
+    if !sdk_run.succeeded {
+        let reason = "failed to resolve iOS Simulator SDK: ${sdk_run.failure_message}"
+        return ios_sim_app_failure_result(
+            request,
+            start_ns,
+            sdk_run.started,
+            sdk_run.timed_out,
+            sdk_run.exit,
+            sdk_run.failure,
+            reason,
+            sdk_run.stdout,
+            sdk_run.stderr,
+            0u64,
+            0u64,
+            executable_path,
+            false,
+        )
+    }
+    let sdk_path = sdk_run.stdout.trim().clone()
+    let target = "arm64-apple-ios${request.deployment_target}-simulator"
+    let cmd = std.sys.command("xcrun")
+    std.sys.arg(mut cmd, "--sdk")
+    std.sys.arg(mut cmd, "iphonesimulator")
+    std.sys.arg(mut cmd, "swiftc")
+    std.sys.arg(mut cmd, "-sdk")
+    std.sys.arg(mut cmd, sdk_path)
+    std.sys.arg(mut cmd, "-target")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, "-swift-version")
+    std.sys.arg(mut cmd, request.swift_version)
+    if request.parse_as_library {
+        std.sys.arg(mut cmd, "-parse-as-library")
+    }
+    for define in request.defines {
+        std.sys.arg(mut cmd, "-D")
+        std.sys.arg(mut cmd, define)
+    }
+    for include_path in request.include_paths {
+        std.sys.arg(mut cmd, "-I")
+        std.sys.arg(mut cmd, include_path)
+    }
+    for extra_flag in request.extra_flags {
+        std.sys.arg(mut cmd, extra_flag)
+    }
+    if !request.working_directory.is_empty() {
+        std.sys.in_dir(mut cmd, request.working_directory)
+    }
+    if request.timeout_ms > 0u64 {
+        std.sys.timeout(mut cmd, request.timeout_ms * 1000000u64)
+    }
+    std.sys.arg(mut cmd, "-Onone")
+    std.sys.arg(mut cmd, "-module-name")
+    std.sys.arg(mut cmd, request.module_name)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, executable_path)
+    for source in request.swift_sources {
+        std.sys.arg(mut cmd, source)
+    }
+    let compile_run = run_tool_process(cmd)
+    if !compile_run.succeeded {
+        return ios_sim_app_failure_result(
+            request,
+            start_ns,
+            compile_run.started,
+            compile_run.timed_out,
+            compile_run.exit,
+            compile_run.failure,
+            compile_run.failure_message,
+            compile_run.stdout,
+            compile_run.stderr,
+            compile_run.elapsed_ms,
+            0u64,
+            executable_path,
+            false,
+        )
+    }
+    let sign = std.sys.command("codesign")
+    std.sys.arg(mut sign, "-s")
+    std.sys.arg(mut sign, "-")
+    std.sys.arg(mut sign, "--force")
+    std.sys.arg(mut sign, request.output_app_path)
+    let sign_run = run_tool_process(sign)
+    if !sign_run.succeeded {
+        return ios_sim_app_failure_result(
+            request,
+            start_ns,
+            sign_run.started,
+            sign_run.timed_out,
+            sign_run.exit,
+            sign_run.failure,
+            "codesign failed: ${sign_run.failure_message}",
+            sign_run.stdout,
+            sign_run.stderr,
+            compile_run.elapsed_ms,
+            sign_run.elapsed_ms,
+            executable_path,
+            false,
+        )
+    }
+    let total_ns = std.perf.now_ns() - start_ns
+    IosSimAppResult {
+        succeeded: true,
+        started: true,
+        timed_out: false,
+        exit: compile_run.exit,
+        failure: ToolFailureKind.None,
+        failure_message: "",
+        stdout: compile_run.stdout.clone(),
+        stderr: compile_run.stderr.clone(),
+        elapsed_ms: total_ns / 1000000u64,
+        elapsed_ns: total_ns,
+        compile_elapsed_ms: compile_run.elapsed_ms,
+        sign_elapsed_ms: sign_run.elapsed_ms,
+        app_path: request.output_app_path.clone(),
+        executable_path: executable_path,
+        bundle_identifier: request.bundle_identifier.clone(),
+        signed: true,
+        source_count: source_count,
+    }
+}
+
+@derive(Eq)
+pub struct CopyCatalogPatchRequest {
+    pub catalog_path: str
+    pub deck: str
+    pub key: str
+    pub template: str
+}
+
+@derive(std.Json)
+struct CopyCatalogDocument {
+    priv schema_version: u64
+    priv decks: Map<str, Map<str, str>>
+}
+
+/// Typed result of a Tier 0 copy-catalog update with measured wall-clock latency.
+pub struct CopyCatalogPatchResult {
+    pub succeeded: bool
+    pub changed: bool
+    pub created_deck: bool
+    pub created_key: bool
+    pub previous: Option<str>
+    pub deck: str
+    pub key: str
+    pub template: str
+    pub catalog_path: str
+    pub bytes_written: u64
+    pub elapsed_ns: u64
+    pub elapsed_ms: u64
+    pub failure: CopyCatalogFailureKind
+    pub failure_message: str
+}
+
+priv fn copy_catalog_failure(
+    request: CopyCatalogPatchRequest,
+    start_ns: u64,
+    failure: CopyCatalogFailureKind,
+    failure_message: str,
+) -> CopyCatalogPatchResult {
+    let elapsed_ns = std.perf.now_ns() - start_ns
+    CopyCatalogPatchResult {
+        succeeded: false,
+        changed: false,
+        created_deck: false,
+        created_key: false,
+        previous: .None,
+        deck: request.deck.clone(),
+        key: request.key.clone(),
+        template: request.template.clone(),
+        catalog_path: request.catalog_path.clone(),
+        bytes_written: 0u64,
+        elapsed_ns: elapsed_ns,
+        elapsed_ms: elapsed_ns / 1000000u64,
+        failure: failure,
+        failure_message: failure_message.clone(),
+    }
+}
+
+/// Update one copy template in `copy_catalog.json` without invoking swiftc; preserves order and reports latency.
+pub fn patch_copy_catalog(request: CopyCatalogPatchRequest) -> CopyCatalogPatchResult needs { std.sys.Fs } {
+    let start_ns = std.perf.now_ns()
+    let catalog_path = request.catalog_path.clone()
+    let deck = request.deck.clone()
+    let key = request.key.clone()
+    let template = request.template.clone()
+    let text = try { std.sys.Fs.read_text(catalog_path)? } catch {
+        std.sys.IoError { path, kind } => {
+            let reason = "${path}: ${std.sys.IoKind.message(kind)}"
+            return copy_catalog_failure(request, start_ns, CopyCatalogFailureKind.Io, reason)
+        }
+        std.Malformed { at } => {
+            let reason = "copy catalog is not UTF-8 (byte ${at})"
+            return copy_catalog_failure(request, start_ns, CopyCatalogFailureKind.Io, reason)
+        }
+    }
+    let document = try { std.json.decode<CopyCatalogDocument>(text)? } catch {
+        std.json.Bad { at, .. } => {
+            let reason = "copy catalog is not valid Stebe copy_catalog.json (byte ${at})"
+            return copy_catalog_failure(request, start_ns, CopyCatalogFailureKind.InvalidJson, reason)
+        }
+    }
+    let existing_deck = document.decks.lookup_str(deck.clone())
+    let created_deck = existing_deck is .None
+    let previous_entries = existing_deck ?? Map.new<str, str>()
+    let previous_value = previous_entries.lookup_str(key.clone())
+    let created_key = previous_value is .None
+    let changed = if previous_value is .Some(old_value) { old_value != template } else { true }
+
+    let updated_entries = Map.new<str, str>()
+    let key_seen = false
+    for existing_key in previous_entries.keys_view() {
+        if existing_key == key {
+            updated_entries.insert(key.clone(), template.clone())
+            key_seen = true
+        } else {
+            let existing_value = previous_entries.get_str(existing_key.clone()) ?? ""
+            updated_entries.insert(existing_key.clone(), move existing_value)
+        }
+    }
+    if !key_seen {
+        updated_entries.insert(key.clone(), template.clone())
+    }
+
+    let updated_decks = Map.new<str, Map<str, str>>()
+    let pending_entries: Option<Map<str, str>> = .Some(move updated_entries)
+    for existing_deck_name in document.decks.keys_view() {
+        if existing_deck_name == deck {
+            if pending_entries is .Some(entries) {
+                updated_decks.insert(deck.clone(), entries.clone())
+                pending_entries = .None
+            }
+        } else {
+            let entries = document.decks.get_str(existing_deck_name.clone()) ?? Map.new<str, str>()
+            updated_decks.insert(existing_deck_name.clone(), move entries)
+        }
+    }
+    if pending_entries is .Some(entries) {
+        updated_decks.insert(deck.clone(), entries.clone())
+    }
+
+    let updated_document = CopyCatalogDocument {
+        schema_version: document.schema_version,
+        decks: move updated_decks,
+    }
+    let encoded = std.json.encode(updated_document)
+    let output_text = "${encoded}\n"
+    let bytes_written = if changed {
+        let write_failure: Option<str> = try {
+            let _ = std.sys.Fs.write(catalog_path, std.bytes.of_str(output_text))?
+            std.Option.None
+        } catch {
+            std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+        }
+        if write_failure is .Some(reason) {
+            return copy_catalog_failure(request, start_ns, CopyCatalogFailureKind.Io, reason)
+        }
+        output_text.len()
+    } else {
+        0u64
+    }
+    let elapsed_ns = std.perf.now_ns() - start_ns
+    CopyCatalogPatchResult {
+        succeeded: true,
+        changed: changed,
+        created_deck: created_deck,
+        created_key: created_key,
+        previous: previous_value,
+        deck: deck.clone(),
+        key: key.clone(),
+        template: template.clone(),
+        catalog_path: catalog_path.clone(),
+        bytes_written: bytes_written,
+        elapsed_ns: elapsed_ns,
+        elapsed_ms: elapsed_ns / 1000000u64,
+        failure: CopyCatalogFailureKind.None,
+        failure_message: "",
+    }
+}

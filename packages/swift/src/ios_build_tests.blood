@@ -1,0 +1,128 @@
+/// Executable iOS build pipeline, optical redline compilation, and copy-catalog hot-patch tests.
+namespace stebe.swift
+
+test "patch_copy_catalog hot-patches one template without losing siblings and reports latency" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "stebe-copy-patch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "copy_catalog.json")?
+        std.sys.write_text(
+            path,
+            "{\"schema_version\":1,\"decks\":{\"Home\":{\"greeting\":\"Hello\",\"action\":\"Go\"},\"Settings\":{\"title\":\"Settings\"}}}\n",
+        )?
+
+        let result = patch_copy_catalog(CopyCatalogPatchRequest {
+            catalog_path: path.clone(),
+            deck: "Home",
+            key: "greeting",
+            template: "Welcome",
+        })
+        assert result.succeeded
+        assert result.changed && !result.created_deck && !result.created_key
+        assert result.previous is .Some("Hello")
+        assert result.bytes_written > 0u64 && result.elapsed_ns > 0u64
+        assert result.elapsed_ms < 1000u64
+
+        let updated = std.sys.Fs.read_text(path)?
+        assert updated.contains("\"greeting\":\"Welcome\"")
+        assert updated.contains("\"action\":\"Go\"")
+        assert updated.contains("\"title\":\"Settings\"")
+        assert updated.find("\"Home\"")? < updated.find("\"Settings\"")?
+        assert updated.find("\"greeting\"")? < updated.find("\"action\"")?
+
+        let unchanged = patch_copy_catalog(CopyCatalogPatchRequest {
+            catalog_path: path.clone(),
+            deck: "Home",
+            key: "greeting",
+            template: "Welcome",
+        })
+        assert unchanged.succeeded && !unchanged.changed && unchanged.bytes_written == 0u64
+
+        let added = patch_copy_catalog(CopyCatalogPatchRequest {
+            catalog_path: path.clone(),
+            deck: "NewDeck",
+            key: "title",
+            template: "New",
+        })
+        assert added.succeeded && added.created_deck && added.created_key
+        let final_doc = std.sys.Fs.read_text(path)?
+        assert final_doc.contains("\"NewDeck\"")
+        assert final_doc.contains("\"title\":\"New\"")
+    }
+}
+
+test "typecheck_swift_sources runs real swiftc for iOS Simulator and reports typed compile failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "stebe-typecheck")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let good_path = std.r#test.TempDir.join(tmp, "GoodProbe.swift")?
+        std.sys.write_text(
+            good_path,
+            "import SwiftUI\nstruct GoodProbeView: View {\n    var body: some View { Text(\"Probe\") }\n}\n",
+        )?
+        let config = TypecheckConfig.ios_simulator("GoodProbeModule")
+        let good = typecheck_swift_sources([good_path], config)
+        assert good.succeeded
+        assert good.source_count == 1u64
+        assert good.target_triple == "arm64-apple-ios27.0-simulator"
+        assert good.sdk_path.contains("iPhoneSimulator")
+        assert good.elapsed_ns > 0u64 && good.elapsed_ms > 0u64
+
+        let bad_path = std.r#test.TempDir.join(tmp, "BadProbe.swift")?
+        std.sys.write_text(bad_path, "struct BadProbe {\n")?
+        let bad_config = TypecheckConfig.ios_simulator("BadProbeModule")
+        let bad = typecheck_swift_sources([bad_path], bad_config)
+        assert !bad.succeeded
+        assert bad.failure == ToolFailureKind.NonZero
+        assert bad.exit is .Code { code: 1u8 }
+        assert !bad.stderr.is_empty()
+    }
+}
+
+test "build_ios_sim_app produces a signed Simulator app bundle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "stebe-ios-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app_path = std.r#test.TempDir.join(tmp, "ProbeApp.app")?
+        let source_path = std.r#test.TempDir.join(tmp, "ProbeApp.swift")?
+        std.sys.write_text(
+            source_path,
+            "import SwiftUI\n@main\nstruct ProbeApp: App {\n    var body: some Scene { WindowGroup { Text(\"Probe\") } }\n}\n",
+        )?
+        let request = IosSimAppRequest.ios27(
+            "ProbeApp",
+            "local.stebe.probe",
+            app_path,
+            [source_path],
+        )
+        let result = build_ios_sim_app(request)
+        assert result.succeeded
+        assert result.signed
+        assert result.source_count == 1u64
+        assert result.elapsed_ns > 0u64 && result.compile_elapsed_ms > 0u64
+        assert std.sys.Fs.exists(result.executable_path)?
+        assert std.sys.Fs.exists(std.path.join(result.app_path, "Info.plist"))?
+    }
+}
+
+test "compile_optical_redline builds the real redline binary and run_optical_redline classifies exit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "stebe-optical")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let binary_path = std.r#test.TempDir.join(tmp, "optical_redline")?
+        let compiled = compile_optical_redline("swift/OpticalRedline/optical_redline.swift", binary_path)
+        assert compiled.succeeded
+        assert compiled.elapsed_ns > 0u64 && compiled.elapsed_ms > 0u64
+        assert std.sys.Fs.exists(binary_path)?
+
+        let ok_request = OpticalRedlineRequest.standard("/usr/bin/true", root, std.path.join(root, "ok.png"))
+        let ok = run_optical_redline(ok_request)
+        assert ok.succeeded && ok.failure == ToolFailureKind.None && ok.elapsed_ns > 0u64
+
+        let bad_request = OpticalRedlineRequest.standard("/usr/bin/false", root, std.path.join(root, "bad.png"))
+        let bad = run_optical_redline(bad_request)
+        assert !bad.succeeded && bad.failure == ToolFailureKind.NonZero
+        assert bad.exit is .Code { code: 1u8 }
+    }
+}
