@@ -40,6 +40,7 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
     let type_size = Map.new<str, u64>()
     let type_weight = Map.new<str, str>()
     let type_rank = Map.new<str, u64>()
+    let type_signatures = Map.new<str, str>()
     let spaces = Map.new<str, u64>()
     let radii = Map.new<str, u64>()
     let hit_targets = Map.new<str, u64>()
@@ -75,6 +76,16 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
                 hit_targets.insert(ht.name.text.clone(), ht.value)
             }
             for t in td.types {
+                let sig = "${t.text_style}|${t.point_size}|${t.weight.text}|${t.design}|${t.leading}"
+                if type_signatures.lookup(sig) is .Some(first) {
+                    fail err_fix(
+                        t.name.span,
+                        "E_DUP_TYPE_STYLE",
+                        "type '${t.name.text}' duplicates '$first' (${t.text_style}, ${t.point_size}pt, ${t.weight.text})",
+                        "reuse '$first' or distinguish its size, weight, design, or leading",
+                    )
+                }
+                type_signatures.insert(move sig, t.name.text.clone())
                 type_size.insert(t.name.text.clone(), t.point_size)
                 type_weight.insert(t.name.text.clone(), t.weight.text.clone())
                 type_rank.insert(t.name.text.clone(), t.rank)

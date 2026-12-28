@@ -20,7 +20,8 @@ struct ExerciseFlightyStore {
         precondition(store.pastFlights.count == 7, "expected 7 past flights, got \(store.pastFlights.count)")
         precondition(store.activeFlight?.flightNumber == "KL 861", "expected KL 861 as active hero flight")
         precondition(store.alertChannels.count == 4, "expected 4 alert channels")
-        precondition(store.syncStatusSummary == "Synced 6m ago · 3 upcoming", "expected Clock-driven sync age, got \(store.syncStatusSummary)")
+        precondition(store.syncAgeText == "Synced 6m ago", "expected Clock-driven sync age, got \(store.syncAgeText)")
+        precondition(store.upcomingCountText == "3 upcoming", "expected 3 upcoming, got \(store.upcomingCountText)")
 
         // 2. Live computed Passport stats match exact records (zero hardcoded counts).
         let allTime = store.passportSummary(for: .allTime)

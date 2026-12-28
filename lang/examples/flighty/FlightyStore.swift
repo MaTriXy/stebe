@@ -78,8 +78,8 @@ private enum FlightDirectory {
             onTimePercent: 94,
             delayReason: "Inbound JL 43 parked early at Heathrow Terminal 3.",
             inboundFlightNumber: "JL 43",
-            inboundRoute: "HND -> LHR · JL 43",
-            inboundStatus: "At Gate C62 · Ready for boarding"
+            inboundRoute: "HND -> LHR (JL 43)",
+            inboundStatus: "At Gate C62, ready for boarding"
         )
         let af1241 = FlightRecord(
             id: "af-1241-20261227",
@@ -114,7 +114,7 @@ private enum FlightDirectory {
             onTimePercent: 91,
             delayReason: "Normal Eurocontrol corridor with clear visibility.",
             inboundFlightNumber: "AF 1240",
-            inboundRoute: "CDG -> AMS · AF 1240",
+            inboundRoute: "CDG -> AMS (AF 1240)",
             inboundStatus: "Scheduled on time at Gate C09"
         )
         let lh989 = FlightRecord(
@@ -150,7 +150,7 @@ private enum FlightDirectory {
             onTimePercent: 87,
             delayReason: "No runway restrictions reported at Frankfurt.",
             inboundFlightNumber: "LH 988",
-            inboundRoute: "FRA -> AMS · LH 988",
+            inboundRoute: "FRA -> AMS (LH 988)",
             inboundStatus: "On schedule"
         )
         let vs19 = FlightRecord(
@@ -186,7 +186,7 @@ private enum FlightDirectory {
             onTimePercent: 90,
             delayReason: "North Atlantic jet stream forecast favourable.",
             inboundFlightNumber: "VS 20",
-            inboundRoute: "SFO -> LHR · VS 20",
+            inboundRoute: "SFO -> LHR (VS 20)",
             inboundStatus: "Scheduled on time"
         )
         return [
@@ -355,7 +355,7 @@ public extension FlightRecord {
 
     var onTimeForecastText: String {
         if status == .delayed {
-            return "\(onTimePercent)% On-Time · +\(delayMinutes)m Flow Delay"
+            return "\(onTimePercent)% On-Time (+\(delayMinutes)m Flow Delay)"
         }
         if status == .landed {
             if delayMinutes < 0 {
@@ -366,7 +366,7 @@ public extension FlightRecord {
             }
             return "Arrived on schedule"
         }
-        return "\(onTimePercent)% On-Time · Low ATC Risk"
+        return "\(onTimePercent)% On-Time, Low ATC Risk"
     }
 
     var statusShortLabel: String {
@@ -392,32 +392,24 @@ public extension FlightRecord {
             let m = rem % 60
             return "\(h)H \(m)M TO LANDING"
         case .boarding:
-            return "BOARDING NOW · \(depGate)"
+            return "BOARDING NOW AT \(depGate)"
         case .delayed:
-            return "DELAYED \(delayMinutes)M · \(dateLabel)"
+            return "DELAYED \(delayMinutes)M (\(dateLabel))"
         case .landed:
-            if delayMinutes < 0 { return "EARLY \(abs(delayMinutes))M · \(dateLabel)" }
-            if delayMinutes > 0 { return "LATE \(delayMinutes)M · \(dateLabel)" }
-            return "ON TIME · \(dateLabel)"
+            if delayMinutes < 0 { return "EARLY \(abs(delayMinutes))M (\(dateLabel))" }
+            if delayMinutes > 0 { return "LATE \(delayMinutes)M (\(dateLabel))" }
+            return "ON TIME (\(dateLabel))"
         case .unspecified, .onTime:
-            return "\(dateLabel) · \(depTimeDisplay)"
+            return "\(dateLabel), \(depTimeDisplay)"
         }
     }
 
     var depGateSummary: String {
-        depTerminal.isEmpty ? depGate : "\(depTerminal) · \(depGate)"
+        depTerminal.isEmpty ? depGate : "\(depTerminal) \(depGate)"
     }
 
     var arrGateSummary: String {
-        arrTerminal.isEmpty ? arrGate : "\(arrTerminal) · \(arrGate)"
-    }
-
-    var gateAndSeatSummary: String {
-        "\(depGate) · \(seat)"
-    }
-
-    var flightAndDateLabel: String {
-        "\(flightNumber) · \(dateLabel)"
+        arrTerminal.isEmpty ? arrGate : "\(arrTerminal) \(arrGate)"
     }
 
     var departureYear: Int? {
@@ -550,14 +542,14 @@ public final class FlightyStore {
     public struct QuickPickOption: Identifiable, Sendable, Equatable {
         public let id: String
         public let code: String
-        public let label: String
+        public let routeTitle: String
     }
 
     public var quickPickOptions: [QuickPickOption] {
         [
-            QuickPickOption(id: "jl44", code: "JL 44", label: "JL 44 · London LHR -> Tokyo HND"),
-            QuickPickOption(id: "af1241", code: "AF 1241", label: "AF 1241 · Amsterdam AMS -> Paris CDG"),
-            QuickPickOption(id: "vs19", code: "VS 19", label: "VS 19 · London LHR -> San Francisco SFO"),
+            QuickPickOption(id: "jl44", code: "JL 44", routeTitle: "London LHR -> Tokyo HND"),
+            QuickPickOption(id: "af1241", code: "AF 1241", routeTitle: "Amsterdam AMS -> Paris CDG"),
+            QuickPickOption(id: "vs19", code: "VS 19", routeTitle: "London LHR -> San Francisco SFO"),
         ]
     }
 
@@ -650,7 +642,7 @@ public final class FlightyStore {
 
             let pair = [flight.originCode, flight.destCode].sorted()
             let routeKey = "\(pair[0]) <-> \(pair[1])"
-            let routeSub = "\(flight.originCity) · \(flight.destCity)"
+            let routeSub = "\(flight.originCity) to \(flight.destCity)"
             let prevRoute = routeCounts[routeKey] ?? (0, routeSub)
             routeCounts[routeKey] = (prevRoute.count + 1, prevRoute.subtitle)
         }
@@ -659,7 +651,7 @@ public final class FlightyStore {
 
         let longestText: String
         if let longest = longestFlight {
-            longestText = "\(longest.originCode) -> \(longest.destCode) · \(longest.distanceFormatted)"
+            longestText = "\(longest.originCode) -> \(longest.destCode) (\(longest.distanceFormatted))"
         } else {
             longestText = "No flights yet"
         }
@@ -679,7 +671,7 @@ public final class FlightyStore {
             return PassportRankItem(
                 id: "ac-\(entry.key)",
                 title: entry.key,
-                subtitle: "\(entry.value.count) \(plural) · \(milesStr) mi",
+                subtitle: "\(entry.value.count) \(plural), \(milesStr) mi",
                 metricLabel: "\(entry.value.count)x",
                 shareFraction: Double(entry.value.count) / Double(maxAircraft)
             )
@@ -728,9 +720,12 @@ public final class FlightyStore {
         alertProfile == .critical
     }
 
-    public var syncStatusSummary: String {
-        let age = FlightDateHelper.syncAgeDescription(lastSyncIso: lastCalendarSyncIso, nowIso: clock.nowIso())
-        return "\(age) · \(upcomingFlights.count) upcoming"
+    public var syncAgeText: String {
+        FlightDateHelper.syncAgeDescription(lastSyncIso: lastCalendarSyncIso, nowIso: clock.nowIso())
+    }
+
+    public var upcomingCountText: String {
+        "\(upcomingFlights.count) upcoming"
     }
 
     public var enabledAlertCountText: String {
@@ -823,7 +818,7 @@ public final class FlightyStore {
             onTimePercent: 90,
             delayReason: "Clear corridor and normal Schiphol arrival spacing.",
             inboundFlightNumber: "BA 437",
-            inboundRoute: "AMS -> LHR · BA 437",
+            inboundRoute: "AMS -> LHR (BA 437)",
             inboundStatus: "Scheduled on time"
         )
     }

@@ -136,6 +136,12 @@ priv fn swift_stub(ts: Vec<SwiftToken>, start: u64) -> bool {
     std.text.join(body, " ") is "" | "return" | "( )" | "return ( )" | "_ = ( )"
 }
 
+priv fn swift_prose_separator(literal: str) -> str {
+    if literal.contains("·") || literal.contains("\\u{00B7}") || literal.contains("\\u{00b7}") { return "middle dot (·)" }
+    if literal.contains("•") || literal.contains("\\u{2022}") { return "bullet (•)" }
+    ""
+}
+
 // Use swiftc's import set as a second check even when a spelling wasn't
 // recognised here. Source-level checks also cover #if DEBUG and inactive code.
 priv fn swift_check_boundary(file: str, ts: Vec<SwiftToken>, adapter: bool, modules: Vec<str>, products: Vec<str>, mut errors: Vec<Problem>) {
@@ -143,6 +149,14 @@ priv fn swift_check_boundary(file: str, ts: Vec<SwiftToken>, adapter: bool, modu
     for i in 0..ts.len() {
         let tok = ts[i]
         let word = tok.text
+        if !adapter && word == "\"" && !tok.literal.is_empty() {
+            let sep = swift_prose_separator(tok.literal)
+            if !sep.is_empty() {
+                errors.push(err_fix(swift_location(file, tok), "E_SWIFT_PROSE_ESCAPE",
+                    "hand-written Swift concatenates UI display text with a $sep",
+                    "return separate typed fields from Swift and lay them out in Stebe views"))
+            }
+        }
         if swift_import(ts, i) is .Some(name) {
             swift_check_import(swift_location(file, tok), name, adapter, products, mut errors)
             let _ = seen.insert(name.clone())

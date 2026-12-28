@@ -241,7 +241,7 @@ struct ScreenAudit {
     let coverageNote: String
     let scrollableClearedCount: Int
     let rails: [Rail]
-    let findings: [OpticalFinding]
+    var findings: [OpticalFinding]
 }
 
 func formatDeviceTag(_ profileId: String?) -> String? {
@@ -1917,6 +1917,117 @@ for spec in expectedScreens {
         ))
     }
 }
+
+func parseJourneyFrameSite(_ site: String) -> (journey: String, step: Int)? {
+    guard site.hasPrefix("journey.") else { return nil }
+    let rest = site.dropFirst("journey.".count)
+    guard let dot = rest.lastIndex(of: ".") else { return nil }
+    let jname = String(rest[..<dot])
+    let suffix = String(rest[rest.index(after: dot)...])
+    if suffix == "start" { return (jname, -1) }
+    if suffix.hasPrefix("step_"), let n = Int(suffix.dropFirst("step_".count)) {
+        return (jname, n)
+    }
+    return nil
+}
+
+func detectPostTapLayoutJumps(
+    manifest: [ManifestEntry],
+    baseDir: URL,
+    audits: inout [ScreenAudit],
+    totalWarns: inout Int
+) {
+    struct IndexedFrame {
+        let auditIndex: Int
+        let step: Int
+        let boxes: ScreenBoxes
+    }
+
+    var manifestByKey: [String: ManifestEntry] = [:]
+    for entry in manifest {
+        let app = (entry.appearance ?? "light").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normApp = app.isEmpty ? "light" : app
+        let key = "\(entry.screen_site_id)|\(entry.state_id ?? "")|\(entry.device_profile_id ?? "")|\(normApp)|\(entry.dynamic_type_size ?? "")"
+        manifestByKey[key] = entry
+    }
+
+    var groups: [String: [IndexedFrame]] = [:]
+    let decoder = JSONDecoder()
+    for (idx, a) in audits.enumerated() {
+        guard let parsed = parseJourneyFrameSite(a.screenSiteId) else { continue }
+        let key = "\(a.screenSiteId)|\(a.stateId)|\(a.deviceProfileId)|\(a.appearance)|\(a.dynamicTypeSize)"
+        guard let entry = manifestByKey[key] else { continue }
+        let boxesUrl = baseDir.appendingPathComponent(entry.element_boxes_json_path)
+        guard let data = try? Data(contentsOf: boxesUrl),
+              let boxes = try? decoder.decode(ScreenBoxes.self, from: data)
+        else { continue }
+        let gkey = "\(parsed.journey)|\(a.stateId)|\(a.deviceProfileId)|\(a.appearance)|\(a.dynamicTypeSize)"
+        groups[gkey, default: []].append(IndexedFrame(auditIndex: idx, step: parsed.step, boxes: boxes))
+    }
+
+    for (_, rawFrames) in groups {
+        let frames = rawFrames.sorted { $0.step < $1.step }
+        guard frames.count >= 2 else { continue }
+        for i in 1..<frames.count {
+            let prev = frames[i - 1]
+            let curr = frames[i]
+            guard curr.step == prev.step + 1 else { continue }
+
+            var prevInstances: [String: ComponentInstanceBox] = [:]
+            for ci in prev.boxes.component_instances ?? [] {
+                guard (ci.scroll_step_index ?? 0) == 0,
+                      let cname = ci.component_name, !cname.isEmpty,
+                      let rid = ci.record_id, !rid.isEmpty
+                else { continue }
+                let k = "\(cname)|\(rid)"
+                if prevInstances[k] == nil { prevInstances[k] = ci }
+            }
+
+            var sharedCount = 0
+            var jumps: [(key: String, comp: String, rid: String, prevY: Double, currY: Double, delta: Double, rect: RectPt)] = []
+            for ci in curr.boxes.component_instances ?? [] {
+                guard (ci.scroll_step_index ?? 0) == 0,
+                      let cname = ci.component_name, !cname.isEmpty,
+                      let rid = ci.record_id, !rid.isEmpty
+                else { continue }
+                let k = "\(cname)|\(rid)"
+                guard let before = prevInstances[k] else { continue }
+                sharedCount += 1
+                let inPrevViewport = before.frame_pt.y >= 0 && before.frame_pt.y < prev.boxes.logical_height_pt
+                let inCurrViewport = ci.frame_pt.y >= 0 && ci.frame_pt.y < curr.boxes.logical_height_pt
+                guard inPrevViewport && inCurrViewport else { continue }
+                guard abs(ci.frame_pt.width - before.frame_pt.width) <= 12.0 else { continue }
+                let delta = ci.frame_pt.y - before.frame_pt.y
+                if abs(delta) > 24.0 {
+                    jumps.append((k, cname, rid, before.frame_pt.y, ci.frame_pt.y, delta, ci.frame_pt))
+                }
+            }
+            guard sharedCount >= 2 && !jumps.isEmpty else { continue }
+            jumps.sort { abs($0.delta) > abs($1.delta) }
+            for jump in jumps.prefix(3) {
+                let dir = jump.delta > 0 ? "down" : "up"
+                let mag = Int(abs(jump.delta).rounded())
+                let f = OpticalFinding(
+                    severity: .warn,
+                    code: "LAYOUT_JUMP",
+                    rect: jump.rect,
+                    affectedNodeId: jump.key,
+                    affectedComponentName: jump.comp,
+                    detail: "sibling \(jump.comp) (\(jump.rid)) shifted \(mag)pt \(dir) after tap (y=\(Int(jump.prevY.rounded()))pt -> \(Int(jump.currY.rounded()))pt)",
+                    measuredValue: "\(mag)pt vertical shift",
+                    expectedValue: "<= 24pt vertical shift",
+                    fix: "keep sibling controls vertically anchored across in-place state updates or move transient detail out of the shared row flow",
+                    scrollStepIndex: 0
+                )
+                audits[curr.auditIndex].findings.append(f)
+                totalWarns += 1
+                print("  [WARN] \(f.code) on \(audits[curr.auditIndex].screenId): \(f.detail) -> \(f.fix)")
+            }
+        }
+    }
+}
+
+detectPostTapLayoutJumps(manifest: manifest, baseDir: exportDir, audits: &audits, totalWarns: &totalWarns)
 
 if let reportJsonPath {
     let report = buildStructuredReport(audits, buildId: buildId)

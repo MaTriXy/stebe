@@ -459,15 +459,12 @@ public final class RemindersStore {
         return ReminderDateCodec.formatShort(due, relativeTo: nowDate)
     }
 
-    public func secondaryTags(for reminder: Reminder) -> String {
-        var parts: [String] = []
-        if reminder.repeatRule.hasRepeat {
-            parts.append(reminder.repeatRule.shortLabel)
-        }
-        if reminder.hasLocation {
-            parts.append(reminder.locationNote.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return parts.joined(separator: " · ")
+    public func repeatTag(for reminder: Reminder) -> String {
+        reminder.repeatRule.hasRepeat ? reminder.repeatRule.shortLabel : ""
+    }
+
+    public func locationTag(for reminder: Reminder) -> String {
+        reminder.hasLocation ? reminder.locationNote.trimmingCharacters(in: .whitespacesAndNewlines) : ""
     }
 
     public var defaultListId: String {
