@@ -16,15 +16,11 @@ export function locationState(model,state,app) {
     if (state.timing) params.set('timing','1')
     if (state.focus || state.fit) params.set('step',journeyPosition(state).index + 1)
   }
-  if (state.mode === 'compare') {
-    for (const [k,v] of state.compareParams) params.set(k,v)
-    params.set('compare','1')
-  }
   if (state.focus && !state.journey) {
     params.set('screen',state.focus.site.screenSiteId)
     if (state.focus.ref.stateId) params.set('state',state.focus.ref.stateId)
   }
-  if (state.mode && state.mode !== 'compare') params.set('view',state.mode)
+  if (state.mode) params.set('view',state.mode)
   if (state.selected) params.set('issue',state.selected.number)
   if (state.component) params.set('component',state.component.name)
   if (model.appearance === 'dark') params.set('theme','dark')
@@ -47,11 +43,6 @@ export function restore(params,model,state,focusInspection) {
   state.focus = targets.find(s => s.site.screenSiteId === params.get('screen') &&
     (!params.has('state') || s.ref.stateId === params.get('state')))
   const journey = model.journeys.find(j => j.id === params.get('journey'))
-  if (params.get('compare') === '1' && model.comparison?.available) {
-    state.mode = 'compare'
-    state.compareParams = new URLSearchParams([...params].filter(([key]) => key.startsWith('compare')))
-    return
-  }
   if (journey) {
     state.journey = journey
     state.path = params.has('path')

@@ -203,7 +203,6 @@ pub fn emit_journey_runner_swift(app: AppDecl, project: CompiledProject) -> str 
     out.push("#if !STEBE_TYPECHECK\n@main\n#endif\nstruct StebeJourneyRunner {\n")
     emit_component_control_collectors(project, mut out)
     emit_expectation_runtime_helpers(app, project, mut out)
-    emit_task_functions(app, project, mut out)
     for rj in resolved_js {
         emit_single_journey_fn(app, bindings, rj, tab_flows, project, mut out)
     }
@@ -212,7 +211,6 @@ pub fn emit_journey_runner_swift(app: AppDecl, project: CompiledProject) -> str 
     }
     out.push("    @MainActor static func main() async {\n")
     out.push("        collectDeclaredScreenExpectations()\n")
-    emit_task_invocations(project.app.tasks, mut out)
     for j in app.journeys {
         out.push("        await journey_${swift_ident(j.name.text)}()\n")
     }

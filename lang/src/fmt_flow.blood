@@ -174,14 +174,13 @@ pub fn fmt_flow(mut w: FmtWriter, f: FlowDecl) {
 
 priv fn fmt_action(mut w: FmtWriter, act: ActionDecl, dialog_names: Set<str>) {
     w.flush_comments_to(act.name.span.line, 1)
-    let kw = if act.is_event { "event" } else if act.requirement.is_some() { "required action" } else { "action" }
+    let kw = if act.is_event { "event" } else { "action" }
     let prm = if act.param_name.is_empty() { "" } else { "(${act.param_name}: ${act.param_ty})" }
     let froms = Vec.new<str>()
     for fs in act.from_states { froms.push(fs.text.clone()) }
     let wi = if act.when_idle { " whenIdle" } else { "" }
     let smp = if act.sample_expr.is_empty() { "" } else { " sample: ${act.sample_expr}" }
-    let prefix = "    $kw ${act.name.text}$prm from ${std.text.join(froms, ", ")}${act.title_clause()}"
-    let hdr = "$prefix${format_requirement(act.requirement, prefix.len())}$wi$smp"
+    let hdr = "    $kw ${act.name.text}$prm from ${std.text.join(froms, ", ")}${act.title_clause()}$wi$smp"
     let st = if act.set_var.is_empty() { "" } else { "set ${act.set_var} ${act.set_op} ${act.set_expr}, " }
     let em = if act.emit_effect.is_empty() { "" }
         else if act.emit_args.is_empty() { "emit ${act.emit_effect}, " }
@@ -267,11 +266,6 @@ pub fn fmt_app(mut w: FmtWriter, a: AppDecl) {
             }
         }
         w.out.push("    }\n")
-        wrote = true
-    }
-    for task in a.tasks {
-        if wrote { w.out.push("\n") }
-        w.out.push(format_task(task))
         wrote = true
     }
     for j in a.journeys {

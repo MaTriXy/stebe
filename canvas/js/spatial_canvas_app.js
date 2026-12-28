@@ -6,7 +6,6 @@ import { context, outlineRows, renderAppHeader } from './overview.js'
 import { gallery, indexInspections, redline } from './inspection.js'
 import { journeyMenu, journeyPosition, stepList, visits } from './journey.js'
 import { clearCanvas, drawCanvas, camera, trace, zoomBy } from './viewport.js'
-import { loadComparison, renderComparison } from './comparison.js'
 import { observePreviews } from './device.js'
 
 const app = $('#app'), panel = $('#panel'), outline = $('#outline'), notice = $('#notice')
@@ -67,12 +66,10 @@ async function load(params = new URLSearchParams(location.search)) {
     next.order = next.tree.order
     next.journeys = journeys(next)
     indexInspections(next)
-    next.comparison = loadComparison(next)
     if (controller.signal.aborted) return
     model = next
     previous = null
     renderAppHeader(model, entry)
-    $('#compare').hidden = !model.comparison?.available
     showBuildStatus()
     notice.hidden = true
     state = initial()
@@ -137,35 +134,22 @@ function renderPanel() {
 
 function draw() {
   if (!model) return
-  const compare = state.mode === 'compare'
   $('#tree').setAttribute('aria-pressed',!state.mode && !state.journey)
   $('#audit').setAttribute('aria-pressed',state.mode==='redline')
   $('#gallery').setAttribute('aria-pressed',state.mode==='components')
-  $('#compare').setAttribute('aria-pressed',compare)
   $('#context').hidden = $('#world').hidden = false
-  if ($('#stage').classList.contains('comparing') !== compare) {
-    $('#stage').classList.toggle('comparing',compare)
-    clearCanvas()
-    for (const el of [outline,panel,$('#context')]) el.replaceChildren()
-    outline.hidden = panel.hidden = true
-    panel.classList.remove('expanded','compareNotes')
+  if (state.fit || state.branch || state.component || state.journey) {
+    for (const s of model.screens) if (s.states.length) state.expanded.add(s)
   }
-  if (compare) {
-    renderComparison(model,state,draw)
-  } else {
-    if (state.fit || state.branch || state.component || state.journey) {
-      for (const s of model.screens) if (s.states.length) state.expanded.add(s)
-    }
-    for (let s = state.focus; s?.parent; s = s.parent) {
-      if (s.role === 'state') state.expanded.add(s.parent)
-    }
-    renderOutline()
-    renderPanel()
-    context(model,state)
-    drawCanvas(model,state)
-    prepareFrames()
-    state.camera = null
+  for (let s = state.focus; s?.parent; s = s.parent) {
+    if (s.role === 'state') state.expanded.add(s.parent)
   }
+  renderOutline()
+  renderPanel()
+  context(model,state)
+  drawCanvas(model,state)
+  prepareFrames()
+  state.camera = null
   observePreviews()
   locationState(model,state,app)
 }
@@ -184,7 +168,7 @@ function prepareFrames() {
   }
   if (!pending.length) return
   Promise.all(pending).then(() => {
-    if (!model || state.mode === 'compare' || (journey !== state.journey && !frames.has(state.focus))) return
+    if (!model || (journey !== state.journey && !frames.has(state.focus))) return
     if (state.mode === 'redline' && frames.has(state.focus)) renderPanel()
     drawCanvas(model,{...state,camera:camera()})
     observePreviews()
@@ -215,7 +199,6 @@ function focusInspection(frame) {
 function toggle(mode) {
   if (!model) return
   if (state.mode === mode) {
-    if (mode === 'compare') return reset()
     state.mode = ''
     state.selected = state.component = null
     state.sheet = ''
@@ -224,22 +207,6 @@ function toggle(mode) {
     state.component = null
     state.selected = state.focus?.issues?.[0]
     state.sheet = mobile() ? 'inspector' : ''
-  } else if (mode === 'compare') {
-    const compareParams = new URLSearchParams('compare=1')
-    const journey = state.journey
-    const site = state.focus?.site?.screenSiteId
-    if (journey) {
-      compareParams.set('comparePath',journey.id)
-      compareParams.set('compareWorld',journey.world)
-      const path = model.comparison.paths.find(p=>p.name===journey.id && p.world===journey.world)
-      let n = 0
-      const step = path?.steps.findIndex(s=>s.after && n++===state.step)
-      if (step>=0) compareParams.set('compareStep',step)
-    } else if (site) {
-      compareParams.set('comparePath',site)
-      compareParams.set('compareWorld',model.world)
-    }
-    state = {...initial(),mode,compareParams}
   } else {
     const component = model.components.find(c => c.instances.has(state.focus)) || model.components[0]
     const focus = component?.instances.has(state.focus) ? state.focus : null
@@ -314,7 +281,6 @@ document.querySelector('main').onclick = event => {
     return load(params)
   }
   if (d.do === 'fit') return $('#fit').click()
-  if (state.mode === 'compare') return
   if (d.do === 'home') return reset()
   if (d.do === 'allUses') {
     state.allUses = !state.allUses
@@ -371,14 +337,11 @@ $('#home').onclick = reset
 $('#tree').onclick = reset
 $('#fit').onclick = () => {
   if (!model) return
-  if (state.mode !== 'compare') {
-    state.fit = true
-    state.focus = state.branch = state.selected = state.region = null
-    state.sheet = ''
-  }
+  state.fit = true
+  state.focus = state.branch = state.selected = state.region = null
+  state.sheet = ''
   draw()
 }
-$('#compare').onclick = () => toggle('compare')
 $('#audit').onclick = () => toggle('redline')
 $('#gallery').onclick = () => toggle('components')
 $('#desk').onclick = () => { desk(!document.documentElement.classList.contains('dark')); if (model) locationState(model,state,app) }
@@ -395,7 +358,6 @@ $('#appearance').onclick = () => {
 app.onchange = () => load(new URLSearchParams())
 profile.onchange = reloadPresentation
 $('#context').onchange = e => {
-  if (state.mode === 'compare') return
   if (e.target.id === 'routes' || e.target.id === 'uses') return selectScreen(model.screens[e.target.value])
   if (e.target.id === 'components') {
     state = {...initial(),mode:'components',component:model.components[e.target.value]}
@@ -425,12 +387,6 @@ window.onkeydown = e => {
   const key = e.key.toLowerCase()
   if (key === 'enter' && e.target.matches('.phone')) e.target.click()
   if (key === 'escape') return state.mode ? toggle(state.mode) : state.journey ? closeJourney() : reset()
-  if (state.mode === 'compare') {
-    if (key === 'arrowright' || key === 'arrowleft') state.compare.cycle(key === 'arrowright'?1:-1)
-    if (['+','=','-'].includes(key)) zoomBy(key === '-'?.8:1.25)
-    if (key === 'f') $('#fit').click()
-    return
-  }
   if (key === 'arrowright' || key === 'arrowleft') cycle(key === 'arrowleft'?-1:1)
   if (['+','=','-'].includes(key)) zoomBy(key === '-'?.8:1.25)
   const control = {f:'#fit', r:'#audit', c:'#gallery', d:'#appearance'}[key]

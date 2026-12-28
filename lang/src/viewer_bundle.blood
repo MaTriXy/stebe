@@ -77,7 +77,6 @@ priv fn bind_journeys(
         }
     }
     let pending = pending_sheet_previews(graph)
-    let copies = build_copy_text_map(proj.modules)
     let journeys = proj.app.journeys
     if journeys.len() != app.journeys.len() {
         fail bundle_error(m.file_path, "unable to resolve every checked journey")
@@ -131,14 +130,6 @@ priv fn bind_journeys(
             expect_capture(mut targets, "journey.${j.name}.start", j.world_name, .JourneyStart(ji))?
         }
         for rs in j.steps {
-            if rs.kind == "capture" {
-                let key = rs.action_name
-                let point = JourneyCheckpoint { key: key.clone(), title: copies.lookup(key) ?? rs.human_label.clone() }
-                let count = record.steps.len()
-                if count == 0 { record.initial_checkpoint = .Some(move point) }
-                else { record.steps[count-1].checkpoint = .Some(move point) }
-                continue
-            }
             // This bundle is emitted only after the compiled runner succeeded.
             // Preserve when a fact was checked. A later input can reverse it.
             if rs.kind == "assert" {
@@ -219,19 +210,12 @@ fn viewer_scenarios(app: AppDecl, modules: Vec<StebeModule>) -> SampleDataScenar
 pub enum ViewerRender { Skipped, Simulator, Catalyst }
 
 pub fn write_viewer_bundle(
-    proj: CompiledProject, out_dir: str, build_id: str, source_hash: str, render: ViewerRender, results: Vec<TaskResult>, base: str,
+    proj: CompiledProject, out_dir: str, build_id: str, source_hash: str, render: ViewerRender,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ProblemList, std.sys.IoError } {
     for m in proj.modules {
         for app in m.apps {
             let scenes = viewer_scenarios(app, proj.modules)
             let graph = viewer_graph(proj, app, scenes)
-            graph.tasks = results.clone()
-            for item in proj.display {
-                if item.kind == "action title" { graph.requirements.push("${item.owner}.${item.expr}") }
-                if item.kind == "requirement" {
-                    graph.requirements.push("${item.owner}.${item.expr}(${item.subject}) when ${item.available}")
-                }
-            }
             for b in proj.app.bindings {
                 for selection in b.ir.selections {
                     graph.selections.push("${b.ir.name}.${selection.input} = ${selection.source}")
@@ -246,8 +230,6 @@ pub fn write_viewer_bundle(
                 attach_renders(out_dir, targets, expected_appearances(app.appearance), mut graph)?
             }
             mark_uncaptured_sheets(mut graph)
-            graph.sample_hash = sample_hash(proj, app)
-            graph.comparison = build_comparison(base, out_dir, graph, !(render is .Skipped))?
             std.sys.Fs.write("$out_dir/application_screen_graph.pb", graph.encode())?
             std.sys.write_text("$out_dir/application_screen_graph.json", std.json.encode(graph))?
             std.sys.Fs.write("$out_dir/sample_data_scenarios.pb", scenes.encode())?

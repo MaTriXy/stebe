@@ -161,39 +161,6 @@ sheet Details(item: Book) {
     assert compile_review(menu)?.warnings[0].message.contains("row swipe")
 }
 
-test "spoken and visible button titles must be compared on the same callback and value" {
-    let source = r#"module Library;
-copy Words { finish = "Finish"; undo = "Undo"; }
-tokens { icon tick "checkmark"; }
-struct CompletionButton: View {
-    let done: Bool
-    let toggle: () -> Void
-    var body: some View {
-        Button(action: toggle) { Image(systemName: icon.tick) }
-            .accessibilityLabel(done ? Words.finish : Words.undo)
-    }
-}
-struct Entry: View {
-    let item: Book
-    let change: () -> Void
-    var body: some View {
-        CompletionButton(done: item.finished, toggle: change)
-            .contextMenu {
-                Button(action: change) { Label(item.finished ? Words.undo : Words.finish, systemImage: icon.tick) }
-            }
-    }
-}"#
-    let result = compile_review(source)?
-    assert result.warnings.len() == 1
-    assert result.warnings[0].code == "W_REVERSED_ACTION_LABEL"
-    assert result.warnings[0].message.contains("item.finished")
-    let fixed = source.replace("done ? Words.finish : Words.undo", "done ? Words.undo : Words.finish")
-    assert compile_review(fixed)?.warnings.is_empty()
-    assert compile_review(source.replace("done: item.finished", "done: item.read"))?.warnings.is_empty()
-    let distinct = source.replace("let item: Book", "let item: Book\n    let update: () -> Void")
-    assert compile_review(distinct.replace("toggle: change", "toggle: update"))?.warnings.is_empty()
-}
-
 test "replay reads a row label from the nested view that displays it" {
     let source = r#"module Library;
 struct Line: View {

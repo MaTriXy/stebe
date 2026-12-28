@@ -44,7 +44,7 @@ pub fn emit_journey_replay_steps(
 
     let resolved_seen = 0i64
     for rs in rj.steps {
-        let is_resolved_step = rs.kind != "capture" && rs.kind != "assert"
+        let is_resolved_step = rs.kind != "assert"
         if stop_after_resolved_idx >= 0 && is_resolved_step && resolved_seen > stop_after_resolved_idx {
             break
         }
@@ -238,17 +238,6 @@ pub fn emit_journey_replay_steps(
             cur_state_var = ""; cur_sheet_name = ""; cur_sheet_init_args = ""; cur_modal_case = ""
         } else if rs.kind == "run_session" {
             emit_journey_run_session(pad, rj.name, mvar, m_idx, cur_ir, modules, rs, mut out)
-        } else if rs.kind == "capture" {
-            if check_guards {
-                out.push("${pad}precondition($mvar.currentScreenName == \"${rs.expected_screen_name}\", \"journey ${rj.name} capture ${rs.action_name}: expected screen ${rs.expected_screen_name}, got \\($mvar.currentScreenName)\")\n")
-                if cur_ir.has_modals() {
-                    if rs.expected_modal_case.is_empty() {
-                        out.push("${pad}precondition($mvar.activeModal == nil, \"journey ${rj.name} capture ${rs.action_name}: expected no active modal\")\n")
-                    } else {
-                        out.push("${pad}if case .${swift_ident(rs.expected_modal_case)} = $mvar.activeModal {} else { preconditionFailure(\"journey ${rj.name} capture ${rs.action_name}: expected modal ${rs.expected_modal_case}\") }\n")
-                    }
-                }
-            }
         }
 
         match rs.sheet_step {

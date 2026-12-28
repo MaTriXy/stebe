@@ -1,80 +1,5 @@
 namespace stebe
 
-pub struct ConditionalValue {
-    condition: str,
-    yes: str,
-    no: str,
-}
-
-pub struct BoundTitle {
-    owner: str,
-    action: str,
-    spoken: bool,
-    choice: ConditionalValue,
-    at: SourceSpan,
-}
-
-priv fn swapped_title(a: BoundTitle, b: BoundTitle) -> Option<Problem> {
-    if !a.spoken || b.spoken || a.owner != b.owner || a.action != b.action { return .None }
-    let spoken = a.choice
-    if spoken.condition != b.choice.condition || spoken.yes == spoken.no ||
-        spoken.yes != b.choice.no || spoken.no != b.choice.yes { return .None }
-    let location = if b.at.file == a.at.file { "line ${b.at.line}" } else { "${b.at.file}:${b.at.line}" }
-    .Some(err_fix(a.at, "W_REVERSED_ACTION_LABEL",
-        "when '${spoken.condition}' is true, the accessibility label for '${a.action}' uses '${spoken.yes}' but the button at $location uses '${spoken.no}'. The choices reverse when false",
-        "derive both action labels from the same value and expose current state separately"))
-}
-
-fn compare_titles(labels: Vec<BoundTitle>, mut out: Vec<Problem>) {
-    let seen = Set.new<str>()
-    for a in labels {
-        if !a.spoken { continue }
-        for b in labels {
-            if swapped_title(a, b) is .Some(issue) {
-                if seen.insert("${a.at.file}:${a.at.line}:${a.at.column}|${b.at.file}:${b.at.line}:${b.at.column}") {
-                    out.push(move issue)
-                }
-                break
-            }
-        }
-    }
-}
-
-priv fn add_title(ctx: FieldWalkCtx, action: str, arg: ViewArg, spoken: bool, mut out: Vec<BoundTitle>) {
-    let .Some(choice) = arg.choice else { return }
-    let origins = ctx.display.origins
-    let resolved = ConditionalValue {
-        condition: subst_guard_params(choice.condition, origins),
-        yes: subst_guard_params(choice.yes, origins), no: subst_guard_params(choice.no, origins),
-    }
-    out.push(BoundTitle { owner: ctx.owner_qname.clone(), action: action.clone(), spoken,
-        choice: move resolved, at: arg.span.clone() })
-}
-
-// A spoken and visible label are comparable only on the same operation
-// and subject. Resolve inputs at the call site in the existing field walk.
-fn bind_button_titles(node: ViewNode, ctx: FieldWalkCtx, mut out: Vec<BoundTitle>) {
-    if node.name.text != "Button" || ctx.display.hidden { return }
-    let action = for a in node.args {
-        if a.is_action {
-            let name = subst_guard_params(a.action_target, ctx.display.origins)
-            if a.action_arg.is_empty() { break move name }
-            break "$name(${subst_guard_params(a.action_arg, ctx.display.origins)})"
-        }
-    } else { return }
-    for md in node.mods {
-        if md.name.text == "accessibilityLabel" && md.args.len() == 1 { add_title(ctx, action, md.args[0], true, mut out) }
-    }
-    for a in node.args {
-        if a.label.is_empty() && !a.is_action { add_title(ctx, action, a, false, mut out); return }
-    }
-    if node.children.len() == 1 && node.children[0].name.text is "Label" | "Text" {
-        for a in node.children[0].args {
-            if a.label.is_empty() { add_title(ctx, action, a, false, mut out); return }
-        }
-    }
-}
-
 priv fn check_entry(owners: Vec<str>, action: Token, paths: Map<str, str>, mut out: Vec<Problem>) {
     for path in ["contextMenu", "swipeActions"] {
         let hidden = Vec.new<str>()
@@ -130,10 +55,9 @@ priv fn uses_enabled_state(style: ComponentDecl) -> bool {
 // Deliberately advisory. A context menu can be the right home for a
 // secondary action. Check each declared entrance, not the destination
 // alone. A different action can open the same sheet with a different item.
-fn presentation_warnings(modules: Vec<StebeModule>, display: Vec<DisplayBinding>, labels: Vec<BoundTitle>,
+fn presentation_warnings(modules: Vec<StebeModule>, display: Vec<DisplayBinding>,
                          disabled_styles: Set<str>) -> Vec<Problem> {
     let out = Vec.new<Problem>()
-    compare_titles(labels, mut out)
     let paths = action_reveals(display)
     for m in modules {
         for c in m.components {

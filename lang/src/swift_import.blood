@@ -189,15 +189,8 @@ priv fn swift_draft(input: SwiftImportSource, selected: (u64, u64)) -> SwiftDraf
     else { swift_helper_uses(decl, owner, selected.1, mut uses) }
     for i in 0..tree.items.len() {
         let sibling = tree.items[i]
-        let dep = sibling.name.base_name.name
         if sibling.kind == "import_decl" && !sibling.module_path.is_empty() && sibling.module_path[0] != "SwiftUI" {
             draft.prelude.push("// Swift import ${std.text.join(sibling.module_path, ".")}\n")
-        }
-        if i != selected.0 && uses.names.contains(dep) {
-            let bodies = swift_body_properties(sibling)
-            if bodies.len() == 1 && swift_view_builder(source, sibling.members[bodies[0]]) {
-                swift_forward_labels(dep, items.at(i), mut uses)
-            }
         }
     }
     if whole {

@@ -319,12 +319,6 @@ message JourneyStepCaptureRef {
   string screen_site_id = 5;
 }
 
-// A named capture on a journey, including its initial state.
-message JourneyCheckpoint {
-  string key = 1;
-  string title = 2;
-}
-
 message CompiledJourneyStepRecord {
   string screen_site_id = 1;
   string state_id = 2;
@@ -344,7 +338,7 @@ message CompiledJourneyStepRecord {
   // Equivalent enabled controls for the same operation and record. SwiftUI
   // can mount a different branch of ViewThatFits at another text size.
   repeated string alternative_control_ids = 15;
-  JourneyCheckpoint checkpoint = 16;
+  reserved 16;
 }
 
 message CompiledJourneyRecord {
@@ -358,7 +352,7 @@ message CompiledJourneyRecord {
   // The compiler resolved this journey against a test provider.
   bool is_test = 8;
   repeated string initial_conditions = 9;
-  JourneyCheckpoint initial_checkpoint = 10;
+  reserved 10;
 }
 
 enum AuditSeverity {
@@ -430,46 +424,6 @@ message PresentationWarning {
   SourceCodeLocation source_location = 5;
 }
 
-// Results from the compiled controls and the declared provider. These are
-// executions of the sample, independent of geometry or physical input.
-message TaskResult {
-  string name = 1;
-  string world = 2;
-  uint32 answers = 3;
-  uint32 interruptions = 4;
-  uint32 completed = 5;
-  string failure = 6;
-  string requirement = 7;
-}
-
-message ComparedStep {
-  CompiledJourneyStepRecord before = 1;
-  CompiledJourneyStepRecord after = 2;
-  string difference = 3;
-}
-
-message ComparedPath {
-  string name = 1;
-  string title = 2;
-  string world = 3;
-  string kind = 4;
-  repeated ComparedStep steps = 5;
-  reserved 6;
-  string before_summary = 7;
-  string after_summary = 8;
-  // Why these routes cannot be shown as matched visits.
-  string reason = 9;
-}
-
-message BuildComparison {
-  string before_id = 1;
-  string before_backend = 2;
-  string inputs = 3;
-  repeated TaskResult previous_tasks = 4;
-  repeated ComparedPath paths = 5;
-  repeated string changes = 6;
-}
-
 message ApplicationScreenGraph {
   uint32 schema_version = 1;
   string app_identifier = 2;
@@ -501,9 +455,6 @@ message ApplicationScreenGraph {
   string layout_audit_pb_path = 27;
   string entry_screen_site_id = 28;
   repeated PresentationWarning presentation_warnings = 29;
-  repeated TaskResult tasks = 30;
-  string sample_hash = 31;
-  BuildComparison comparison = 32;
-  repeated string requirements = 33;
+  reserved 30, 31, 32, 33;
   repeated string selections = 34;
 }

@@ -23,20 +23,18 @@ priv fn emit_swift_sources(project: CompiledProject, out: str, check_only: bool)
         for app in m.apps {
             product.name = app.name.text.clone()
             product.appearance = app.appearance.clone()
-            product.journey_count = app.journeys.len() + app.tasks.len()
+            product.journey_count = app.journeys.len()
             let entry = try { emit_application_entry(app, project.modules)? } catch {
                 Problem { at, code, message, fix } => fail ProblemList { items: [Problem { at, code, message, fix }] }
             }
             std.sys.write_text(std.path.join(out, "Application.swift"), entry)?
-            if !app.tasks.is_empty() || !check_only {
+            if !check_only {
                 let runner = emit_journey_runner_swift(app, project)
                 if uses_text_size(project.modules) {
                     let root = package_root(std.sys.Process.self_path()?)?
                     runner.push(std.sys.Fs.read_text("$root/swift/StebeLayerExporter/RenderDynamicTypePreset.swift")?)
                 }
                 std.sys.write_text(std.path.join(out, "StebeJourneyRunner.swift"), runner)?
-            }
-            if !check_only {
                 std.sys.write_text(std.path.join(out, "StebeStoryboardHost.swift"), emit_storyboard_host(app, project))?
                 std.sys.write_text(std.path.join(out, "product-name"), product.name)?
             }
@@ -56,7 +54,7 @@ priv fn emit_swift_sources(project: CompiledProject, out: str, check_only: bool)
     move product
 }
 
-priv fn build_application(source: str, output: str, skip_render: bool, pinned: str)
+priv fn build_application(source: str, output: str, skip_render: bool)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { ProblemList, std.sys.IoError, std.Malformed }
 {
@@ -65,7 +63,6 @@ priv fn build_application(source: str, output: str, skip_render: bool, pinned: s
     let tmp = std.r#test.TempDir.new_in(parent, "stebe")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let stage = std.r#test.TempDir.join(tmp, "bundle")?
-    let base = comparison_base(output, pinned)?
     let digest = source_digest(source)?
     let id = "b-${digest[0..12]}-${std.sys.Clock.wall().ns}"
     let project = load_project(source, stage)?
@@ -79,8 +76,7 @@ priv fn build_application(source: str, output: str, skip_render: bool, pinned: s
     let simulator = !skip_render && std.sys.Env.var("STEBE_RENDERER") == .Some("simulator")
     let render: ViewerRender = if skip_render { .Skipped } else if simulator { .Simulator } else { .Catalyst }
     let domain = build_swift_product(source, stage, product.name, false, product.journey_count, render)?
-    let results = verify_task_results(project, stage)?
-    if results.is_empty() { std.sys.write_text("$stage/map.txt", format_text_map(project, "base"))? }
+    std.sys.write_text("$stage/map.txt", format_text_map(project, "base"))?
     std.sys.Fs.make_dir_all(std.path.join(stage, "renders"))?
     let failure: Option<str> = if skip_render { .None } else {
         let root = resource_root(std.sys.Process.self_path()?)?
@@ -91,7 +87,7 @@ priv fn build_application(source: str, output: str, skip_render: bool, pinned: s
         if !skip_render && std.sys.Fs.stat("$stage/layout.png")?.len == 0 {
             fail bundle_error("layout.png", "empty layout sheet")
         }
-        write_viewer_bundle(project, stage, id, digest, render, results, base)?
+        write_viewer_bundle(project, stage, id, digest, render)?
         .None
     } catch {
         ProblemList { items } => {

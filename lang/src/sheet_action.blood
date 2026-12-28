@@ -3,14 +3,12 @@ namespace stebe
 // A presented child gets a fresh invocation and returns to the sheet that
 // created it. Only the originating control can supply its input.
 pub struct SheetAction {
-    requirement: Option<ActionRequirement> = .None,
     name: Token, input: Token, ty: str, target: Token, args: Vec<ViewArg>,
 }
 
 fn child_site(parent: str, action: str) -> str { "$parent.sheet.$action" }
 
 fn Parser.sheet_action(mut p: Parser) -> SheetAction fails { Problem } {
-    let required = p.eat("required")
     p.expect("action")?
     let name = p.expect_ident()?
     p.expect("(")?
@@ -18,14 +16,13 @@ fn Parser.sheet_action(mut p: Parser) -> SheetAction fails { Problem } {
     p.expect(":")?
     let ty = p.parse_type_name()?
     p.expect(")")?
-    let requirement = p.action_requirement(required, input.text)?
     p.expect("{")?
     p.expect("present")?
     let target = p.expect_ident()?
     let args = p.parse_arg_list()?
     p.expect_semi()?
     p.expect("}")?
-    SheetAction { requirement: move requirement, name: move name, input: move input, ty: move ty, target: move target, args: move args }
+    SheetAction { name: move name, input: move input, ty: move ty, target: move target, args: move args }
 }
 
 fn ComponentDecl.handler_params(c: ComponentDecl) -> Vec<ParamDecl> {
@@ -46,9 +43,7 @@ fn ComponentDecl.presentation(c: ComponentDecl, action: str) -> Option<SheetActi
 fn fmt_sheet_actions(mut w: FmtWriter, c: ComponentDecl) {
     for a in c.presentations {
         w.flush_comments_to(a.name.span.line, 1)
-        let prefix = if a.requirement.is_some() { "required " } else { "" }
-        let header = "    ${prefix}action ${a.name.text}(${a.input.text}: ${a.ty})"
-        w.out.push("$header${format_requirement(a.requirement, header.len())} {\n")
+        w.out.push("    action ${a.name.text}(${a.input.text}: ${a.ty}) {\n")
         let call = fmt_arg_list(a.target.text, a.args, true, 2)
         w.out.push("        present ${call.0};\n    }\n")
     }
@@ -71,7 +66,6 @@ fn check_sheet_calls(c: ComponentDecl, m: StebeModule, modules: Vec<StebeModule>
         // Only deterministic inputs can enter a child. Resolve commands
         // separately against its declared effect parameters.
         let values = view_scope(m, modules, c.params, [])?
-        check_requirement_scope(a.requirement, a.name.text, values)?
         if !values.names.insert(a.input.text.clone()) {
             fail err(a.input.span, "E_EVENT_SHADOW", "child action input shadows '${a.input.text}'")
         }

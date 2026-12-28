@@ -17,7 +17,7 @@ component Loan(entry: Book, choose: effect(Book)) {
     }
 }
 sheet Details(catalog: Catalog) {
-    required action edit(book: Book) when book in catalog.books, book.editable {
+    action edit(book: Book) {
         present Rename(book: book);
     }
     ForEach(catalog.books) { item in
@@ -26,7 +26,7 @@ sheet Details(catalog: Catalog) {
 }"#
 }
 
-test "view switch preserves the selected row and an ordinary entrance in every case" {
+test "view switch preserves the selected row and formats canonically" {
     let source = loan_row()
     let formatted = format_stebe_source("Reading.stebe", source)?
     assert format_stebe_source("Reading.stebe", formatted)? == formatted
@@ -34,13 +34,6 @@ test "view switch preserves the selected row and an ordinary entrance in every c
     let map = format_text_map(project, "base")
     assert map.contains("case catalog.books[].status.reserved")
     assert map.contains("text catalog.books[].status.borrowed[0].name")
-    let edit = "Button(entry.title) { choose(entry) }"
-    for hidden in ["Text(entry.title)", "Text(entry.title).contextMenu { $edit }", "$edit.disabled(entry.locked)"] {
-        let issue = compile_error([("Reading.stebe", source.replace(edit, hidden))])
-        assert issue.contains("E_REQUIRED_ACTION") && issue.contains("reserved")
-    }
-    let final_arm = source.replace("Button(date) { choose(entry) }", "Text(date)")
-    assert compile_error([("Reading.stebe", final_arm)]).contains("E_REQUIRED_ACTION")
 }
 
 test "view switch binds payloads locally and rules out catch-all patterns" {

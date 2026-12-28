@@ -117,47 +117,6 @@ fn emit_replay_selections(ir: FlowIR, pad: str, mut out: str) {
     }
 }
 
-// A task can succeed on sample data even if Swift picks its own destination.
-// Check the task and sibling entrances with the same declared copy symbol
-// and payload type. A shared title is evidence for review, never proof that
-// two actions are interchangeable.
-priv fn check_selection_entrances(binding: AppFlowBinding, task: str, action: str, modules: Vec<StebeModule>,
-                                 mut seen: Set<str>, mut warnings: Vec<Problem>) {
-    let flow = binding.flow
-    let primary = for a in flow.actions { if a.name.text == action { break a.clone() } } else { return }
-    for act in flow.actions {
-        let direct = act.name.text == action
-        if !direct && (primary.title.is_empty() || primary.title != act.title || primary.param_ty != act.param_ty) { continue }
-        if act.emit_effect.is_empty() { continue }
-        let .Some(command) = bound_store_member(modules, flow.params, act.emit_effect) else { continue }
-        if has_selection_operand(command) || !seen.insert("${binding.flow_qname}.${act.name.text}") { continue }
-        let names = [s.source.clone() for s in binding.ir.selections]
-        let origin = if direct { "task '$task' checks '$action'" }
-            else { "'${act.name.text}' shares '${act.title}' with '$action' in task '$task'" }
-        warnings.push(err_fix(act.name.span, "W_TASK_SELECTION",
-            "$origin, but '${act.emit_effect}' takes no selection. Destination unverified for ${std.text.join(names, ", ")}",
-            "if the command changes the selected record, pass the flow's selection to the command"))
-    }
-}
-
-fn check_task_selections(app: CheckedApp, modules: Vec<StebeModule>, mut warnings: Vec<Problem>) {
-    let seen = Set.new<str>()
-    for checked in app.tasks {
-        let task = checked.task
-        let actions: Vec<(str, str)> = [(task.start.text.clone(), task.action.text.clone())]
-        if checked.interrupt is .Some(other) {
-            actions.push((other.start_tab.clone(), other.steps[other.steps.len()-1].action_name.clone()))
-        }
-        for entry in actions {
-            let .Some(owner) = app.tab_flows.lookup(entry.0) else { continue }
-            for binding in app.bindings {
-                if binding.flow_qname != owner || binding.ir.selections.is_empty() { continue }
-                check_selection_entrances(binding, task.name.text, entry.1, modules, mut seen, mut warnings)
-            }
-        }
-    }
-}
-
 fn append_selection_map(app: CheckedApp, mut out: str) {
     let heading = false
     for b in app.bindings {

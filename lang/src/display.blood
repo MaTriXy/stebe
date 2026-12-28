@@ -20,7 +20,6 @@ pub struct ViewBindings {
     fields: Vec<WiredFieldControl> = [],
     display: Vec<DisplayBinding> = [],
     problems: Vec<Problem> = [],
-    labels: Vec<BoundTitle> = [],
 }
 
 fn ViewBindings.merge_variant(mut bindings: ViewBindings, move other: ViewBindings) {
@@ -81,6 +80,12 @@ priv fn check_row_arguments(args: Vec<ViewArg>, ctx: FieldWalkCtx, mut problems:
             "'${arg.action_target}' in '${ctx.owner_qname}' sends '${arg.action_arg}' independently of row '${ctx.display.row}'",
             "pass the row or a field such as '${ctx.display.row}.id' at its call site and use a parameterless callback inside the child"))
     }
+}
+
+fn scoped_value(expr: str, names: Map<str, str>) -> str {
+    let value = subst_guard_params(expr, names)
+    if find_top_level_op(value, " ").is_some() { return "($value)" }
+    move value
 }
 
 // Distinguish two nested loops over the same collection, even when a
@@ -194,8 +199,7 @@ priv fn add_display(ctx: FieldWalkCtx, expr: str, kind: str, mut out: Vec<Displa
 // Compare the easiest way to reach each input or action. Keeping an extra
 // menu shortcut is harmless if the inline control still exists.
 priv fn display_key(d: DisplayBinding) -> str {
-    let key = "${d.owner}|${d.kind}|${d.expr}"
-    if d.kind == "requirement" { "$key|${d.subject}|${d.available}" } else { move key }
+    "${d.owner}|${d.kind}|${d.expr}"
 }
 
 priv fn compare_display(before: Vec<DisplayBinding>, after: Vec<DisplayBinding>, mut report: str) -> bool {
@@ -212,9 +216,6 @@ priv fn compare_display(before: Vec<DisplayBinding>, after: Vec<DisplayBinding>,
             if changes.insert(move key) {
                 report.push("- ${d.owner} moved ${d.kind} '${d.expr}' behind $reveal\n")
             }
-        } else if d.kind == "requirement" {
-            report.push("- changed or dropped required action ${d.owner}.${d.expr}(${d.subject}) when ${d.available}\n")
-            let _ = changes.insert(move key)
         } else if changes.insert(move key) {
             report.push("- ${d.owner} no longer presents ${d.kind} '${d.expr}'\n")
         }

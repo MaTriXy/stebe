@@ -10,8 +10,7 @@ priv fn format_wired_arg_display(wc: WiredControlEdge) -> str {
 priv fn describe_sheet_action(a: SheetAction) -> str {
     let args = Vec.new<str>()
     for arg in a.args { args.push(fmt_view_arg(arg)) }
-    let prefix = if a.requirement.is_some() { "required " } else { "" }
-    "$prefix${a.name.text}(${a.input.text}: ${a.ty})${requirement_text(a.requirement)} -> ${a.target.text}(${std.text.join(args, ", ")})"
+    "${a.name.text}(${a.input.text}: ${a.ty}) -> ${a.target.text}(${std.text.join(args, ", ")})"
 }
 
 pub fn format_text_map(project: CompiledProject, variant: str) -> str {
@@ -79,10 +78,6 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
         }
     }
 
-    if !project.app.tasks.is_empty() {
-        out.push("\nTASK REQUIREMENTS (executed on build)\n")
-        for t in project.app.tasks { out.push(format_task(t.task)) }
-    }
     append_selection_map(project.app, mut out)
     append_display_map(project.display, mut out)
     out.push("\nFLOWS & FINITE STATES\n")
@@ -98,11 +93,11 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
                 let fr = Vec.new<str>()
                 for s in act.from_states { fr.push(s.text.clone()) }
                 let ev_tag = if act.is_event { " [UNVERIFIED EXTERNAL EVENT]" } else { "" }
-                let lbl = if act.is_event { "event" } else if act.requirement.is_some() { "required action" }
+                let lbl = if act.is_event { "event" }
                     else if act.present_alert.is_some() { "alert" }
                     else if act.present_sheet.is_some() { "present" }
                     else { "action" }
-                out.push("      $lbl ${act.name.text}$ev_tag: [${std.text.join(fr, ",")}]${act.title_clause()}${requirement_text(act.requirement)} -> ${describe_action_target(act)}\n")
+                out.push("      $lbl ${act.name.text}$ev_tag: [${std.text.join(fr, ",")}]${act.title_clause()} -> ${describe_action_target(act)}\n")
             }
             for req in f.requests {
                 let fr = Vec.new<str>()
@@ -222,13 +217,6 @@ pub fn compare_projects(before: CompiledProject, after: CompiledProject) -> (str
     let after_design = after.design
     let report = ""
     let regressed = compare_display(before.display, after.display, mut report)
-    for t in before.app.tasks {
-        let found = for other in after.app.tasks { if format_task(t.task) == format_task(other.task) { break true } } else { false }
-        if !found {
-            regressed = true
-            report.push("- removed or changed task requirement:\n${format_task(t.task)}")
-        }
-    }
 
     let after_comp_slots = Map.new<str, Set<str>>()
     for m in after_mods {

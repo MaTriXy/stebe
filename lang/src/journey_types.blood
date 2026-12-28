@@ -4,7 +4,7 @@ namespace stebe
 // `swift_journey_emit.blood`, `journey_storyboard_emit.blood`, and `swift_storyboard_emit.blood`.
 
 pub struct JourneyStep {
-    kind: Token, // tap | swipe | reply | tab | dismiss | capture
+    kind: Token, // tap | swipe | reply | tab | dismiss
     direction: str = "",
     target: str,
     value: str,
@@ -16,22 +16,6 @@ pub struct JourneyDecl {
     start_tab: Token,
     world_name: Token,
     steps: Vec<JourneyStep>,
-}
-
-fn validate_capture(step: JourneyStep, previous: Vec<ResolvedJourneyStep>, copies: Map<str, str>) fails { Problem } {
-    let name = step.target
-    if !step.value.is_empty() || name.is_empty() || (name.contains(".") && !copies.contains(name)) {
-        fail err(step.kind.span, "E_JOURNEY_STEP", "capture needs a name or a declared copy key")
-    }
-    let same_visit = false
-    for prior in previous {
-        if prior.kind == "assert" { continue }
-        same_visit = prior.kind == "capture"
-        if same_visit && prior.action_name == name {
-            fail err(step.kind.span, "E_JOURNEY_STEP", "capture '$name' already identifies an earlier visit")
-        }
-    }
-    if same_visit { fail err(step.kind.span, "E_JOURNEY_STEP", "this visit already has a capture name") }
 }
 
 pub struct ControlCandidate {

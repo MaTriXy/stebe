@@ -237,13 +237,11 @@ test "gate1: speaker-1 finishLastSpeaker cheat fails at compile time naming 1 of
     assert cheat_msg.contains("1 of 6")
     assert cheat_msg.contains("Next Speaker")
 
-    // 2. Reaching speaker 6 of 6 legitimately passes, resolves controls, and emits real capture assertions!
-    let ok_body = "        tap openDetail(\"design\");\n        capture detailScreen;\n        tap openEdit;\n        tap onSave;\n        tap startMeeting;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap finishLastSpeaker;\n        capture saveOnlyAlert;\n        dismiss;\n"
+    // 2. Reaching speaker 6 of 6 legitimately passes and resolves controls cleanly.
+    let ok_body = "        tap openDetail(\"design\");\n        tap openEdit;\n        tap onSave;\n        tap startMeeting;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap nextSpeaker;\n        tap finishLastSpeaker;\n        dismiss;\n"
     let ok_mods = speaker_guard_modules(ok_body)?
     let proj = compile_modules(move ok_mods)?
     let jrun = emit_journey_runner_swift(proj.modules[2].apps[0], proj)
-    assert jrun.contains("precondition(m_0.currentScreenName == \"detail\"")
-    assert jrun.contains("if case .alert_endSaveOnly = m_0.activeModal")
     assert jrun.contains("stebeCollect_EditDemoSheet(")
     assert jrun.contains("store.updateSyncUp(stebeArg)")
     assert !jrun.contains("_ = m_0.currentScreenName")

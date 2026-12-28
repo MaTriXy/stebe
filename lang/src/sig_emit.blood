@@ -131,10 +131,6 @@ pub fn format_app_sig(modules: Vec<StebeModule>) -> str {
             }
             let emits = if events.is_empty() { "" } else { " emits { ${std.text.join(events, " ")} }" }
             lines.push("$kind $mn.${c.name.text}(${fmt_params(c.params)})$emits$slot_str @ $fp:${c.name.span.line}")
-            for a in c.presentations {
-                if a.requirement.is_none() { continue }
-                lines.push("required action $mn.${c.name.text}.${a.name.text}(${a.input.text}: ${a.ty})${requirement_text(a.requirement)} -> sheet ${a.target.text} @ $fp:${a.name.span.line}")
-            }
         }
 
         for f in m.flows {
@@ -148,12 +144,12 @@ pub fn format_app_sig(modules: Vec<StebeModule>) -> str {
                 lines.push("$skind $fq.${s.name.text}$param$aft @ $fp:${s.name.span.line}")
             }
             for act in f.actions {
-                let akind = if act.is_event { "event" } else if act.requirement.is_some() { "required action" } else { "action" }
+                let akind = if act.is_event { "event" } else { "action" }
                 let param = if act.param_ty.is_empty() { "" } else { "(${act.param_name}: ${act.param_ty})" }
                 let fr = Vec.new<str>()
                 for fs in act.from_states { fr.push(fs.text.clone()) }
                 let tgt = describe_action_target(act)
-                lines.push("$akind $fq.${act.name.text}$param from=[${std.text.join(fr, ",")}]${act.title_clause()}${requirement_text(act.requirement)} -> $tgt @ $fp:${act.name.span.line}")
+                lines.push("$akind $fq.${act.name.text}$param from=[${std.text.join(fr, ",")}]${act.title_clause()} -> $tgt @ $fp:${act.name.span.line}")
             }
             for req in f.requests {
                 let param = if req.param_ty.is_empty() { "" } else { "(${req.param_name}: ${req.param_ty})" }
@@ -177,9 +173,6 @@ pub fn format_app_sig(modules: Vec<StebeModule>) -> str {
         }
 
         for a in m.apps {
-            for t in a.tasks {
-                lines.push("task $mn.${a.name.text}.${t.name.text} from ${t.start.text} using ${t.world.text} -> ${t.finish} @ $fp:${t.name.span.line}")
-            }
             let needs_s = ""
             let req_needs = effective_app_needs(a, modules)
             if !req_needs.is_empty() {

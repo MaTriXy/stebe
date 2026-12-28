@@ -313,11 +313,6 @@ export const JourneyStepCaptureRef = {
   5: ['screenSiteId', 'string'],
 }
 
-export const JourneyCheckpoint = {
-  1: ['key', 'string'],
-  2: ['title', 'string'],
-}
-
 export const CompiledJourneyStepRecord = {
   1: ['screenSiteId', 'string'],
   2: ['stateId', 'string'],
@@ -334,7 +329,6 @@ export const CompiledJourneyStepRecord = {
   13: ['interaction', 'string'],
   14: ['verifiedConditions', 'string', true],
   15: ['alternativeControlIds', 'string', true],
-  16: ['checkpoint', JourneyCheckpoint],
 }
 
 export const CompiledJourneyRecord = {
@@ -347,7 +341,6 @@ export const CompiledJourneyRecord = {
   7: ['startCaptures', JourneyStepCaptureRef, true],
   8: ['isTest', 'bool'],
   9: ['initialConditions', 'string', true],
-  10: ['initialCheckpoint', JourneyCheckpoint],
 }
 
 export const AlignmentRail = {
@@ -405,42 +398,6 @@ export const PresentationWarning = {
   5: ['sourceLocation', SourceCodeLocation],
 }
 
-export const TaskResult = {
-  1: ['name', 'string'],
-  2: ['world', 'string'],
-  3: ['answers', 'uint32'],
-  4: ['interruptions', 'uint32'],
-  5: ['completed', 'uint32'],
-  6: ['failure', 'string'],
-  7: ['requirement', 'string'],
-}
-
-export const ComparedStep = {
-  1: ['before', CompiledJourneyStepRecord],
-  2: ['after', CompiledJourneyStepRecord],
-  3: ['difference', 'string'],
-}
-
-export const ComparedPath = {
-  1: ['name', 'string'],
-  2: ['title', 'string'],
-  3: ['world', 'string'],
-  4: ['kind', 'string'],
-  5: ['steps', ComparedStep, true],
-  7: ['beforeSummary', 'string'],
-  8: ['afterSummary', 'string'],
-  9: ['reason', 'string'],
-}
-
-export const BuildComparison = {
-  1: ['beforeId', 'string'],
-  2: ['beforeBackend', 'string'],
-  3: ['inputs', 'string'],
-  4: ['previousTasks', TaskResult, true],
-  5: ['paths', ComparedPath, true],
-  6: ['changes', 'string', true],
-}
-
 export const ApplicationScreenGraph = {
   1: ['schemaVersion', 'uint32'],
   2: ['appIdentifier', 'string'],
@@ -471,9 +428,5 @@ export const ApplicationScreenGraph = {
   27: ['layoutAuditPbPath', 'string'],
   28: ['entryScreenSiteId', 'string'],
   29: ['presentationWarnings', PresentationWarning, true],
-  30: ['tasks', TaskResult, true],
-  31: ['sampleHash', 'string'],
-  32: ['comparison', BuildComparison],
-  33: ['requirements', 'string', true],
   34: ['selections', 'string', true],
 }

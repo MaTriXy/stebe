@@ -12,12 +12,6 @@ priv fn swift_inspect_call(call: SwiftNode, mut uses: SwiftUses) {
     let name = fn_node.path()
     let modifier = fn_node.text("field")
     let args = call.child("args").child("args")
-    if name == "Button" { swift_button_label(call, .None, mut uses.labels) }
-    else if modifier == "accessibilityLabel" {
-        swift_button_label(fn_node.child("base"), .Some(args.at(0).child("expr")), mut uses.labels)
-    } else if fn_node.kind() == "unresolved_decl_ref_expr" && args.count() >= 2 {
-        swift_forward_args(name, args, mut uses.forwards)
-    }
     if name == "withAnimation" || name == "SwiftUI.withAnimation" {
         for i in 0..args.count() {
             if args.at(i).text("label") != "completion" { continue }
@@ -90,7 +84,6 @@ priv fn diagnose_swift_uses(file: str, source: str, owner: SwiftOwner, uses: Swi
                 "check eligibility before clearing the binding or handle the rejected input explicitly"))
         }
     }
-    swift_compare_labels(file, source, uses.labels, mut draft.warnings)
     // An unsupported declaration can stop the draft parser before any of
     // these closures. Show the affected sites using the same SDK policy.
     for (modifier, offset) in uses.modifiers {

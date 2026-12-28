@@ -5,7 +5,6 @@ namespace stebe
 pub struct CheckedApp {
     tab_flows: Map<str, str> = Map.new<str, str>(),
     journeys: Vec<ResolvedJourney> = [],
-    tasks: Vec<CheckedTask> = [],
     bindings: Vec<AppFlowBinding> = [],
 }
 
@@ -91,14 +90,7 @@ pub fn check_single_app(
         }
         journeys.push(resolve_and_verify_journey(app, j, fir, tab_flows, flow_irs, all_controls, modules, views.fields)?)
     }
-    let tasks = Vec.new<CheckedTask>()
-    for task in app.tasks {
-        if !names.insert(task.name.text.clone()) { fail err(task.name.span, "E_TASK", "duplicate task or journey '${task.name.text}'") }
-        if !world_names.contains(task.world.text) { fail err(task.world.span, "E_TASK", "expected a preview or test provider") }
-        tasks.push(check_task(app, task, tab_flows, flow_irs, all_controls, modules, views)?)
-    }
     CheckedApp {
-        tasks: move tasks,
         tab_flows: move tab_flows, journeys: move journeys,
         bindings: move bindings,
     }

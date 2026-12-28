@@ -291,13 +291,8 @@ pub fn resolve_and_verify_journey(
             modal_is_new = move sim.modal_is_new; pending_req = move sim.pending_req
             local_ints = move sim.local_ints; local_bools = move sim.local_bools
             out_steps.push(move rs)
-        } else if st.kind.text == "capture" {
-            validate_capture(st, out_steps, copy_map)?
-            let rs = mk_step(StepBase { kind: "capture", before: before_site.clone(), after: before_site, world: wname.clone(), act: st.target.clone(), lbl: humanize_ident(st.target), exp_scr: cur_scr, rec_id: sel_id.clone(), summary: "" })
-            rs.expected_modal_case = active_modal.clone()
-            out_steps.push(move rs)
         } else {
-            fail err(st.kind.span, "E_JOURNEY_STEP", "unknown journey verb '${st.kind.text}' (expected tap, swipe, emit, reply, timeout, tab, pop, dismiss, edit, assert, or capture)")
+            fail err(st.kind.span, "E_JOURNEY_STEP", "unknown journey verb '${st.kind.text}' (expected tap, swipe, emit, reply, timeout, tab, pop, dismiss, edit, or assert)")
         }
         let last = out_steps.len() - 1
         let tab = selected_tab(cur_ir, out_steps[last])

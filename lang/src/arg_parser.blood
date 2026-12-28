@@ -51,7 +51,6 @@ priv fn Parser.parse_value(mut p: Parser, move label: str) -> ViewArg fails { Pr
         full.push(" $op $value")
         if root.is_empty() && !rhs.root_ident.is_empty() { root = rhs.root_ident.clone() }
     }
-    let choice: Option<ConditionalValue> = .None
     let colors = Vec.new<ColorBranch>()
     if p.eat("?") {
         let yes = p.parse_value("")?
@@ -63,13 +62,12 @@ priv fn Parser.parse_value(mut p: Parser, move label: str) -> ViewArg fails { Pr
         }
         let then_expr = if p.for_fmt { yes.expr.clone() } else { map_token_expr(yes.expr) }
         let else_expr = if p.for_fmt { no.expr.clone() } else { map_token_expr(no.expr) }
-        choice = .Some(ConditionalValue { condition: full.clone(), yes: then_expr.clone(), no: else_expr.clone() })
         append_colors(mut colors, yes.colors, full)
         append_colors(mut colors, no.colors, "!($full)")
         full.push(" ? $then_expr : $else_expr")
     }
     ViewArg {
-        choice: move choice, colors: move colors, label: move lhs.label, expr: move full, root_ident: move root, span: lhs.span,
+        colors: move colors, label: move lhs.label, expr: move full, root_ident: move root, span: lhs.span,
         is_string_lit: false, is_hex_lit: false, is_number_lit: false, is_raw: false,
         is_action: false, action_target: "", action_arg: "", action_dismiss: false,
     }
