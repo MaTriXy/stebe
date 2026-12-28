@@ -3,7 +3,7 @@ namespace stebe
 test "live preview serves the viewer and current captures without exposing the build directory" {
     let build = BuildStatus { status: "ok", build_id: "first", source_tree_hash: "src", updated_at_unix_ms: 1 }
     provide {
-        std.sys.MemFs, http.SseHub.None, PreviewStatus(build), PreviewRoutes("/canvas", "/out")
+        std.sys.MemFs, http.SseHub.None, PreviewStatus(build), PreviewRoutes("/canvas", "/out", .None)
     } {
         std.sys.Fs.make_dir_all("/canvas")?
         std.sys.Fs.make_dir_all("/out/renders")?
@@ -37,10 +37,48 @@ test "live preview serves the viewer and current captures without exposing the b
     }
 }
 
+test "live preview switches device captures only while both profiles match" {
+    let main = BuildStatus { status: "ok", build_id: "desktop", source_tree_hash: "src", updated_at_unix_ms: 1 }
+    let mini = BuildStatus { status: "ok", build_id: "mini", source_tree_hash: "src", updated_at_unix_ms: 2 }
+    provide { std.sys.MemFs, http.SseHub.None, PreviewStatus(main) } {
+        for build in [main.clone(), mini.clone()] {
+            let dir = "/${build.build_id}"
+            std.sys.Fs.make_dir_all("$dir/renders")?
+            let graph = ApplicationScreenGraph {
+                app_identifier: "example", source_tree_hash: build.source_tree_hash.clone(), build_id: build.build_id.clone(),
+                device_profiles: [DeviceHardwareProfile { profile_id: build.build_id.clone() }],
+                dynamic_type_presets: [DynamicTypePreset { preset_id: "default" }],
+                rendered_fragments: [RenderedScreenFragmentRef {}],
+            }
+            std.sys.write_text("$dir/build_status.json", std.json.encode(build))?
+            std.sys.write_text("$dir/application_screen_graph.json", std.json.encode(graph))?
+            std.sys.Fs.write("$dir/application_screen_graph.pb", graph.encode())?
+            std.sys.write_text("$dir/layout_audit.pb", "audit")?
+            std.sys.write_text("$dir/renders/list.png", build.build_id)?
+        }
+        let pair = preview_profiles("/desktop", main, "/mini")?
+        provide { PreviewRoutes("/canvas", "/desktop", pair) } {
+            let server = http.TestServer.new()?
+            assert server.get("/apps.json").body_text()?.contains("mini.default")
+            assert server.get("/artifacts/renders/list.png?b=desktop").body_text()? == "desktop"
+            assert server.get("/profile/artifacts/renders/list.png?b=mini").body_text()? == "mini"
+            assert server.get("/profile/artifacts/renders/list.png?b=desktop").status == 409
+            assert server.get("/profile/artifacts/build_status.json").status == 404
+            mini.build_id = "next"
+            mini.source_tree_hash = "edit"
+            std.sys.write_text("/mini/build_status.json", std.json.encode(mini))?
+            assert !server.get("/apps.json").body_text()?.contains("mini.default")
+            assert server.get("/profile/artifacts/renders/list.png?b=mini").status == 409
+            let mismatch: Option<Option<PreviewProfiles>> = try preview_profiles("/desktop", main, "/mini")
+            assert mismatch.is_none()
+        }
+    }
+}
+
 test "live preview switches between successful and failed layouts without mixing builds" {
     let good = BuildStatus { status: "ok", build_id: "first", source_tree_hash: "src", updated_at_unix_ms: 1 }
     provide {
-        std.sys.MemFs, http.SseHub.None, PreviewStatus(good), PreviewRoutes("/canvas", "/out")
+        std.sys.MemFs, http.SseHub.None, PreviewStatus(good), PreviewRoutes("/canvas", "/out", .None)
     } {
         std.sys.Fs.make_dir_all("/out/renders")?
         std.sys.write_text("/out/build_status.json", std.json.encode(good))?

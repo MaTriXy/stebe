@@ -37,13 +37,14 @@ priv fn serve_project(source: str, output: str, cli: Arguments) -> u8
         publication = compile_preview(command, source, output, skip_render)
     }
     let .Some(current) = move publication else { return 1 }
+    let profiles = preview_profiles(output, current, cli.profile)?
 
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
     provide {
         http.SseHub.Memory(http.SseHubConfig {}),
         http.WorkerLane.None, http.PipeLane.None, http.Ticker.None,
-        PreviewStatus(current), PreviewRoutes(canvas, output)
+        PreviewStatus(current), PreviewRoutes(canvas, output, profiles)
     } {
         let (server, handle) = http.BoundServer.bind(move config)?
         defer handle.release()
@@ -62,7 +63,51 @@ priv fn serve_project(source: str, output: str, cli: Arguments) -> u8
     0
 }
 
-priv layer PreviewRoutes(canvas: str, output: str): http.Exchange
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ProfileChoice {
+    id: str, device: str, text_size: str, base_path: str, build_id: str,
+}
+
+priv struct PreviewProfiles {
+    directory: str, primary: ProfileChoice, alternate: ProfileChoice, layout_failed: bool,
+}
+
+priv fn profile_choice(graph: ApplicationScreenGraph, build: BuildStatus, path: str) -> ProfileChoice fails { ProblemList } {
+    if graph.build_id != build.build_id || graph.source_tree_hash != build.source_tree_hash || graph.app_identifier.is_empty() ||
+       graph.device_profiles.len() != 1 || graph.dynamic_type_presets.len() != 1 || graph.rendered_fragments.is_empty() {
+        fail bundle_error(path, "expected a rendered build with one device and text size")
+    }
+    let device = graph.device_profiles[0]
+    let size = graph.dynamic_type_presets[0]
+    ProfileChoice {
+        id: "${device.profile_id}.${size.preset_id}", device: device.display_name.clone(), text_size: size.display_name.clone(),
+        base_path: path.clone(), build_id: build.build_id.clone(),
+    }
+}
+
+priv fn preview_profiles(output: str, current: BuildStatus, extra: str) -> Option<PreviewProfiles>
+    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError } {
+    if extra.is_empty() { return .None }
+    let path = std.path.resolve(extra)?
+    let .Some(build) = matching_preview(path, current.source_tree_hash, false) else {
+        fail bundle_error(extra, "profile requires a complete build from the same source")
+    }
+    let root = if current.status == "failed-layout" { "$output.failed-layout" } else { output.clone() }
+    let directory = if build.status == "failed-layout" { "$path.failed-layout" } else { path.clone() }
+    let original = viewer_input<ApplicationScreenGraph>("$root/application_screen_graph.json")?
+    let variant = viewer_input<ApplicationScreenGraph>("$directory/application_screen_graph.json")?
+    let primary = profile_choice(original, current, "./artifacts")?
+    let alternate = profile_choice(variant, build, "./profile/artifacts")?
+    if original.app_identifier != variant.app_identifier || primary.id == alternate.id {
+        fail bundle_error(extra, "profile must be another device or text size of the same application")
+    }
+    .Some(PreviewProfiles {
+        directory: move directory, primary: move primary, alternate: move alternate, layout_failed: build.status == "failed-layout",
+    })
+}
+
+priv layer PreviewRoutes(canvas: str, output: str, profiles: Option<PreviewProfiles>): http.Exchange
     needs { std.sys.Fs, http.SseHub, LivePreview } {
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
         routes.add_stream(.Get, "/api/events", 1)?
@@ -81,6 +126,26 @@ priv layer PreviewRoutes(canvas: str, output: str): http.Exchange
         let path = std.bytes.to_str(req.path()) ?? ""
         let current = LivePreview.current()
         let root = if current.layout_failed { "$output.failed-layout" } else { output.clone() }
+        // The extra bundle is precompiled. Retire the pair when either build changes.
+        if path == "/apps.json" {
+            let choices = Vec.new<ProfileChoice>()
+            if profiles is .Some(pair) && current.build_id == pair.primary.build_id &&
+               read_build_status(root) is .Some(main) && main.build_id == current.build_id &&
+               read_build_status(pair.directory) is .Some(extra) && extra.build_id == pair.alternate.build_id {
+                choices.push(pair.primary.clone())
+                choices.push(pair.alternate.clone())
+            }
+            return .Reply(http.Response.ok("{\"apps\":[],\"live\":true,\"profiles\":${std.json.encode(choices)}}")
+                .with_content_type("application/json").with_header("Cache-Control", "no-store"))
+        }
+        if (try std.text.strip_prefix(path, "/profile/artifacts/")) is .Ok(asset) {
+            let .Some(pair) = profiles else { return .Reply(http.Response.status(404)) }
+            if current.build_id != pair.primary.build_id { return .Reply(http.Response.status(409)) }
+            path = "/artifacts/$asset"
+            root = pair.directory.clone()
+            current.build_id = pair.alternate.build_id.clone()
+            current.layout_failed = pair.layout_failed
+        }
         let response = preview_file(req, path, canvas, root, current)
         // The compiler swaps whole directories. Check the version after the
         // read so a new capture can never appear under an older graph's URL.
@@ -114,9 +179,6 @@ priv fn serve_asset(req: http.Request, root: str, name: str, cache: str) -> http
 // Only the viewer's public bundle and its three inspection endpoints belong here.
 priv fn preview_file(req: http.Request, path: str, canvas: str, output: str, current: PreviewState) -> http.Response needs { std.sys.Fs } {
     if path.contains("/.") || path.contains("%") { return http.Response.status(404) }
-    if path == "/apps.json" {
-        return http.Response.ok("{\"apps\":[],\"live\":true}").with_content_type("application/json").with_header("Cache-Control", "no-store")
-    }
     if path == "/" || path == "/index.html" { return static_file(req, canvas, "index.html") }
     if path == "/api/graph" { return static_file(req, output, "application_screen_graph.json") }
     if path == "/api/scenarios" { return static_file(req, output, "sample_data_scenarios.json") }
