@@ -4,8 +4,8 @@ priv fn usage() -> str {
     let help = "Usage:\n"
     help.push("  stebe import <source.swift> <Type.member>  (writes an editable component to stdout)\n")
     help.push("  stebe import <directory> [more directories] --out <new directory>  (recursively imports view structs)\n")
-    help.push("  stebe build <project> [--out <dir>] [--no-render]\n")
-    help.push("  stebe serve <project> [--out <dir>] [--profile <bundle>] [--listen <host:port>] [--no-render]\n")
+    help.push("  stebe build <project> [--out <dir>] [--no-render] [--with-journeys]\n")
+    help.push("  stebe serve <project> [--out <dir>] [--profile <bundle>] [--listen <host:port>] [--no-render] [--with-journeys]\n")
     help.push("  stebe check <project>\n")
     help.push("  stebe fmt [--check] <project|file>\n")
     help.push("  stebe map <project>\n")
@@ -25,6 +25,7 @@ priv struct Arguments {
     listen: str,
     check_format: bool,
     skip_render: bool,
+    with_journeys: bool = false,
     profile: str = "",
     import_dirs: Vec<str> = [],
 }
@@ -62,6 +63,8 @@ priv fn parse_arguments(args: Vec<str>) -> Arguments fails { UsageError } {
             opts.check_format = true
         } else if publishes && (arg == "--no-render" || arg == "--skip-render") {
             opts.skip_render = true
+        } else if publishes && arg == "--with-journeys" {
+            opts.with_journeys = true
         } else if (publishes && arg == "--out") || (action == "serve" && (arg == "--listen" || arg == "--profile")) {
             if i == args.len() || args[i].is_empty() || args[i].starts_with("-") {
                 fail UsageError { detail: "missing value for '$arg'" }

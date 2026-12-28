@@ -84,16 +84,13 @@ priv fn swift_runner_environment(out: str) -> Vec<str> needs { std.sys.Env } {
     move env
 }
 
-priv fn run_swift_contract(test_case: SwiftContract, compiler: std.sys.Command, out: str, workspace: str, env: Vec<str>)
+priv fn run_swift_contract(test_case: SwiftContract, compiler: std.sys.Command, out: str, workspace: str, env: Vec<str>, cache_root: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { ProblemList, std.sys.IoError } {
     let cmd = compiler.clone()
     let binary = std.path.join(workspace, "contract")
-    let run = std.sys.command(binary)
-    run.timeout_ns = 120_000_000_000
     if test_case.journey {
         cmd.args.append_move(["-D", "STEBE_JOURNEY_TEST", "-D", "STEBE_JOURNEY_RUNNER"])
-        run.env = .Some(env.clone())
     }
     if test_case.has_main {
         cmd.args.append_move(["-parse-as-library", test_case.file.clone()])
@@ -103,8 +100,23 @@ priv fn run_swift_contract(test_case: SwiftContract, compiler: std.sys.Command, 
         let _ = std.sys.Fs.copy_file(test_case.file, main_path)?
         cmd.args.push(move main_path)
     }
-    cmd.args.append_move(["-o", binary.clone()])
-    let _ = swift_run_tool(cmd, test_case.file, "compile contract test")?
+    let key = swift_cache_key("contract", [
+        swift_triple(.Catalyst),
+        if test_case.has_main { "main" } else { "top" },
+        if test_case.journey { "journey" } else { "store" },
+    ], cmd.args)?
+    let cached = swift_cached_bin_path(cache_root, "contract", key)
+    let exec_bin = if std.sys.Fs.exists(cached)? {
+        cached.clone()
+    } else {
+        cmd.args.append_move(["-o", binary.clone()])
+        let _ = swift_run_tool(cmd, test_case.file, "compile contract test")?
+        swift_cache_store_bin(binary, cached)?
+        binary.clone()
+    }
+    let run = std.sys.command(exec_bin)
+    run.timeout_ns = 120_000_000_000
+    if test_case.journey { run.env = .Some(env.clone()) }
     let output = swift_run_tool(run, test_case.file, "contract test")?
     if !output.is_empty() { std.sys.Stdio.write_out(output)? }
     if test_case.journey {
@@ -116,7 +128,7 @@ priv fn run_swift_contract(test_case: SwiftContract, compiler: std.sys.Command, 
     }
 }
 
-priv fn verify_swift_contracts(out: str, name: str, sdk: str, files: Vec<str>, tests: Vec<SwiftContract>, env: Vec<str>, domain: str)
+priv fn verify_swift_contracts(out: str, name: str, sdk: str, files: Vec<str>, tests: Vec<SwiftContract>, env: Vec<str>, domain: str, cache_root: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { ProblemList, std.sys.IoError } {
     let compiler = swift_catalyst_command(name, sdk, false)
@@ -131,6 +143,6 @@ priv fn verify_swift_contracts(out: str, name: str, sdk: str, files: Vec<str>, t
     let runner = SwiftContract {
         file: std.path.join(out, "StebeJourneyRunner.swift"), has_main: true, journey: true,
     }
-    run_swift_contract(runner, compiler, out, workspace, env)?
-    for t in tests { run_swift_contract(t, compiler, out, workspace, env)? }
+    run_swift_contract(runner, compiler, out, workspace, env, cache_root)?
+    for t in tests { run_swift_contract(t, compiler, out, workspace, env, cache_root)? }
 }

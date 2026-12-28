@@ -54,7 +54,7 @@ priv fn emit_swift_sources(project: CompiledProject, out: str, check_only: bool)
     move product
 }
 
-priv fn build_application(source: str, output: str, skip_render: bool)
+priv fn build_application(source: str, output: str, skip_render: bool, with_journeys: bool)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { ProblemList, std.sys.IoError, std.Malformed }
 {
@@ -66,6 +66,7 @@ priv fn build_application(source: str, output: str, skip_render: bool)
     let digest = source_digest(source)?
     let id = "b-${digest[0..12]}-${std.sys.Clock.wall().ns}"
     let project = load_project(source, stage)?
+    project.capture_journeys = with_journeys || std.sys.Env.var("STEBE_CAPTURE_JOURNEYS") == .Some("1")
     report_warnings(project.warnings)
     report_presentation_changes(output, project.display)?
     copy_assets(source, stage)?

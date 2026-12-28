@@ -31,7 +31,7 @@ mkdir -p "$OUT_DIR/renders"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE_ROOT="${TMPDIR:-/tmp}/stebe-storyboard-cache-v3"
-mkdir -p "$CACHE_ROOT/hosts" "$CACHE_ROOT/dylib" "$CACHE_ROOT/core"
+mkdir -p "$CACHE_ROOT/hosts" "$CACHE_ROOT/dylib" "$CACHE_ROOT/core" "$CACHE_ROOT/renders"
 
 SDK_ENV_FILE="$CACHE_ROOT/sdk.env"
 if [[ -z "${STEBE_IOS_SDK_VERSION:-}" && -f "$SDK_ENV_FILE" ]]; then
@@ -190,7 +190,29 @@ if [[ ! -x "$HOST_BIN" ]]; then
     rm -r "$BUILD_TMP"
 fi
 
-# 4. Execute headless Mac Catalyst storyboard host across parallel shards to emit native PNGs,
+# 4. Content-addressed render cache: skip re-rendering when host binary, device,
+#    appearances, Dynamic Type preset, and bundled Assets are unchanged.
+RENDER_KEY="$(python3 - "$HOST_HASH" "$OUT_DIR/Assets" "${STEBE_STORYBOARD_DEVICE:-}" "${STEBE_STORYBOARD_APPEARANCES:-}" "${STEBE_DYNAMIC_TYPE:-}" <<'PY'
+import hashlib, pathlib, sys
+h = hashlib.sha256()
+h.update(f"storyboard-renders-v1:{sys.argv[1]}:{sys.argv[3]}:{sys.argv[4]}:{sys.argv[5]}:".encode())
+assets = pathlib.Path(sys.argv[2])
+if assets.is_dir():
+    for p in sorted(assets.rglob("*")):
+        if p.is_file():
+            rel = str(p.relative_to(assets))
+            h.update(rel.encode()); h.update(b"\0"); h.update(p.read_bytes()); h.update(b"\0")
+print(h.hexdigest()[:24])
+PY
+)"
+RENDER_CACHE_DIR="$CACHE_ROOT/renders/$RENDER_KEY"
+if [[ "${STEBE_NO_RENDER_CACHE:-0}" != "1" && -f "$RENDER_CACHE_DIR/.complete" && -f "$RENDER_CACHE_DIR/render_manifest.json" ]]; then
+    cp -Rc "$RENDER_CACHE_DIR/." "$OUT_DIR/renders/" 2>/dev/null || cp -R "$RENDER_CACHE_DIR/." "$OUT_DIR/renders/"
+    rm "$OUT_DIR/renders/.complete"
+    exit 0
+fi
+
+# 5. Execute headless Mac Catalyst storyboard host across parallel shards to emit native PNGs,
 #    element_boxes.json, and merged render_manifest.json.
 SHARDS="${STEBE_RENDER_SHARDS:-4}"
 if [[ "$SHARDS" -gt 1 ]]; then
@@ -237,4 +259,15 @@ else
     STEBE_EXPORT_OUTPUT_DIR="$OUT_DIR/renders" \
     DYLD_INSERT_LIBRARIES="$DYLIB_PATH" \
         "$HOST_BIN"
+fi
+
+if [[ "${STEBE_NO_RENDER_CACHE:-0}" != "1" && -f "$OUT_DIR/renders/render_manifest.json" && ! -f "$RENDER_CACHE_DIR/.complete" ]]; then
+    RENDER_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stebe-render-cache.XXXXXX")"
+    cp -Rc "$OUT_DIR/renders/." "$RENDER_TMP/" 2>/dev/null || cp -R "$OUT_DIR/renders/." "$RENDER_TMP/"
+    : > "$RENDER_TMP/.complete"
+    if mv "$RENDER_TMP" "$RENDER_CACHE_DIR" 2>/dev/null; then
+        :
+    else
+        rm -r "$RENDER_TMP"
+    fi
 fi

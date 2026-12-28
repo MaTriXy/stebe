@@ -37,7 +37,7 @@ pub fn emit_journey_replay_steps(
     let mvar = "m_0"
 
     emit_replay_initial_state(cur_ir, rj, pad, mut out)
-    if record_expectations && journey_needs_step_captures(app, rj, all_irs) && !is_preview_world_name(app, rj.world_name) {
+    if record_expectations && project.capture_journeys && journey_needs_step_captures(app, rj, all_irs) && !is_preview_world_name(app, rj.world_name) {
         let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, SheetStateOverride { sheet_name: "", swift_var: "" })
         out.push("${pad}recordExpectation(\"journey.${rj.name}.start\", \"${rj.world_name}\", $ecall)\n")
     }
@@ -289,7 +289,7 @@ pub fn emit_journey_replay_steps(
             }
         }
         if is_resolved_step {
-            if record_expectations && journey_needs_step_captures(app, rj, all_irs) {
+            if record_expectations && project.capture_journeys && journey_needs_step_captures(app, rj, all_irs) {
                 let ecall = emit_expect_flow_call_expr(app, bindings, cur_ir, mvar, root_override(callers, cur_sheet_name, cur_state_var))
                 out.push("${pad}recordExpectation(\"journey.${rj.name}.step_$resolved_seen\", \"${rj.world_name}\", $ecall)\n")
             }

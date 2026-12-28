@@ -70,7 +70,7 @@ priv fn swift_reserved(name: str) -> bool {
 }
 
 priv fn swift_stage_sources(source: str, dir: str, products: Vec<str>) -> Set<str>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProblemList, std.sys.IoError, std.Malformed } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { ProblemList, std.sys.IoError, std.Malformed } {
     let imports = Set.new<str>()
     let errors = Vec.new<Problem>()
     for prefix in ["", "Adapters"] {
@@ -86,10 +86,10 @@ priv fn swift_stage_sources(source: str, dir: str, products: Vec<str>) -> Set<st
             // Validate the same snapshot used for the app, renderer and tests.
             let _ = std.sys.Fs.copy_file_with(std.path.join(source, file), path, overwrite: .FailIfExists)?
             let tokens = swift_tokens(std.sys.Fs.read_text(path)?)
-            let active = swift_imports(path, false)?
+            let active = swift_imports_cached(path, false)?
             for module_name in active { let _ = imports.insert(module_name.clone()) }
             let debug = for tok in tokens { if tok.text == "DEBUG" { break true } } else { false }
-            if debug { active.append_move(swift_imports(path, true)?) }
+            if debug { active.append_move(swift_imports_cached(path, true)?) }
             swift_check_boundary(file, tokens, !prefix.is_empty(), active, products, mut errors)
         }
     }
@@ -164,10 +164,11 @@ pub fn build_swift_product(source: str, out_dir: str, name: str, check_only: boo
     let tests = swift_contracts(source, name, sdk)?
     let _ = journey_count
     let env = swift_runner_environment(out)
+    let cache_root = swift_cache_root()
     let catalyst = build_swift_package(pkg, .Catalyst)?
     let _ = all {
-        verify_swift_contracts(out, name, sdk, files, tests, env, catalyst)?,
-        compile_swift_app(source, out, name, modules, cmd)?,
+        verify_swift_contracts(out, name, sdk, files, tests, env, catalyst, cache_root)?,
+        compile_swift_app(source, out, name, modules, cmd, cache_root)?,
     }
     // The headless host links an iOS device executable before retagging it.
     match render {
@@ -177,14 +178,22 @@ pub fn build_swift_product(source: str, out_dir: str, name: str, check_only: boo
     }
 }
 
-priv fn compile_swift_app(source: str, out: str, name: str, modules: Set<str>, compiler: std.sys.Command)
+priv fn compile_swift_app(source: str, out: str, name: str, modules: Set<str>, compiler: std.sys.Command, cache_root: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProblemList, std.sys.IoError } {
     let cmd = compiler.clone()
     let bundle_dir = std.path.join(out, "$name.app")
     std.sys.Fs.make_dir_all(bundle_dir)?
     std.sys.write_text(std.path.join(bundle_dir, "Info.plist"), swift_plist(name, modules))?
-    cmd.args.append_move(["-Onone", "-whole-module-optimization", "-o", std.path.join(bundle_dir, name)])
-    let _ = swift_run_tool(cmd, source, "compile simulator app")?
+    let dst_bin = std.path.join(bundle_dir, name)
+    let key = swift_cache_key("app", [swift_triple(.Simulator), name.clone()], cmd.args)?
+    let cached = swift_cached_bin_path(cache_root, "app", key)
+    if std.sys.Fs.exists(cached)? {
+        let _ = std.sys.Fs.copy_file_with(cached, dst_bin, overwrite: .Replace)?
+    } else {
+        cmd.args.append_move(["-Onone", "-whole-module-optimization", "-o", dst_bin.clone()])
+        let _ = swift_run_tool(cmd, source, "compile simulator app")?
+        swift_cache_store_bin(dst_bin, cached)?
+    }
     copy_assets(out, bundle_dir)?
     let sign = std.sys.command("codesign")
     sign.args = ["-s", "-", bundle_dir.clone()]
