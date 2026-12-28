@@ -53,7 +53,7 @@ public final class FilePersistence: Persistence {
         self.fileURL = fileURL
     }
 
-    public static func defaultFileURL() -> URL {
+    public nonisolated static func defaultFileURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         return base.appendingPathComponent("SyncUps/syncups.json", isDirectory: false)

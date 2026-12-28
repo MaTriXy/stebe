@@ -222,7 +222,20 @@ grep -q "@FocusState private var isFocused" "$WORK/out_expr/Expressive.swift"
 grep -q ".glassEffect()" "$WORK/out_expr/Expressive.swift"
 echo "ok: full SwiftUI expressiveness suite compiled & iOS-typechecked"
 
-echo "=== 5. Compile & EXECUTE root-driven SyncUps end-to-end binary (ONE swiftc invocation) ==="
+echo "=== 5. Compile real iOS Simulator @main apps + EXECUTE root-driven SyncUps & Reminders E2E binaries ==="
+IOS_SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+xcrun swiftc -sdk "$IOS_SIM_SDK" -target arm64-apple-ios27.0-simulator -swift-version 6 -warnings-as-errors -parse-as-library \
+    "$WORK/out_syncups"/*.swift \
+    examples/syncups/SyncUpsStore.swift \
+    examples/syncups/SyncUpsAdapters.swift \
+    -o "$WORK/SyncUpsAppSim"
+xcrun swiftc -sdk "$IOS_SIM_SDK" -target arm64-apple-ios27.0-simulator -swift-version 6 -warnings-as-errors -parse-as-library \
+    "$WORK/out_apple_reminders"/*.swift \
+    examples/apple_reminders/RemindersStore.swift \
+    examples/apple_reminders/RemindersAdapters.swift \
+    -o "$WORK/RemindersAppSim"
+echo "ok: both @main iOS 27 Simulator app binaries linked cleanly with Swift 6 -warnings-as-errors"
+
 xcrun swiftc -swift-version 6 -warnings-as-errors -D STEBE_LIBRARY_TARGET -parse-as-library \
     "$WORK/out_syncups"/*.swift \
     examples/syncups/SyncUpsStore.swift \

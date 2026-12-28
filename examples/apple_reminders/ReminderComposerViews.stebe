@@ -4,12 +4,13 @@ import ReminderDesign;
 import ReminderStrings;
 import ReminderDomain;
 
-/// New-reminder composer sheet with explicit InputPurpose fields and flag toggle.
+/// New-reminder composer sheet with explicit InputPurpose fields, list picker, and flag toggle.
 export struct ReminderComposerView: View {
     @Binding var draftTitle: String
     @Binding var draftNotes: String
     @Binding var draftFlagged: Bool
     @Binding var draftDueIso: String
+    @Binding var draftListId: String
     let lists: [ReminderList]
     emits {
         SaveReminder;
@@ -24,9 +25,11 @@ export struct ReminderComposerView: View {
                 TextField(ReminderCopy.dueDatePicker, text: $draftDueIso, purpose: .freeText)
             }
             Section(ReminderCopy.listPicker) {
-                ForEach(lists, id: \.id) { list in
-                    Text(list.name)
-                    .viewstyle(ReminderRowTitleStyle)
+                Picker(ReminderCopy.listPicker, selection: $draftListId) {
+                    ForEach(lists, id: \.id) { list in
+                        Text(list.name)
+                        .tag(list.id)
+                    }
                 }
             }
         }

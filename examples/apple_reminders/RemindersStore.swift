@@ -47,6 +47,16 @@ public final class LiveRemindersStore: RemindersStore {
         }
     }
 
+    public func draftReminder(defaultListId: String) -> Draft<ReminderItem> {
+        let resolvedListId: String
+        if catalog.lists.contains(where: { $0.id == defaultListId }) {
+            resolvedListId = defaultListId
+        } else {
+            resolvedListId = catalog.lists.first?.id ?? "list-today"
+        }
+        return Draft(ReminderItem(listId: resolvedListId))
+    }
+
     public func reminder(id: String) -> ReminderItem {
         catalog.items.first(where: { $0.id == id }) ?? ReminderItem()
     }
@@ -284,6 +294,7 @@ public final class InMemoryRemindersStore: RemindersStore {
     public var smartLists: [ReminderSmartList] { backing.smartLists }
     public var lists: [ReminderList] { backing.lists }
     public func reminderList(listId: String) -> ReminderList { backing.reminderList(listId: listId) }
+    public func draftReminder(defaultListId: String) -> Draft<ReminderItem> { backing.draftReminder(defaultListId: defaultListId) }
     public func reminder(id: String) -> ReminderItem { backing.reminder(id: id) }
     public func hasDueDate(id: String) -> Bool { backing.hasDueDate(id: id) }
     public func reminders(listId: String) -> [ReminderItem] { backing.reminders(listId: listId) }
@@ -323,6 +334,7 @@ public final class OfflineRemindersStore: RemindersStore {
     public var smartLists: [ReminderSmartList] { backing.smartLists }
     public var lists: [ReminderList] { backing.lists }
     public func reminderList(listId: String) -> ReminderList { backing.reminderList(listId: listId) }
+    public func draftReminder(defaultListId: String) -> Draft<ReminderItem> { backing.draftReminder(defaultListId: defaultListId) }
     public func reminder(id: String) -> ReminderItem { backing.reminder(id: id) }
     public func hasDueDate(id: String) -> Bool { backing.hasDueDate(id: id) }
     public func reminders(listId: String) -> [ReminderItem] { backing.reminders(listId: listId) }

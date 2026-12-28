@@ -2409,11 +2409,13 @@ fn extract_alert_elements(nodes: [stebe.core.ViewExpr], mut title_out: Option<Ex
                 } else if name == "Button" && emits_event is .Some(ev) {
                     let btn_title: Option<ExprIr> = .None
                     let is_destr = false
+                    let is_canc = false
                     for a in args {
                         if a.label is .Some(lbl) {
                             if lbl == "role" {
                                 if a.value is stebe.core.ViewValueExpr.DotShorthand { name: rname, .. } {
                                     if rname == "destructive" { is_destr = true }
+                                    if rname == "cancel" { is_canc = true }
                                 }
                             }
                         } else if btn_title.is_none() {
@@ -2425,6 +2427,7 @@ fn extract_alert_elements(nodes: [stebe.core.ViewExpr], mut title_out: Option<Ex
                             title_expr: tx,
                             event_name: ev.clone(),
                             is_destructive: is_destr,
+                            is_cancel: is_canc,
                         })
                     }
                 }
@@ -3270,6 +3273,12 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         if host_ifaces.len() == 0u64 && m.needs_interfaces.len() > 0u64 {
             host_ifaces = m.needs_interfaces.clone()
         }
+        let alert_or_dialog_modals: Vec<ModalSpec> = []
+        for md in modals {
+            if md.style == stebe.core.PresentationStyle.Alert || md.style == stebe.core.PresentationStyle.Dialog {
+                alert_or_dialog_modals.push(md.clone())
+            }
+        }
 
         out.push_str("@MainActor\n@Observable\npublic final class ")
         out.push_str(swift_ident("${m.name}Runtime"))
@@ -3277,6 +3286,16 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("    public var machine: ")
         out.push_str(swift_ident("${m.name}Machine"))
         out.push_byte(10u8)
+        for amd in alert_or_dialog_modals {
+            out.push_str("    public var activeAlertRuntime_")
+            out.push_str(swift_ident(amd.child_flow))
+            out.push_str(": ")
+            out.push_str(swift_ident("${amd.child_flow}Runtime"))
+            out.push_str("? = nil\n")
+            out.push_str("    public var isAlertPresented_")
+            out.push_str(swift_ident(amd.child_flow))
+            out.push_str(": Bool = false\n")
+        }
         for iface in host_ifaces {
             out.push_str("    public let ")
             out.push_str(lower_camel(iface))
@@ -3286,6 +3305,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         }
         out.push_str("    public var onReturn: (() -> Void)?\n")
         out.push_str("    public var onModalReturn: ((Bool) -> Void)?\n")
+        out.push_str("    public var onPhaseChange: (() -> Void)?\n")
         out.push_str("    private var didNotifyReturn: Bool = false\n")
         out.push_str("    private var activeTask: Task<Void, Never>? = nil\n")
 
@@ -3410,8 +3430,48 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         }
 
         if has_modal {
+            if !alert_or_dialog_modals.is_empty() {
+                out.push_str("    private func syncActiveAlertRuntimes() {\n")
+                for amd in alert_or_dialog_modals {
+                    out.push_str("        if case .")
+                    out.push_str(swift_ident(lower_camel(amd.child_flow)))
+                    out.push_str(" = machine.activeModal, let modal = machine.activeModal {\n")
+                    out.push_str("            if activeAlertRuntime_")
+                    out.push_str(swift_ident(amd.child_flow))
+                    out.push_str(" == nil, case .")
+                    out.push_str(swift_ident(lower_camel(amd.child_flow)))
+                    out.push_str("(let childRt) = makeModalRuntime(for: modal) {\n")
+                    out.push_str("                childRt.onPhaseChange = { [weak self] in self?.syncActiveAlertRuntimes() }\n")
+                    out.push_str("                activeAlertRuntime_")
+                    out.push_str(swift_ident(amd.child_flow))
+                    out.push_str(" = childRt\n")
+                    out.push_str("            }\n")
+                    out.push_str("            isAlertPresented_")
+                    out.push_str(swift_ident(amd.child_flow))
+                    out.push_str(" = true\n")
+                    out.push_str("        } else {\n")
+                    out.push_str("            activeAlertRuntime_")
+                    out.push_str(swift_ident(amd.child_flow))
+                    out.push_str(" = nil\n")
+                    out.push_str("            isAlertPresented_")
+                    out.push_str(swift_ident(amd.child_flow))
+                    out.push_str(" = false\n")
+                    out.push_str("        }\n")
+                }
+                out.push_str("    }\n")
+                for amd in alert_or_dialog_modals {
+                    out.push_str("    public func hideAlertPresentation_")
+                    out.push_str(swift_ident(amd.child_flow))
+                    out.push_str("() { isAlertPresented_")
+                    out.push_str(swift_ident(amd.child_flow))
+                    out.push_str(" = false }\n")
+                }
+            }
             out.push_str("    public func dismissModal(confirmed: Bool = false) {\n")
             out.push_str("        machine.dismissModal(confirmed: confirmed)\n")
+            if !alert_or_dialog_modals.is_empty() {
+                out.push_str("        syncActiveAlertRuntimes()\n")
+            }
             out.push_str("        notifyReturnIfNeeded()\n    }\n")
             out.push_str("    public enum ModalRuntime {\n")
             for md in modals {
@@ -3476,6 +3536,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str(".Event) {\n")
         if has_calls {
             out.push_str("        let effect = machine.send(event)\n")
+            if !alert_or_dialog_modals.is_empty() {
+                out.push_str("        syncActiveAlertRuntimes()\n")
+            }
             out.push_str("        notifyReturnIfNeeded()\n")
             out.push_str("        if case let .call(ticket, pendingCall) = effect {\n")
             out.push_str("            activeTask?.cancel()\n")
@@ -3485,6 +3548,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("            }\n        }\n")
         } else {
             out.push_str("        _ = machine.send(event)\n")
+            if !alert_or_dialog_modals.is_empty() {
+                out.push_str("        syncActiveAlertRuntimes()\n")
+            }
             out.push_str("        notifyReturnIfNeeded()\n")
         }
         out.push_str("    }\n")
@@ -3494,8 +3560,14 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("        if case let .call(ticket, pendingCall) = machine.send(.enter) {\n")
             out.push_str("            await executeCall(ticket: ticket, call: pendingCall)\n")
             out.push_str("        }\n")
+            if !alert_or_dialog_modals.is_empty() {
+                out.push_str("        syncActiveAlertRuntimes()\n")
+            }
         } else if has_enter {
             out.push_str("        _ = machine.send(.enter)\n")
+            if !alert_or_dialog_modals.is_empty() {
+                out.push_str("        syncActiveAlertRuntimes()\n")
+            }
             out.push_str("        notifyReturnIfNeeded()\n")
         }
         out.push_str("    }\n")
@@ -3574,19 +3646,17 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 }
             }
             out.push_str("        }\n")
-            out.push_str("        notifyReturnIfNeeded()\n")
+            out.push_str("        if machine.didReturn {\n")
+            out.push_str("            notifyReturnIfNeeded()\n")
+            out.push_str("        } else {\n")
+            out.push_str("            onPhaseChange?()\n")
+            out.push_str("        }\n")
             out.push_str("    }\n")
         }
         out.push_str("}\n\n")
 
         // 3. Native SwiftUI Host wired to Runtime, shared NavigationPath coordinator, sheet NavigationStack, native modal/alert/dialog styles, and .task(id:)
         let host_name = "${m.name}Host"
-        let alert_or_dialog_modals: Vec<ModalSpec> = []
-        for md in modals {
-            if md.style == stebe.core.PresentationStyle.Alert || md.style == stebe.core.PresentationStyle.Dialog {
-                alert_or_dialog_modals.push(md.clone())
-            }
-        }
         out.push_str("@MainActor\npublic struct ")
         out.push_str(swift_ident(host_name))
         out.push_str(" {\n")
@@ -3597,13 +3667,6 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         if has_push {
             out.push_str("    @State private var navEntryDepth: Int = -1\n")
             out.push_str("    @State private var syncedRouteCount: Int = 0\n")
-        }
-        for amd in alert_or_dialog_modals {
-            out.push_str("    @State private var activeAlertRuntime_")
-            out.push_str(swift_ident(amd.child_flow))
-            out.push_str(": ")
-            out.push_str(swift_ident("${amd.child_flow}Runtime"))
-            out.push_str("? = nil\n")
         }
         out.push_str("    private let navCoordinator: StebeNavigationCoordinator?\n")
         out.push_str("    private var activeNav: StebeNavigationCoordinator { navCoordinator ?? ownedNav }\n")
@@ -3798,24 +3861,6 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     stebe.core.PresentationStyle.Dialog => dialog_modals.push(md.clone()),
                 }
             }
-            if !alert_or_dialog_modals.is_empty() {
-                out.push_str("        .onChange(of: runtime.machine.activeModal) { _, nextModal in\n")
-                for amd in alert_or_dialog_modals {
-                    out.push_str("            if case .")
-                    out.push_str(swift_ident(lower_camel(amd.child_flow)))
-                    out.push_str(" = nextModal, let modal = nextModal {\n")
-                    out.push_str("                if case .")
-                    out.push_str(swift_ident(lower_camel(amd.child_flow)))
-                    out.push_str("(let childRt) = runtime.makeModalRuntime(for: modal) {\n")
-                    out.push_str("                    activeAlertRuntime_")
-                    out.push_str(swift_ident(amd.child_flow))
-                    out.push_str(" = childRt\n                }\n")
-                    out.push_str("            } else {\n                activeAlertRuntime_")
-                    out.push_str(swift_ident(amd.child_flow))
-                    out.push_str(" = nil\n            }\n")
-                }
-                out.push_str("        }\n")
-            }
             render_modal_modifier(file, sheet_modals, "sheet", mut out)
             render_modal_modifier(file, cover_modals, "fullScreenCover", mut out)
             render_modal_modifier(file, popover_modals, "popover", mut out)
@@ -3880,7 +3925,7 @@ fn render_alert_title_helper(file: FileIr, child_flow: str, mut out: std.bytes.B
     out.push_str("() -> String {\n")
     if find_flow_alert_spec(file, child_flow) is .Some(spec) {
         if !spec.states.is_empty() {
-            out.push_str("        guard let childRt = activeAlertRuntime_")
+            out.push_str("        guard let childRt = runtime.activeAlertRuntime_")
             out.push_str(swift_ident(child_flow))
             out.push_str(" else { return ")
             if spec.states[0].title_expr is .Some(tex) {
@@ -3917,17 +3962,18 @@ fn render_native_alert_or_dialog(file: FileIr, child_flow: str, is_dialog: bool,
         out.push_str("        .alert(alertTitle_")
     }
     out.push_str(swift_ident(child_flow))
-    out.push_str("(), isPresented: Binding(get: {\n            if case .")
-    out.push_str(swift_ident(lower_camel(child_flow)))
-    out.push_str(" = runtime.machine.activeModal { return true }\n            return false\n")
-    out.push_str("        }, set: { presented in if !presented { runtime.dismissModal() } })")
+    out.push_str("(), isPresented: Binding(get: {\n            runtime.isAlertPresented_")
+    out.push_str(swift_ident(child_flow))
+    out.push_str("\n        }, set: { presented in if !presented { runtime.hideAlertPresentation_")
+    out.push_str(swift_ident(child_flow))
+    out.push_str("() } })")
     if is_dialog {
         out.push_str(", titleVisibility: .visible")
     }
     out.push_str(") {\n")
     if find_flow_alert_spec(file, child_flow) is .Some(spec) {
         if !spec.states.is_empty() {
-            out.push_str("            if let childRt = activeAlertRuntime_")
+            out.push_str("            if let childRt = runtime.activeAlertRuntime_")
             out.push_str(swift_ident(child_flow))
             out.push_str(" {\n                switch childRt.machine.phase {\n")
             for st in spec.states {
@@ -3938,6 +3984,8 @@ fn render_native_alert_or_dialog(file: FileIr, child_flow: str, is_dialog: bool,
                     out.push_str("                    Button(")
                     if btn.is_destructive {
                         out.push_str("role: .destructive")
+                    } else if btn.is_cancel {
+                        out.push_str("role: .cancel")
                     }
                     out.push_str(") { childRt.dispatch(.")
                     out.push_str(swift_ident(lower_camel(btn.event_name)))

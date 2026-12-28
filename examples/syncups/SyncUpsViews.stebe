@@ -212,7 +212,7 @@ export struct SyncUpEditorView: View {
                 }
             }
         }
-        .navigationTitle(SyncUpCopy.titlePrompt)
+        .navigationTitle(draftTitle.isEmpty ? SyncUpCopy.newSyncUp : draftTitle)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button(SyncUpCopy.cancelAction, emit: CancelEdit)
@@ -275,8 +275,13 @@ export struct SyncUpsMeetingView: View {
                 Text(SyncUpCopy.clockReadout(minutes: liveElapsed(context.date) / 60, seconds: liveElapsed(context.date) % 60))
                 .font(SyncUpDesign.timer)
                 .foregroundStyle(syncUp.theme.paletteInk)
-                MeetingArcShape(completed: Double(liveElapsed(context.date)), total: Double(max(syncUp.durationMinutes * 60, 60)))
-                .stroke(syncUp.theme.paletteInk, lineWidth: SyncUpDesign.arc)
+                ZStack {
+                    Circle()
+                    .stroke(syncUp.theme.paletteInk.opacity(0.25), lineWidth: SyncUpDesign.arc)
+                    .padding(SyncUpDesign.m)
+                    MeetingArcShape(completed: Double(liveElapsed(context.date)), total: Double(max(syncUp.durationMinutes * 60, 60)))
+                    .stroke(syncUp.theme.paletteInk, lineWidth: SyncUpDesign.arc)
+                }
                 if hasMoreSpeakers {
                     Text(SyncUpCopy.speakerProgress(current: speakerIndex + 1, total: speakerTotal))
                     .font(SyncUpDesign.rowMeta)
@@ -293,11 +298,14 @@ export struct SyncUpsMeetingView: View {
                 .font(SyncUpDesign.rowTitle)
                 .foregroundStyle(syncUp.theme.paletteInk)
                 Button(SyncUpCopy.nextSpeakerAction, emit: NextSpeaker)
+                .disabled(!hasMoreSpeakers)
                 Button(SyncUpCopy.endMeeting, emit: EndMeeting)
             }
             .padding(SyncUpDesign.m)
             .background(syncUp.theme.paletteFill)
             .foregroundStyle(syncUp.theme.paletteInk)
+            .clipShape(RoundedRectangle(cornerRadius: SyncUpDesign.card))
+            .padding(SyncUpDesign.m)
         }
         .navigationTitle(syncUp.title)
     }
@@ -316,7 +324,7 @@ export struct SyncUpsEndMeetingConfirmView: View {
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.saveAndEndAction, emit: SaveAndEnd)
             Button(SyncUpCopy.discardMeetingAction, role: .destructive, emit: DiscardMeeting)
-            Button(SyncUpCopy.resumeMeetingAction, emit: ResumeMeeting)
+            Button(SyncUpCopy.resumeMeetingAction, role: .cancel, emit: ResumeMeeting)
         }
         .padding(SyncUpDesign.m)
     }
@@ -477,7 +485,7 @@ export struct SyncUpsDeleteConfirmView: View {
             Text(SyncUpCopy.deleteConfirmTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteConfirmed)
-            Button(SyncUpCopy.cancelAction, emit: DeleteCancelled)
+            Button(SyncUpCopy.cancelAction, role: .cancel, emit: DeleteCancelled)
         }
         .padding(SyncUpDesign.m)
     }
@@ -509,7 +517,7 @@ export struct SyncUpsDeleteMeetingConfirmView: View {
             Text(SyncUpCopy.deleteMeetingConfirmTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteMeetingConfirmed)
-            Button(SyncUpCopy.cancelAction, emit: DeleteMeetingCancelled)
+            Button(SyncUpCopy.cancelAction, role: .cancel, emit: DeleteMeetingCancelled)
         }
         .padding(SyncUpDesign.m)
     }

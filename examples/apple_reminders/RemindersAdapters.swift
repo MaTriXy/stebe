@@ -51,7 +51,7 @@ public final class FileReminderPersistence: ReminderPersistence {
         self.fileURL = fileURL
     }
 
-    public static func defaultURL() -> URL {
+    public nonisolated static func defaultURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         return base.appendingPathComponent("StebeReminders/catalog.json")

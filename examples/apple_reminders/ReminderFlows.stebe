@@ -5,12 +5,12 @@ import ReminderOverviewViews;
 import ReminderComposerViews;
 import ReminderInspectorViews;
 
-/// New-reminder sheet flow owning an affine Draft<ReminderItem> discharged on save or cancel.
-export screenflow ReminderComposerFlow() needs { RemindersStore } {
-    local draft: Draft<ReminderItem>;
+/// New-reminder sheet flow owning an affine Draft<ReminderItem> targeted to defaultListId.
+export screenflow ReminderComposerFlow(defaultListId: String) needs { RemindersStore } {
+    local draft: Draft<ReminderItem> = RemindersStore.draftReminder(defaultListId: defaultListId);
     initial state composing;
     at composing {
-        show ReminderComposerView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, draftDueIso: $draft.dueDateIso8601, lists: RemindersStore.lists) {
+        show ReminderComposerView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, draftDueIso: $draft.dueDateIso8601, draftListId: $draft.listId, lists: RemindersStore.lists) {
             SaveReminder -> call RemindersStore.createReminder(draft) {
                 Ok -> return;
                 Err(.storageFull) -> stay;
@@ -105,7 +105,7 @@ export screenflow ReminderListDetailFlow(listId: String) needs { RemindersStore,
     at listDetail {
         show ReminderListDetailView(list: RemindersStore.reminderList(listId: listId), reminders: RemindersStore.reminders(listId: listId), completedReminders: RemindersStore.completedReminders(listId: listId), isEmpty: RemindersStore.isListEmpty(listId: listId), hasCompleted: RemindersStore.hasCompletedInList(listId: listId)) {
             BackToOverview -> pop;
-            CreateReminder -> present sheet ReminderComposerFlow() {
+            CreateReminder -> present sheet ReminderComposerFlow(defaultListId: listId) {
                 cancel -> stay;
             };
             OpenInspector(reminderId) -> present sheet ReminderInspectorFlow(reminderId: reminderId) {
@@ -169,7 +169,7 @@ export screenflow RemindersRootFlow() needs { RemindersStore, ReminderClock } {
             OpenAll -> push ReminderListDetailFlow(listId: "smart:all");
             OpenFlagged -> push ReminderListDetailFlow(listId: "smart:flagged");
             OpenList(listId) -> push ReminderListDetailFlow(listId: listId);
-            CreateReminder -> present sheet ReminderComposerFlow() {
+            CreateReminder -> present sheet ReminderComposerFlow(defaultListId: "") {
                 cancel -> stay;
             };
             AddList -> present sheet ReminderAddListFlow() {
