@@ -197,6 +197,7 @@ stebe serve lang/examples/apple_reminders --listen 0.0.0.0:7890
 - [lang/examples/apple_reminders/RemindersApp.stebe](lang/examples/apple_reminders/RemindersApp.stebe): Apple Reminders example (multi-world `preview` + `empty`)
 - [lang/examples/flighty/FlightyApp.stebe](lang/examples/flighty/FlightyApp.stebe): Flighty-inspired demo entry module
 - [lang/verify.sh](lang/verify.sh): end-to-end verification script for compiler, examples, and regression gates
+- [The author's original posts](docs/stebe-posts.md) explain the problems Stebe set out to solve.
 
 ## Requirements
 
