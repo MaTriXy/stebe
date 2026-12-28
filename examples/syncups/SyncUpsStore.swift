@@ -13,6 +13,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
     private var catalog: SyncUpsData
     private var speakerIndices: [String: Int] = [:]
     private var elapsedBySyncUp: [String: Int] = [:]
+    private var startedEpochBySyncUp: [String: Int] = [:]
     private var nextIdSequence: Int = 1
 
     public convenience init() {
@@ -55,17 +56,40 @@ public final class LiveSyncUpsStore: SyncUpsStore {
 
     public func draftMeeting(syncUpId: String) -> Draft<Meeting> {
         let su = syncUp(syncUpId: syncUpId)
-        speakerIndices[syncUpId] = 0
-        elapsedBySyncUp[syncUpId] = 0
+        let started = startedEpochBySyncUp[syncUpId] ?? clock.nowEpochSeconds
+        let liveDelta = max(0, clock.nowEpochSeconds - started)
+        let recordedSeconds = max(elapsedBySyncUp[syncUpId] ?? 0, liveDelta, 1)
         let iso = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(clock.nowEpochSeconds)))
         return Draft(Meeting(
             id: "",
             syncUpId: syncUpId,
             dateIso8601: iso,
-            durationSeconds: max(su.durationMinutes * 60, 60),
+            durationSeconds: recordedSeconds,
             attendees: su.attendees,
             transcript: ""
         ))
+    }
+
+    public func recordingStartedEpochSeconds(syncUpId: String) -> Int {
+        startedEpochBySyncUp[syncUpId] ?? clock.nowEpochSeconds
+    }
+
+    public func startRecording(syncUpId: String) async throws(SyncUpsStoreStartRecordingFailure) {
+        guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
+            throw .teamRemoved
+        }
+        speakerIndices[syncUpId] = 0
+        elapsedBySyncUp[syncUpId] = 0
+        startedEpochBySyncUp[syncUpId] = clock.nowEpochSeconds
+    }
+
+    public func discardRecording(syncUpId: String) async throws(SyncUpsStoreDiscardRecordingFailure) {
+        guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
+            throw .teamRemoved
+        }
+        speakerIndices.removeValue(forKey: syncUpId)
+        elapsedBySyncUp.removeValue(forKey: syncUpId)
+        startedEpochBySyncUp.removeValue(forKey: syncUpId)
     }
 
     public func recordingElapsedSeconds(syncUpId: String) -> Int {

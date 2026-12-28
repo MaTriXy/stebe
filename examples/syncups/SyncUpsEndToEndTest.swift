@@ -68,7 +68,7 @@ struct SyncUpsEndToEndRunner {
         expect(transcript.machine.didReturn, "Expected transcript flow to set didReturn")
         expect(detail.machine.navigationPath.isEmpty, "Expected ReturnToList onReturn to pop detail.navigationPath")
 
-        // 5. Real meeting recording on "eng": speech permission -> push recording -> advanceSpeaker -> endMeeting -> saves & pops!
+        // 5. Real meeting recording on "eng": speech permission -> push recording -> advanceSpeaker -> endMeeting alert (Resume, then Save and End) -> saves & pops!
         detail.dispatch(.startMeeting)
         await detail.waitForIdle()
         expect(detail.machine.phase == .readyToRecord, "Expected .readyToRecord after authorized speech permission")
@@ -77,16 +77,31 @@ struct SyncUpsEndToEndRunner {
               case .syncUpsRecordingFlow(let recording) = detail.makeChildRuntime(for: recRoute) else {
             fail("Expected detail.navigationPath to push SyncUpsRecordingFlow for 'eng'")
         }
-        expect(recording.machine.draft.value.syncUpId == "eng", "Expected recording draft initialized with syncUpId 'eng'")
+        await recording.runOnEnter()
         expect(previewStore.recordingSpeakerIndex(syncUpId: "eng") == 0, "Expected speaker index 0 initially")
         recording.dispatch(.nextSpeaker)
         await recording.waitForIdle()
         expect(previewStore.recordingSpeakerIndex(syncUpId: "eng") == 1, "Expected NextSpeaker to advance speaker index to 1")
         recording.dispatch(.endMeeting)
-        expect(recording.machine.phase == .saving, "Expected .saving after EndMeeting")
-        await recording.runOnEnter()
-        expect(recording.machine.didReturn, "Expected recording save to succeed and return (not land in .orphaned)")
-        expect(detail.machine.navigationPath.isEmpty, "Expected recording return to pop detail.navigationPath via onReturn")
+        guard let endModal1 = recording.machine.activeModal,
+              case .syncUpsEndMeetingAlertFlow(let endAlert1) = recording.makeModalRuntime(for: endModal1) else {
+            fail("Expected EndMeeting to present SyncUpsEndMeetingAlertFlow")
+        }
+        // Resume keeps recording open
+        endAlert1.dispatch(.resumeMeeting)
+        expect(recording.machine.activeModal == nil, "Expected Resume to dismiss alert")
+        expect(!recording.machine.didReturn, "Expected Resume to stay on recording screen")
+        // End again and Save and End -> saves meeting & pops recording back to detail
+        recording.dispatch(.endMeeting)
+        guard let endModal2 = recording.machine.activeModal,
+              case .syncUpsEndMeetingAlertFlow(let endAlert2) = recording.makeModalRuntime(for: endModal2) else {
+            fail("Expected second EndMeeting alert")
+        }
+        expect(endAlert2.machine.draft.value.syncUpId == "eng", "Expected recording draft initialized with syncUpId 'eng'")
+        endAlert2.dispatch(.saveAndEnd)
+        await endAlert2.waitForIdle()
+        expect(recording.machine.didReturn, "Expected SaveAndEnd ok -> pop to pop SyncUpsRecordingFlow")
+        expect(detail.machine.navigationPath.isEmpty, "Expected recording pop to pop detail.navigationPath via onReturn")
         expect(previewStore.meetings(syncUpId: "eng").count == 2, "Expected recorded meeting appended to 'eng' (1 -> 2)")
 
         // 6. Proto field length constraints live in Swift models
@@ -145,6 +160,8 @@ struct SyncUpsEndToEndRunner {
         delAlert.dispatch(.deleteConfirmed)
         await delAlert.waitForIdle()
         expect(relDetail.machine.activeModal == nil, "Expected delete alert dismissed via onReturn")
+        expect(relDetail.machine.didReturn, "Expected confirmed delete alert ok -> pop to pop detail flow")
+        expect(reloadedRoot.machine.navigationPath.isEmpty, "Expected deleting sync-up to pop back to list (no blank detail page)")
         expect(reloadedStore.syncUps.isEmpty, "Expected deleted sync-up removed from disk store")
 
         // 8. Real failure recovery paths from root

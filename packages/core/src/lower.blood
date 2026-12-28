@@ -191,10 +191,31 @@ priv struct SymbolAccess {
 priv struct SymbolTables {
     current_module: str
     copy_decks: Map<str, Set<str>>
+    copy_templates: Map<str, str>
     design_tokens: Map<str, Set<str>>
     view_styles: Set<str>
     proto_fields: Map<str, Set<str>>
     access: Map<str, SymbolAccess>
+}
+
+/// Check that every `appworld` provider name resolves to a real Swift type in the project.
+pub fn check_appworld_providers(program: Program, swift_types: Set<str>, mut sink: DiagnosticSink) {
+    if swift_types.is_empty() { return }
+    for m in program.modules {
+        for app in m.applications {
+            for w in app.worlds {
+                for pb in w.providers {
+                    if !swift_types.contains(pb.provider_name) {
+                        sink.push(
+                            DiagnosticCode.UnresolvedSymbol,
+                            program.spans.get(pb.span),
+                            "`appworld ${w.name}` binds `${pb.interface_name}` to unknown Swift provider `${pb.provider_name}`.",
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn proto_snake_to_camel(raw: str) -> str {
@@ -344,6 +365,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
     let interfaces = Map.new<str, Vec<StoreMemberDecl>>()
     let flows = Map.new<str, ScreenflowDecl>()
     let copy_decks = Map.new<str, Set<str>>()
+    let copy_templates = Map.new<str, str>()
     let design_tokens = Map.new<str, Set<str>>()
     let design_systems = Map.new<str, DesignSystemDecl>()
     let view_styles = Set.new<str>()
@@ -360,6 +382,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
                 if !keys.insert(ce.key.clone()) {
                     sink.push(DiagnosticCode.DuplicateSymbol, spans.get(ce.span), "Duplicate copy key `${ce.key}` in `copydeck ${cd.name}`.")
                 }
+                copy_templates.insert("${cd.name}.${ce.key}", ce.template.clone())
             }
             copy_decks.insert(cd.name.clone(), keys)
             access.insert(cd.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: cd.is_exported })
@@ -468,6 +491,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
         let syms = SymbolTables {
             current_module: m.name.clone(),
             copy_decks: copy_decks.clone(),
+            copy_templates: copy_templates.clone(),
             design_tokens: design_tokens.clone(),
             view_styles: view_styles.clone(),
             proto_fields: proto_fields.clone(),
@@ -681,11 +705,107 @@ priv fn unwrap_proto_element_type(ty: str) -> str {
     t
 }
 
+priv fn button_has_explicit_row_style(modifiers: [ViewModifierCall]) -> bool {
+    for m in modifiers {
+        if m.name == "buttonStyle" {
+            for a in m.args {
+                if a.value is ViewValueExpr.DotShorthand { name: sname, .. } {
+                    if sname == "borderless" || sname == "plain" { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn count_unstyled_row_buttons(nodes: [ViewExpr]) -> u64 {
+    let count: u64 = 0u64
+    for node in nodes {
+        match node {
+            ViewExpr.Control { name, children, modifiers, .. } => {
+                if name == "Button" {
+                    if !button_has_explicit_row_style(modifiers) {
+                        count = count + 1u64
+                    }
+                } else {
+                    count = count + count_unstyled_row_buttons(children)
+                }
+            },
+            ViewExpr.If { then_branch, else_branch, .. } => {
+                let a = count_unstyled_row_buttons(then_branch)
+                let b = count_unstyled_row_buttons(else_branch)
+                count = count + (if a >= b { a } else { b })
+            },
+            ViewExpr.Switch { cases, .. } => {
+                let best: u64 = 0u64
+                for c in cases {
+                    let n = count_unstyled_row_buttons(c.body)
+                    if n > best { best = n }
+                }
+                count = count + best
+            },
+            _ => {},
+        }
+    }
+    count
+}
+
+priv fn check_list_row_buttons(nodes: [ViewExpr], in_list: bool, view_name: str, spans: SpanTable, mut sink: DiagnosticSink) {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { name, children, modifiers, span, .. } => {
+                let is_list_container = in_list || name == "List" || name == "Form"
+                if in_list && (name == "HStack" || name == "VStack" || name == "ZStack") {
+                    if count_unstyled_row_buttons(children) > 1u64 {
+                        sink.push(
+                            DiagnosticCode.AmbiguousListRowButtons,
+                            spans.get(span),
+                            "Row container `${name}` inside `List`/`Form` in `${view_name}` contains multiple unstyled `Button`s; SwiftUI will fire all of them on one tap.",
+                        )
+                    }
+                }
+                for m in modifiers {
+                    if m.name != "swipeActions" && m.name != "contextMenu" && m.name != "toolbar" {
+                        check_list_row_buttons(m.children, is_list_container, view_name, spans, mut sink)
+                    }
+                }
+                check_list_row_buttons(children, is_list_container, view_name, spans, mut sink)
+            },
+            ViewExpr.ForEach { body, span, .. } => {
+                let has_single_stack = body.len() == 1u64
+                    && match body[0] {
+                        ViewExpr.Control { name, .. } => name == "HStack" || name == "VStack" || name == "ZStack",
+                        _ => false,
+                    }
+                if in_list && !has_single_stack && count_unstyled_row_buttons(body) > 1u64 {
+                    sink.push(
+                        DiagnosticCode.AmbiguousListRowButtons,
+                        spans.get(span),
+                        "`ForEach` row inside `List`/`Form` in `${view_name}` contains multiple unstyled `Button`s; add `.buttonStyle(.borderless)` or move secondary actions to `.swipeActions`.",
+                    )
+                }
+                check_list_row_buttons(body, in_list, view_name, spans, mut sink)
+            },
+            ViewExpr.If { then_branch, else_branch, .. } => {
+                check_list_row_buttons(then_branch, in_list, view_name, spans, mut sink)
+                check_list_row_buttons(else_branch, in_list, view_name, spans, mut sink)
+            },
+            ViewExpr.Switch { cases, .. } => {
+                for c in cases {
+                    check_list_row_buttons(c.body, in_list, view_name, spans, mut sink)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink: DiagnosticSink) {
     let is_drawing = v.conformance == ViewConformance.Shape || v.conformance == ViewConformance.Layout
+    let forbid_strings = v.conformance == ViewConformance.View
     for rm in v.raw_members {
         let sp = spans.get(rm.span)
-        check_pure_swift_drawing_snippet(sp.file, sp.start, rm.raw_swift, v.name, mut sink)
+        check_pure_swift_drawing_snippet(sp.file, sp.start, rm.raw_swift, v.name, forbid_strings, mut sink)
     }
     let var_types = Map.new<str, str>()
     for inp in v.inputs {
@@ -694,6 +814,21 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
         }
     }
     check_view_expr_list(v.body, is_drawing, syms, var_types, spans, mut sink)
+    check_list_row_buttons(v.body, false, v.name, spans, mut sink)
+
+    // Verify every declared event in `emits { ... }` is actually emitted by a control in `var body`
+    if !v.emits.is_empty() {
+        let sum = summarize_view_body(v.body)
+        for ev in v.emits {
+            if !sum.emitted_events.contains(ev.name) {
+                sink.push(
+                    DiagnosticCode.UnwiredViewEvent,
+                    spans.get(ev.span),
+                    "View `${v.name}` declares emitted event `${ev.name}` but no control in `var body` emits it.",
+                )
+            }
+        }
+    }
 }
 
 fn check_view_expr_list(
@@ -747,8 +882,7 @@ fn check_value_refs(
                 let owner = segments[0]
                 let member = segments[1]
                 check_symbol_visibility(owner, syms.current_module, syms.access, spans.get(span), mut sink)
-                let cd_opt = syms.copy_decks.lookup(owner)
-                if cd_opt is .Some(keys) {
+                if syms.copy_decks.lookup(owner) is .Some(keys) {
                     if !keys.contains(member) {
                         sink.push(
                             DiagnosticCode.UnresolvedSymbol,
@@ -757,8 +891,7 @@ fn check_value_refs(
                         )
                     }
                 }
-                let ds_opt = syms.design_tokens.lookup(owner)
-                if ds_opt is .Some(toks) {
+                if syms.design_tokens.lookup(owner) is .Some(toks) {
                     if !toks.contains(member) {
                         sink.push(
                             DiagnosticCode.UnresolvedSymbol,
@@ -795,6 +928,17 @@ fn check_value_refs(
         },
         ViewValueExpr.Binary { operands, .. } => {
             for op in operands { check_value_refs(op, syms, var_types, spans, mut sink) }
+        },
+        ViewValueExpr.Ternary { parts, .. } => {
+            for pt in parts { check_value_refs(pt, syms, var_types, spans, mut sink) }
+        },
+        ViewValueExpr.PostfixCall { base, args, raw_closure, span, .. } => {
+            for b in base { check_value_refs(b, syms, var_types, spans, mut sink) }
+            for a in args { check_value_refs(a.value, syms, var_types, spans, mut sink) }
+            if raw_closure is .Some(rc) {
+                let sp = spans.get(span)
+                check_pure_swift_drawing_snippet(sp.file, sp.start, rc, "gesture/closure", false, mut sink)
+            }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
             for el in elements { check_value_refs(el, syms, var_types, spans, mut sink) }
@@ -851,10 +995,31 @@ fn check_view_expr_node(
                 check_view_expr_list(c.body, is_drawing, syms, var_types, spans, mut sink)
             }
         },
-        ViewExpr.Control { name, args, raw_closure_body, children, modifiers, span, .. } => {
+        ViewExpr.Control { name, args, raw_closure_body, raw_action_body, children, modifiers, span, .. } => {
             if raw_closure_body is .Some(raw_body) {
                 let sp = spans.get(span)
-                check_pure_swift_drawing_snippet(sp.file, sp.start, raw_body, name, mut sink)
+                check_pure_swift_drawing_snippet(sp.file, sp.start, raw_body, name, false, mut sink)
+            }
+            if raw_action_body is .Some(raw_act) {
+                let sp = spans.get(span)
+                check_pure_swift_drawing_snippet(sp.file, sp.start, raw_act, name, true, mut sink)
+            }
+            // Check overlong button label copy (> 32 chars)
+            if name == "Button" && args.len() > 0u64 && args[0].label.is_none() {
+                if args[0].value is ViewValueExpr.MemberPath { segments, span: cspan } {
+                    if segments.len() == 2u64 {
+                        let key = "${segments[0]}.${segments[1]}"
+                        if syms.copy_templates.lookup(key.clone()) is .Some(tmpl) {
+                            if tmpl.len() > 32u64 {
+                                sink.push(
+                                    DiagnosticCode.CopyOverflow,
+                                    spans.get(cspan),
+                                    "Button copy `${key}` is ${tmpl.len()} characters (max 32); shorten the action label.",
+                                )
+                            }
+                        }
+                    }
+                }
             }
             // Check raw copy / string prose assembly on Text & copy-bearing controls
             if name == "Text" || control_requires_copy_first_arg(name) {
@@ -894,13 +1059,16 @@ fn check_view_expr_node(
                             )
                         }
                     }
-                    if !is_drawing && (lbl == "spacing" || lbl == "lineWidth") {
-                        if a.value is ViewValueExpr.IntLit { span: vspan, .. } {
-                            sink.push(
-                                DiagnosticCode.RawSpacingLiteral,
-                                spans.get(vspan),
-                                "Raw numeric `${lbl}:` in `${name}`; reference a `designsystem` token.",
-                            )
+                    if !is_drawing && (lbl == "spacing" || lbl == "horizontalSpacing" || lbl == "verticalSpacing" || lbl == "lineWidth") {
+                        match a.value {
+                            ViewValueExpr.IntLit { span: vspan, .. } | ViewValueExpr.FloatLit { span: vspan, .. } => {
+                                sink.push(
+                                    DiagnosticCode.RawSpacingLiteral,
+                                    spans.get(vspan),
+                                    "Raw numeric `${lbl}:` in `${name}`; reference a `designsystem` token.",
+                                )
+                            },
+                            _ => {},
                         }
                     }
                 }
@@ -968,12 +1136,15 @@ fn check_view_expr_node(
                         }
                     }
                     if !child_drawing && modifier_requires_spacing_token(m.name) {
-                        if ma.value is ViewValueExpr.IntLit { span: vspan, .. } {
-                            sink.push(
-                                DiagnosticCode.RawSpacingLiteral,
-                                spans.get(vspan),
-                                "Raw numeric literal in `.${m.name}(...)`; use a `designsystem` space or radius token.",
-                            )
+                        match ma.value {
+                            ViewValueExpr.IntLit { span: vspan, .. } | ViewValueExpr.FloatLit { span: vspan, .. } => {
+                                sink.push(
+                                    DiagnosticCode.RawSpacingLiteral,
+                                    spans.get(vspan),
+                                    "Raw numeric literal in `.${m.name}(...)`; use a `designsystem` space or radius token.",
+                                )
+                            },
+                            _ => {},
                         }
                     }
                     if modifier_requires_color_token(m.name) {
@@ -1006,6 +1177,10 @@ fn check_view_expr_node(
                         }
                     }
                 }
+                if m.raw_closure is .Some(rc) {
+                    let msp = spans.get(m.span)
+                    check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, false, mut sink)
+                }
                 check_view_expr_list(m.children, child_drawing, syms, var_types, spans, mut sink)
             }
 
@@ -1027,6 +1202,13 @@ fn check_value_holes_only(val: ViewValueExpr, spans: SpanTable, mut sink: Diagno
         },
         ViewValueExpr.Binary { operands, .. } => {
             for op in operands { check_value_holes_only(op, spans, mut sink) }
+        },
+        ViewValueExpr.Ternary { parts, .. } => {
+            for pt in parts { check_value_holes_only(pt, spans, mut sink) }
+        },
+        ViewValueExpr.PostfixCall { base, args, .. } => {
+            for b in base { check_value_holes_only(b, spans, mut sink) }
+            for a in args { check_value_holes_only(a.value, spans, mut sink) }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
             for el in elements { check_value_holes_only(el, spans, mut sink) }
@@ -1437,7 +1619,7 @@ fn check_screenflow_soundness(
                         )
                     }
                 },
-                TransitionEffect.Present { child_flow, args, .. } => {
+                TransitionEffect.Present { child_flow, args, ok_outcome, .. } => {
                     check_symbol_visibility(child_flow, current_module, access, spans.get(tr.span), mut sink)
                     if flows.lookup(child_flow) is .Some(cf) {
                         check_call_arguments("present", child_flow, cf.params, args, spans.get(tr.span), mut sink)
@@ -1451,6 +1633,10 @@ fn check_screenflow_soundness(
                             "Present in `${sf.name}.${st.name}` targets unknown screenflow `${child_flow}`.",
                         )
                     }
+                    check_call_outcome_target(
+                        ok_outcome, false, true, has_draft, draft_names, state_names,
+                        sf.name, st.name, child_flow, spans.get(tr.span), mut sink,
+                    )
                 },
                 TransitionEffect.Return { .. } => {
                     if has_draft {
@@ -1771,6 +1957,18 @@ fn hash_value_expr(val: ViewValueExpr, mut b: DigestBuilder) {
             b.push_u64(operands.len())
             for x in operands { hash_value_expr(x, mut b) }
         },
+        ViewValueExpr.Ternary { parts, .. } => {
+            b.push_u64(18u64)
+            b.push_u64(parts.len())
+            for x in parts { hash_value_expr(x, mut b) }
+        },
+        ViewValueExpr.PostfixCall { base, method, args, raw_closure, .. } => {
+            b.push_u64(19u64)
+            for x in base { hash_value_expr(x, mut b) }
+            b.push_str(method)
+            hash_call_args(args, mut b)
+            b.push_str(raw_closure ?? "")
+        },
         ViewValueExpr.ArrayLit { elements, .. } => {
             b.push_u64(15u64)
             b.push_u64(elements.len())
@@ -1824,12 +2022,18 @@ fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
                     hash_view_nodes(c.body, mut b)
                 }
             },
-            ViewExpr.ForEach { collection, id_keypath, item_name, body, .. } => {
+            ViewExpr.ForEach { collection, id_keypath, item_name, body, modifiers, .. } => {
                 b.push_u64(4u64)
                 hash_value_expr(collection, mut b)
                 if id_keypath is .Some(kp) { hash_value_expr(kp, mut b) }
                 b.push_str(item_name)
                 hash_view_nodes(body, mut b)
+                b.push_u64(modifiers.len())
+                for m in modifiers {
+                    b.push_str(m.name)
+                    if m.raw_closure is .Some(rc) { b.push_str(rc) }
+                    hash_view_nodes(m.children, mut b)
+                }
             },
             ViewExpr.Hole { hole, .. } => {
                 b.push_u64(5u64); b.push_str("${hole.kind}"); b.push_str(hole.payload)
@@ -1859,10 +2063,11 @@ fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
         TransitionEffect.Pop => b.push_u64(4u64),
         TransitionEffect.ResetToRoot => b.push_u64(5u64),
         TransitionEffect.Return { value } => { b.push_u64(6u64); b.push_str(value ?? "") },
-        TransitionEffect.Present { style, child_flow, args, has_cancel_arm } => {
+        TransitionEffect.Present { style, child_flow, args, ok_outcome, has_cancel_arm } => {
             b.push_u64(7u64)
             b.push_str("${style}")
             b.push_str(child_flow)
+            b.push_str("${ok_outcome}")
             b.push_bool(has_cancel_arm)
             hash_call_args(args, mut b)
         },

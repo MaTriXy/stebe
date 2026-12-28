@@ -41,6 +41,9 @@ pub enum DiagnosticCode {
     AmbientSideEffect
     EmptyAdapterBody
     UnstableForEachIdentity
+    AmbiguousListRowButtons
+    UnwiredViewEvent
+    CopyOverflow
     MissingInputPurpose
     SecretLeakage
     ContrastBelowWcag
@@ -118,6 +121,9 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.AmbientSideEffect,
         DiagnosticCode.EmptyAdapterBody,
         DiagnosticCode.UnstableForEachIdentity,
+        DiagnosticCode.AmbiguousListRowButtons,
+        DiagnosticCode.UnwiredViewEvent,
+        DiagnosticCode.CopyOverflow,
         DiagnosticCode.MissingInputPurpose,
         DiagnosticCode.SecretLeakage,
         DiagnosticCode.ContrastBelowWcag,
@@ -290,6 +296,21 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             code: code, id: "E_UNSTABLE_FOREACH_ID", severity: Severity.Error,
             summary: "`ForEach` uses `id: \\.self` or an unstable key on a mutable collection.",
             default_fix: "Key rows by a nominal `Id<T>` or `Identifiable` protobuf record.",
+        },
+        DiagnosticCode.AmbiguousListRowButtons => DiagnosticMeta {
+            code: code, id: "E_AMBIGUOUS_LIST_ROW_BUTTONS", severity: Severity.Error,
+            summary: "Multiple unstyled `Button` controls inside one `List`/`Form` row cause SwiftUI to fire all of them on a single tap.",
+            default_fix: "Attach `.buttonStyle(.borderless)` or `.buttonStyle(.plain)` to secondary row buttons, or move secondary actions into `.swipeActions`.",
+        },
+        DiagnosticCode.UnwiredViewEvent => DiagnosticMeta {
+            code: code, id: "E_UNWIRED_EVENT", severity: Severity.Error,
+            summary: "View declares an event in `emits { ... }` that no control in `var body` actually emits.",
+            default_fix: "Wire a control with `emit: <Event>` in `var body` or remove the unused event declaration.",
+        },
+        DiagnosticCode.CopyOverflow => DiagnosticMeta {
+            code: code, id: "E_COPY_OVERFLOW", severity: Severity.Error,
+            summary: "Button label copy exceeds the maximum concise action length (32 characters).",
+            default_fix: "Shorten the button copy in the `copydeck` to a concise verb phrase.",
         },
         DiagnosticCode.MissingInputPurpose => DiagnosticMeta {
             code: code, id: "E_MISSING_INPUT_PURPOSE", severity: Severity.Error,

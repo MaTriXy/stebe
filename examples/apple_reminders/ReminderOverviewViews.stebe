@@ -8,7 +8,11 @@ import ReminderDomain;
 export struct ReminderSmartListsView: View {
     let smartLists: [ReminderSmartList]
     let lists: [ReminderList]
-    let openCount: Int
+    let openReminders: [ReminderItem]
+    let todayCount: Int
+    let scheduledCount: Int
+    let allCount: Int
+    let flaggedCount: Int
     let isOffline: Bool
     emits {
         OpenToday;
@@ -19,6 +23,9 @@ export struct ReminderSmartListsView: View {
         CreateReminder;
         AddList;
         RefreshReminders;
+    }
+    func openCountForList(_ listId: String) -> Int {
+        openReminders.filter { $0.listId == listId }.count
     }
     var body: some View {
         ScrollView {
@@ -43,7 +50,7 @@ export struct ReminderSmartListsView: View {
                                 VStack(alignment: .leading, spacing: ReminderDesign.xs) {
                                     Label(ReminderCopy.smartToday, systemImage: ReminderDesign.calendar)
                                     .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: openCount))
+                                    Text(ReminderCopy.openCount(count: todayCount))
                                     .viewstyle(ReminderRowMetaStyle)
                                 }
                                 .padding(ReminderDesign.m)
@@ -54,7 +61,7 @@ export struct ReminderSmartListsView: View {
                                 VStack(alignment: .leading, spacing: ReminderDesign.xs) {
                                     Label(ReminderCopy.smartScheduled, systemImage: ReminderDesign.clock)
                                     .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: openCount))
+                                    Text(ReminderCopy.openCount(count: scheduledCount))
                                     .viewstyle(ReminderRowMetaStyle)
                                 }
                                 .padding(ReminderDesign.m)
@@ -67,7 +74,7 @@ export struct ReminderSmartListsView: View {
                                 VStack(alignment: .leading, spacing: ReminderDesign.xs) {
                                     Label(ReminderCopy.smartAll, systemImage: ReminderDesign.list)
                                     .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: openCount))
+                                    Text(ReminderCopy.openCount(count: allCount))
                                     .viewstyle(ReminderRowMetaStyle)
                                 }
                                 .padding(ReminderDesign.m)
@@ -78,7 +85,7 @@ export struct ReminderSmartListsView: View {
                                 VStack(alignment: .leading, spacing: ReminderDesign.xs) {
                                     Label(ReminderCopy.smartFlagged, systemImage: ReminderDesign.flag)
                                     .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: openCount))
+                                    Text(ReminderCopy.openCount(count: flaggedCount))
                                     .viewstyle(ReminderRowMetaStyle)
                                 }
                                 .padding(ReminderDesign.m)
@@ -104,7 +111,7 @@ export struct ReminderSmartListsView: View {
                                 VStack(alignment: .leading, spacing: ReminderDesign.xs) {
                                     Text(list.name)
                                     .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: openCount))
+                                    Text(ReminderCopy.openCount(count: openCountForList(list.id)))
                                     .viewstyle(ReminderRowMetaStyle)
                                 }
                             }
@@ -158,7 +165,9 @@ export struct ReminderListDetailView: View {
                     ContentUnavailableView(ReminderCopy.emptyAllTitle, systemImage: ReminderDesign.inbox, description: Text(ReminderCopy.emptyAllHint))
                 } else {
                     ForEach(reminders, id: \.id) { reminder in
-                        VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                        HStack(spacing: ReminderDesign.s) {
+                            Button(ReminderCopy.markCompleteAction, emit: ToggleComplete(reminder.id))
+                            .buttonStyle(.borderless)
                             Button(ReminderCopy.openInspectorAction, emit: OpenInspector(reminder.id)) {
                                 VStack(alignment: .leading, spacing: ReminderDesign.xs) {
                                     Text(reminder.title)
@@ -169,8 +178,6 @@ export struct ReminderListDetailView: View {
                                     }
                                 }
                             }
-                            .padding(ReminderDesign.s)
-                            Button(ReminderCopy.markCompleteAction, emit: ToggleComplete(reminder.id))
                             .padding(ReminderDesign.xs)
                         }
                     }

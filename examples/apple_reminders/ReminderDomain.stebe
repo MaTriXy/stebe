@@ -8,6 +8,7 @@ export sampledata defaultReminders: RemindersCatalog from "default_reminders.tex
 /// External clock capability for deterministic due dates and timestamps.
 export capability ReminderClock {
     query nowIso: String;
+    query tomorrowIso: String;
 }
 
 /// External persistence capability implemented by the pure-Swift adapter.
@@ -36,7 +37,11 @@ export datastore RemindersStore needs { ReminderClock, ReminderPersistence } {
     query flaggedReminders: [ReminderItem];
     query todayReminders: [ReminderItem];
     query scheduledReminders: [ReminderItem];
+    query openReminders: [ReminderItem];
     query openReminderCount: Int;
+    query isListEmpty(listId: String) -> Bool;
+    query hasCompletedInList(listId: String) -> Bool;
+    query isCompletedEmpty(listId: String) -> Bool;
     command createReminder(commit draft: Draft<ReminderItem>) fails { storageFull, syncConflict };
     command saveReminder(commit draft: Draft<ReminderItem>) fails ReminderMutationFailure;
     command deleteReminder(id: String) fails ReminderMutationFailure;

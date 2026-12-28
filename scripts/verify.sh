@@ -40,11 +40,21 @@ for ex in examples/field_tasks examples/syncups examples/apple_reminders example
     test -s "$OUT/copy_catalog.json"
 done
 
-echo "=== 4. Verify SwiftUI expressiveness (Shape, Canvas, GeometryReader, if let, ephemeral @State, @GestureState, DragGesture, tabs) ==="
+echo "=== 4. Verify SwiftUI expressiveness (Shape, Canvas, GeometryReader, TimelineView, ButtonStyle, ViewModifier, ternary, switch default, @FocusState, .glassEffect, .onDelete, DragGesture.updating, ToolbarItem, tabs) ==="
 EXPR_DIR="$WORK/expr_app"
 mkdir -p "$EXPR_DIR"
+cat > "$EXPR_DIR/items.proto" <<'PROTO'
+syntax = "proto3";
+package expr.v1;
+message DemoRow {
+  string id = 1;
+  string title = 2;
+}
+PROTO
 cat > "$EXPR_DIR/Expressive.stebe" <<'STEBE'
 module Expressive;
+
+import proto "items.proto";
 
 /// Design system for expressiveness check.
 export designsystem ExpressiveDesign {
@@ -53,7 +63,10 @@ export designsystem ExpressiveDesign {
     surface canvas #FFFFFF #121212;
     type screenTitle title2;
     type rowTitle body;
+    space s 8;
     space m 16;
+    radius card 12;
+    stroke line 2;
     hitTarget tap 44;
     motion snap spring(response: 0.25, damping: 0.85) reduced: dissolve(100ms);
     icon star "star.fill";
@@ -64,7 +77,12 @@ export copydeck ExpressiveCopy {
     tabHome = "Home";
     tabDraw = "Draw";
     heading = "Expressive SwiftUI";
+    active = "Active";
+    idle = "Idle";
     fallbackText = "None";
+    toggleAction = "Toggle";
+    prompt = "Filter";
+    cancelAction = "Cancel";
     doneAction = "Done";
 }
 
@@ -79,44 +97,107 @@ export struct WaveArcShape: Shape {
     }
 }
 
-/// View using if let, Canvas, GeometryReader, ephemeral @State, @GestureState, and DragGesture.
+/// Custom ButtonStyle using configuration.label.
+export struct PillButtonStyle: ButtonStyle {
+    var body: some View {
+        configuration.label
+        .padding(ExpressiveDesign.s)
+        .background(ExpressiveDesign.accent)
+        .clipShape(Capsule())
+    }
+}
+
+/// Custom ViewModifier using content.
+export struct CardSurfaceModifier: ViewModifier {
+    var body: some View {
+        content
+        .padding(ExpressiveDesign.m)
+        .background(ExpressiveDesign.canvas)
+        .clipShape(RoundedRectangle(cornerRadius: ExpressiveDesign.card))
+    }
+}
+
+/// View exercising broad native SwiftUI expressiveness without escape hatches.
 export struct ExpressiveCanvasView: View {
     let maybeNote: String?
+    let step: Int
+    let rows: [DemoRow]
+    @Binding var query: String
     @State private var isHighlighted: Bool = false
     @GestureState private var dragOffset: CGFloat = 0.0
+    @FocusState private var isFocused: Bool
     emits {
         CloseView;
+        CancelView;
+    }
+    func scaledOpacity(_ flag: Bool) -> Double {
+        flag ? 1.0 : 0.6
     }
     var body: some View {
         GeometryReader { proxy in
             VStack(spacing: ExpressiveDesign.m) {
-                Text(ExpressiveCopy.heading)
+                Text(isHighlighted ? ExpressiveCopy.active : ExpressiveCopy.idle)
+                .bold()
+                .opacity(scaledOpacity(isHighlighted))
+                .animation(ExpressiveDesign.snap, value: isHighlighted)
                 if let note = maybeNote {
                     Text(note)
+                    .glassEffect()
                 } else {
                     Text(ExpressiveCopy.fallbackText)
                 }
+                switch step {
+                case 0:
+                    Text(ExpressiveCopy.idle)
+                default:
+                    Text(ExpressiveCopy.active)
+                }
+                TextField(ExpressiveCopy.prompt, text: $query, purpose: .shortTitle)
+                .focused($isFocused)
+                Button(ExpressiveCopy.toggleAction) {
+                    isHighlighted.toggle()
+                }
+                .buttonStyle(PillButtonStyle())
                 WaveArcShape(progress: 0.75)
-                .stroke(ExpressiveDesign.accent)
+                .stroke(ExpressiveDesign.accent, lineWidth: ExpressiveDesign.line)
+                .offset(y: dragOffset)
+                .gesture(DragGesture().updating($dragOffset) { value, state, _ in state = value.translation.height }.onEnded { _ in })
                 Canvas { context, size in
                     let rect = CGRect(x: 0.0, y: 0.0, width: size.width, height: size.height)
                     context.stroke(Path(rect), with: .color(.blue), lineWidth: 2.0)
                 }
-                Button(ExpressiveCopy.doneAction, emit: CloseView)
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    Text(String(Int(proxy.size.width + context.date.timeIntervalSince1970)))
+                }
+                List {
+                    ForEach(rows, id: \.id) { row in
+                        Text(row.title)
+                    }
+                    .onDelete { _ in }
+                }
             }
-            .offset(y: dragOffset)
-            .gesture(DragGesture())
+            .modifier(CardSurfaceModifier())
         }
         .padding(ExpressiveDesign.m)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(ExpressiveCopy.cancelAction, emit: CancelView)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(ExpressiveCopy.doneAction, emit: CloseView)
+            }
+        }
     }
 }
 
 /// Tab child flow.
 export screenflow HomeTabFlow() {
+    local query: String;
     initial state ready;
     at ready {
-        show ExpressiveCanvasView(maybeNote: nil) {
+        show ExpressiveCanvasView(maybeNote: nil, step: 0, rows: [], query: $query) {
             CloseView -> return;
+            CancelView -> return;
         }
     }
 }
@@ -132,10 +213,14 @@ STEBE
 "$WORK/stebe" check "$EXPR_DIR"
 "$WORK/stebe" build "$EXPR_DIR" --out "$WORK/out_expr" --typecheck
 grep -q "public struct WaveArcShape: Shape" "$WORK/out_expr/Expressive.swift"
+grep -q "public struct PillButtonStyle: ButtonStyle" "$WORK/out_expr/Expressive.swift"
+grep -q "public struct CardSurfaceModifier: ViewModifier" "$WORK/out_expr/Expressive.swift"
 grep -q "if let note = maybeNote" "$WORK/out_expr/Expressive.swift"
 grep -q "TabView(selection:" "$WORK/out_expr/Expressive.swift"
 grep -q "@GestureState private var dragOffset" "$WORK/out_expr/Expressive.swift"
-echo "ok: Shape, Canvas, GeometryReader, if let, ephemeral @State, @GestureState, DragGesture, and tabs compiled & iOS-typechecked"
+grep -q "@FocusState private var isFocused" "$WORK/out_expr/Expressive.swift"
+grep -q ".glassEffect()" "$WORK/out_expr/Expressive.swift"
+echo "ok: full SwiftUI expressiveness suite compiled & iOS-typechecked"
 
 echo "=== 5. Compile & EXECUTE root-driven SyncUps end-to-end binary (ONE swiftc invocation) ==="
 xcrun swiftc -swift-version 6 -warnings-as-errors -D STEBE_LIBRARY_TARGET -parse-as-library \
@@ -155,7 +240,7 @@ xcrun swiftc -swift-version 6 -warnings-as-errors -D STEBE_LIBRARY_TARGET -parse
     -o "$WORK/reminders_e2e"
 "$WORK/reminders_e2e"
 
-echo "=== 7. Planted-bug negative mutation gates (18 fail-closed checks + build parity) ==="
+echo "=== 7. Planted-bug negative mutation gates (29 fail-closed checks + build parity) ==="
 python3 - "$WORK/stebe" "$WORK" <<'PY'
 import json, os, shutil, subprocess, sys
 
@@ -277,6 +362,38 @@ run_check_expect("locked_copy_overwrite", "examples/syncups",
 run_check_expect("stay_deadlock_trap", "examples/apple_reminders",
     lambda d: replace_in(d, "ReminderFlows.stebe", "DismissError -> become overview;", "DismissError -> stay;"),
     "E_DEADLOCK_STATE")
+
+run_check_expect("raw_spacing_int_padding", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", ".padding(SyncUpDesign.m)", ".padding(13)"),
+    "E_RAW_SPACING", also_check_build=True)
+
+run_check_expect("raw_spacing_float_padding", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", ".padding(SyncUpDesign.m)", ".padding(13.5)"),
+    "E_RAW_SPACING", also_check_build=True)
+
+run_check_expect("ambiguous_list_row_buttons", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", ".buttonStyle(.borderless)", ""),
+    "E_AMBIGUOUS_LIST_ROW_BUTTONS", also_check_build=True)
+
+run_check_expect("unwired_view_event", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", "Button(SyncUpCopy.cancelAction, emit: CancelEdit)", ""),
+    "E_UNWIRED_EVENT", also_check_build=True)
+
+run_check_expect("raw_string_in_view_helper", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", 'newAttendeeName = ""', 'newAttendeeName = "Hardcoded"'),
+    "E_RAW_COPY", also_check_build=True)
+
+run_check_expect("dangling_sample_ref", "examples/syncups",
+    lambda d: replace_in(d, "default_syncups.textproto", 'sync_up_id: "eng"', 'sync_up_id: "ghost-syncup"'),
+    "E_DANGLING_SAMPLE_REF", also_check_build=True)
+
+run_check_expect("unknown_appworld_provider", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsApp.stebe", "SyncUpsStore: LiveSyncUpsStore;", "SyncUpsStore: GhostSyncUpsStore;"),
+    "E_UNRESOLVED_SYMBOL", also_check_build=True)
+
+run_check_expect("overlong_button_copy", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsDesign.stebe", 'newSyncUp = "New Sync-up";', 'newSyncUp = "Create a Brand New Daily Standup Meeting Right Now";'),
+    "E_COPY_OVERFLOW", also_check_build=True)
 PY
 
 echo "=== 8. Verify native stdio MCP server & Ring 4 JSON APIs ==="

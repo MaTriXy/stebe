@@ -7,13 +7,18 @@ public final class SystemReminderClock: ReminderClock {
     public var nowIso: String {
         ISO8601DateFormatter().string(from: Date())
     }
+    public var tomorrowIso: String {
+        ISO8601DateFormatter().string(from: Date().addingTimeInterval(86_400))
+    }
 }
 
 @MainActor
 public final class FixedReminderClock: ReminderClock {
     public let nowIso: String
-    public init(nowIso: String = "2026-12-28T12:00:00Z") {
+    public let tomorrowIso: String
+    public init(nowIso: String = "2026-12-28T12:00:00Z", tomorrowIso: String = "2026-12-29T12:00:00Z") {
         self.nowIso = nowIso
+        self.tomorrowIso = tomorrowIso
     }
 }
 

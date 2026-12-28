@@ -328,11 +328,13 @@ pub fn check_swift_boundary_file(
 
 /// Check pure raw Swift helper/Shape/Canvas body embedded inside a `.stebe` view/shape.
 /// Permits pure Swift math and CoreGraphics/Path/GraphicsContext drawing while forbidding ambient IO.
+/// When `forbid_user_strings` is true (e.g. a View helper func), non-empty string literals are also rejected.
 pub fn check_pure_swift_drawing_snippet(
     file: FileId,
     base_offset: u32,
     snippet: str,
     owner_name: str,
+    forbid_user_strings: bool,
     mut sink: DiagnosticSink,
 ) {
     let ts = tokenize_swift(snippet)
@@ -354,6 +356,29 @@ pub fn check_pure_swift_drawing_snippet(
                 sp,
                 "Pure drawing/helper inside `${owner_name}` cannot spawn async `Task`.",
             )
+        }
+        if forbid_user_strings && tok.is_string && !tok.literal.is_empty() {
+            sink.push(
+                DiagnosticCode.RawCopyLiteral,
+                sp,
+                "Helper inside view `${owner_name}` contains raw string literal \"${tok.literal}\"; move user-facing text into a `copydeck`.",
+            )
+        }
+        i = i + 1u64
+    }
+}
+
+/// Extract declared top-level Swift type names (`class`, `struct`, `actor`, `enum`) from hand-written Swift sources.
+pub fn collect_swift_declared_types(source: str, mut out: Set<str>) {
+    let ts = tokenize_swift(source)
+    let i: u64 = 0u64
+    while i + 1u64 < ts.len() {
+        let w = ts[i].text
+        if !ts[i].quoted && (w == "class" || w == "struct" || w == "actor" || w == "enum") {
+            let next = ts[i + 1u64].text
+            if !next.is_empty() && next != "{" {
+                let _ = out.insert(next.clone())
+            }
         }
         i = i + 1u64
     }

@@ -44,6 +44,12 @@ export struct SyncUpsListView: View {
                 Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
             }
             .padding(SyncUpDesign.m)
+            .navigationTitle(SyncUpCopy.screenTitle)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
+                }
+            }
         } else {
             List {
                 Section(SyncUpCopy.openCount(count: syncUps.count)) {
@@ -52,14 +58,22 @@ export struct SyncUpsListView: View {
                             Button(SyncUpCopy.openLabel, emit: OpenSyncUp(syncUp.id)) {
                                 VStack(alignment: .leading, spacing: SyncUpDesign.xs) {
                                     Text(syncUp.title)
-                                    .viewstyle(SyncUpRowTitleStyle)
+                                    .font(SyncUpDesign.rowTitle)
+                                    .foregroundStyle(syncUp.theme.paletteInk)
                                     Text(SyncUpCopy.attendeeProgress(count: syncUp.attendees.count))
-                                    .viewstyle(SyncUpRowMetaStyle)
+                                    .font(SyncUpDesign.rowMeta)
+                                    .foregroundStyle(syncUp.theme.paletteInk)
+                                    Text(SyncUpCopy.lengthMinutes(minutes: syncUp.durationMinutes))
+                                    .font(SyncUpDesign.rowMeta)
+                                    .foregroundStyle(syncUp.theme.paletteInk)
                                 }
                             }
                             Spacer()
                             Button(SyncUpCopy.editAction, emit: EditSyncUp(syncUp.id))
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(syncUp.theme.paletteInk)
                         }
+                        .listRowBackground(syncUp.theme.paletteFill)
                         .swipeActions {
                             Button(SyncUpCopy.editAction, emit: EditSyncUp(syncUp.id))
                         }
@@ -68,8 +82,12 @@ export struct SyncUpsListView: View {
             }
             .navigationTitle(SyncUpCopy.screenTitle)
             .toolbar {
-                Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
-                Button(SyncUpCopy.retryAction, emit: RefreshSyncUps)
+                ToolbarItem(placement: .primaryAction) {
+                    Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
+                }
+                ToolbarItem(placement: .secondaryAction) {
+                    Button(SyncUpCopy.retryAction, emit: RefreshSyncUps)
+                }
             }
         }
     }
@@ -89,7 +107,17 @@ export struct SyncUpsDetailView: View {
     var body: some View {
         List {
             Section(SyncUpCopy.infoSection) {
-                LabeledContent(SyncUpCopy.lengthLabel, value: String(syncUp.durationMinutes))
+                LabeledContent(SyncUpCopy.lengthLabel, value: SyncUpCopy.lengthMinutes(minutes: syncUp.durationMinutes))
+                HStack {
+                    Text(SyncUpCopy.themePicker)
+                    .viewstyle(SyncUpRowTitleStyle)
+                    Spacer()
+                    Text(syncUp.theme.paletteLabel)
+                    .padding(SyncUpDesign.xs)
+                    .foregroundStyle(syncUp.theme.paletteInk)
+                    .background(syncUp.theme.paletteFill)
+                    .clipShape(RoundedRectangle(cornerRadius: SyncUpDesign.card))
+                }
                 Button(SyncUpCopy.startMeeting, emit: StartMeeting)
             }
             Section(SyncUpCopy.meetingCount(count: meetings.count)) {
@@ -104,10 +132,11 @@ export struct SyncUpsDetailView: View {
                             }
                         }
                         Spacer()
-                        Button(SyncUpCopy.deleteAction, emit: DeleteMeeting(meeting.id))
+                        Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteMeeting(meeting.id))
+                        .buttonStyle(.borderless)
                     }
                     .swipeActions {
-                        Button(SyncUpCopy.deleteAction, emit: DeleteMeeting(meeting.id))
+                        Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteMeeting(meeting.id))
                     }
                 }
             }
@@ -121,39 +150,76 @@ export struct SyncUpsDetailView: View {
         }
         .navigationTitle(syncUp.title)
         .toolbar {
-            Button(SyncUpCopy.editAction, emit: EditSyncUp)
+            ToolbarItem(placement: .primaryAction) {
+                Button(SyncUpCopy.editAction, emit: EditSyncUp)
+            }
         }
     }
 }
 
-/// Create/edit sheet form with explicit binding fields and input purposes.
+/// Create/edit sheet form with explicit binding fields, theme picker, length stepper, and attendee editing.
 export struct SyncUpEditorView: View {
     @Binding var draftTitle: String
     @Binding var draftDurationMinutes: Int
-    let draftAttendees: [Attendee]
-    let draftThemeTitle: String
+    @Binding var draftTheme: SyncUpTheme
+    @Binding var draftAttendees: [Attendee]
+    @Binding var newAttendeeName: String
     emits {
         SaveSyncUp;
         CancelEdit;
     }
+    func addAttendee() {
+        let trimmed = newAttendeeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let nextId = String(draftAttendees.count + 1) + trimmed
+        draftAttendees.append(Attendee(id: nextId, name: trimmed))
+        newAttendeeName = ""
+    }
+    func removeAttendee(_ attendeeId: String) {
+        draftAttendees.removeAll { $0.id == attendeeId }
+    }
     var body: some View {
         Form {
             Section(SyncUpCopy.infoSection) {
-                TextField(SyncUpCopy.titlePrompt, text: $draftTitle, purpose: .freeText)
-                Stepper(SyncUpCopy.lengthLabel, value: $draftDurationMinutes)
-                LabeledContent(SyncUpCopy.themePicker, value: draftThemeTitle)
+                TextField(SyncUpCopy.titlePrompt, text: $draftTitle, purpose: .shortTitle)
+                Stepper(SyncUpCopy.lengthMinutes(minutes: draftDurationMinutes), value: $draftDurationMinutes, in: 1...60)
+                Picker(SyncUpCopy.themePicker, selection: $draftTheme) {
+                    ForEach(SyncUpTheme.paletteCases) { theme in
+                        Text(theme.paletteLabel)
+                        .tag(theme)
+                    }
+                }
             }
             Section(SyncUpCopy.attendeesSection) {
                 ForEach(draftAttendees, id: \.id) { attendee in
-                    Text(attendee.name)
-                    .viewstyle(SyncUpRowTitleStyle)
+                    HStack {
+                        Text(attendee.name)
+                        .viewstyle(SyncUpRowTitleStyle)
+                        Spacer()
+                        Button(SyncUpCopy.removeAction) {
+                            removeAttendee(attendee.id)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .onDelete { offsets in draftAttendees.remove(atOffsets: offsets) }
+                HStack(spacing: SyncUpDesign.s) {
+                    TextField(SyncUpCopy.newAttendeePrompt, text: $newAttendeeName, purpose: .personName)
+                    Button(SyncUpCopy.addAttendeeAction) {
+                        addAttendee()
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
         }
         .navigationTitle(SyncUpCopy.titlePrompt)
         .toolbar {
-            Button(SyncUpCopy.cancelAction, emit: CancelEdit)
-            Button(SyncUpCopy.saveAction, emit: SaveSyncUp)
+            ToolbarItem(placement: .cancellationAction) {
+                Button(SyncUpCopy.cancelAction, emit: CancelEdit)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(SyncUpCopy.saveAction, emit: SaveSyncUp)
+            }
         }
     }
 }
@@ -179,9 +245,10 @@ export struct MeetingArcShape: Shape {
     }
 }
 
-/// Active meeting timer with custom arc drawing, speaker progress, and end controls.
+/// Active meeting timer with live 1-second TimelineView, custom arc drawing, speaker progress, and end controls.
 export struct SyncUpsMeetingView: View {
     let syncUp: SyncUp
+    let startedEpochSeconds: Int
     let elapsedSeconds: Int
     let remainingSeconds: Int
     let speakerIndex: Int
@@ -191,31 +258,67 @@ export struct SyncUpsMeetingView: View {
         EndMeeting;
         NextSpeaker;
     }
+    func liveElapsed(_ now: Date) -> Int {
+        let delta = startedEpochSeconds > 0 ? max(0, Int(now.timeIntervalSince1970) - startedEpochSeconds) : 0
+        return max(elapsedSeconds, delta)
+    }
+    func liveRemaining(_ now: Date) -> Int {
+        let total = max(syncUp.durationMinutes * 60, 60)
+        return max(total - liveElapsed(now), 0)
+    }
     var body: some View {
-        VStack(spacing: SyncUpDesign.l) {
-            Text(SyncUpCopy.timeElapsed)
-            .viewstyle(SyncUpTimerStyle)
-            Text(String(elapsedSeconds))
-            .viewstyle(SyncUpTimerStyle)
-            MeetingArcShape(completed: Double(elapsedSeconds), total: Double(syncUp.durationMinutes * 60))
-            .stroke(syncUp.theme.paletteInk, lineWidth: SyncUpDesign.arc)
-            if hasMoreSpeakers {
-                Text(SyncUpCopy.speakerProgress(current: speakerIndex, total: speakerTotal))
-                .viewstyle(SyncUpRowMetaStyle)
-            } else {
-                Text(SyncUpCopy.noMoreSpeakers)
-                .viewstyle(SyncUpRowMetaStyle)
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            VStack(spacing: SyncUpDesign.l) {
+                Text(SyncUpCopy.timeElapsed)
+                .font(SyncUpDesign.rowMeta)
+                .foregroundStyle(syncUp.theme.paletteInk)
+                Text(SyncUpCopy.clockReadout(minutes: liveElapsed(context.date) / 60, seconds: liveElapsed(context.date) % 60))
+                .font(SyncUpDesign.timer)
+                .foregroundStyle(syncUp.theme.paletteInk)
+                MeetingArcShape(completed: Double(liveElapsed(context.date)), total: Double(max(syncUp.durationMinutes * 60, 60)))
+                .stroke(syncUp.theme.paletteInk, lineWidth: SyncUpDesign.arc)
+                if hasMoreSpeakers {
+                    Text(SyncUpCopy.speakerProgress(current: speakerIndex + 1, total: speakerTotal))
+                    .font(SyncUpDesign.rowMeta)
+                    .foregroundStyle(syncUp.theme.paletteInk)
+                } else {
+                    Text(SyncUpCopy.noMoreSpeakers)
+                    .font(SyncUpDesign.rowMeta)
+                    .foregroundStyle(syncUp.theme.paletteInk)
+                }
+                Text(SyncUpCopy.timeRemaining)
+                .font(SyncUpDesign.rowMeta)
+                .foregroundStyle(syncUp.theme.paletteInk)
+                Text(SyncUpCopy.clockReadout(minutes: liveRemaining(context.date) / 60, seconds: liveRemaining(context.date) % 60))
+                .font(SyncUpDesign.rowTitle)
+                .foregroundStyle(syncUp.theme.paletteInk)
+                Button(SyncUpCopy.nextSpeakerAction, emit: NextSpeaker)
+                Button(SyncUpCopy.endMeeting, emit: EndMeeting)
             }
-            Text(SyncUpCopy.timeRemaining)
-            .viewstyle(SyncUpRowMetaStyle)
-            Text(String(remainingSeconds))
-            .viewstyle(SyncUpRowMetaStyle)
-            Button(SyncUpCopy.nextSpeakerAction, emit: NextSpeaker)
-            Button(SyncUpCopy.endMeeting, emit: EndMeeting)
+            .padding(SyncUpDesign.m)
+            .background(syncUp.theme.paletteFill)
+            .foregroundStyle(syncUp.theme.paletteInk)
+        }
+        .navigationTitle(syncUp.title)
+    }
+}
+
+/// Confirmation alert shown when ending an active meeting with save, discard, and resume options.
+export struct SyncUpsEndMeetingConfirmView: View {
+    emits {
+        SaveAndEnd;
+        DiscardMeeting;
+        ResumeMeeting;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.endMeetingConfirmTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.saveAndEndAction, emit: SaveAndEnd)
+            Button(SyncUpCopy.discardMeetingAction, role: .destructive, emit: DiscardMeeting)
+            Button(SyncUpCopy.resumeMeetingAction, emit: ResumeMeeting)
         }
         .padding(SyncUpDesign.m)
-        .background(syncUp.theme.paletteFill)
-        .foregroundStyle(syncUp.theme.paletteInk)
     }
 }
 

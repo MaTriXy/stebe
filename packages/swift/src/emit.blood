@@ -44,6 +44,20 @@ fn lower_value_expr(expr: stebe.core.ViewValueExpr) -> ExprIr {
             for o in operands { lowered.push(lower_value_expr(o)) }
             ExprIr.Binary { op: op, operands: lowered }
         },
+        stebe.core.ViewValueExpr.Ternary { parts, .. } => {
+            let lowered: Vec<ExprIr> = []
+            for o in parts { lowered.push(lower_value_expr(o)) }
+            ExprIr.Ternary { parts: lowered }
+        },
+        stebe.core.ViewValueExpr.PostfixCall { base, method, args, raw_closure, .. } => {
+            let bases: Vec<ExprIr> = []
+            for o in base { bases.push(lower_value_expr(o)) }
+            let out_args: Vec<ArgIr> = []
+            for a in args {
+                out_args.push(ArgIr { label: a.label.clone(), expr: lower_value_expr(a.value) })
+            }
+            ExprIr.PostfixCall { base: bases, method: method.clone(), args: out_args, raw_closure: raw_closure.clone() }
+        },
         stebe.core.ViewValueExpr.ArrayLit { elements, .. } => {
             let lowered: Vec<ExprIr> = []
             for el in elements { lowered.push(lower_value_expr(el)) }
@@ -116,16 +130,31 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
             }
             NodeIr.Switch { subject: lower_value_expr(subject), cases: out_cases }
         },
-        stebe.core.ViewExpr.ForEach { collection, id_keypath, item_name, body, .. } => {
+        stebe.core.ViewExpr.ForEach { collection, id_keypath, item_name, body, modifiers, .. } => {
             let kp: Option<ExprIr> = if id_keypath is .Some(v) { .Some(lower_value_expr(v)) } else { .None }
+            let out_mods: Vec<ModifierIr> = []
+            for m in modifiers {
+                let margs: Vec<ArgIr> = []
+                for ma in m.args {
+                    margs.push(ArgIr { label: ma.label.clone(), expr: lower_value_expr(ma.value) })
+                }
+                out_mods.push(ModifierIr {
+                    name: m.name.clone(),
+                    args: margs,
+                    has_parens: m.has_parens,
+                    raw_closure: m.raw_closure.clone(),
+                    children: lower_view_nodes(view_name, m.children, mut hole_count),
+                })
+            }
             NodeIr.ForEach {
                 collection: lower_value_expr(collection),
                 id_keypath: kp,
                 item_name: item_name.clone(),
                 body: lower_view_nodes(view_name, body, mut hole_count),
+                modifiers: out_mods,
             }
         },
-        stebe.core.ViewExpr.Control { id, name, args, emits_event, closure_params, raw_closure_body, children, modifiers, .. } => {
+        stebe.core.ViewExpr.Control { id, name, args, has_parens, emits_event, closure_params, raw_closure_body, raw_action_body, children, modifiers, .. } => {
             let out_args: Vec<ArgIr> = []
             let emit_expr: Option<ExprIr> = .None
             let purpose_expr: Option<ExprIr> = .None
@@ -162,6 +191,8 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                 out_mods.push(ModifierIr {
                     name: "stebeInputPurpose",
                     args: [ArgIr { label: .None, expr: pex }],
+                    has_parens: true,
+                    raw_closure: .None,
                     children: [],
                 })
             }
@@ -173,6 +204,8 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                 out_mods.push(ModifierIr {
                     name: m.name.clone(),
                     args: margs,
+                    has_parens: m.has_parens,
+                    raw_closure: m.raw_closure.clone(),
                     children: lower_view_nodes(view_name, m.children, mut hole_count),
                 })
             }
@@ -181,8 +214,10 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                 semantic_id: .Some(sem_id),
                 name: name.clone(),
                 args: out_args,
+                has_parens: has_parens,
                 closure_params: closure_params.clone(),
                 raw_closure_body: raw_closure_body.clone(),
+                raw_action_body: raw_action_body.clone(),
                 children: lower_view_nodes(view_name, children, mut hole_count),
                 modifiers: out_mods,
             }
@@ -316,10 +351,11 @@ fn lower_effect(eff: stebe.core.TransitionEffect) -> MachineEffectIr {
         stebe.core.TransitionEffect.Pop => MachineEffectIr.Pop,
         stebe.core.TransitionEffect.ResetToRoot => MachineEffectIr.ResetToRoot,
         stebe.core.TransitionEffect.Return { .. } => MachineEffectIr.Return,
-        stebe.core.TransitionEffect.Present { style, child_flow, args, .. } => MachineEffectIr.Present {
+        stebe.core.TransitionEffect.Present { style, child_flow, args, ok_outcome, .. } => MachineEffectIr.Present {
             style: style,
             child_flow: child_flow.clone(),
             args: lower_call_args(args),
+            ok_outcome: ok_outcome.clone(),
         },
         stebe.core.TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, .. } => {
             let lowered_arms: Vec<CallErrArmIr> = []
@@ -860,7 +896,7 @@ fn render_proto_models_file(schemas: [stebe.core.ProtoSchema]) -> str {
             if !emitted_enums.insert(en.name.clone()) { continue }
             out.push_str("public enum ")
             out.push_str(swift_ident(en.name))
-            out.push_str(": String, Codable, CaseIterable, Equatable, Hashable, Sendable {\n")
+            out.push_str(": String, Codable, CaseIterable, Equatable, Hashable, Identifiable, Sendable {\n")
             for v in en.values {
                 let cname = proto_enum_swift_case(en.name, v.name)
                 out.push_str("    case ")
@@ -869,6 +905,7 @@ fn render_proto_models_file(schemas: [stebe.core.ProtoSchema]) -> str {
                 push_swift_string(mut out, v.name)
                 out.push_byte(10u8)
             }
+            out.push_str("    public var id: Self { self }\n")
             if en.values.len() > 0u64 {
                 out.push_str("    public init() { self = .")
                 out.push_str(swift_ident(proto_enum_swift_case(en.name, en.values[0].name)))
@@ -1133,9 +1170,17 @@ fn render_runtime_support_file() -> str {
     r#"// Generated by Stebe compiler (Draft<Value>, input purpose, field constraints, and semantic anchors).
 import SwiftUI
 import Foundation
+import Observation
 #if canImport(UIKit)
 import UIKit
 #endif
+
+@MainActor
+@Observable
+public final class StebeNavigationCoordinator {
+    public var path = NavigationPath()
+    public init() {}
+}
 
 public struct Draft<Value: Equatable & Sendable>: Equatable, Sendable {
     public var value: Value
@@ -1330,7 +1375,7 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
                 if ai > 0u64 { out.push_str(", ") }
                 let a = args[ai]
                 if a.label is .Some(lbl) {
-                    out.push_str(swift_ident(lbl))
+                    out.push_str(lbl)
                     out.push_str(": ")
                 }
                 render_swift_expr(a.expr, copy_decks, mut out)
@@ -1368,6 +1413,44 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
                 render_swift_expr(operands[1], copy_decks, mut out)
             }
         },
+        ExprIr.Ternary { parts } => {
+            if parts.len() >= 3u64 {
+                out.push_byte(40u8)
+                render_swift_expr(parts[0], copy_decks, mut out)
+                out.push_str(" ? ")
+                render_swift_expr(parts[1], copy_decks, mut out)
+                out.push_str(" : ")
+                render_swift_expr(parts[2], copy_decks, mut out)
+                out.push_byte(41u8)
+            }
+        },
+        ExprIr.PostfixCall { base, method, args, raw_closure } => {
+            if base.len() > 0u64 {
+                render_swift_expr(base[0], copy_decks, mut out)
+            }
+            out.push_byte(46u8)
+            out.push_str(swift_ident(method))
+            if args.len() > 0u64 || raw_closure.is_none() {
+                out.push_byte(40u8)
+                let ai: u64 = 0u64
+                while ai < args.len() {
+                    if ai > 0u64 { out.push_str(", ") }
+                    let a = args[ai]
+                    if a.label is .Some(lbl) {
+                        out.push_str(lbl)
+                        out.push_str(": ")
+                    }
+                    render_swift_expr(a.expr, copy_decks, mut out)
+                    ai = ai + 1u64
+                }
+                out.push_byte(41u8)
+            }
+            if raw_closure is .Some(rc) {
+                out.push_str(" {")
+                out.push_str(rc)
+                out.push_byte(125u8)
+            }
+        },
         ExprIr.ArrayLit { elements } => {
             out.push_byte(91u8)
             let ei: u64 = 0u64
@@ -1393,7 +1476,7 @@ fn render_modifier_args(args: Vec<ArgIr>, mod_name: str, copy_decks: Vec<str>, m
         if i > 0u64 { out.push_str(", ") }
         let a = args[i]
         if a.label is .Some(lbl) {
-            out.push_str(swift_ident(lbl))
+            out.push_str(lbl)
             out.push_str(": ")
         }
         if mod_name == "viewstyle" && a.expr is ExprIr.Ident { name } {
@@ -1442,15 +1525,19 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
             for pair in cases {
                 let (pat, body) = pair
                 push_swift_indent(mut out, depth)
-                out.push_str("case ")
-                out.push_str(pat)
-                out.push_str(":\n")
+                if pat == "default" {
+                    out.push_str("default:\n")
+                } else {
+                    out.push_str("case ")
+                    out.push_str(pat)
+                    out.push_str(":\n")
+                }
                 for n in body { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
             }
             push_swift_indent(mut out, depth)
             out.push_str("}\n")
         },
-        NodeIr.ForEach { collection, id_keypath, item_name, body } => {
+        NodeIr.ForEach { collection, id_keypath, item_name, body, modifiers } => {
             push_swift_indent(mut out, depth)
             out.push_str("ForEach(")
             render_swift_expr(collection, copy_decks, mut out)
@@ -1464,8 +1551,29 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
             for n in body { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
             push_swift_indent(mut out, depth)
             out.push_str("}\n")
+            for m in modifiers {
+                push_swift_indent(mut out, depth + 1u32)
+                out.push_byte(46u8)
+                out.push_str(swift_ident(m.name))
+                if m.args.len() > 0u64 {
+                    render_modifier_args(m.args, m.name, copy_decks, mut out)
+                } else if m.has_parens {
+                    out.push_str("()")
+                }
+                if m.raw_closure is .Some(rc) {
+                    out.push_str(" {")
+                    out.push_str(rc)
+                    out.push_byte(125u8)
+                } else if m.children.len() > 0u64 {
+                    out.push_str(" {\n")
+                    for mc in m.children { render_swift_node(mc, depth + 2u32, copy_decks, mut out) }
+                    push_swift_indent(mut out, depth + 1u32)
+                    out.push_byte(125u8)
+                }
+                out.push_byte(10u8)
+            }
         },
-        NodeIr.Call { semantic_id, name, args, closure_params, raw_closure_body, children, modifiers } => {
+        NodeIr.Call { semantic_id, name, args, has_parens, closure_params, raw_closure_body, raw_action_body, children, modifiers } => {
             let handled_button = false
             if name == "Button" {
                 let action_expr: Option<ExprIr> = .None
@@ -1490,7 +1598,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                         while oi < other_args.len() {
                             if oi > 0u64 { out.push_str(", ") }
                             let oa = other_args[oi]
-                            if oa.label is .Some(lbl) { out.push_str(swift_ident(lbl)); out.push_str(": ") }
+                            if oa.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
                             render_swift_expr(oa.expr, copy_decks, mut out)
                             oi = oi + 1u64
                         }
@@ -1515,6 +1623,41 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                     }
                     push_swift_indent(mut out, depth)
                     out.push_byte(125u8)
+                } else if raw_action_body is .Some(raw_act) {
+                    handled_button = true
+                    push_swift_indent(mut out, depth)
+                    out.push_str("Button")
+                    if other_args.len() > 0u64 {
+                        out.push_byte(40u8)
+                        let oi: u64 = 0u64
+                        while oi < other_args.len() {
+                            if oi > 0u64 { out.push_str(", ") }
+                            let oa = other_args[oi]
+                            if oa.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                            render_swift_expr(oa.expr, copy_decks, mut out)
+                            oi = oi + 1u64
+                        }
+                        out.push_byte(41u8)
+                    }
+                    out.push_str(" {\n")
+                    push_swift_indent(mut out, depth + 1u32)
+                    out.push_str(raw_act)
+                    out.push_byte(10u8)
+                    push_swift_indent(mut out, depth)
+                    out.push_str("} label: {\n")
+                    if children.len() > 0u64 {
+                        for c in children { render_swift_node(c, depth + 1u32, copy_decks, mut out) }
+                    } else if title_expr is .Some(tx) {
+                        push_swift_indent(mut out, depth + 1u32)
+                        out.push_str("Text(")
+                        render_swift_expr(tx, copy_decks, mut out)
+                        out.push_str(")\n")
+                    } else {
+                        push_swift_indent(mut out, depth + 1u32)
+                        out.push_str("EmptyView()\n")
+                    }
+                    push_swift_indent(mut out, depth)
+                    out.push_byte(125u8)
                 }
             }
             if !handled_button {
@@ -1522,6 +1665,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                 out.push_str(swift_ident(name))
                 let has_closure = raw_closure_body.is_some() || children.len() > 0u64
                 let container_without_parens = args.len() == 0u64 && has_closure
+                let starts_upper = !name.is_empty() && name.byte(0) >= 65u8 && name.byte(0) <= 90u8
                 if args.len() > 0u64 {
                     out.push_byte(40u8)
                     let i: u64 = 0u64
@@ -1529,7 +1673,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                         if i > 0u64 { out.push_str(", ") }
                         let a = args[i]
                         if a.label is .Some(lbl) {
-                            out.push_str(swift_ident(lbl))
+                            out.push_str(lbl)
                             out.push_str(": ")
                         }
                         if a.label is .Some(lbl) && lbl == "action" {
@@ -1542,7 +1686,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                         i = i + 1u64
                     }
                     out.push_byte(41u8)
-                } else if !container_without_parens {
+                } else if has_parens || (!container_without_parens && starts_upper) {
                     out.push_str("()")
                 }
                 if raw_closure_body is .Some(raw_body) {
@@ -1574,8 +1718,14 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                 out.push_str(swift_ident(m.name))
                 if m.args.len() > 0u64 {
                     render_modifier_args(m.args, m.name, copy_decks, mut out)
+                } else if m.has_parens {
+                    out.push_str("()")
                 }
-                if m.children.len() > 0u64 {
+                if m.raw_closure is .Some(rc) {
+                    out.push_str(" {")
+                    out.push_str(rc)
+                    out.push_byte(125u8)
+                } else if m.children.len() > 0u64 {
                     out.push_str(" {\n")
                     for mc in m.children { render_swift_node(mc, depth + 2u32, copy_decks, mut out) }
                     push_swift_indent(mut out, depth + 1u32)
@@ -1583,11 +1733,14 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                 }
                 out.push_byte(10u8)
             }
-            if semantic_id is .Some(sid) {
-                push_swift_indent(mut out, depth + 1u32)
-                out.push_str(".stebeSemanticAnchor(")
-                push_swift_string(mut out, sid)
-                out.push_str(")\n")
+            let skip_anchor = name == "ToolbarItem" || name == "ToolbarItemGroup" || name == "Tab" || name == "TableColumn"
+            if !skip_anchor {
+                if semantic_id is .Some(sid) {
+                    push_swift_indent(mut out, depth + 1u32)
+                    out.push_str(".stebeSemanticAnchor(")
+                    push_swift_string(mut out, sid)
+                    out.push_str(")\n")
+                }
             }
         },
     }
@@ -1924,6 +2077,17 @@ fn render_palettes(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("public extension ")
         out.push_str(swift_ident(pal.enum_name))
         out.push_str(" {\n")
+        out.push_str("    static var paletteCases: [")
+        out.push_str(swift_ident(pal.enum_name))
+        out.push_str("] { [")
+        let pci: u64 = 0u64
+        while pci < pal.cases.len() {
+            if pci > 0u64 { out.push_str(", ") }
+            out.push_byte(46u8)
+            out.push_str(swift_ident(pal.cases[pci].case_name))
+            pci = pci + 1u64
+        }
+        out.push_str("] }\n")
         out.push_str("    var paletteFill: Color {\n        switch self {\n")
         for c in pal.cases {
             out.push_str("        case .")
@@ -2036,6 +2200,8 @@ fn render_views(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("    ")
             if ls.attr == stebe.core.LocalStateAttr.GestureState {
                 out.push_str("@GestureState private var ")
+            } else if ls.attr == stebe.core.LocalStateAttr.FocusState {
+                out.push_str("@FocusState private var ")
             } else {
                 out.push_str("@State private var ")
             }
@@ -2149,6 +2315,7 @@ fn compute_program_flow_needs(program: stebe.core.Program) -> Vec<(str, Vec<str>
 priv struct ModalSpec {
     pub child_flow: str
     pub style: stebe.core.PresentationStyle
+    pub ok_outcome: stebe.core.CallOutcomeTarget
 }
 
 priv struct CallSiteSpec {
@@ -2337,9 +2504,9 @@ fn machine_modal_specs(m: MachineIr) -> Vec<ModalSpec> {
     let seen = Set.new<str>()
     for st in m.states {
         for tr in st.transitions {
-            if tr.effect is MachineEffectIr.Present { style, child_flow, .. } {
+            if tr.effect is MachineEffectIr.Present { style, child_flow, ok_outcome, .. } {
                 if seen.insert(child_flow.clone()) {
-                    out.push(ModalSpec { child_flow: child_flow.clone(), style: style })
+                    out.push(ModalSpec { child_flow: child_flow.clone(), style: style, ok_outcome: ok_outcome.clone() })
                 }
             }
         }
@@ -2447,7 +2614,7 @@ fn render_flow_expr_in_runtime_init(expr: ExprIr, file: FileIr, m: MachineIr, mu
                 if ai > 0u64 { out.push_str(", ") }
                 let a = args[ai]
                 if a.label is .Some(lbl) {
-                    out.push_str(swift_ident(lbl))
+                    out.push_str(lbl)
                     out.push_str(": ")
                 }
                 render_flow_expr_in_runtime_init(a.expr, file, m, mut out)
@@ -2578,7 +2745,7 @@ fn render_flow_expr_in_host(expr: ExprIr, file: FileIr, m: MachineIr, mut out: s
                 if ai > 0u64 { out.push_str(", ") }
                 let a = args[ai]
                 if a.label is .Some(lbl) {
-                    out.push_str(swift_ident(lbl))
+                    out.push_str(lbl)
                     out.push_str(": ")
                 }
                 render_flow_expr_in_host(a.expr, file, m, mut out)
@@ -2595,6 +2762,7 @@ fn push_outcome_transition(
     m: MachineIr,
     initial: str,
     indent: str,
+    mark_confirmed: bool,
     mut out: std.bytes.Bytes,
 ) {
     match target {
@@ -2605,10 +2773,18 @@ fn push_outcome_transition(
         stebe.core.CallOutcomeTarget.Return => {
             out.push_str(indent)
             out.push_str("didReturn = true\n")
+            if mark_confirmed {
+                out.push_str(indent)
+                out.push_str("didConfirmReturn = true\n")
+            }
         },
         stebe.core.CallOutcomeTarget.Pop => {
             out.push_str(indent)
             out.push_str("didReturn = true\n")
+            if mark_confirmed {
+                out.push_str(indent)
+                out.push_str("didConfirmReturn = true\n")
+            }
         },
         stebe.core.CallOutcomeTarget.ResetToRoot => {
             out.push_str(indent)
@@ -2641,6 +2817,10 @@ fn push_outcome_transition(
             } else {
                 out.push_str(indent)
                 out.push_str("didReturn = true\n")
+                if mark_confirmed {
+                    out.push_str(indent)
+                    out.push_str("didConfirmReturn = true\n")
+                }
             }
         },
     }
@@ -2650,8 +2830,9 @@ fn render_child_host_call(
     file: FileIr,
     child_flow: str,
     child_args_var_names: Vec<(str, str)>,
-    is_nested_push: bool,
+    nav_coordinator_expr: Option<str>,
     on_return_expr: Option<str>,
+    on_modal_return_expr: Option<str>,
     mut out: std.bytes.Bytes,
 ) {
     let child_needs: Vec<str> = []
@@ -2677,15 +2858,22 @@ fn render_child_host_call(
         out.push_str(": runtime.")
         out.push_str(lower_camel(iface))
     }
-    if is_nested_push {
+    if nav_coordinator_expr is .Some(nav_code) {
         if !first { out.push_str(", ") }
         first = false
-        out.push_str("isNested: true")
+        out.push_str("navCoordinator: ")
+        out.push_str(nav_code)
     }
     if on_return_expr is .Some(ret_code) {
         if !first { out.push_str(", ") }
+        first = false
         out.push_str("onReturn: ")
         out.push_str(ret_code)
+    }
+    if on_modal_return_expr is .Some(mret_code) {
+        if !first { out.push_str(", ") }
+        out.push_str("onModalReturn: ")
+        out.push_str(mret_code)
     }
     out.push_byte(41u8)
 }
@@ -2840,6 +3028,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("    public private(set) var activeModal: ActiveModal? = nil\n")
         }
         out.push_str("    public private(set) var didReturn: Bool = false\n")
+        out.push_str("    public private(set) var didConfirmReturn: Bool = false\n")
         for loc in m.locals {
             let ltype = if loc.type_name.is_empty() { "String" } else { loc.type_name }
             out.push_str("    public var ")
@@ -2874,7 +3063,18 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("    }\n")
 
         if has_modal {
-            out.push_str("    public mutating func dismissModal() { activeModal = nil }\n")
+            out.push_str("    public mutating func dismissModal(confirmed: Bool = false) {\n")
+            out.push_str("        let previous = activeModal\n")
+            out.push_str("        activeModal = nil\n")
+            out.push_str("        guard confirmed, let previous else { return }\n")
+            out.push_str("        switch previous {\n")
+            for md in modals {
+                out.push_str("        case .")
+                out.push_str(swift_ident(lower_camel(md.child_flow)))
+                out.push_str(":\n")
+                push_outcome_transition(md.ok_outcome, m, initial, "            ", true, mut out)
+            }
+            out.push_str("        }\n    }\n")
         }
 
         // Exhaustive send(_ event: Event) -> Effect? (blocks post-return and in-flight double-submits)
@@ -3049,12 +3249,12 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("        case .")
                 out.push_str(swift_ident("${cs.id}_ok"))
                 out.push_str(":\n")
-                push_outcome_transition(cs.ok_target, m, initial, "            ", mut out)
+                push_outcome_transition(cs.ok_target, m, initial, "            ", true, mut out)
                 for arm in cs.err_arms {
                     out.push_str("        case .")
                     out.push_str(swift_ident("${cs.id}_err_${arm.case_name}"))
                     out.push_str(":\n")
-                    push_outcome_transition(arm.target, m, initial, "            ", mut out)
+                    push_outcome_transition(arm.target, m, initial, "            ", false, mut out)
                 }
             }
             out.push_str("        }\n        return true\n    }\n")
@@ -3085,6 +3285,8 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_byte(10u8)
         }
         out.push_str("    public var onReturn: (() -> Void)?\n")
+        out.push_str("    public var onModalReturn: ((Bool) -> Void)?\n")
+        out.push_str("    private var didNotifyReturn: Bool = false\n")
         out.push_str("    private var activeTask: Task<Void, Never>? = nil\n")
 
         out.push_str("    public init(")
@@ -3104,7 +3306,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(swift_ident(iface))
         }
         if !rfirst { out.push_str(", ") }
-        out.push_str("onReturn: (() -> Void)? = nil) {\n")
+        out.push_str("onReturn: (() -> Void)? = nil, onModalReturn: ((Bool) -> Void)? = nil) {\n")
         out.push_str("        self.machine = ")
         out.push_str(swift_ident("${m.name}Machine"))
         out.push_byte(40u8)
@@ -3133,11 +3335,22 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_byte(10u8)
             }
         }
-        out.push_str("        self.onReturn = onReturn\n    }\n")
+        out.push_str("        self.onReturn = onReturn\n")
+        out.push_str("        self.onModalReturn = onModalReturn\n    }\n")
+        out.push_str("    private func notifyReturnIfNeeded() {\n")
+        out.push_str("        guard machine.didReturn && !didNotifyReturn else { return }\n")
+        out.push_str("        didNotifyReturn = true\n")
+        out.push_str("        onModalReturn?(machine.didConfirmReturn)\n")
+        out.push_str("        onReturn?()\n    }\n")
 
         if has_push {
             out.push_str("    public func popRoute() {\n")
             out.push_str("        if !machine.navigationPath.isEmpty { machine.navigationPath.removeLast() }\n    }\n")
+            out.push_str("    public func syncNavigationPathCount(_ count: Int) {\n")
+            out.push_str("        let clamped = max(0, min(count, machine.navigationPath.count))\n")
+            out.push_str("        if machine.navigationPath.count > clamped {\n")
+            out.push_str("            machine.navigationPath.removeLast(machine.navigationPath.count - clamped)\n")
+            out.push_str("        }\n    }\n")
             out.push_str("    public enum ChildRuntime {\n")
             for pf in pushes {
                 out.push_str("        case ")
@@ -3197,7 +3410,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         }
 
         if has_modal {
-            out.push_str("    public func dismissModal() { machine.dismissModal() }\n")
+            out.push_str("    public func dismissModal(confirmed: Bool = false) {\n")
+            out.push_str("        machine.dismissModal(confirmed: confirmed)\n")
+            out.push_str("        notifyReturnIfNeeded()\n    }\n")
             out.push_str("    public enum ModalRuntime {\n")
             for md in modals {
                 out.push_str("        case ")
@@ -3251,7 +3466,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str(lower_camel(iface))
                 }
                 if !mfirst { out.push_str(", ") }
-                out.push_str("onReturn: { [weak self] in self?.dismissModal() }))\n")
+                out.push_str("onModalReturn: { [weak self] confirmed in self?.dismissModal(confirmed: confirmed) }))\n")
             }
             out.push_str("        }\n    }\n")
         }
@@ -3261,7 +3476,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str(".Event) {\n")
         if has_calls {
             out.push_str("        let effect = machine.send(event)\n")
-            out.push_str("        if machine.didReturn { onReturn?() }\n")
+            out.push_str("        notifyReturnIfNeeded()\n")
             out.push_str("        if case let .call(ticket, pendingCall) = effect {\n")
             out.push_str("            activeTask?.cancel()\n")
             out.push_str("            activeTask = Task { @MainActor [weak self] in\n")
@@ -3270,7 +3485,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("            }\n        }\n")
         } else {
             out.push_str("        _ = machine.send(event)\n")
-            out.push_str("        if machine.didReturn { onReturn?() }\n")
+            out.push_str("        notifyReturnIfNeeded()\n")
         }
         out.push_str("    }\n")
 
@@ -3281,7 +3496,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("        }\n")
         } else if has_enter {
             out.push_str("        _ = machine.send(.enter)\n")
-            out.push_str("        if machine.didReturn { onReturn?() }\n")
+            out.push_str("        notifyReturnIfNeeded()\n")
         }
         out.push_str("    }\n")
 
@@ -3359,12 +3574,12 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 }
             }
             out.push_str("        }\n")
-            out.push_str("        if machine.didReturn { onReturn?() }\n")
+            out.push_str("        notifyReturnIfNeeded()\n")
             out.push_str("    }\n")
         }
         out.push_str("}\n\n")
 
-        // 3. Native SwiftUI Host wired to Runtime, single NavigationStack, native modal/alert/dialog styles, and .task(id:)
+        // 3. Native SwiftUI Host wired to Runtime, shared NavigationPath coordinator, sheet NavigationStack, native modal/alert/dialog styles, and .task(id:)
         let host_name = "${m.name}Host"
         let alert_or_dialog_modals: Vec<ModalSpec> = []
         for md in modals {
@@ -3378,6 +3593,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("    @State private var runtime: ")
         out.push_str(swift_ident("${m.name}Runtime"))
         out.push_byte(10u8)
+        out.push_str("    @State private var ownedNav = StebeNavigationCoordinator()\n")
+        if has_push {
+            out.push_str("    @State private var navEntryDepth: Int = -1\n")
+            out.push_str("    @State private var syncedRouteCount: Int = 0\n")
+        }
         for amd in alert_or_dialog_modals {
             out.push_str("    @State private var activeAlertRuntime_")
             out.push_str(swift_ident(amd.child_flow))
@@ -3385,7 +3605,8 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(swift_ident("${amd.child_flow}Runtime"))
             out.push_str("? = nil\n")
         }
-        out.push_str("    private let isNested: Bool\n")
+        out.push_str("    private let navCoordinator: StebeNavigationCoordinator?\n")
+        out.push_str("    private var activeNav: StebeNavigationCoordinator { navCoordinator ?? ownedNav }\n")
         out.push_str("    public init(")
         let hfirst = true
         for p in m.params {
@@ -3403,8 +3624,8 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(swift_ident(iface))
         }
         if !hfirst { out.push_str(", ") }
-        out.push_str("isNested: Bool = false, onReturn: (() -> Void)? = nil) {\n")
-        out.push_str("        self.isNested = isNested\n")
+        out.push_str("navCoordinator: StebeNavigationCoordinator? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ((Bool) -> Void)? = nil) {\n")
+        out.push_str("        self.navCoordinator = navCoordinator\n")
         out.push_str("        _runtime = State(initialValue: ")
         out.push_str(swift_ident("${m.name}Runtime"))
         out.push_byte(40u8)
@@ -3424,7 +3645,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(lower_camel(iface))
         }
         if !hcall_first { out.push_str(", ") }
-        out.push_str("onReturn: onReturn))\n    }\n}\n")
+        out.push_str("onReturn: onReturn, onModalReturn: onModalReturn))\n    }\n}\n")
 
         out.push_str("extension ")
         out.push_str(swift_ident(host_name))
@@ -3516,18 +3737,47 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str(".TabId.")
                 out.push_str(swift_ident(lower_camel(tb.name)))
                 out.push_str(") {\n                ")
-                render_child_host_call(file, tb.child_flow, pass_args, false, .None, mut out)
+                render_child_host_call(file, tb.child_flow, pass_args, .None, .None, .None, mut out)
                 out.push_str("\n            }\n")
             }
             out.push_str("        }\n")
-        } else if has_push {
-            out.push_str("        Group {\n            if isNested {\n                phaseContent\n")
-            render_nav_destination_modifier(file, m, pushes, "                ", mut out)
-            out.push_str("            } else {\n                NavigationStack(path: $$runtime.machine.navigationPath) {\n                    phaseContent\n")
-            render_nav_destination_modifier(file, m, pushes, "                    ", mut out)
-            out.push_str("                }\n            }\n        }\n")
         } else {
-            out.push_str("        phaseContent\n")
+            out.push_str("        Group {\n            if navCoordinator != nil {\n                phaseContent\n")
+            if has_push {
+                render_nav_destination_modifier(file, m, pushes, "                ", mut out)
+            }
+            out.push_str("            } else {\n                NavigationStack(path: $$ownedNav.path) {\n                    phaseContent\n")
+            if has_push {
+                render_nav_destination_modifier(file, m, pushes, "                    ", mut out)
+            }
+            out.push_str("                }\n            }\n        }\n")
+            if has_push {
+                out.push_str("        .onAppear {\n")
+                out.push_str("            if navEntryDepth < 0 { navEntryDepth = activeNav.path.count }\n")
+                out.push_str("        }\n")
+                out.push_str("        .onChange(of: runtime.machine.navigationPath) { _, nextRoutes in\n")
+                out.push_str("            if navEntryDepth < 0 { navEntryDepth = activeNav.path.count }\n")
+                out.push_str("            if nextRoutes.count > syncedRouteCount {\n")
+                out.push_str("                for route in nextRoutes[syncedRouteCount...] {\n")
+                out.push_str("                    activeNav.path.append(route)\n")
+                out.push_str("                }\n")
+                out.push_str("                syncedRouteCount = nextRoutes.count\n")
+                out.push_str("            } else if nextRoutes.count < syncedRouteCount {\n")
+                out.push_str("                let drop = min(syncedRouteCount - nextRoutes.count, activeNav.path.count)\n")
+                out.push_str("                if drop > 0 { activeNav.path.removeLast(drop) }\n")
+                out.push_str("                syncedRouteCount = nextRoutes.count\n")
+                out.push_str("            }\n")
+                out.push_str("        }\n")
+                out.push_str("        .onChange(of: activeNav.path.count) { _, newCount in\n")
+                out.push_str("            guard navEntryDepth >= 0 else { return }\n")
+                out.push_str("            let expected = navEntryDepth + syncedRouteCount\n")
+                out.push_str("            if newCount < expected && newCount >= navEntryDepth {\n")
+                out.push_str("                let target = newCount - navEntryDepth\n")
+                out.push_str("                syncedRouteCount = target\n")
+                out.push_str("                runtime.syncNavigationPathCount(target)\n")
+                out.push_str("            }\n")
+                out.push_str("        }\n")
+            }
         }
         if has_enter {
             out.push_str("        .task(id: runtime.machine.phase) {\n")
@@ -3615,7 +3865,7 @@ fn render_nav_destination_modifier(
         out.push_str(":\n")
         out.push_str(indent)
         out.push_str("        ")
-        render_child_host_call(file, pf, pass_args, true, .Some("{ runtime.popRoute() }"), mut out)
+        render_child_host_call(file, pf, pass_args, .Some("activeNav"), .Some("{ runtime.popRoute() }"), .None, mut out)
         out.push_byte(10u8)
     }
     out.push_str(indent)
@@ -3738,7 +3988,7 @@ fn render_modal_modifier(
             out.push_byte(41u8)
         }
         out.push_str(":\n                ")
-        render_child_host_call(file, md.child_flow, pass_args, false, .Some("{ runtime.dismissModal() }"), mut out)
+        render_child_host_call(file, md.child_flow, pass_args, .None, .None, .Some("{ confirmed in runtime.dismissModal(confirmed: confirmed) }"), mut out)
         out.push_byte(10u8)
     }
     out.push_str("            default:\n                EmptyView()\n            }\n        }\n")

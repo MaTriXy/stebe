@@ -73,7 +73,7 @@ struct RemindersEndToEndRunner {
         expect(previewStore.reminder(id: "item-water-plants").priority == .medium, "Expected priority .low -> .medium")
         inspector.dispatch(.setDueDate)
         await inspector.waitForIdle()
-        expect(previewStore.reminder(id: "item-water-plants").dueDateIso8601 == "2026-12-28T12:00:00Z", "Expected SetDueDate to save non-empty ReminderClock.nowIso (never empty string)")
+        expect(previewStore.reminder(id: "item-water-plants").dueDateIso8601 == "2026-12-29T12:00:00Z", "Expected SetDueDate to save ReminderClock.tomorrowIso (tomorrow, not today)")
         inspector.dispatch(.closeInspector)
         expect(detail.machine.activeModal == nil, "Expected CloseInspector to dismiss parent modal via onReturn")
 
@@ -130,6 +130,8 @@ struct RemindersEndToEndRunner {
         delAlert.dispatch(.confirmDelete)
         await delAlert.waitForIdle()
         expect(relInsp.machine.activeModal == nil, "Expected delete alert dismissed via onReturn")
+        expect(relInsp.machine.didReturn, "Expected confirmed delete alert ok -> return to close inspector")
+        expect(homeDetail.machine.activeModal == nil, "Expected inspector modal dismissed after delete confirmation")
         expect(reloadedStore.reminders(listId: "list-home").allSatisfy { $0.id != createdId }, "Expected reminder deleted")
 
         // 5. Offline world: boot -> .loadError -> dismiss; delete offline -> .deleteOffline -> cancel

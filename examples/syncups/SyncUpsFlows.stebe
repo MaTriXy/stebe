@@ -62,6 +62,7 @@ export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
                 cancel -> stay;
             };
             DeleteSyncUp -> present alert SyncUpsDeleteAlertFlow(syncUpId: syncUpId) {
+                Ok -> pop;
                 cancel -> stay;
             };
             OpenMeeting(meetingId) -> push SyncUpsTranscriptFlow(meetingId: meetingId);
@@ -97,10 +98,11 @@ export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
 /// Sheet screenflow owning an affine Draft<SyncUp> initialized from an existing record or blank for creation.
 export screenflow SyncUpEditorFlow(syncUpId: String) needs { SyncUpsStore } {
     local draft: Draft<SyncUp> = SyncUpsStore.draftSyncUp(syncUpId: syncUpId);
+    local newAttendeeName: String;
     initial state editing;
     state saveFailed;
     at editing {
-        show SyncUpEditorView(draftTitle: $draft.title, draftDurationMinutes: $draft.durationMinutes, draftAttendees: draft.attendees, draftThemeTitle: draft.theme.rawValue) {
+        show SyncUpEditorView(draftTitle: $draft.title, draftDurationMinutes: $draft.durationMinutes, draftTheme: $draft.theme, draftAttendees: $draft.attendees, newAttendeeName: $newAttendeeName) {
             SaveSyncUp -> call SyncUpsStore.saveSyncUp(draft: draft) {
                 Ok -> return;
                 Err(.storageFull) -> become saveFailed;
@@ -123,30 +125,51 @@ export screenflow SyncUpEditorFlow(syncUpId: String) needs { SyncUpsStore } {
     }
 }
 
-/// Active meeting recording screenflow owning a Draft<Meeting> bound to the target sync-up.
+/// Active meeting recording screenflow with live timer and end-meeting confirmation alert.
 export screenflow SyncUpsRecordingFlow(syncUpId: String) needs { SyncUpsStore, MeetingClock } {
-    local draft: Draft<Meeting> = SyncUpsStore.draftMeeting(syncUpId: syncUpId);
     initial state recording;
-    state saving;
-    state unsaved;
     state orphaned;
+    on enter recording -> call SyncUpsStore.startRecording(syncUpId: syncUpId) {
+        Ok -> stay;
+        Err(.teamRemoved) -> become orphaned;
+    };
     at recording {
-        show SyncUpsMeetingView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), elapsedSeconds: SyncUpsStore.recordingElapsedSeconds(syncUpId: syncUpId), remainingSeconds: SyncUpsStore.recordingRemainingSeconds(syncUpId: syncUpId), speakerIndex: SyncUpsStore.recordingSpeakerIndex(syncUpId: syncUpId), speakerTotal: SyncUpsStore.recordingSpeakerTotal(syncUpId: syncUpId), hasMoreSpeakers: SyncUpsStore.recordingHasMoreSpeakers(syncUpId: syncUpId)) {
-            EndMeeting -> become saving;
+        show SyncUpsMeetingView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), startedEpochSeconds: SyncUpsStore.recordingStartedEpochSeconds(syncUpId: syncUpId), elapsedSeconds: SyncUpsStore.recordingElapsedSeconds(syncUpId: syncUpId), remainingSeconds: SyncUpsStore.recordingRemainingSeconds(syncUpId: syncUpId), speakerIndex: SyncUpsStore.recordingSpeakerIndex(syncUpId: syncUpId), speakerTotal: SyncUpsStore.recordingSpeakerTotal(syncUpId: syncUpId), hasMoreSpeakers: SyncUpsStore.recordingHasMoreSpeakers(syncUpId: syncUpId)) {
+            EndMeeting -> present alert SyncUpsEndMeetingAlertFlow(syncUpId: syncUpId) {
+                Ok -> pop;
+                cancel -> stay;
+            };
             NextSpeaker -> call SyncUpsStore.advanceSpeaker(syncUpId: syncUpId) {
                 Ok -> stay;
                 Err(.teamRemoved) -> become orphaned;
             };
         }
     }
-    on enter saving -> call SyncUpsStore.appendMeeting(draft: draft) {
-        Ok -> return;
-        Err(.teamRemoved) -> become orphaned;
-        Err(.writeFailed) -> become unsaved;
-    };
-    at saving {
-        show SyncUpsSavingView() {
-            DiscardRecording -> discard draft, return;
+    at orphaned {
+        show SyncUpsOrphanedView() {
+            DiscardRecording -> pop;
+        }
+    }
+}
+
+/// End-meeting confirmation alert owning the affine Draft<Meeting> for save, discard, or resume.
+export screenflow SyncUpsEndMeetingAlertFlow(syncUpId: String) needs { SyncUpsStore } {
+    local draft: Draft<Meeting> = SyncUpsStore.draftMeeting(syncUpId: syncUpId);
+    initial state confirming;
+    state unsaved;
+    state orphaned;
+    at confirming {
+        show SyncUpsEndMeetingConfirmView() {
+            SaveAndEnd -> call SyncUpsStore.appendMeeting(draft: draft) {
+                Ok -> return;
+                Err(.teamRemoved) -> become orphaned;
+                Err(.writeFailed) -> become unsaved;
+            };
+            DiscardMeeting -> call SyncUpsStore.discardRecording(syncUpId: syncUpId) {
+                Ok -> discard draft, return;
+                Err(.teamRemoved) -> discard draft, return;
+            };
+            ResumeMeeting -> discard draft, return;
         }
     }
     at unsaved {

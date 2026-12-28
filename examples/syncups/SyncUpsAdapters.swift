@@ -155,6 +155,7 @@ public final class InMemorySyncUpsStore: SyncUpsStore {
     public func syncUp(syncUpId: String) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
     public func draftSyncUp(syncUpId: String) -> Draft<SyncUp> { backing.draftSyncUp(syncUpId: syncUpId) }
     public func draftMeeting(syncUpId: String) -> Draft<Meeting> { backing.draftMeeting(syncUpId: syncUpId) }
+    public func recordingStartedEpochSeconds(syncUpId: String) -> Int { backing.recordingStartedEpochSeconds(syncUpId: syncUpId) }
     public func recordingElapsedSeconds(syncUpId: String) -> Int { backing.recordingElapsedSeconds(syncUpId: syncUpId) }
     public func recordingRemainingSeconds(syncUpId: String) -> Int { backing.recordingRemainingSeconds(syncUpId: syncUpId) }
     public func recordingSpeakerIndex(syncUpId: String) -> Int { backing.recordingSpeakerIndex(syncUpId: syncUpId) }
@@ -166,6 +167,8 @@ public final class InMemorySyncUpsStore: SyncUpsStore {
     public func refresh() async throws(SyncUpsStoreRefreshFailure) { try await backing.refresh() }
     public func requestSpeechPermission() async throws(SyncUpsStoreRequestSpeechPermissionFailure) { try await backing.requestSpeechPermission() }
     public func openSettings() async throws(SettingsFailure) { try await backing.openSettings() }
+    public func startRecording(syncUpId: String) async throws(SyncUpsStoreStartRecordingFailure) { try await backing.startRecording(syncUpId: syncUpId) }
+    public func discardRecording(syncUpId: String) async throws(SyncUpsStoreDiscardRecordingFailure) { try await backing.discardRecording(syncUpId: syncUpId) }
     public func advanceSpeaker(syncUpId: String) async throws(SyncUpsStoreAdvanceSpeakerFailure) { try await backing.advanceSpeaker(syncUpId: syncUpId) }
     public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) { try await backing.saveSyncUp(draft: draft) }
     public func deleteSyncUp(syncUpId: String) async throws(SyncUpsStoreDeleteSyncUpFailure) { try await backing.deleteSyncUp(syncUpId: syncUpId) }
@@ -193,6 +196,7 @@ public final class FailingSyncUpsStore: SyncUpsStore {
     public func syncUp(syncUpId: String) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
     public func draftSyncUp(syncUpId: String) -> Draft<SyncUp> { backing.draftSyncUp(syncUpId: syncUpId) }
     public func draftMeeting(syncUpId: String) -> Draft<Meeting> { backing.draftMeeting(syncUpId: syncUpId) }
+    public func recordingStartedEpochSeconds(syncUpId: String) -> Int { backing.recordingStartedEpochSeconds(syncUpId: syncUpId) }
     public func recordingElapsedSeconds(syncUpId: String) -> Int { backing.recordingElapsedSeconds(syncUpId: syncUpId) }
     public func recordingRemainingSeconds(syncUpId: String) -> Int { backing.recordingRemainingSeconds(syncUpId: syncUpId) }
     public func recordingSpeakerIndex(syncUpId: String) -> Int { backing.recordingSpeakerIndex(syncUpId: syncUpId) }
@@ -204,6 +208,8 @@ public final class FailingSyncUpsStore: SyncUpsStore {
     public func refresh() async throws(SyncUpsStoreRefreshFailure) { try await backing.refresh() }
     public func requestSpeechPermission() async throws(SyncUpsStoreRequestSpeechPermissionFailure) { try await backing.requestSpeechPermission() }
     public func openSettings() async throws(SettingsFailure) { try await backing.openSettings() }
+    public func startRecording(syncUpId: String) async throws(SyncUpsStoreStartRecordingFailure) { try await backing.startRecording(syncUpId: syncUpId) }
+    public func discardRecording(syncUpId: String) async throws(SyncUpsStoreDiscardRecordingFailure) { try await backing.discardRecording(syncUpId: syncUpId) }
     public func advanceSpeaker(syncUpId: String) async throws(SyncUpsStoreAdvanceSpeakerFailure) { try await backing.advanceSpeaker(syncUpId: syncUpId) }
     public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) { try await backing.saveSyncUp(draft: draft) }
     public func deleteSyncUp(syncUpId: String) async throws(SyncUpsStoreDeleteSyncUpFailure) { try await backing.deleteSyncUp(syncUpId: syncUpId) }

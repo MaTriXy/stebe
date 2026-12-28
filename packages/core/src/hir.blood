@@ -261,6 +261,8 @@ pub enum ViewValueExpr {
     Call { callee: Vec<str>, args: Vec<ViewCallArg>, span: SpanId }
     Unary { op: UnaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
     Binary { op: BinaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
+    Ternary { parts: Vec<ViewValueExpr>, span: SpanId }
+    PostfixCall { base: Vec<ViewValueExpr>, method: str, args: Vec<ViewCallArg>, raw_closure: Option<str> = .None, span: SpanId }
     ArrayLit { elements: Vec<ViewValueExpr>, span: SpanId }
     Hole { hole: TypedHole }
     Unknown { span: SpanId }
@@ -270,6 +272,8 @@ pub enum ViewValueExpr {
 pub struct ViewModifierCall {
     pub name: str
     pub args: Vec<ViewCallArg>
+    pub has_parens: bool = false
+    pub raw_closure: Option<str> = .None
     pub children: Vec<ViewExpr>
     pub span: SpanId
 }
@@ -280,9 +284,11 @@ pub enum ViewExpr {
         id: NodeId
         name: str
         args: Vec<ViewCallArg>
+        has_parens: bool = false
         emits_event: Option<str>
         closure_params: Vec<str> = []
         raw_closure_body: Option<str> = .None
+        raw_action_body: Option<str> = .None
         children: Vec<ViewExpr>
         modifiers: Vec<ViewModifierCall>
         span: SpanId
@@ -307,6 +313,7 @@ pub enum ViewExpr {
         id_keypath: Option<ViewValueExpr>
         item_name: str
         body: Vec<ViewExpr>
+        modifiers: Vec<ViewModifierCall> = []
         span: SpanId
     }
     Hole {
@@ -325,6 +332,7 @@ pub struct ViewSwitchCase {
 pub enum LocalStateAttr {
     EphemeralState
     GestureState
+    FocusState
 }
 
 /// Ephemeral Tier-3 visual/motion state (`@State private var` scalar/geometry or `@GestureState`).
@@ -398,7 +406,13 @@ pub enum TransitionEffect {
     Pop
     ResetToRoot
     Return { value: Option<str> }
-    Present { style: PresentationStyle, child_flow: str, args: Vec<ViewCallArg>, has_cancel_arm: bool }
+    Present {
+        style: PresentationStyle
+        child_flow: str
+        args: Vec<ViewCallArg>
+        ok_outcome: CallOutcomeTarget = CallOutcomeTarget.Stay
+        has_cancel_arm: bool
+    }
     Call {
         store_name: str
         operation_name: str

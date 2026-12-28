@@ -147,6 +147,13 @@ fn collect_value_holes(val: ViewValueExpr, mut summary: ViewWalkSummary) {
         ViewValueExpr.Binary { operands, .. } => {
             for op in operands { collect_value_holes(op, mut summary) }
         },
+        ViewValueExpr.Ternary { parts, .. } => {
+            for pt in parts { collect_value_holes(pt, mut summary) }
+        },
+        ViewValueExpr.PostfixCall { base, args, .. } => {
+            for b in base { collect_value_holes(b, mut summary) }
+            for a in args { collect_value_holes(a.value, mut summary) }
+        },
         ViewValueExpr.ArrayLit { elements, .. } => {
             for el in elements { collect_value_holes(el, mut summary) }
         },

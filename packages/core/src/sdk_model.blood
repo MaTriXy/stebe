@@ -25,9 +25,12 @@ pub enum SdkSymbolClass {
 /// Classify a SwiftUI modifier name semantically against the auto-generated Apple iOS 27.3 SDK table.
 /// Unknown SDK modifiers fail closed (Unclassified); iOS 27 deprecated modifiers are flagged explicitly.
 pub fn classify_sdk_modifier(name: str) -> SdkSymbolClass {
-    // Stebe-native style modifier
-    if name == "viewstyle" || name == "role" {
+    // Stebe-native style modifier & SwiftUI protocol-projected members (ButtonStyleConfiguration.label, DynamicViewContent.onDelete/onMove)
+    if name == "viewstyle" || name == "role" || name == "label" {
         return SdkSymbolClass.TokenStyle
+    }
+    if name == "onDelete" || name == "onMove" {
+        return SdkSymbolClass.PlatformControl
     }
 
     // Pure drawing

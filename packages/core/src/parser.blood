@@ -382,10 +382,18 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
     if tok.kind == TokenKind.Dot {
         let d = p.bump()
         let (name, nt) = p.expect_ident_like(mut sink)
+        if p.peek().kind == TokenKind.LParen {
+            let args = p.parse_call_args(mut spans, mut sink)
+            return ViewValueExpr.Call {
+                callee: [".${name}"],
+                args: args,
+                span: p.span_of(d.start, p.last_end, mut spans),
+            }
+        }
         return ViewValueExpr.DotShorthand { name: name, span: p.span_of(d.start, nt.end, mut spans) }
     }
 
-    // Identifier / member path / call
+    // Identifier / member path / call + postfix `.method(...) { ... }` chaining (e.g. DragGesture().updating(...) { ... })
     if tok.kind == TokenKind.Ident || tok.kind.is_legacy() {
         let first = p.bump()
         if first.kind == TokenKind.KwLegacyRaw {
@@ -402,18 +410,44 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
             segs.push(seg)
             end_b = st.end
         }
-        if p.peek().kind == TokenKind.LParen {
+        let base_expr = if p.peek().kind == TokenKind.LParen {
             let args = p.parse_call_args(mut spans, mut sink)
-            return ViewValueExpr.Call {
+            ViewValueExpr.Call {
                 callee: segs,
                 args: args,
-                span: p.span_of(first.start, p.peek().start, mut spans),
+                span: p.span_of(first.start, p.last_end, mut spans),
+            }
+        } else if segs.len() == 1u64 {
+            ViewValueExpr.Ident { name: segs[0].clone(), span: p.span_of(first.start, end_b, mut spans) }
+        } else {
+            ViewValueExpr.MemberPath { segments: segs, span: p.span_of(first.start, end_b, mut spans) }
+        }
+        while p.eat(TokenKind.Dot) {
+            let (mname, mt) = p.expect_ident_like(mut sink)
+            let margs: Vec<ViewCallArg> = if p.peek().kind == TokenKind.LParen {
+                p.parse_call_args(mut spans, mut sink)
+            } else {
+                []
+            }
+            let rclos: Option<str> = .None
+            if p.peek().kind == TokenKind.LBrace {
+                let bs = p.peek().start
+                p.skip_balanced_braces()
+                let be = p.last_end
+                if be > bs + 1u32 {
+                    rclos = .Some(p.source[(bs + 1u32).to_u64()..(be - 1u32).to_u64()].clone())
+                }
+            }
+            let pe = if p.last_end > mt.end { p.last_end } else { mt.end }
+            base_expr = ViewValueExpr.PostfixCall {
+                base: [base_expr],
+                method: mname,
+                args: margs,
+                raw_closure: rclos,
+                span: p.span_of(first.start, pe, mut spans),
             }
         }
-        if segs.len() == 1u64 {
-            return ViewValueExpr.Ident { name: segs[0].clone(), span: p.span_of(first.start, end_b, mut spans) }
-        }
-        return ViewValueExpr.MemberPath { segments: segs, span: p.span_of(first.start, end_b, mut spans) }
+        return base_expr
     }
 
     let skipped = p.bump()
@@ -522,6 +556,15 @@ fn Parser.parse_view_value_expr(mut p: Parser, mut spans: SpanTable, mut sink: D
         let rhs = p.parse_view_and_expr(mut spans, mut sink)
         lhs = ViewValueExpr.Binary { op: BinaryOp.Or, operands: [lhs, rhs], span: p.span_of(start_pos, p.peek().start, mut spans) }
     }
+    if p.eat(TokenKind.Question) {
+        let then_e = p.parse_view_value_expr(mut spans, mut sink)
+        let _ = p.eat(TokenKind.Colon)
+        let else_e = p.parse_view_value_expr(mut spans, mut sink)
+        return ViewValueExpr.Ternary {
+            parts: [lhs, then_e, else_e],
+            span: p.span_of(start_pos, p.last_end, mut spans),
+        }
+    }
     lhs
 }
 
@@ -629,7 +672,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         }
     }
 
-    // SwiftUI `switch`
+    // SwiftUI `switch` (supports `case ...:` and `default:`)
     if tok.kind == TokenKind.KwSwitch {
         let st = p.bump()
         let subj = p.parse_view_value_expr(mut spans, mut sink)
@@ -638,20 +681,41 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
             while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
                 if p.eat(TokenKind.KwCase) {
                     let cstart = p.peek()
-                    let pat = std.bytes.Bytes.new()
+                    let pat_end = cstart.start
                     while p.peek().kind != TokenKind.Colon && p.peek().kind != TokenKind.Eof {
                         let pt = p.bump()
-                        pat.push_str(token_text(p.source, pt))
+                        pat_end = pt.end
+                    }
+                    let pat_text = if pat_end >= cstart.start {
+                        p.source[cstart.start.to_u64()..pat_end.to_u64()].trim()
+                    } else {
+                        ""
                     }
                     let _ = p.eat(TokenKind.Colon)
                     let cbody: Vec<ViewExpr> = []
-                    while p.peek().kind != TokenKind.KwCase && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                    while p.peek().kind != TokenKind.KwCase && p.peek().kind != TokenKind.KwDefault
+                        && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        if p.eat(TokenKind.Semicolon) { continue }
                         cbody.push(p.parse_view_stmt(mut spans, mut sink))
                     }
                     cases.push(ViewSwitchCase {
-                        pattern: (pat.to_str() ?? "").trim(),
+                        pattern: pat_text,
                         body: cbody,
                         span: p.span_of(cstart.start, p.peek().start, mut spans),
+                    })
+                } else if p.eat(TokenKind.KwDefault) {
+                    let dstart = p.peek()
+                    let _ = p.eat(TokenKind.Colon)
+                    let cbody: Vec<ViewExpr> = []
+                    while p.peek().kind != TokenKind.KwCase && p.peek().kind != TokenKind.KwDefault
+                        && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        if p.eat(TokenKind.Semicolon) { continue }
+                        cbody.push(p.parse_view_stmt(mut spans, mut sink))
+                    }
+                    cases.push(ViewSwitchCase {
+                        pattern: "default",
+                        body: cbody,
+                        span: p.span_of(dstart.start, p.peek().start, mut spans),
                     })
                 } else {
                     let _ = p.bump()
@@ -699,19 +763,55 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
             }
             let _ = p.eat(TokenKind.RBrace)
         }
+        let fe_mods: Vec<ViewModifierCall> = []
+        while p.peek().kind == TokenKind.Dot {
+            let dot = p.bump()
+            let (mname, mtok) = p.expect_ident_like(mut sink)
+            let margs: Vec<ViewCallArg> = []
+            let has_parens = false
+            if p.peek().kind == TokenKind.LParen {
+                has_parens = true
+                margs = p.parse_call_args(mut spans, mut sink)
+            }
+            let mchildren: Vec<ViewExpr> = []
+            let mraw_clos: Option<str> = .None
+            if p.peek().kind == TokenKind.LBrace {
+                if mname == "onDelete" || mname == "onMove" || mname == "onSubmit" || mname == "onTapGesture" || mname == "onLongPressGesture" {
+                    let bs = p.peek().start
+                    p.skip_balanced_braces()
+                    let be = p.last_end
+                    if be > bs + 1u32 {
+                        mraw_clos = .Some(p.source[(bs + 1u32).to_u64()..(be - 1u32).to_u64()].clone())
+                    }
+                } else {
+                    mchildren = p.parse_view_block(mut spans, mut sink)
+                }
+            }
+            fe_mods.push(ViewModifierCall {
+                name: mname,
+                args: margs,
+                has_parens: has_parens,
+                raw_closure: mraw_clos,
+                children: mchildren,
+                span: p.span_of(dot.start, mtok.end, mut spans),
+            })
+        }
         return ViewExpr.ForEach {
             id: p.alloc_node_id(),
             collection: coll,
             id_keypath: id_kp,
             item_name: item_name,
             body: body,
+            modifiers: fe_mods,
             span: p.span_of(name_tok.start, p.peek().start, mut spans),
         }
     }
 
     // Native SwiftUI control/view call + optional trailing closure + chained modifiers
     let args: Vec<ViewCallArg> = []
+    let ctrl_has_parens = false
     if p.peek().kind == TokenKind.LParen {
+        ctrl_has_parens = true
         args = p.parse_call_args(mut spans, mut sink)
     }
     let emits_event: Option<str> = .None
@@ -731,6 +831,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
     }
     let closure_params: Vec<str> = []
     let raw_closure_body: Option<str> = .None
+    let raw_action_body: Option<str> = .None
     let children: Vec<ViewExpr> = []
     if p.peek().kind == TokenKind.LBrace {
         if name == "Canvas" {
@@ -739,6 +840,25 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
             let brace_end = p.last_end
             if brace_end > brace_start + 1u32 {
                 raw_closure_body = .Some(p.source[(brace_start + 1u32).to_u64()..(brace_end - 1u32).to_u64()].clone())
+            }
+        } else if name == "Button" && emits_event.is_none() {
+            // Check whether Button trailing closure is a local ephemeral state action (e.g. `{ isExpanded.toggle() }`)
+            let saved_btn = p.pos
+            let brace_start = p.peek().start
+            let _ = p.eat(TokenKind.LBrace)
+            let first_inner = p.peek()
+            let first_text = token_text(p.source, first_inner)
+            let first_is_lower = first_inner.kind == TokenKind.Ident && !first_text.is_empty()
+                && first_text.byte(0) >= 97u8 && first_text.byte(0) <= 122u8
+            p.pos = saved_btn
+            if first_is_lower {
+                p.skip_balanced_braces()
+                let brace_end = p.last_end
+                if brace_end > brace_start + 1u32 {
+                    raw_action_body = .Some(p.source[(brace_start + 1u32).to_u64()..(brace_end - 1u32).to_u64()].trim())
+                }
+            } else {
+                children = p.parse_view_block(mut spans, mut sink)
             }
         } else {
             let _ = p.eat(TokenKind.LBrace)
@@ -790,16 +910,30 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         let dot = p.bump()
         let (mname, mtok) = p.expect_ident_like(mut sink)
         let margs: Vec<ViewCallArg> = []
+        let has_parens = false
         if p.peek().kind == TokenKind.LParen {
+            has_parens = true
             margs = p.parse_call_args(mut spans, mut sink)
         }
         let mchildren: Vec<ViewExpr> = []
+        let mraw_clos: Option<str> = .None
         if p.peek().kind == TokenKind.LBrace {
-            mchildren = p.parse_view_block(mut spans, mut sink)
+            if mname == "onDelete" || mname == "onMove" || mname == "onSubmit" || mname == "onTapGesture" || mname == "onLongPressGesture" || mname == "onAppear" || mname == "onDisappear" {
+                let bs = p.peek().start
+                p.skip_balanced_braces()
+                let be = p.last_end
+                if be > bs + 1u32 {
+                    mraw_clos = .Some(p.source[(bs + 1u32).to_u64()..(be - 1u32).to_u64()].clone())
+                }
+            } else {
+                mchildren = p.parse_view_block(mut spans, mut sink)
+            }
         }
         modifiers.push(ViewModifierCall {
             name: mname,
             args: margs,
+            has_parens: has_parens,
+            raw_closure: mraw_clos,
             children: mchildren,
             span: p.span_of(dot.start, mtok.end, mut spans),
         })
@@ -809,9 +943,11 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         id: p.alloc_node_id(),
         name: name,
         args: args,
+        has_parens: ctrl_has_parens,
         emits_event: emits_event,
         closure_params: closure_params,
         raw_closure_body: raw_closure_body,
+        raw_action_body: raw_action_body,
         children: children,
         modifiers: modifiers,
         span: p.span_of(name_tok.start, p.peek().start, mut spans),
@@ -1211,6 +1347,14 @@ fn Parser.parse_view_struct(mut p: Parser, is_exported: bool, doc: Option<str>, 
                         default_raw: default_raw,
                         span: p.span_of(at_tok.start, p.peek().start, mut spans),
                     })
+                } else if attr == "FocusState" {
+                    local_states.push(ViewLocalStateDecl {
+                        attr: LocalStateAttr.FocusState,
+                        name: pname,
+                        type_name: pty,
+                        default_raw: default_raw,
+                        span: p.span_of(at_tok.start, p.peek().start, mut spans),
+                    })
                 } else if attr == "State" {
                     if is_priv && is_ephemeral_visual_type(pty) && !default_raw.is_empty() {
                         local_states.push(ViewLocalStateDecl {
@@ -1427,17 +1571,40 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
             []
         }
         let has_cancel = false
+        let ok_outcome = CallOutcomeTarget.Stay
         if p.eat(TokenKind.LBrace) {
-            let depth: u32 = 1u32
-            while depth > 0u32 {
-                let bt = p.bump()
-                if bt.kind == TokenKind.Eof { break }
-                if bt.kind == TokenKind.KwCancel { has_cancel = true }
-                if bt.kind == TokenKind.LBrace { depth = depth + 1u32 }
-                else if bt.kind == TokenKind.RBrace { depth = depth - 1u32 }
+            while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                if p.eat(TokenKind.Semicolon) { continue }
+                if p.eat(TokenKind.KwCancel) {
+                    has_cancel = true
+                    let _ = p.eat(TokenKind.Arrow)
+                    let _ = p.parse_transition_effect(mut spans, mut sink)
+                    let _ = p.eat(TokenKind.Semicolon)
+                } else if p.eat(TokenKind.KwOk) {
+                    let ok_start = p.peek().start
+                    let _ = p.skip_balanced_parens()
+                    let _ = p.eat(TokenKind.Arrow)
+                    let eff = p.parse_transition_effect(mut spans, mut sink)
+                    ok_outcome = effect_to_call_outcome(eff, SourceSpan { file: p.file, start: ok_start, end: p.peek().start }, mut sink)
+                    let _ = p.eat(TokenKind.Semicolon)
+                } else {
+                    let bad = p.bump()
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        SourceSpan { file: p.file, start: bad.start, end: bad.end },
+                        "Unexpected token `${token_text(p.source, bad)}` inside `present` block; expected `Ok -> ...;` or `cancel -> ...;`.",
+                    )
+                }
             }
+            let _ = p.eat(TokenKind.RBrace)
         }
-        return TransitionEffect.Present { style: style, child_flow: child, args: args, has_cancel_arm: has_cancel }
+        return TransitionEffect.Present {
+            style: style,
+            child_flow: child,
+            args: args,
+            ok_outcome: ok_outcome,
+            has_cancel_arm: has_cancel,
+        }
     }
     if tok.kind == TokenKind.KwCall {
         let _ = p.bump()

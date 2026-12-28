@@ -69,7 +69,7 @@ export screenflow ReminderDeleteConfirmFlow(reminderId: String) needs { Reminder
 
 /// Reminder inspector sheet flow with flag, priority, due date, and delete confirmation presentation.
 export screenflow ReminderInspectorFlow(reminderId: String) needs { RemindersStore, ReminderClock } {
-    local nextDueIso: String = ReminderClock.nowIso;
+    local nextDueIso: String = ReminderClock.tomorrowIso;
     initial state inspecting;
     at inspecting {
         show ReminderInspectorView(reminder: RemindersStore.reminder(id: reminderId), hasDueDate: RemindersStore.hasDueDate(id: reminderId)) {
@@ -89,6 +89,7 @@ export screenflow ReminderInspectorFlow(reminderId: String) needs { RemindersSto
                 Err(.syncConflict) -> stay;
             };
             RequestDelete -> present alert ReminderDeleteConfirmFlow(reminderId: reminderId) {
+                Ok -> return;
                 cancel -> stay;
             };
             CloseInspector -> return;
@@ -102,7 +103,7 @@ export screenflow ReminderListDetailFlow(listId: String) needs { RemindersStore,
     state completed;
     state loadError;
     at listDetail {
-        show ReminderListDetailView(list: RemindersStore.reminderList(listId: listId), reminders: RemindersStore.reminders(listId: listId), completedReminders: RemindersStore.completedReminders(listId: listId), isEmpty: false, hasCompleted: true) {
+        show ReminderListDetailView(list: RemindersStore.reminderList(listId: listId), reminders: RemindersStore.reminders(listId: listId), completedReminders: RemindersStore.completedReminders(listId: listId), isEmpty: RemindersStore.isListEmpty(listId: listId), hasCompleted: RemindersStore.hasCompletedInList(listId: listId)) {
             BackToOverview -> pop;
             CreateReminder -> present sheet ReminderComposerFlow() {
                 cancel -> stay;
@@ -125,7 +126,7 @@ export screenflow ReminderListDetailFlow(listId: String) needs { RemindersStore,
         }
     }
     at completed {
-        show ReminderCompletedView(list: RemindersStore.reminderList(listId: listId), completedReminders: RemindersStore.completedReminders(listId: listId), isEmpty: false) {
+        show ReminderCompletedView(list: RemindersStore.reminderList(listId: listId), completedReminders: RemindersStore.completedReminders(listId: listId), isEmpty: RemindersStore.isCompletedEmpty(listId: listId)) {
             BackToList -> become listDetail;
             OpenInspector(reminderId) -> present sheet ReminderInspectorFlow(reminderId: reminderId) {
                 cancel -> stay;
@@ -162,7 +163,7 @@ export screenflow RemindersRootFlow() needs { RemindersStore, ReminderClock } {
         Err(.syncConflict) -> become loadError;
     };
     at overview {
-        show ReminderSmartListsView(smartLists: RemindersStore.smartLists, lists: RemindersStore.lists, openCount: RemindersStore.openReminderCount, isOffline: false) {
+        show ReminderSmartListsView(smartLists: RemindersStore.smartLists, lists: RemindersStore.lists, openReminders: RemindersStore.openReminders, todayCount: RemindersStore.todayReminders.count, scheduledCount: RemindersStore.scheduledReminders.count, allCount: RemindersStore.openReminderCount, flaggedCount: RemindersStore.flaggedReminders.count, isOffline: false) {
             OpenToday -> push ReminderListDetailFlow(listId: "smart:today");
             OpenScheduled -> push ReminderListDetailFlow(listId: "smart:scheduled");
             OpenAll -> push ReminderListDetailFlow(listId: "smart:all");

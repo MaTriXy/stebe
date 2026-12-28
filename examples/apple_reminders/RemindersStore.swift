@@ -94,8 +94,24 @@ public final class LiveRemindersStore: RemindersStore {
         catalog.items.filter { !$0.isCompleted && !$0.dueDateIso8601.isEmpty }
     }
 
+    public var openReminders: [ReminderItem] {
+        catalog.items.filter { !$0.isCompleted }
+    }
+
     public var openReminderCount: Int {
-        catalog.items.filter { !$0.isCompleted }.count
+        openReminders.count
+    }
+
+    public func isListEmpty(listId: String) -> Bool {
+        reminders(listId: listId).isEmpty
+    }
+
+    public func hasCompletedInList(listId: String) -> Bool {
+        !completedReminders(listId: listId).isEmpty
+    }
+
+    public func isCompletedEmpty(listId: String) -> Bool {
+        completedReminders(listId: listId).isEmpty
     }
 
     public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) {
@@ -275,7 +291,11 @@ public final class InMemoryRemindersStore: RemindersStore {
     public var flaggedReminders: [ReminderItem] { backing.flaggedReminders }
     public var todayReminders: [ReminderItem] { backing.todayReminders }
     public var scheduledReminders: [ReminderItem] { backing.scheduledReminders }
+    public var openReminders: [ReminderItem] { backing.openReminders }
     public var openReminderCount: Int { backing.openReminderCount }
+    public func isListEmpty(listId: String) -> Bool { backing.isListEmpty(listId: listId) }
+    public func hasCompletedInList(listId: String) -> Bool { backing.hasCompletedInList(listId: listId) }
+    public func isCompletedEmpty(listId: String) -> Bool { backing.isCompletedEmpty(listId: listId) }
     public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) { try await backing.createReminder(draft: draft) }
     public func saveReminder(draft: Draft<ReminderItem>) async throws(ReminderMutationFailure) { try await backing.saveReminder(draft: draft) }
     public func deleteReminder(id: String) async throws(ReminderMutationFailure) { try await backing.deleteReminder(id: id) }
@@ -310,7 +330,11 @@ public final class OfflineRemindersStore: RemindersStore {
     public var flaggedReminders: [ReminderItem] { backing.flaggedReminders }
     public var todayReminders: [ReminderItem] { backing.todayReminders }
     public var scheduledReminders: [ReminderItem] { backing.scheduledReminders }
+    public var openReminders: [ReminderItem] { backing.openReminders }
     public var openReminderCount: Int { backing.openReminderCount }
+    public func isListEmpty(listId: String) -> Bool { backing.isListEmpty(listId: listId) }
+    public func hasCompletedInList(listId: String) -> Bool { backing.hasCompletedInList(listId: listId) }
+    public func isCompletedEmpty(listId: String) -> Bool { backing.isCompletedEmpty(listId: listId) }
     public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) { try await backing.createReminder(draft: draft) }
     public func saveReminder(draft: Draft<ReminderItem>) async throws(ReminderMutationFailure) { try await backing.saveReminder(draft: draft) }
     public func deleteReminder(id: String) async throws(ReminderMutationFailure) { try await backing.deleteReminder(id: id) }

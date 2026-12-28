@@ -214,6 +214,39 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
                 lift_expr_to_stebe(operands[1], false, false, mut out, mut holes)
             }
         },
+        ExprIr.Ternary { parts } => {
+            if parts.len() >= 3u64 {
+                lift_expr_to_stebe(parts[0], false, false, mut out, mut holes)
+                out.push_str(" ? ")
+                lift_expr_to_stebe(parts[1], false, false, mut out, mut holes)
+                out.push_str(" : ")
+                lift_expr_to_stebe(parts[2], false, false, mut out, mut holes)
+            }
+        },
+        ExprIr.PostfixCall { base, method, args, raw_closure } => {
+            if base.len() > 0u64 {
+                lift_expr_to_stebe(base[0], false, false, mut out, mut holes)
+            }
+            out.push_byte(46u8)
+            out.push_str(method)
+            if args.len() > 0u64 || raw_closure.is_none() {
+                out.push_byte(40u8)
+                let ai: u64 = 0u64
+                while ai < args.len() {
+                    if ai > 0u64 { out.push_str(", ") }
+                    let a = args[ai]
+                    if a.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                    lift_expr_to_stebe(a.expr, false, false, mut out, mut holes)
+                    ai = ai + 1u64
+                }
+                out.push_byte(41u8)
+            }
+            if raw_closure is .Some(rc) {
+                out.push_str(" {")
+                out.push_str(rc)
+                out.push_byte(125u8)
+            }
+        },
         ExprIr.ArrayLit { elements } => {
             out.push_byte(91u8)
             let ei: u64 = 0u64
@@ -288,7 +321,7 @@ fn lift_node_to_stebe(node: NodeIr, depth: u32, mut out: std.bytes.Bytes, mut ho
             push_stebe_indent(mut out, depth)
             out.push_str("}\n")
         },
-        NodeIr.ForEach { collection, id_keypath, item_name, body } => {
+        NodeIr.ForEach { collection, id_keypath, item_name, body, .. } => {
             push_stebe_indent(mut out, depth)
             out.push_str("ForEach(")
             lift_expr_to_stebe(collection, false, false, mut out, mut holes)
