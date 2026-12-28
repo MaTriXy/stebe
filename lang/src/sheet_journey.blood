@@ -31,19 +31,9 @@ fn enter_sheet(modules: Vec<StebeModule>, action: SheetAction, parent: str, inpu
     for a in action.args {
         if a.expr is "true" | "false" { bools.insert(a.label.clone(), a.expr == "true") }
     }
-    let args = action.args.clone()
-    let .Some(sheet) = sheet_named(modules, child) else { fail err(action.target.span, "E_SHEET_REF", "unknown child sheet") }
-    for i in 0..args.len() {
-        let effect = for p in sheet.params { if p.name.text == args[i].label && p.is_effect { break true } } else { false }
-        if !effect { continue }
-        for input in inputs {
-            if args[i].expr == input.label {
-                args[i].expr = input.expr.clone()
-                args[i].sheet_command = input.sheet_command.clone()
-                break
-            }
-        }
-    }
+    let parent_inputs = Map.new<str, ViewArg>()
+    for input in inputs { parent_inputs.insert(input.label.clone(), input.clone()) }
+    let args = [child_input(arg, action.input.text, parent_inputs) for arg in action.args]
     SheetCaller { name: child_site(parent, action.name.text), qualified: move child, args: move args, bools: move bools, is_new: "" }
 }
 

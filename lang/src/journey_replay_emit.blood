@@ -72,8 +72,13 @@ pub fn emit_journey_replay_steps(
                         out.push("${pad}    let $name = ${name}_$m_idx; _ = $name\n")
                     }
                 }
-                emit_sheet_scope_bindings("$pad    ", cur_sheet_name, cur_state_var, modules, mut out)
-                out.push("${pad}    precondition(${rs.step_value}, \"journey ${rj.name}: assertion failed: $esc\")\n${pad}}\n")
+                // A sheet's captured selection shadows the flow's live value.
+                let inner = if cur_state_var.is_empty() { "$pad    " } else { "$pad        " }
+                if !cur_state_var.is_empty() { out.push("${pad}    do {\n") }
+                emit_sheet_scope_bindings(inner, cur_sheet_name, cur_state_var, modules, mut out)
+                out.push("${inner}precondition(${rs.step_value}, \"journey ${rj.name}: assertion failed: $esc\")\n")
+                if !cur_state_var.is_empty() { out.push("${pad}    }\n") }
+                out.push("${pad}}\n")
             }
         } else if rs.kind == "dismiss" {
             emit_sheet_dismiss_candidates(pad, SheetOpCtx {
@@ -187,7 +192,7 @@ pub fn emit_journey_replay_steps(
                     let iargs = ""
                     if find_sheet_component(modules, cur_sheet_name) is .Some(scomp) {
                         if next_modal_opt is .Some(nmd) {
-                            iargs = build_sheet_init_call_args(scomp, nmd, mpay)
+                            iargs = build_sheet_init_call_args(scomp, nmd, mpay, selection_prefix)
                         }
                     }
                     if !mpay.is_empty() {

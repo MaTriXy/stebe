@@ -7,10 +7,10 @@ pub fn sheet_has_commit(c: ComponentDecl) -> bool {
     false
 }
 
-priv fn bound_store_member(modules: Vec<StebeModule>, flow: FlowDecl, expr: str) -> Option<StoreMember> {
+priv fn bound_store_member(modules: Vec<StebeModule>, params: Vec<ParamDecl>, expr: str) -> Option<StoreMember> {
     let path = split_dotted_member(expr)
-    for param in flow.params {
-        if param.name.text != path.0 { continue }
+    for param in params {
+        if param.is_binding || param.is_selection || param.name.text != path.0 { continue }
         let .Some(store) = find_store_by_name(modules, param.ty) else { continue }
         for mem in store.members {
             if mem.name.text == path.1 { return .Some(mem.clone()) }
@@ -71,7 +71,7 @@ priv fn resolve_commit(modules: Vec<StebeModule>, sheet: str, mut p: ParamDecl, 
                 let binding = for a in act.present_args {
                     if a.label == p.name.text { break a.expr.clone() }
                 } else { "" }
-                let member = bound_store_member(modules, f, binding)
+                let member = bound_store_member(modules, f.params, binding)
                 let valid = if member is .Some(mem) {
                     mem.kind == "command" && mem.params.len() == 1 && mem.params[0].ty == p.effect_arg_ty
                         && mem.return_ty == "Void" && (validated || !mem.fails_cases.is_empty())
@@ -162,7 +162,7 @@ pub fn check_draft_commits(mut modules: Vec<StebeModule>, mut edges: Vec<WiredCo
                 let .Some(sheet) = find_sheet_component(modules, sh.text) else { continue }
                 for arg in act.present_args {
                     if for p in sheet.params { if p.is_commit && p.name.text == arg.label { break true } } else { false } { continue }
-                    if bound_store_member(modules, flow, arg.expr) is .Some(mem) && mem.kind == "command" && !mem.fails_cases.is_empty() {
+                    if bound_store_member(modules, flow.params, arg.expr) is .Some(mem) && mem.kind == "command" && !mem.fails_cases.is_empty() {
                         errors.push(err(sh.span, "E_COMMIT_BINDING", "'${arg.expr}' can fail. Bind it to a commit parameter and provide onFailure copy"))
                     }
                 }

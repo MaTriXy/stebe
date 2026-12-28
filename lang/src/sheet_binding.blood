@@ -1,0 +1,131 @@
+namespace stebe
+
+fn ViewArg.fixed_command(arg: ViewArg) -> bool {
+    arg.sheet_command is .Some(cmd) && cmd.fixed
+}
+
+fn requires_sheet_presentation(params: Vec<ParamDecl>) -> bool {
+    for p in params { if p.command.is_some() || p.is_selection { return true } }
+    false
+}
+
+// Keep the original store through a chain of sheets, including when a
+// child gives its store or a forwarded callback a different local name.
+fn child_input(arg: ViewArg, payload: str, inputs: Map<str, ViewArg>) -> ViewArg {
+    if arg.expr == payload { return arg.clone() }
+    if arg.sheet_command is .Some(cmd) && inputs.lookup(arg.root_ident) is .Some(store) {
+        let bound = cmd.clone()
+        bound.path = "${store.expr}.${last_segment(cmd.path)}"
+        let result = arg.clone()
+        result.expr = bound.render()
+        result.root_ident = store.expr.clone()
+        result.sheet_command = .Some(move bound)
+        return move result
+    }
+    let result = inputs.lookup(arg.expr) ?? arg.clone()
+    result.label = arg.label.clone()
+    move result
+}
+
+// Check the declaration even if the sheet has no callers. A selection is
+// an input of this sheet, never a property looked up when the button fires.
+priv fn check_sheet_binding(modules: Vec<StebeModule>, sheet: ComponentDecl, p: ParamDecl,
+                            cmd: SheetCommand, mut errors: Vec<Problem>) fails { Problem } {
+    let .Some(mem) = bound_store_member(modules, sheet.params, cmd.path) else {
+        fail err(p.name.span, "E_SHEET_BINDING", "'${cmd.path}' must name a command on a store input of '${sheet.name.text}'")
+    }
+    if !cmd.args.is_empty() {
+        if p.is_commit || !cmd.accepts_record(mem, p.effect_arg_ty) {
+            fail err(p.name.span, "E_SELECTION", "'${cmd.path}' must take one ${p.effect_arg_ty} followed by selections")
+        }
+        check_command_selections(mem, cmd.args, sheet.name.text, sheet.params, "", p.name.span, mut errors)
+        return
+    }
+    let matches = if p.effect_arg_ty.is_empty() { mem.params.is_empty() }
+        else { mem.params.len() == 1 && mem.params[0].ty == p.effect_arg_ty }
+    if mem.kind != "command" || mem.return_ty != "Void" || !matches || has_selection_operand(mem)
+        || (!p.is_commit && !mem.fails_cases.is_empty()) {
+        fail err(p.name.span, "E_SHEET_BINDING", "'${fmt_param(p)}' cannot bind '${format_store_member(mem)}'")
+    }
+}
+
+// Expand once, in declaration order, before checking controls, commits,
+// journeys or building the graph. Use the actual store passed by the caller.
+priv fn bind_presentation(modules: Vec<StebeModule>, idx: SymbolIndex, m: StebeModule, target: Token,
+                          inputs: Vec<ParamDecl>, payload: str, args: Vec<ViewArg>) -> Vec<ViewArg> fails { Problem } {
+    let .Some(q) = resolve_visible_symbol(idx, m, target.text, "sheet", target.span)? else { return args.clone() }
+    let params = find_component_params(modules, q)
+    if !requires_sheet_presentation(params) { return args.clone() }
+    let supplied = Map.new<str, ViewArg>()
+    for arg in args {
+        let known = for p in params { if p.name.text == arg.label { break true } } else { false }
+        if !known { fail err(arg.span, "E_CALL_ARGS", "unknown argument '${arg.label}' for $q") }
+        if supplied.contains(arg.label) { fail err(arg.span, "E_CALL_ARGS", "duplicate '${arg.label}' for $q") }
+        supplied.insert(arg.label.clone(), arg.clone())
+    }
+    let resolved = Vec.new<ViewArg>()
+    for p in params {
+        let name = p.name.text
+        if p.command is .Some(cmd) {
+            if supplied.lookup(name) is .Some(arg) {
+                fail err_fix(arg.span, "E_SHEET_BINDING", "'$q.$name' is bound to '${cmd.render()}'", "remove '$name' from this presentation")
+            }
+            let path = split_dotted_member(cmd.path)
+            let .Some(receiver) = supplied.lookup(path.0) else {
+                fail err(target.span, "E_CALL_ARGS", "missing '${path.0}' for $q")
+            }
+            let bound = cmd.clone()
+            bound.path = "${receiver.expr}.${path.1}"
+            resolved.push(bound.argument(p.name))
+            continue
+        }
+        let .Some(arg) = supplied.lookup(name) else {
+            fail err(target.span, if p.is_selection { "E_SELECTION" } else { "E_CALL_ARGS" }, "missing '${fmt_param(p)}' for $q")
+        }
+        if p.is_selection || find_store_by_name(modules, p.ty).is_some() {
+            let valid = for input in inputs {
+                if input.name.text == arg.expr && input.ty == p.ty && !input.is_binding && input.is_selection == p.is_selection { break true }
+            } else { false }
+            if !valid || arg.expr == payload || arg.is_raw || (p.is_selection && arg.expr != name) {
+                fail err(arg.span, if p.is_selection { "E_SELECTION" } else { "E_SHEET_BINDING" },
+                    "pass '${fmt_param(p)}' directly from the presenter of '$q', got '${arg.expr}'")
+            }
+            arg.is_selection = p.is_selection
+        }
+        resolved.push(move arg)
+    }
+    move resolved
+}
+
+fn bind_sheet_commands(mut modules: Vec<StebeModule>, idx: SymbolIndex, mut errors: Vec<Problem>) fails { Problem } {
+    for m in modules {
+        for sheet in m.components {
+            if !sheet.is_sheet || !requires_sheet_presentation(sheet.params) { continue }
+            for p in sheet.params {
+                if find_store_by_name(modules, p.ty).is_some() && resolve_visible_symbol(idx, m, p.ty, "store", p.name.span)?.is_none() {
+                    fail err(p.name.span, "E_SHEET_BINDING", "import the store '${p.ty}' used by '${sheet.name.text}'")
+                }
+                if p.command is .Some(cmd) { check_sheet_binding(modules, sheet, p, cmd, mut errors)? }
+            }
+        }
+    }
+    for mi in 0..modules.len() {
+        for fi in 0..modules[mi].flows.len() {
+            for ai in 0..modules[mi].flows[fi].actions.len() {
+                let f = modules[mi].flows[fi]
+                let act = f.actions[ai]
+                let .Some(target) = act.present_sheet else { continue }
+                let args = bind_presentation(modules, idx, modules[mi], target, f.params, act.param_name, act.present_args)?
+                modules[mi].flows[fi].actions[ai].present_args = move args
+            }
+        }
+        for ci in 0..modules[mi].components.len() {
+            for ai in 0..modules[mi].components[ci].presentations.len() {
+                let c = modules[mi].components[ci]
+                let act = c.presentations[ai]
+                let args = bind_presentation(modules, idx, modules[mi], act.target, c.params, act.input.text, act.args)?
+                modules[mi].components[ci].presentations[ai].args = move args
+            }
+        }
+    }
+}

@@ -46,6 +46,7 @@ pub fn format_present_args_from_state(
 ) -> str {
     let eff_by_label = Map.new<str, str>()
     for a in md.present_args {
+        if a.fixed_command() { continue }
         if !a.label.is_empty() {
             let ev = if flow_acts.contains(a.expr) { "trigger_${a.expr}" } else { map_token_expr(a.expr) }
             eff_by_label.insert(a.label.clone(), swift_sheet_argument(md, a, ev))
@@ -82,13 +83,13 @@ pub fn sheet_has_state(modules: Vec<StebeModule>, sheet_name: str) -> bool {
     false
 }
 
-pub fn build_sheet_init_call_args(c: ComponentDecl, md: IRModal, payload_var: str) -> str {
+pub fn build_sheet_init_call_args(c: ComponentDecl, md: IRModal, payload_var: str, selection_prefix: str) -> str {
     let amap = Map.new<str, str>()
     for a in md.present_args {
         if !a.label.is_empty() && !a.is_action {
             // The initializer closure binds the selected value under its
             // source name. Preserve call labels and nested member paths.
-            let ev = map_token_expr(a.expr)
+            let ev = if a.is_selection { "$selection_prefix${a.expr}" } else { map_token_expr(a.expr) }
             amap.insert(a.label.clone(), move ev)
         }
     }

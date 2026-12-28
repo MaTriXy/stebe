@@ -136,12 +136,18 @@ pub fn Parser.parse_type_name(mut p: Parser) -> str fails { Problem } {
     if p.eat("?") { "$base?" } else { move base }
 }
 
-pub fn Parser.parse_params(mut p: Parser, flow: bool) -> Vec<ParamDecl> fails { Problem } {
+@derive(Copy)
+enum ParameterOwner { Flow, Sheet, Component }
+
+fn Parser.parse_params(mut p: Parser, owner: ParameterOwner) -> Vec<ParamDecl> fails { Problem } {
     let params = Vec.new<ParamDecl>()
     if !p.eat("(") { return move params }
     if p.eat(")") { return move params }
     while !p.eat(")") {
         let pname = p.expect_ident()?
+        for param in params {
+            if param.name.text == pname.text { fail err(pname.span, "E_CALL_ARGS", "duplicate parameter '${pname.text}'") }
+        }
         p.expect(":")?
         if p.eat("effect") {
             let arg_ty = ""
@@ -160,7 +166,7 @@ pub fn Parser.parse_params(mut p: Parser, flow: bool) -> Vec<ParamDecl> fails { 
             p.expect(")")?
             params.push(ParamDecl { name: move pname, ty: "($draft) throws -> Void",
                 is_effect: true, is_commit: true, effect_arg_ty: move draft, is_binding: false })
-        } else if flow && p.eat("selection") {
+        } else if !(owner is .Component) && p.eat("selection") {
             p.expect("(")?
             let ty = p.parse_type_name()?
             p.expect(")")?
@@ -173,6 +179,13 @@ pub fn Parser.parse_params(mut p: Parser, flow: bool) -> Vec<ParamDecl> fails { 
         } else {
             let ty_str = p.parse_type_name()?
             params.push(ParamDecl { name: move pname, ty: move ty_str, is_effect: false, effect_arg_ty: "", is_binding: false })
+        }
+        if p.eat("=") {
+            let i = params.len() - 1
+            if !(owner is .Sheet) || !params[i].is_effect || params[i].name.text == "dismiss" {
+                fail err(params[i].name.span, "E_SHEET_BINDING", "bind a command only to a sheet effect or commit")
+            }
+            params[i].command = .Some(p.parse_command_binding(true)?)
         }
         if !p.eat(",") {
             p.expect(")")?

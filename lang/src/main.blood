@@ -65,6 +65,9 @@ pub fn compile_modules_all(move modules: Vec<StebeModule>) -> CompiledProject fa
         }
     }
     bind_component_events(mut modules, idx, mut errors)
+    try { bind_sheet_commands(mut modules, idx, mut errors)? } catch {
+        Problem { at, code, message, fix } => fail ProblemList { items: [Problem { at, code, message, fix }] }
+    }
     try { check_module_boundaries(modules, idx)? } catch { Problem { at, code, message, fix } => errors.push(Problem { at, code, message, fix }) }
     let design_opt: Option<DesignTable> = try {
         .Some(check_design_system(modules, idx)?)

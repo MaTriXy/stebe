@@ -1,0 +1,118 @@
+namespace stebe
+
+test "a shared sheet owns its commands across callers and recursive presentations" {
+    let source = r#"module Library;
+copy Words { open = "Open"; next = "Next"; save = "Save"; }
+store LibraryStore {
+    selection account: Account;
+    selection other: Account;
+    query book: Book;
+    command save(_ book: Book, account: selection(Account));
+    command send(_ book: Book, account: selection(Account));
+    command switchAccount();
+}
+sheet Reader(
+    book: Book,
+    library: LibraryStore,
+    account: selection(Account),
+    save: effect(Book) = library.save(_, account: account),
+    change: effect() = library.switchAccount,
+) {
+    action related(entry: Book) {
+        present Reader(book: entry, library: library, account: account);
+    }
+    VStack {
+        Button(Words.open) { change() }
+        Button(Words.next) { related(book) }
+        Button(Words.save) { save(book); dismiss() }
+    }
+}
+flow Books(store: LibraryStore, account: selection(Account), other: selection(Account)) {
+    state home;
+    action open(entry: Book) from home sample: store.book {
+        present Reader(book: entry, library: store, account: account);
+    }
+    action recent from home { present Reader(book: store.book, library: store, account: account); }
+    view home {
+        VStack {
+            Button(Words.open) { open(store.book) }
+            Button(Words.next) { recent() }
+        }
+    }
+}
+app Shelf {
+    model LibraryStore;
+    root -> Books(store: model, account: model.account, other: model.other);
+    provide preview {}
+    provide live {}
+    journey remember using preview {
+        tap open;
+        tap change;
+        assert account.id == "first";
+        tap related;
+        tap save;
+        tap save;
+        tap recent;
+        tap save;
+    }
+}
+"#
+    let formatted = format_stebe_source("Library.stebe", source)?
+    assert formatted.contains("save: effect(Book) = library.save(_, account: account)")
+    assert format_stebe_source("Library.stebe", formatted)? == formatted
+    let project = compile_modules([parse_module("Library.stebe", formatted)?])?
+    let m = project.modules[0]
+    let swift = emit_module_swift(m, project, "base")
+    assert swift.contains("Reader(book: entry, library: store, account: stebeInput_account)")
+    assert swift.contains("self.library.save(stebeItem, account: self.account)")
+    assert !swift.contains("save: @escaping")
+    let run = emit_journey_runner_swift(m.apps[0], project)
+    assert run.contains("library: store, account: stebeInput_1_account")
+    assert run.contains("store.switchAccount()")
+    assert run.split("store.save(stebeArg, account: stebeInput_1_account)").len() == 3
+    assert run.contains("store.save(stebeArg, account: stebeInput_7_account)")
+    let impact = format_impact(project, "model.account")
+    assert impact.contains("Books.open -> save: store.save(_, account: account)")
+    assert impact.contains("Books.recent -> save: store.save(_, account: account)")
+    let mixed = source.replace("change: effect() = library.switchAccount", "change: effect()")
+        .replace("library: store, account: account)", "library: store, account: account, change: store.switchAccount)")
+        .replace("library: library, account: account)", "library: library, account: account, change: change)")
+    assert compile_error([("Library.stebe", mixed)]).is_empty()
+    for (before, after, code) in [
+        ("library: store,", "library: store, save: store.send(_, account: account),", "E_SHEET_BINDING"),
+        ("library: library,", "library: library, change: change,", "E_SHEET_BINDING"),
+        ("library: store,", "library: entry,", "E_SHEET_BINDING"),
+        ("library: store,", "", "E_CALL_ARGS"),
+        ("library: store,", "library: store, library: store,", "E_CALL_ARGS"),
+        ("library: store, account: account", "library: store, account: other", "E_SELECTION"),
+        ("library: store, account: account", "library: store", "E_SELECTION"),
+        ("library: library, account: account", "library: library, account: library.account", "E_SELECTION"),
+        ("Button(Words.next) { recent() }", "Reader(book: store.book, library: store, account: other)", "E_SHEET_BINDING"),
+        ("library.save(_, account: account)", "library.save(_, account: library.account)", "E_SELECTION"),
+        ("library.save(_, account: account)", "library.save", "E_SHEET_BINDING"),
+        ("effect(Book)", "effect(Chapter)", "E_SELECTION"),
+        ("library.switchAccount", "library.book", "E_SHEET_BINDING"),
+        ("library.switchAccount", "store.switchAccount", "E_SHEET_BINDING"),
+        ("library.switchAccount", "library.switchAccount()", "E_SHEET_BINDING"),
+    ] {
+        assert compile_error([("Library.stebe", source.replace(before, after))]).contains(code)
+    }
+}
+
+test "a shared editor binds a fallible save without exposing the commit to its callers" {
+    let source = task_editor_source()
+        .replace("onSave: commit(TaskDraft)", "store: TaskStore, onSave: commit(TaskDraft) = store.saveTask")
+        .replace("onSave: store.saveTask", "store: store")
+    let design = base_design_module()
+    let project = compile_modules([parse_module("DesignSystem.stebe", design)?, parse_module("Tasks.stebe", source)?])?
+    let m = project.modules[1]
+    let swift = emit_module_swift(m, project, "base")
+    assert swift.contains("Self.stebeBind_onSave(store.saveTask)")
+    assert !swift.contains("onSave: @escaping")
+    assert emit_journey_runner_swift(m.apps[0], project).contains("TaskEditor.stebeBind_onSave(store.saveTask)")
+    assert project.app.journeys[0].steps[2].expected_failure == ".invalid"
+    for bad in [source.replace("store: store", "store: store, onSave: store.saveTask"),
+               source.replace("commit(TaskDraft)", "effect(TaskDraft)")] {
+        assert compile_error([("DesignSystem.stebe", design.clone()), ("Tasks.stebe", bad.clone())]).contains("E_SHEET_BINDING")
+    }
+}

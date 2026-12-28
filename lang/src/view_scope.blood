@@ -146,6 +146,9 @@ fn check_view_scope(node: ViewNode, owner: str, scope: ViewScope, m: StebeModule
                 else if param.ty == "Swipe" { let _ = swipes.insert(param.name.text.clone()) }
                 else if find_store_by_name(modules, param.ty).is_some() { let _ = stores.insert(param.name.text.clone()) }
             }
+        } else if resolve_visible_symbol(idx, m, node.name.text, "sheet", node.name.span)? is .Some(sheet)
+            && requires_sheet_presentation(find_component_params(modules, sheet)) {
+            fail err(node.name.span, "E_SHEET_BINDING", "present '${node.name.text}' from an action instead of embedding it as a view")
         }
         if scope.effects.contains(node.name.text) {
             fail err(node.name.span, "E_RENDER_EFFECT", "event '${node.name.text}' cannot run while drawing '$owner'")

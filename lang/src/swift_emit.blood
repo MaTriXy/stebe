@@ -24,7 +24,13 @@ priv fn emit_component_swift(
         out.push("    @Environment(\\.accessibilityReduceMotion) private var stebeReduceMotion\n")
     }
     for p in c.params {
-        if p.is_binding { out.push("    @Binding public var ${swift_ident(p.name.text)}: ${p.ty}\n") }
+        if p.command is .Some(cmd) {
+            let value = if p.is_commit { "Self.stebeBind_${p.name.text}(${cmd.path})" }
+                else if cmd.args.is_empty() { cmd.path.clone() }
+                else { "{ stebeItem in self.${cmd.call("stebeItem", "self.")} }" }
+            out.push("    private var ${swift_ident(p.name.text)}: ${p.ty} { $value }\n")
+        }
+        else if p.is_binding { out.push("    @Binding public var ${swift_ident(p.name.text)}: ${p.ty}\n") }
         else if !p.event_source.is_empty() { out.push("    private let ${swift_ident(p.name.text)}: ${p.ty}\n") }
         else { out.push("    public let ${swift_ident(p.name.text)}: ${p.ty}\n") }
     }
@@ -70,6 +76,7 @@ priv fn emit_component_swift(
     }
     let init_params = Vec.new<str>()
     for p in c.params {
+        if p.command.is_some() { continue }
         let pn = swift_ident(p.name.text)
         if p.is_binding { init_params.push("$pn: Binding<${p.ty}>") }
         else {
@@ -86,6 +93,7 @@ priv fn emit_component_swift(
         if !c.presentations.is_empty() { out.push("        self._stebeChild = State(initialValue: stebeState.stebeChild)\n") }
         if has_commit { out.push("        self._stebeCommitFailure = State(initialValue: stebeState.stebeCommitFailure)\n") }
         for p in c.params {
+            if p.command.is_some() { continue }
             let pn = swift_ident(p.name.text)
             if p.is_binding { out.push("        self._$pn = $pn\n") }
             else if p.is_effect { out.push("        self.$pn = $pn\n") }
@@ -98,6 +106,7 @@ priv fn emit_component_swift(
         out.push("    public init(${std.text.join(init_params, ", ")}) {\n")
         out.push("        let stebeState = StebeState(${std.text.join(val_call_args, ", ")})\n")
         for p in c.params {
+            if p.command.is_some() { continue }
             let pn = swift_ident(p.name.text)
             if p.is_binding { out.push("        self._$pn = $pn\n") }
             else if p.is_effect { out.push("        self.$pn = $pn\n") }

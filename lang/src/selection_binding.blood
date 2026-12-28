@@ -36,11 +36,11 @@ fn has_selection_operand(mem: StoreMember) -> bool {
     false
 }
 
-fn check_command_selections(mem: StoreMember, args: Vec<ViewArg>, flow: FlowDecl, payload: str,
+fn check_command_selections(mem: StoreMember, args: Vec<ViewArg>, owner: str, inputs: Vec<ParamDecl>, payload: str,
                             at: SourceSpan, mut errors: Vec<Problem>) {
     if !has_selection_operand(mem) { return }
     if args.len() != mem.params.len() {
-        errors.push(err(at, "E_SELECTION", "'${flow.name.text}' must supply every argument to '${format_store_member(mem)}'"))
+        errors.push(err(at, "E_SELECTION", "'$owner' must supply every argument to '${format_store_member(mem)}'"))
         return
     }
     for i in 0..mem.params.len() {
@@ -53,13 +53,13 @@ fn check_command_selections(mem: StoreMember, args: Vec<ViewArg>, flow: FlowDecl
         }
         if !p.is_selection { continue }
         let name = p.name.text
-        let valid = for input in flow.params {
+        let valid = for input in inputs {
             if input.name.text == name && input.is_selection && input.ty == p.ty { break true }
         } else { false }
         if !valid || payload == name || a.expr != name || a.is_raw {
             errors.push(err_fix(a.span, "E_SELECTION",
-                "'${mem.name.text}' requires '$name: selection(${p.ty})' from '${flow.name.text}', got '${a.expr}'",
-                "pass the flow input '$name' directly and choose its source at the app root"))
+                "'${mem.name.text}' requires '$name: selection(${p.ty})' from '$owner', got '${a.expr}'",
+                "pass the selection input '$name' directly and choose its source at the app root"))
         }
     }
 }
@@ -129,7 +129,7 @@ priv fn check_selection_entrances(binding: AppFlowBinding, task: str, action: st
         let direct = act.name.text == action
         if !direct && (primary.title.is_empty() || primary.title != act.title || primary.param_ty != act.param_ty) { continue }
         if act.emit_effect.is_empty() { continue }
-        let .Some(command) = bound_store_member(modules, flow, act.emit_effect) else { continue }
+        let .Some(command) = bound_store_member(modules, flow.params, act.emit_effect) else { continue }
         if has_selection_operand(command) || !seen.insert("${binding.flow_qname}.${act.name.text}") { continue }
         let names = [s.source.clone() for s in binding.ir.selections]
         let origin = if direct { "task '$task' checks '$action'" }

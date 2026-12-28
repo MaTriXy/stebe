@@ -39,9 +39,10 @@ pub fn FmtWriter.flush_remaining_comments(mut w: FmtWriter, indent: u64) {
 
 pub fn fmt_param(p: ParamDecl) -> str {
     if p.is_selection { return "${p.name.text}: selection(${p.ty})" }
-    if p.is_commit { return "${p.name.text}: commit(${p.effect_arg_ty})" }
     if p.is_effect {
-        return "${p.name.text}: effect(${p.effect_arg_ty})"
+        let kind = if p.is_commit { "commit" } else { "effect" }
+        let binding = if p.command is .Some(cmd) { " = ${cmd.render()}" } else { "" }
+        return "${p.name.text}: $kind(${p.effect_arg_ty})$binding"
     }
     if p.is_binding {
         return "${p.name.text}: binding(${p.ty})"

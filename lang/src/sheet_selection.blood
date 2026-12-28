@@ -3,22 +3,45 @@ namespace stebe
 // A presented sheet can supply the record later. Bind its destination
 // when the parent accepts the presentation, before the next redraw.
 pub struct SheetCommand {
+    fixed: bool = false,
     path: str,
     args: Vec<ViewArg>,
+}
+
+fn SheetCommand.render(cmd: SheetCommand) -> str {
+    if cmd.args.is_empty() { return cmd.path.clone() }
+    "${cmd.path}(${emit_arguments(cmd.args)})"
+}
+
+fn Parser.parse_command_binding(mut p: Parser, fixed: bool) -> SheetCommand fails { Problem } {
+    let path = p.parse_dotted_path()?
+    if p.at().text == "(" && p.peek(1).text != "_" {
+        fail err(path.2, "E_SHEET_BINDING", "use a command reference, or leave its first argument open with '_'")
+    }
+    SheetCommand { fixed, path: path.0, args: p.parse_arg_list()? }
 }
 
 fn Parser.parse_sheet_command(mut p: Parser) -> ViewArg fails { Problem } {
     let name = p.expect_ident()?
     p.expect(":")?
-    let path = p.parse_dotted_path()?
-    let args = p.parse_arg_list()?
-    let rendered = "${path.0}(${emit_arguments(args)})"
+    p.parse_command_binding(false)?.argument(name)
+}
+
+fn SheetCommand.argument(cmd: SheetCommand, name: Token) -> ViewArg {
     ViewArg {
-        label: name.text, span: name.span, root_ident: path.1, expr: move rendered,
+        label: name.text.clone(), span: name.span.clone(), root_ident: first_ident_segment(cmd.path), expr: cmd.render(),
         is_string_lit: false, is_hex_lit: false, is_number_lit: false, is_raw: false,
         is_action: false, action_target: "", action_arg: "", action_dismiss: false,
-        sheet_command: .Some(SheetCommand { path: path.0, args: move args }),
+        sheet_command: .Some(cmd.clone()),
     }
+}
+
+fn SheetCommand.accepts_record(call: SheetCommand, mem: StoreMember, ty: str) -> bool {
+    mem.kind == "command" && mem.fails_cases.is_empty() && mem.return_ty == "Void"
+        && !call.args.is_empty() && call.args[0].expr == "_" && !call.args[0].is_raw
+        && mem.params.len() > 1 && mem.params[0].label == "_" && !mem.params[0].is_selection
+        && mem.params[0].ty == ty
+        && for i in 1..mem.params.len() { if !mem.params[i].is_selection { break false } } else { true }
 }
 
 fn check_sheet_commands(modules: Vec<StebeModule>, stores: Map<str, StoreDecl>, flow: FlowDecl,
@@ -26,12 +49,13 @@ fn check_sheet_commands(modules: Vec<StebeModule>, stores: Map<str, StoreDecl>, 
     let .Some(target) = act.present_sheet else { return }
     let params = if find_sheet_component(modules, target.text) is .Some(sheet) { sheet.params } else { Vec.new<ParamDecl>() }
     for arg in act.present_args {
+        if arg.fixed_command() { continue }
         let callback = for p in params {
             if p.name.text == arg.label && p.is_effect && !p.is_commit { break true }
         } else { false }
         let .Some(call) = arg.sheet_command else {
             if !callback || !stores.contains(arg.root_ident) { continue }
-            let member = bound_store_member(modules, flow, arg.expr)
+            let member = bound_store_member(modules, flow.params, arg.expr)
             if member is .Some(mem) && mem.kind == "command" {
                 if has_selection_operand(mem) {
                     errors.push(err(arg.span, "E_SELECTION", "bind the selection at presentation in '${arg.expr}(_, ...)'"))
@@ -41,22 +65,18 @@ fn check_sheet_commands(modules: Vec<StebeModule>, stores: Map<str, StoreDecl>, 
             }
             continue
         }
-        let .Some(mem) = bound_store_member(modules, flow, call.path) else {
+        let .Some(mem) = bound_store_member(modules, flow.params, call.path) else {
             errors.push(err(arg.span, "E_SELECTION", "expected a declared command, got '${call.path}'"))
             continue
         }
-        let valid_command = mem.kind == "command" && mem.fails_cases.is_empty() && mem.return_ty == "Void"
-            && !call.args.is_empty() && call.args[0].expr == "_" && !call.args[0].is_raw
-            && mem.params.len() > 1 && mem.params[0].label == "_" && !mem.params[0].is_selection
-            && for i in 1..mem.params.len() { if !mem.params[i].is_selection { break false } } else { true }
-        let valid_effect = callback && valid_command && for p in params {
-            if p.name.text == arg.label && p.effect_arg_ty == mem.params[0].ty { break true }
+        let valid_effect = callback && for p in params {
+            if p.name.text == arg.label && call.accepts_record(mem, p.effect_arg_ty) { break true }
         } else { false }
         if !valid_effect {
             errors.push(err(arg.span, "E_SELECTION", "'${arg.label}' must accept the first value of '${call.path}' followed by bound selections"))
             continue
         }
-        check_command_selections(mem, call.args, flow, act.param_name, arg.span, mut errors)
+        check_command_selections(mem, call.args, flow.name.text, flow.params, act.param_name, arg.span, mut errors)
     }
 }
 
@@ -74,6 +94,7 @@ fn SheetCommand.call(cmd: SheetCommand, value: str, prefix: str) -> str {
 fn IRModal.captured_inputs(md: IRModal) -> Vec<str> {
     let inputs = Vec.new<str>()
     for a in md.present_args {
+        if a.is_selection { push_unique_str(mut inputs, a.expr) }
         let .Some(call) = a.sheet_command else { continue }
         for i in 1..call.args.len() {
             let input = call.args[i].expr
