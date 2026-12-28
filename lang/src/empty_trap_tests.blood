@@ -1,0 +1,214 @@
+namespace stebe
+
+test "empty trap: rejects circular Add Note guard inside non-empty || isAdding section" {
+    let notes_mod = r#"module RecipeNotes;
+import DesignSystem;
+
+export copy Words {
+    notesTitle = "Notes";
+    addNote = "Add note";
+}
+
+export struct RecipeNotesSection: View {
+    let notes: [String]
+    let isAdding: Bool
+    let begin: () -> Void
+
+    var body: some View {
+        if !notes.isEmpty || isAdding {
+            VStack {
+                HStack {
+                    Text(Words.notesTitle).role(cardTitle)
+                    if !isAdding {
+                        Button(action: begin) {
+                            Text(Words.addNote).role(primaryCta)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#
+    let msg = compile_error([
+        ("DesignSystem.stebe", base_design_module()),
+        ("RecipeNotes.stebe", notes_mod),
+    ])
+    assert msg.contains("E_EMPTY_STATE_TRAP")
+    assert msg.contains("notes.isEmpty")
+}
+
+test "empty trap: allows Add Note when outside non-empty guard or with an empty-state else branch" {
+    let outside_mod = r#"module RecipeNotes;
+import DesignSystem;
+
+export copy Words {
+    notesTitle = "Notes";
+    addNote = "Add note";
+}
+
+export struct RecipeNotesSection: View {
+    let notes: [String]
+    let isAdding: Bool
+    let begin: () -> Void
+
+    var body: some View {
+        VStack {
+            HStack {
+                Text(Words.notesTitle).role(cardTitle)
+                if !isAdding {
+                    Button(action: begin) {
+                        Text(Words.addNote).role(primaryCta)
+                    }
+                }
+            }
+        }
+    }
+}
+"#
+    let ok1 = compile_modules([
+        parse_module("DesignSystem.stebe", base_design_module())?,
+        parse_module("RecipeNotes.stebe", outside_mod)?,
+    ])?
+    assert ok1.modules.len() == 2
+
+    let with_else = r#"module RecipeNotes;
+import DesignSystem;
+
+export copy Words {
+    notesTitle = "Notes";
+    addNote = "Add note";
+}
+
+export struct RecipeNotesSection: View {
+    let notes: [String]
+    let isAdding: Bool
+    let begin: () -> Void
+
+    var body: some View {
+        if !notes.isEmpty || isAdding {
+            VStack {
+                if !isAdding {
+                    Button(action: begin) {
+                        Text(Words.addNote).role(primaryCta)
+                    }
+                }
+            }
+        } else {
+            Button(action: begin) {
+                Text(Words.addNote).role(primaryCta)
+            }
+        }
+    }
+}
+"#
+    let ok2 = compile_modules([
+        parse_module("DesignSystem.stebe", base_design_module())?,
+        parse_module("RecipeNotes.stebe", with_else)?,
+    ])?
+    assert ok2.modules.len() == 2
+}
+
+test "empty trap: rejects nested contradictory guards across ifs" {
+    let bad = r#"module Contradiction;
+import DesignSystem;
+
+export copy Words { go = "Go"; }
+
+export struct DeadButton: View {
+    let active: Bool
+    let onGo: () -> Void
+
+    var body: some View {
+        if active {
+            if !active {
+                Button(action: onGo) { Text(Words.go).role(primaryCta) }
+            }
+        }
+    }
+}
+"#
+    let msg = compile_error([
+        ("DesignSystem.stebe", base_design_module()),
+        ("Contradiction.stebe", bad),
+    ])
+    assert msg.contains("E_DEAD_GUARD")
+}
+
+test "derived mode screens: switchable Bool local derives storyboard screen with zero journeys" {
+    let copy_mod = r#"module ShortlistCopy;
+export copy Words {
+    saved = "Saved";
+    browse = "Browse";
+}
+"#
+    let header_mod = r#"module ShortlistHeader;
+import DesignSystem;
+import ShortlistCopy;
+
+export struct ModeToggle: View {
+    @Binding var browsing: Bool
+
+    var body: some View {
+        Toggle(Words.browse, isOn: $browsing)
+    }
+}
+"#
+    let flow_mod = r#"module Shortlist;
+import DesignSystem;
+import ShortlistCopy;
+import ShortlistHeader;
+
+export flow ShortlistFlow {
+    state home;
+    local browsing: Bool = false;
+
+    view home {
+        VStack {
+            ModeToggle(browsing: $browsing)
+            if !browsing {
+                Text(Words.saved).role(pageTitle)
+            } else {
+                Text(Words.browse).role(pageTitle)
+            }
+        }
+    }
+}
+
+app ShortlistApp {
+    root -> ShortlistFlow();
+    provide preview {}
+}
+"#
+    let mods: Vec<StebeModule> = [
+        parse_module("DesignSystem.stebe", base_design_module())?,
+        parse_module("ShortlistCopy.stebe", copy_mod)?,
+        parse_module("ShortlistHeader.stebe", header_mod)?,
+        parse_module("Shortlist.stebe", flow_mod)?,
+    ]
+    let proj = compile_modules(move mods)?
+    let app = proj.modules[3].apps[0]
+    let plans = collect_app_storyboard_screens(proj.app.bindings)
+    let found_mode = for p in plans {
+        if p.screen_site_id == "ShortlistFlow.home.browsing" && p.presentation_kind == "mode_state" {
+            break true
+        }
+    } else { false }
+    assert found_mode
+
+    let host = emit_storyboard_host(app, proj)
+    assert host.contains("screenSiteId: \"ShortlistFlow.home\"")
+    assert host.contains("screenSiteId: \"ShortlistFlow.home.browsing\"")
+    assert host.contains("initial_browsing: true")
+
+    let graph = viewer_graph(proj, app, viewer_scenarios(app, proj.modules))
+    let has_site = for s in graph.screen_sites {
+        if s.screen_site_id == "ShortlistFlow.home.browsing" { break true }
+    } else { false }
+    let has_edge = for e in graph.transition_edges {
+        if e.source_screen_site_id == "ShortlistFlow.home" && e.target_screen_site_id == "ShortlistFlow.home.browsing" {
+            break true
+        }
+    } else { false }
+    assert has_site && has_edge
+}

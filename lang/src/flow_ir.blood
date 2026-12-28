@@ -121,6 +121,7 @@ pub struct FlowIR {
     transitions: Vec<IRTransition>,
     requests: Vec<IRRequest>,
     controls: Vec<WiredControlEdge>,
+    mode_locals: Vec<(str, str)> = [],
     checked_edges: Vec<CheckedScreenEdge> = [],
 }
 
@@ -286,12 +287,14 @@ pub fn lower_flow_ir(f: FlowDecl, m: StebeModule, modules: Vec<StebeModule>, all
         if wc.flow_qname == fq { flow_controls.push(wc.clone()) }
     }
 
+    let mode_locals = collect_flow_mode_locals(f, phases, transitions)
     FlowIR {
         flow_qname: move fq, module_name: m.name.text.clone(), name: f.name.text.clone(),
         file_path: m.file_path.clone(), exported: f.exported, use_nav_stack: f.use_nav_stack,
         line: f.name.span.line, initial_phase: move init_phase, locals: f.locals.clone(),
         phases: move phases, routes: move routes, modals: move modals,
         transitions: move transitions, requests: move requests, controls: move flow_controls,
+        mode_locals: move mode_locals,
     }
 }
 

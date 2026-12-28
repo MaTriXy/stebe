@@ -71,6 +71,9 @@ priv fn emit_job_view_builder(
     if !plan.initial_modal_expr.is_empty() {
         call_args.push("initialModal: ${plan.initial_modal_expr}")
     }
+    for lv in plan.initial_locals {
+        call_args.push("initial_${swift_ident(lv.0)}: ${lv.1}")
+    }
     let flow_expr = "${binding.flow.name.text}(${std.text.join(call_args, ", ")})"
     emit_storyboard_mount(app, if plan.presentation_kind == "modal_sheet" { "" } else { active_tab }, flow_expr, mut out)
     out.push("                    }\n")

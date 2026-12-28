@@ -96,7 +96,14 @@ fn emit_declared_expectations(project: CompiledProject, app: AppDecl, mut out: s
                 call_args.push("phase: $pex")
                 if binding.ir.has_routes() { call_args.push("path: [${std.text.join(plan.initial_path_exprs, ", ")}]") }
                 if binding.ir.has_modals() { call_args.push("activeModal: ${if !plan.initial_modal_expr.is_empty() { plan.initial_modal_expr.clone() } else { "nil" }}") }
-                for lv in binding.ir.locals { if !lv.is_focus { call_args.push("${swift_ident(lv.name.text)}: ${map_token_expr(lv.init_expr)}") } }
+                for lv in binding.ir.locals {
+                    if !lv.is_focus {
+                        let iv = for il in plan.initial_locals {
+                            if il.0 == lv.name.text { break il.1.clone() }
+                        } else { lv.init_expr.clone() }
+                        call_args.push("${swift_ident(lv.name.text)}: ${map_token_expr(iv)}")
+                    }
+                }
                 out.push("            recordExpectation(\"${plan.screen_site_id}\", \"${w.0}\", expect_flow_${binding.ir.name}(${std.text.join(call_args, ", ")}))\n        }\n")
             }
         }

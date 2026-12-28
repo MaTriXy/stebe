@@ -188,11 +188,12 @@ pub fn compute_screen_expectations(plan: StoryboardScreenPlan, modules: Vec<Steb
         }
         return (0u64, move found)
     }
+    let target_state = if plan.source_state_name.is_empty() { plan.name } else { plan.source_state_name }
     for m in modules {
         for f in m.flows {
             if "${m.name.text}.${f.name.text}" != plan.flow_qname { continue }
             for vw in f.views {
-                if vw.state_name.text != plan.name { continue }
+                if vw.state_name.text != target_state { continue }
                 return eval_node_exp(vw.body, true, comps, Set.new<str>())
             }
         }

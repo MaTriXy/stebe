@@ -1,0 +1,151 @@
+namespace stebe
+
+// Compile-time detection of unsatisfiable combined control guards and circular
+// empty-state traps (for example: `if !notes.isEmpty || isAdding { if !isAdding { Button(...) } }`).
+// Uses structural boolean satisfiability from `guard_truth.blood`.
+
+priv fn split_conjuncts(expr: str, mut out: Vec<str>) {
+    let s = strip_outer_parens(expr)
+    if s.is_empty() { return }
+    if find_top_level_op(s, " && ") is .Some(i) {
+        split_conjuncts(s[0..i], mut out)
+        split_conjuncts(s[i + 4..s.len()], mut out)
+        return
+    }
+    out.push(move s)
+}
+
+priv fn split_disjuncts(expr: str, mut out: Vec<str>) {
+    let s = strip_outer_parens(expr)
+    if s.is_empty() { return }
+    if find_top_level_op(s, " || ") is .Some(i) {
+        split_disjuncts(s[0..i], mut out)
+        split_disjuncts(s[i + 4..s.len()], mut out)
+        return
+    }
+    out.push(move s)
+}
+
+// Returns `(atom_name, value_when_empty)` for common non-empty collection guards:
+//   `!notes.isEmpty`  -> ("notes.isEmpty", true)
+//   `notes.count > 0` -> ("notes.count > 0", false)
+priv fn non_empty_collection_fact(raw: str) -> Option<(str, bool)> {
+    let s = strip_outer_parens(raw)
+    if s.is_empty() { return .None }
+    if s.starts_with("!") {
+        let inner = strip_outer_parens(s[1..s.len()])
+        if inner.ends_with(".isEmpty") && find_top_level_op(inner, " ").is_none() {
+            return .Some((move inner, true))
+        }
+    }
+    for suffix in [".count > 0", ".count >= 1", ".count != 0"] {
+        if s.ends_with(suffix) {
+            return .Some((move s, false))
+        }
+    }
+    .None
+}
+
+priv fn sat_search(expr: str, facts: Map<str, bool>, mut steps: u64) -> bool {
+    match truth_of(expr, facts) {
+        .Known(v) => v,
+        .Unknown(atom) => {
+            if steps >= 256 || facts.len() >= 32 { return true }
+            steps += 1
+            let next = facts.clone()
+            next.insert(atom.clone(), false)
+            if sat_search(expr, next, mut steps) { return true }
+            next.insert(move atom, true)
+            sat_search(expr, next, mut steps)
+        }
+    }
+}
+
+priv fn guard_is_satisfiable(expr: str, facts: Map<str, bool>) -> bool {
+    if expr.is_empty() { return true }
+    let steps = 0u64
+    sat_search(expr, facts, mut steps)
+}
+
+priv fn owner_file_map(modules: Vec<StebeModule>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for m in modules {
+        for c in m.components {
+            out.insert("${m.name.text}.${c.name.text}", m.file_path.clone())
+        }
+        for f in m.flows {
+            out.insert("${m.name.text}.${f.name.text}", m.file_path.clone())
+        }
+    }
+    move out
+}
+
+priv fn sibling_reachable_when(
+    target: WiredControlEdge,
+    edges: Vec<WiredControlEdge>,
+    facts: Map<str, bool>,
+) -> bool {
+    for other in edges {
+        if other.flow_qname != target.flow_qname || other.from_state != target.from_state { continue }
+        if other.action_name != target.action_name { continue }
+        if other.control_id == target.control_id { continue }
+        if is_const_false(other.guard_expr) || is_const_true(other.disabled_expr) { continue }
+        if guard_is_satisfiable(other.guard_expr, facts) { return true }
+    }
+    false
+}
+
+pub fn check_empty_state_traps(
+    modules: Vec<StebeModule>,
+    edges: Vec<WiredControlEdge>,
+    mut errors: Vec<Problem>,
+) {
+    let files = owner_file_map(modules)
+    let reported = Set.new<str>()
+    for e in edges {
+        if e.guard_expr.is_empty() || is_const_false(e.guard_expr) || is_const_true(e.disabled_expr) {
+            continue
+        }
+        let file = files.lookup(e.flow_qname) ?? e.flow_qname.clone()
+        let loc_key = "$file:${e.line}:${e.col}:${e.action_name}"
+
+        // 1. Contradictory combined guards across nested ifs or forwarded components.
+        if !guard_is_satisfiable(e.guard_expr, Map.new<str, bool>()) {
+            if reported.insert("dead|$loc_key") {
+                errors.push(err_fix(
+                    span_of(file, e.line, e.col),
+                    "E_DEAD_GUARD",
+                    "control '${e.label_expr}' for '${e.action_name}' has unsatisfiable guard '${e.guard_expr}'",
+                    "remove the contradictory guard so this control can be reached",
+                ))
+            }
+            continue
+        }
+
+        // 2. Circular empty-state traps: outer `(non_empty || flag)` paired with an inner
+        //    guard that contradicts `flag`, making the control unreachable when empty.
+        let conjuncts = Vec.new<str>()
+        split_conjuncts(e.guard_expr, mut conjuncts)
+        for conj in conjuncts {
+            let disjuncts = Vec.new<str>()
+            split_disjuncts(conj, mut disjuncts)
+            if disjuncts.len() < 2 { continue }
+            for d in disjuncts {
+                let .Some(fact) = non_empty_collection_fact(d) else { continue }
+                let empty_facts = Map.new<str, bool>()
+                empty_facts.insert(fact.0.clone(), fact.1)
+                if guard_is_satisfiable(e.guard_expr, empty_facts) { continue }
+                if sibling_reachable_when(e, edges, empty_facts) { continue }
+                if reported.insert("empty|$loc_key") {
+                    errors.push(err_fix(
+                        span_of(file, e.line, e.col),
+                        "E_EMPTY_STATE_TRAP",
+                        "control '${e.label_expr}' for '${e.action_name}' is unreachable when '${fact.0}' is empty: guard '${e.guard_expr}' contradicts the fallback in '$conj'",
+                        "render this trigger outside the non-empty guard or provide an empty-state branch for '${e.action_name}'",
+                    ))
+                }
+                break
+            }
+        }
+    }
+}

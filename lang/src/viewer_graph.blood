@@ -184,8 +184,11 @@ fn viewer_graph(
             coverage_status: .DeclaredInSourceCode,
         }
         for plan in collect_flow_storyboard_screens(ir) {
+            let title_text = if plan.presentation_kind == "mode_state" && !plan.display_title.is_empty() {
+                plan.display_title.clone()
+            } else { humanize_ident(plan.name) }
             let site = ScreenSiteDefinition {
-                screen_site_id: plan.screen_site_id.clone(), display_title: humanize_ident(plan.name),
+                screen_site_id: plan.screen_site_id.clone(), display_title: move title_text,
                 region_id: ir.name.clone(), participating_flow_ids: [ir.name.clone()],
                 swift_type_name: if plan.target_component.is_empty() { plan.screen_site_id.clone() } else { plan.target_component.clone() },
                 presentation_kind: if tabs && plan.screen_site_id == entry { "root_tab" } else { plan.presentation_kind.clone() },
@@ -206,6 +209,21 @@ fn viewer_graph(
             graph.screen_sites.push(move site)
         }
         add_transitions(proj, ir, copies, mut flow, mut graph)
+        for ml in ir.mode_locals {
+            let edge = NavigationTransitionEdge {
+                source_screen_site_id: "${ir.name}.${ml.0}",
+                target_screen_site_id: "${ir.name}.${ml.0}.${ml.1}",
+                flow_ids: [ir.name.clone()],
+                action_name: ml.1.clone(),
+                human_label: humanize_ident(ml.1),
+                transition_kind: .WithinScreenStateChange,
+                coverage_status: .DeclaredInSourceCode,
+                verification_source: "declared_compiled_graph",
+            }
+            for world in graph.available_scenario_ids.clone() {
+                register_viewer_edge(edge.clone(), world, mut flow, mut graph)
+            }
+        }
         add_nested_sheets(proj, binding, copies, mut flow, mut graph)
         graph.named_flows.push(move flow)
     }

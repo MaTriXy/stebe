@@ -15,7 +15,8 @@ pub struct StoryboardScreenPlan {
     flow_qname: str,
     flow_name: str,
     name: str,
-    presentation_kind: str, // "root_screen" | "pushed_detail" | "modal_sheet" | "alert" | "dialog"
+    source_state_name: str = "",
+    presentation_kind: str, // "root_screen" | "mode_state" | "pushed_detail" | "modal_sheet" | "alert" | "dialog"
     display_title: str,
     target_component: str,
     caller_screen_site_ids: Vec<str>,
@@ -24,6 +25,7 @@ pub struct StoryboardScreenPlan {
     initial_phase_expr: str,
     initial_path_exprs: Vec<str>,
     initial_modal_expr: str,
+    initial_locals: Vec<(str, str)> = [],
 }
 
 priv struct RouteMountNode {
@@ -170,6 +172,63 @@ priv fn collect_callers_for_target(ir: FlowIR, target_name: str) -> Vec<str> {
     move callers
 }
 
+priv fn expr_has_ident(expr: str, target: str) -> bool {
+    if expr.is_empty() || target.is_empty() { return false }
+    let i = 0u64
+    let n = expr.len()
+    while i < n {
+        let c = expr.byte(i)
+        if is_ident_char(c) && (c < 48 || c > 57) {
+            let start = i
+            while i < n && is_ident_char(expr.byte(i)) { i += 1 }
+            let prev_dot = start > 0 && expr.byte(start - 1) == 46
+            if !prev_dot && expr[start..i] == target { return true }
+        } else { i += 1 }
+    }
+    false
+}
+
+priv fn view_uses_local_expr(node: ViewNode, lname: str, binding_only: bool) -> bool {
+    let bind = "$"
+    bind.push(lname)
+    for a in node.args {
+        if a.expr == bind || (!binding_only && expr_has_ident(a.expr, lname)) { return true }
+    }
+    for md in node.mods {
+        for a in md.args {
+            if a.expr == bind || (!binding_only && expr_has_ident(a.expr, lname)) { return true }
+        }
+        for mc in md.children { if view_uses_local_expr(mc, lname, binding_only) { return true } }
+    }
+    for ch in node.children { if view_uses_local_expr(ch, lname, binding_only) { return true } }
+    for ec in node.else_children { if view_uses_local_expr(ec, lname, binding_only) { return true } }
+    for cl in node.extra_closures {
+        for ch in cl.children { if view_uses_local_expr(ch, lname, binding_only) { return true } }
+    }
+    false
+}
+
+pub fn collect_flow_mode_locals(f: FlowDecl, phases: Vec<IRPhase>, transitions: Vec<IRTransition>) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for lv in f.locals {
+        if lv.is_focus || lv.ty != "Bool" || !(lv.init_expr is "false" | "true") { continue }
+        let lname = lv.name.text
+        for p in phases {
+            if p.after_ms > 0 { continue }
+            let view_opt: Option<StateViewDecl> = for vw in f.views {
+                if vw.state_name.text == p.name { break .Some(vw.clone()) }
+            } else { .None }
+            let .Some(vw) = view_opt else { continue }
+            if !view_uses_local_expr(vw.body, lname, false) { continue }
+            let switched = view_uses_local_expr(vw.body, lname, true) || for tr in transitions {
+                if tr.set_var == lname && tr.from_states.contains(p.name) { break true }
+            } else { false }
+            if switched { out.push((p.name.clone(), lname.clone())) }
+        }
+    }
+    move out
+}
+
 pub fn collect_flow_storyboard_screens(ir: FlowIR) -> Vec<StoryboardScreenPlan> {
     let out = Vec.new<StoryboardScreenPlan>()
     let fname = ir.name
@@ -183,11 +242,29 @@ pub fn collect_flow_storyboard_screens(ir: FlowIR) -> Vec<StoryboardScreenPlan> 
         let path_exprs = if mount is .Some(m) { m.1.clone() } else { Vec.new<str>() }
         out.push(StoryboardScreenPlan {
             screen_site_id: "$fname.${p.name}", flow_qname: fq.clone(), flow_name: fname.clone(),
-            name: p.name.clone(), presentation_kind: "root_screen", display_title: p.name.clone(),
+            name: p.name.clone(), source_state_name: p.name.clone(),
+            presentation_kind: "root_screen", display_title: p.name.clone(),
             target_component: "", caller_screen_site_ids: move callers, line: p.line,
-            has_storyboard_job: has_job, initial_phase_expr: move phase_expr, initial_path_exprs: move path_exprs,
+            has_storyboard_job: has_job, initial_phase_expr: phase_expr.clone(), initial_path_exprs: path_exprs.clone(),
             initial_modal_expr: "",
         })
+        for ml in ir.mode_locals {
+            if ml.0 != p.name { continue }
+            let lname = ml.1
+            let opp = for lv in ir.locals {
+                if lv.name.text == lname { break if lv.init_expr == "false" { "true" } else { "false" } }
+            } else { "true" }
+            out.push(StoryboardScreenPlan {
+                screen_site_id: "$fname.${p.name}.$lname", flow_qname: fq.clone(), flow_name: fname.clone(),
+                name: "${p.name}.$lname", source_state_name: p.name.clone(),
+                presentation_kind: "mode_state",
+                display_title: "${humanize_ident(p.name)} (${humanize_ident(lname)})",
+                target_component: "", caller_screen_site_ids: ["$fname.${p.name}"], line: p.line,
+                has_storyboard_job: has_job, initial_phase_expr: phase_expr.clone(),
+                initial_path_exprs: path_exprs.clone(), initial_modal_expr: "",
+                initial_locals: [(lname.clone(), move opp)],
+            })
+        }
     }
 
     for r in ir.routes {
