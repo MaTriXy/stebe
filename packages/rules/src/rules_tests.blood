@@ -1,0 +1,35 @@
+/// Ring 3 craft, Modem naming, design-system bloat, and hidden-action tests.
+namespace stebe.rules
+
+test "craft rules catch generic Modem names, missing doc, duplicate colour, middle-dot, and swipe-only action" {
+    let src = std.text.join([
+        "module CraftDemo;",
+        "export designsystem DemoDesign {",
+        "    color brand #B23A1F #FF9A80;",
+        "    color brandCopy #B23A1F #FF9A80;",
+        "}",
+        "export copydeck DemoCopy {",
+        "    summary = \"{owner} · {minutes} min\";",
+        "    delete = \"Delete\";",
+        "}",
+        "export struct Detail: View {",
+        "    emits { Delete; }",
+        "    var body: some View {",
+        "        List {",
+        "            Text(DemoCopy.summary)",
+        "                .swipeActions {",
+        "                    Button(DemoCopy.delete, emit: Delete)",
+        "                }",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "CraftDemo.stebe", source: src }])
+    let sink = check_craft_rules(compiled.program, CraftPolicyConfig.default())
+    assert sink.contains_code(stebe.core.DiagnosticCode.GenericExportName)
+    assert sink.contains_code(stebe.core.DiagnosticCode.MissingDocComment)
+    assert sink.contains_code(stebe.core.DiagnosticCode.DesignSystemBloat)
+    assert sink.contains_code(stebe.core.DiagnosticCode.MetadataCramming)
+    assert sink.contains_code(stebe.core.DiagnosticCode.HiddenPrimaryAction)
+}

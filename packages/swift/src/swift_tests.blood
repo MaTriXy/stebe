@@ -1,0 +1,132 @@
+/// Bidirectional SwiftUI <-> Stebe round-trip and typed-hole lifting tests.
+namespace stebe.swift
+
+test "lift messy SwiftUI produces parseable Stebe with exact typed holes and 0 parse errors" {
+    let messy_ir = FileIr {
+        module_name: "MessySwiftUI",
+        file_name: "MessySwiftUI.swift",
+        imports: ["SwiftUI"],
+        tokens: [],
+        copy_decks: [],
+        views: [
+            ViewStructIr {
+                name: "MessyProfileView",
+                conformance: stebe.core.ViewConformance.View,
+                doc: .None,
+                properties: [
+                    PropertyIr {
+                        attr: .Some(AttrKind.State),
+                        is_var: true,
+                        name: "isLoading",
+                        type_name: "Bool",
+                        default_expr: .Some("false"),
+                    },
+                ],
+                emits: [],
+                body: [
+                    NodeIr.Call {
+                        semantic_id: .None,
+                        name: "VStack",
+                        args: [],
+                        children: [
+                            NodeIr.Call {
+                                semantic_id: .None,
+                                name: "Text",
+                                args: [ArgIr { label: .None, expr: ExprIr.StringLit { value: "Profile", has_interpolation: false } }],
+                                children: [],
+                                modifiers: [
+                                    ModifierIr {
+                                        name: "padding",
+                                        args: [ArgIr { label: .None, expr: ExprIr.IntLit { value: 14i64 } }],
+                                        children: [],
+                                    },
+                                ],
+                            },
+                        ],
+                        modifiers: [
+                            ModifierIr { name: "task", args: [], children: [] },
+                            ModifierIr { name: "sheet", args: [], children: [] },
+                        ],
+                    },
+                ],
+            },
+        ],
+        machines: [],
+        preserved_comments: ["// Important original Swift comment"],
+    }
+
+    let lifted = lift_swift_ir_to_stebe(messy_ir)
+    assert lifted.hole_count == 5u64
+    assert lifted.stebe_source.contains("// Important original Swift comment")
+    assert lifted.stebe_source.contains("?state(isLoading: Bool)")
+    assert lifted.stebe_source.contains("?copy(\"Profile\")")
+    assert lifted.stebe_source.contains("?token(14)")
+    assert lifted.stebe_source.contains("?effect(.task)")
+    assert lifted.stebe_source.contains("?nav(.sheet)")
+
+    // Lifted Stebe MUST parse cleanly with 0 E_PARSE errors and exact E_HOLE_* diagnostics!
+    let checked = stebe.core.compile_program([stebe.core.SourceFileInput { path: "MessySwiftUI.stebe", source: lifted.stebe_source }])
+    assert !checked.diagnostics.contains_code(stebe.core.DiagnosticCode.ParseError)
+    assert checked.diagnostics.contains_code(stebe.core.DiagnosticCode.UnresolvedStateHole)
+    assert checked.diagnostics.contains_code(stebe.core.DiagnosticCode.UnresolvedCopyHole)
+    assert checked.diagnostics.contains_code(stebe.core.DiagnosticCode.UnresolvedTokenHole)
+    assert checked.diagnostics.contains_code(stebe.core.DiagnosticCode.UnresolvedEffectHole)
+    assert checked.diagnostics.contains_code(stebe.core.DiagnosticCode.UnresolvedNavigationHole)
+}
+
+test "clean verified Stebe emits idiomatic SwiftUI with compiler semantic anchors and round-trips cleanly" {
+    let clean_src = std.text.join([
+        "module RoundTripDemo;",
+        "/// Copy deck for RoundTripDemo.",
+        "export copydeck RoundTripCopy {",
+        "    greeting = \"Welcome\";",
+        "    continueAction = \"Continue\";",
+        "}",
+        "/// Clean SwiftUI view.",
+        "export struct WelcomeCardView: View {",
+        "    emits {",
+        "        Continue;",
+        "    }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Text(RoundTripCopy.greeting)",
+        "            Button(RoundTripCopy.continueAction, emit: Continue)",
+        "        }",
+        "    }",
+        "}",
+        "/// Root screenflow.",
+        "export screenflow WelcomeRootFlow() {",
+        "    initial state ready;",
+        "    at ready {",
+        "        show WelcomeCardView() {",
+        "            Continue -> stay;",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "RoundTripDemo.stebe", source: clean_src }])
+    assert !compiled.diagnostics.has_errors()
+    let (verified, vsink) = stebe.verify.verify_program(compiled.program)
+    assert !vsink.has_errors()
+
+    // Forward emission consumes linear VerifiedScreenflow proofs
+    let emitted = emit_verified_program(compiled.program, move verified)
+    assert emitted.blocked_by_holes == 0u64
+    assert emitted.files.len() == 1u64
+    let swift_out = emitted.files[0].contents
+    assert swift_out.contains("public struct WelcomeCardView: View")
+    assert swift_out.contains(".stebeSemanticAnchor(\"WelcomeCardView.VStack#")
+    assert swift_out.contains("public struct WelcomeRootFlowMachine")
+    assert emitted.copy_catalog_json.contains("\"greeting\":\"Welcome\"")
+
+    // Quotient-lens PutGet: lift the lowered FileIr back to Stebe with zero holes!
+    let holes_tmp: u64 = 0u64
+    let swift_ir = lower_module_to_swift_ir(compiled.program.modules[0], mut holes_tmp)
+    assert holes_tmp == 0u64
+    let lifted_back = lift_swift_ir_to_stebe(swift_ir)
+    assert lifted_back.hole_count == 0u64
+    assert lifted_back.stebe_source.contains("export struct WelcomeCardView: View")
+    assert !lifted_back.stebe_source.contains("stebeSemanticAnchor")
+}

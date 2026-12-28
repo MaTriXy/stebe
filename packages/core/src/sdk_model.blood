@@ -1,0 +1,198 @@
+/// Pure semantic classification of Apple SwiftUI SDK symbols and dual numeric domains.
+/// Unknown SDK modifiers fail closed (UnclassifiedSdkModifier) instead of silently passing.
+namespace stebe.core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SdkSymbolClass {
+    /// Pure layout & geometry (Layout, GeometryReader, HStack, padding, frame, alignment).
+    PureLayout
+    /// Pure vector/canvas/shader drawing (Shape, Path, Canvas, GraphicsContext, Shader).
+    PureDrawing
+    /// Pure presentation animation & gestures (animation, transition, matchedGeometryEffect, gesture).
+    PureMotion
+    /// Native controls & containers (Button, List, NavigationLink, Text, ForEach, TextField).
+    PlatformControl
+    /// Token-bearing styling modifiers (font, foregroundStyle, background, cornerRadius, viewStyle).
+    TokenStyle
+    /// Interaction/availability modifiers whose Boolean argument affects reachability (disabled, hidden, allowsHitTesting).
+    InteractionGate
+    /// Event/lifecycle/capability/ambient-storage APIs forbidden inside pure views (.task, .onAppear, @AppStorage, openURL).
+    ForbiddenEffect
+    /// Unclassified symbol (fail closed until explicitly classified).
+    Unclassified
+}
+
+/// Classify a SwiftUI modifier name semantically (explicit semantic model, not signature-only guessing).
+pub fn classify_sdk_modifier(name: str) -> SdkSymbolClass {
+    // Pure layout
+    if name == "padding" || name == "frame" || name == "fixedSize"
+        || name == "layoutPriority" || name == "alignmentGuide"
+        || name == "ignoresSafeArea" || name == "safeAreaInset"
+        || name == "containerRelativeFrame" || name == "gridCellColumns"
+        || name == "aspectRatio" || name == "scaledToFit" || name == "scaledToFill"
+        || name == "clipped" || name == "clipShape" || name == "overlay"
+        || name == "background" || name == "offset" || name == "position"
+        || name == "zIndex" || name == "listRowInsets" || name == "listRowSeparator"
+        || name == "listStyle" || name == "buttonStyle" || name == "pickerStyle"
+        || name == "textFieldStyle" || name == "navigationTitle"
+        || name == "navigationBarTitleDisplayMode" || name == "toolbar"
+        || name == "toolbarMinimizationBehavior" || name == "toolbarBackground"
+        || name == "searchable" || name == "refreshable" || name == "badge"
+        || name == "swipeActions" || name == "swipeActionsContainer"
+        || name == "contextMenu" || name == "reorderable" || name == "reorderContainer"
+        || name == "accessibilityLabel" || name == "accessibilityHint"
+        || name == "accessibilityValue" || name == "accessibilityElement"
+        || name == "accessibilityHidden" || name == "accessibilityAddTraits"
+        || name == "contentShape" || name == "glassEffect" || name == "focused" {
+        return SdkSymbolClass.PureLayout
+    }
+
+    // Pure drawing
+    if name == "stroke" || name == "fill" || name == "trim"
+        || name == "drawingGroup" || name == "colorEffect"
+        || name == "distortionEffect" || name == "layerEffect"
+        || name == "visualEffect" || name == "blendMode" || name == "mask"
+        || name == "shadow" || name == "compositingGroup" {
+        return SdkSymbolClass.PureDrawing
+    }
+
+    // Pure presentation motion & gestures
+    if name == "animation" || name == "transition" || name == "matchedGeometryEffect"
+        || name == "symbolEffect" || name == "contentTransition"
+        || name == "rotationEffect" || name == "scaleEffect" || name == "opacity"
+        || name == "blur" || name == "gesture" || name == "simultaneousGesture"
+        || name == "highPriorityGesture" || name == "onTapGesture"
+        || name == "onLongPressGesture" {
+        return SdkSymbolClass.PureMotion
+    }
+
+    // Token-bearing styling
+    if name == "font" || name == "foregroundStyle" || name == "foregroundColor"
+        || name == "tint" || name == "cornerRadius" || name == "bold"
+        || name == "italic" || name == "monospacedDigit" || name == "lineLimit"
+        || name == "multilineTextAlignment" || name == "textCase"
+        || name == "strikethrough" || name == "underline" || name == "viewstyle"
+        || name == "role" {
+        return SdkSymbolClass.TokenStyle
+    }
+
+    // Interaction / reachability gates (must be tracked by modal obligation checks)
+    if name == "disabled" || name == "hidden" || name == "allowsHitTesting"
+        || name == "interactiveDismissDisabled" || name == "presentationDetents"
+        || name == "presentationBackgroundInteraction" {
+        return SdkSymbolClass.InteractionGate
+    }
+
+    // Forbidden side-effect / imperative / ambient-authority modifiers inside pure Views
+    if name == "task" || name == "onAppear" || name == "onDisappear"
+        || name == "onChange" || name == "onReceive" || name == "onOpenURL"
+        || name == "sheet" || name == "fullScreenCover" || name == "popover"
+        || name == "alert" || name == "confirmationDialog"
+        || name == "navigationDestination" || name == "fileImporter"
+        || name == "fileExporter" || name == "environmentObject" {
+        return SdkSymbolClass.ForbiddenEffect
+    }
+
+    SdkSymbolClass.Unclassified
+}
+
+/// Check whether a SwiftUI view/control name requires tokenised copy in its first positional argument.
+pub fn control_requires_copy_first_arg(name: str) -> bool {
+    name == "Button" || name == "Label" || name == "TextField"
+        || name == "SecureField" || name == "Toggle" || name == "Picker"
+        || name == "ContentUnavailableView" || name == "Section"
+}
+
+/// Check whether a modifier requires spacing/radius tokens (rejecting raw numeric literals at view boundaries).
+pub fn modifier_requires_spacing_token(name: str) -> bool {
+    name == "padding" || name == "cornerRadius"
+}
+
+/// Check whether a modifier requires colour tokens (rejecting raw hex literals).
+pub fn modifier_requires_color_token(name: str) -> bool {
+    name == "foregroundStyle" || name == "foregroundColor" || name == "tint" || name == "background"
+}
+
+/// Check whether a modifier requires typography tokens (rejecting raw numeric font sizes).
+pub fn modifier_requires_font_token(name: str) -> bool {
+    name == "font"
+}
+
+/// Compute sRGB relative luminance (WCAG 2.1) from #RRGGBB hex string.
+/// Returns scaled integer in [0, 10000] or None if not a valid hex literal.
+pub fn wcag_contrast_ratio_x100(fg_hex: str, bg_hex: str) -> Option<u64> {
+    let fg_l = hex_relative_luminance(fg_hex)
+    let bg_l = hex_relative_luminance(bg_hex)
+    if fg_l is .Some(l1) {
+        if bg_l is .Some(l2) {
+            let hi = if l1 >= l2 { l1 } else { l2 }
+            let lo = if l1 >= l2 { l2 } else { l1 }
+            let ratio = ((hi + 0.05) / (lo + 0.05)) * 100.0
+            return .Some(ratio.to_u64())
+        }
+    }
+    .None
+}
+
+fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let a = hex_digit_val(hi)
+    let b = hex_digit_val(lo)
+    if a is .Some(va) {
+        if b is .Some(vb) {
+            return .Some((va << 4u8) | vb)
+        }
+    }
+    .None
+}
+
+fn hex_digit_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 55u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+fn fifth_root_positive(u: f64) -> f64 {
+    if u <= 0.0 { return 0.0 }
+    let y = 0.5 + 0.5 * u
+    let iter: u32 = 0u32
+    while iter < 12u32 {
+        let y4 = y * y * y * y
+        y = (4.0 * y + u / y4) * 0.2
+        iter = iter + 1u32
+    }
+    y
+}
+
+fn srgb_channel_linear(channel_u8: u8) -> f64 {
+    let c = channel_u8.to_f64() / 255.0
+    if c <= 0.03928 {
+        c / 12.92
+    } else {
+        let base = (c + 0.055) / 1.055
+        let sq = base * base
+        // Exact base^2.4 = base^2 * (base^2)^(1/5) via Newton-Raphson fifth root
+        sq * fifth_root_positive(sq)
+    }
+}
+
+fn hex_relative_luminance(hex: str) -> Option<f64> {
+    let bytes: [u8] = hex
+    if bytes.len() < 7u64 || bytes[0] != 35u8 {
+        return .None
+    }
+    let r = parse_hex_byte(bytes[1], bytes[2])
+    let g = parse_hex_byte(bytes[3], bytes[4])
+    let b = parse_hex_byte(bytes[5], bytes[6])
+    if r is .Some(vr) {
+        if g is .Some(vg) {
+            if b is .Some(vb) {
+                let lr = srgb_channel_linear(vr)
+                let lg = srgb_channel_linear(vg)
+                let lb = srgb_channel_linear(vb)
+                return .Some(0.2126 * lr + 0.7152 * lg + 0.0722 * lb)
+            }
+        }
+    }
+    .None
+}

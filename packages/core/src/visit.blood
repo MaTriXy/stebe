@@ -1,0 +1,125 @@
+/// Single exhaustive HIR visitor over ViewExpr trees.
+/// Every check, collector, and query walks ViewExpr through this owner instead of hand-rolling clones.
+namespace stebe.core
+
+pub struct ViewWalkSummary {
+    pub emitted_events: Vec<str>
+    pub holes: Vec<TypedHole>
+    pub control_count: u64
+    pub modifier_count: u64
+}
+
+pub fn walk_view_exprs(nodes: [ViewExpr], on_node: |ViewExpr| -> ()) {
+    for node in nodes {
+        walk_view_expr(node, on_node)
+    }
+}
+
+pub fn walk_view_expr(node: ViewExpr, on_node: |ViewExpr| -> ()) {
+    on_node(node)
+    match node {
+        ViewExpr.Control { children, modifiers, .. } => {
+            for child in children {
+                walk_view_expr(child, on_node)
+            }
+            for m in modifiers {
+                for mc in m.children {
+                    walk_view_expr(mc, on_node)
+                }
+            }
+        },
+        ViewExpr.If { then_branch, else_branch, .. } => {
+            for child in then_branch {
+                walk_view_expr(child, on_node)
+            }
+            for child in else_branch {
+                walk_view_expr(child, on_node)
+            }
+        },
+        ViewExpr.Switch { cases, .. } => {
+            for c in cases {
+                for child in c.body {
+                    walk_view_expr(child, on_node)
+                }
+            }
+        },
+        ViewExpr.ForEach { body, .. } => {
+            for child in body {
+                walk_view_expr(child, on_node)
+            }
+        },
+        ViewExpr.Hole { .. } => {},
+    }
+}
+
+/// Collect summary facts (emitted events, typed holes, node counts) in one single traversal.
+pub fn summarize_view_body(nodes: [ViewExpr]) -> ViewWalkSummary {
+    let summary = ViewWalkSummary {
+        emitted_events: [],
+        holes: [],
+        control_count: 0u64,
+        modifier_count: 0u64,
+    }
+    collect_summary_list(nodes, mut summary)
+    summary
+}
+
+fn collect_summary_list(nodes: [ViewExpr], mut summary: ViewWalkSummary) {
+    for node in nodes {
+        collect_summary_node(node, mut summary)
+    }
+}
+
+fn collect_summary_node(node: ViewExpr, mut summary: ViewWalkSummary) {
+    match node {
+        ViewExpr.Control { args, emits_event, children, modifiers, .. } => {
+            summary.control_count = summary.control_count + 1u64
+            if emits_event is .Some(ev) {
+                if !summary.emitted_events.contains(ev) {
+                    summary.emitted_events.push(ev.clone())
+                }
+            }
+            for a in args {
+                collect_value_holes(a.value, mut summary)
+            }
+            for m in modifiers {
+                summary.modifier_count = summary.modifier_count + 1u64
+                for ma in m.args {
+                    collect_value_holes(ma.value, mut summary)
+                }
+                collect_summary_list(m.children, mut summary)
+            }
+            collect_summary_list(children, mut summary)
+        },
+        ViewExpr.If { condition, then_branch, else_branch, .. } => {
+            collect_value_holes(condition, mut summary)
+            collect_summary_list(then_branch, mut summary)
+            collect_summary_list(else_branch, mut summary)
+        },
+        ViewExpr.Switch { subject, cases, .. } => {
+            collect_value_holes(subject, mut summary)
+            for c in cases {
+                collect_summary_list(c.body, mut summary)
+            }
+        },
+        ViewExpr.ForEach { collection, body, .. } => {
+            collect_value_holes(collection, mut summary)
+            collect_summary_list(body, mut summary)
+        },
+        ViewExpr.Hole { hole, .. } => {
+            summary.holes.push(hole.clone())
+        },
+    }
+}
+
+fn collect_value_holes(val: ViewValueExpr, mut summary: ViewWalkSummary) {
+    match val {
+        ViewValueExpr.Hole { hole } => { summary.holes.push(hole.clone()) },
+        ViewValueExpr.Call { args, .. } => {
+            for a in args {
+                collect_value_holes(a.value, mut summary)
+            }
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,139 @@
+/// Blood-native repository invariant verifier (zero regexes, zero shell hacks).
+/// Enforces:
+/// 1. Zero stringly-typed IR discriminator fields (`kind/type/status/role/op: str`) outside decode/.
+/// 2. Zero raw `"E_*"` / `"W_*"` diagnostic literals outside packages/core/src/diagnostic.blood.
+/// 3. Zero prefix-guessed providers (`Preview*`/`Mock*`) or `run_${` magic parameters.
+/// 4. Zero drift between generated docs (docs/ERROR_CODES.md, skills/stebe/SKILL.md) and stebe.core.
+namespace stebe.repo_check
+
+struct RepoViolation {
+    path: str
+    line: u64
+    detail: str
+}
+
+fn check_blood_file(path: str, content: str, mut violations: Vec<RepoViolation>) {
+    let is_diagnostic_owner = path.ends_with("packages/core/src/diagnostic.blood")
+    let is_decoder = path.contains("/decode/")
+    let is_test = path.ends_with("_tests.blood")
+    let lines = content.lines()
+    let ln: u64 = 1u64
+
+    for raw in lines {
+        let trimmed = raw.trim()
+        if !trimmed.starts_with("//") {
+            // 1. Ban stringly discriminator fields outside decode/
+            if !is_decoder && !is_test {
+                if trimmed.ends_with("kind: str") || trimmed.ends_with("type: str")
+                    || trimmed.ends_with("status: str") || trimmed.ends_with("role: str")
+                    || trimmed.ends_with("op: str") {
+                    violations.push(RepoViolation {
+                        path: path.clone(),
+                        line: ln,
+                        detail: "Stringly discriminator field `${trimmed}` forbidden; use a closed enum.",
+                    })
+                }
+            }
+            // 2. Ban raw E_* / W_* diagnostic strings outside diagnostic.blood
+            if !is_diagnostic_owner && !is_test {
+                if trimmed.contains("\"E_") || trimmed.contains("\"W_") {
+                    violations.push(RepoViolation {
+                        path: path.clone(),
+                        line: ln,
+                        detail: "Raw diagnostic string literal outside diagnostic.blood; use DiagnosticCode enum.",
+                    })
+                }
+            }
+            // 3. Ban prefix-guessed providers and hidden run_<req> conventions
+            if !is_test {
+                if trimmed.contains("starts_with(\"Preview") || trimmed.contains("starts_with(\"Mock")
+                    || trimmed.contains("run_$${") {
+                    violations.push(RepoViolation {
+                        path: path.clone(),
+                        line: ln,
+                        detail: "Magic string prefix/convention forbidden by AGENTS.md zero-stringly law.",
+                    })
+                }
+            }
+        }
+        ln = ln + 1u64
+    }
+}
+
+fn scan_blood_dir(dir: str, mut violations: Vec<RepoViolation>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(dir)? { return }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.name.ends_with(".blood") {
+            let text = std.sys.Fs.read_text(full)?
+            check_blood_file(full, text, mut violations)
+        } else if !e.name.starts_with(".") && e.name != "target" {
+            let sub = try std.sys.Fs.list(full)
+            if sub is .Ok(_) {
+                scan_blood_dir(full, mut violations)?
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let violations: Vec<RepoViolation> = []
+        scan_blood_dir("packages", mut violations)?
+
+        // Drift checks for generated documentation
+        let expected_errors = stebe.core.generate_error_codes_markdown()
+        if std.sys.Fs.exists("docs/ERROR_CODES.md")? {
+            let actual_errors = std.sys.Fs.read_text("docs/ERROR_CODES.md")?
+            if actual_errors != expected_errors {
+                violations.push(RepoViolation {
+                    path: "docs/ERROR_CODES.md",
+                    line: 1u64,
+                    detail: "docs/ERROR_CODES.md drifted from DiagnosticCode enum; run `stebe gen-docs`.",
+                })
+            }
+        } else {
+            violations.push(RepoViolation {
+                path: "docs/ERROR_CODES.md",
+                line: 1u64,
+                detail: "docs/ERROR_CODES.md is missing; run `stebe gen-docs`.",
+            })
+        }
+
+        let expected_skill = stebe.core.generate_skill_markdown()
+        if std.sys.Fs.exists("skills/stebe/SKILL.md")? {
+            let actual_skill = std.sys.Fs.read_text("skills/stebe/SKILL.md")?
+            if actual_skill != expected_skill {
+                violations.push(RepoViolation {
+                    path: "skills/stebe/SKILL.md",
+                    line: 1u64,
+                    detail: "skills/stebe/SKILL.md drifted from guide.blood; run `stebe gen-docs`.",
+                })
+            }
+        } else {
+            violations.push(RepoViolation {
+                path: "skills/stebe/SKILL.md",
+                line: 1u64,
+                detail: "skills/stebe/SKILL.md is missing; run `stebe gen-docs`.",
+            })
+        }
+
+        if violations.is_empty() {
+            std.sys.Stdio.write_out("ok: stebe repo-check passed (0 stringly violations, 0 doc drift)\n")?
+            return 0u8
+        }
+
+        let out = std.bytes.Bytes.new()
+        for v in violations {
+            out.push_str(v.path)
+            out.push_byte(58u8)
+            out.push_u64(v.line)
+            out.push_str(": ")
+            out.push_str(v.detail)
+            out.push_byte(10u8)
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        1u8
+    }
+}

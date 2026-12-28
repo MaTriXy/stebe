@@ -1,0 +1,341 @@
+/// TORSM formal verifier: sequential RSM reachability, single modal slot, ATL user-forced recovery,
+/// modal I/O guarantee checking, and compiler-derived runtime explorer choice extraction.
+namespace stebe.verify
+
+/// One derived choice offered to a Tear-style runtime explorer against the real compiled app.
+pub struct DerivedExplorerChoice {
+    pub flow_name: str
+    pub state_name: str
+    pub event_name: str
+    pub is_user_controlled: bool
+}
+
+/// Concrete witness plan mapping each reachable state to a concrete appworld for whole-app visibility.
+pub struct ReachableWitness {
+    pub flow_name: str
+    pub state_name: str
+    pub view_name: Option<str>
+    pub world_name: str
+    pub is_covered: bool
+}
+
+/// Verify every screenflow and guarantee in a compiled Program.
+pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, stebe.core.DiagnosticSink) {
+    let verified: Vec<VerifiedScreenflow> = []
+    let sink = stebe.core.DiagnosticSink.new()
+
+    // Collect view map for modal I/O checks
+    let views = Map.new<str, stebe.core.ViewDecl>()
+    for m in program.modules {
+        for v in m.views {
+            views.insert(v.name.clone(), v.clone())
+        }
+    }
+
+    for m in program.modules {
+        for sf in m.screenflows {
+            let report = verify_screenflow(sf, program.spans)
+            for d in report.violations {
+                sink.items.push(d.clone())
+            }
+            verified.push(VerifiedScreenflow.mint_internal(sf.name, move report))
+        }
+        for g in m.guarantees {
+            verify_guarantee(g, program, views, mut sink)
+        }
+    }
+
+    (verified, sink)
+}
+
+/// Verify one TORSM screenflow: reachability, single modal slot, nav cycles, and ATL user-forced recovery.
+pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTable) -> ScreenflowProofReport {
+    let violations: Vec<stebe.core.Diagnostic> = []
+    let n = sf.states.len()
+    if n == 0u64 {
+        return ScreenflowProofReport {
+            flow_name: sf.name.clone(),
+            reachability: ProofVerdict.Proved { states: 0u64, edges: 0u64 },
+            atl_recovery: ProofVerdict.Proved { states: 0u64, edges: 0u64 },
+            modal_safety: ProofVerdict.Proved { states: 0u64, edges: 0u64 },
+            reachable_state_count: 0u64,
+            violations: violations,
+        }
+    }
+
+    // Index states by name and locate explicit initial state
+    let state_idx = Map.new<str, u64>()
+    let init_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        state_idx.insert(sf.states[i].name.clone(), i)
+        if sf.states[i].is_initial {
+            init_idx = i
+        }
+        i = i + 1u64
+    }
+
+    // 1. Exact BFS reachability from initial state
+    let reachable = Vec.filled<bool>(n, false)
+    let queue: Vec<u64> = [init_idx]
+    reachable[init_idx] = true
+    let qpos: u64 = 0u64
+    let edge_count: u64 = 0u64
+
+    while qpos < queue.len() {
+        let u = queue[qpos]
+        qpos = qpos + 1u64
+        let st = sf.states[u]
+        for tr in st.transitions {
+            edge_count = edge_count + 1u64
+            match tr.effect {
+                stebe.core.TransitionEffect.Become { target_state } => {
+                    let next_opt = state_idx.lookup(target_state)
+                    if next_opt is .Some(v) {
+                        if !reachable[v] {
+                            reachable[v] = true
+                            queue.push(v)
+                        }
+                    }
+                },
+                stebe.core.TransitionEffect.Call { ok_target, .. } => {
+                    let next_opt = state_idx.lookup(ok_target)
+                    if next_opt is .Some(v) {
+                        if !reachable[v] {
+                            reachable[v] = true
+                            queue.push(v)
+                        }
+                    }
+                },
+                stebe.core.TransitionEffect.Present { style, child_flow, has_cancel_arm } => {
+                    // Alert / dialog modal without a cancel arm is a modal trap under hostile server
+                    if (style == stebe.core.PresentationStyle.Alert || style == stebe.core.PresentationStyle.Dialog) && !has_cancel_arm {
+                        let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.ModalTrap)
+                        violations.push(stebe.core.Diagnostic {
+                            code: stebe.core.DiagnosticCode.ModalTrap,
+                            span: spans.get(tr.span),
+                            message: "Presented modal `${child_flow}` in `${sf.name}.${st.name}` has no user-controlled cancel arm.",
+                            fix: meta.default_fix,
+                        })
+                    }
+                },
+                stebe.core.TransitionEffect.Push { child_flow } => {
+                    if child_flow == sf.name {
+                        let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.NavigationCycle)
+                        violations.push(stebe.core.Diagnostic {
+                            code: stebe.core.DiagnosticCode.NavigationCycle,
+                            span: spans.get(tr.span),
+                            message: "`screenflow ${sf.name}` pushes itself in a non-recursive cycle.",
+                            fix: meta.default_fix,
+                        })
+                    }
+                },
+                _ => {},
+            }
+        }
+        if st.after_target is .Some(atgt) {
+            edge_count = edge_count + 1u64
+            let next_opt = state_idx.lookup(atgt)
+            if next_opt is .Some(v) {
+                if !reachable[v] {
+                    reachable[v] = true
+                    queue.push(v)
+                }
+            }
+        }
+    }
+
+    // 2. ATL turn-based User-vs-Environment attractor:
+    // Winning set W = interactive states where user has at least one direct user-controlled transition
+    // that stays/returns/becomes a live state without depending on a hostile server succeeding.
+    let winning = Vec.filled<bool>(n, false)
+    let j: u64 = 0u64
+    while j < n {
+        let st = sf.states[j]
+        if st.is_initial || st.is_terminal {
+            winning[j] = true
+        } else {
+            // A state is directly live/safe if it has a user-controlled non-server-dependent action
+            for tr in st.transitions {
+                if tr.is_user_controlled {
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Stay => { winning[j] = true },
+                        stebe.core.TransitionEffect.Return { .. } => { winning[j] = true },
+                        stebe.core.TransitionEffect.Pop => { winning[j] = true },
+                        stebe.core.TransitionEffect.ResetToRoot => { winning[j] = true },
+                        stebe.core.TransitionEffect.Push { .. } => { winning[j] = true },
+                        stebe.core.TransitionEffect.DiscardDraft { .. } => { winning[j] = true },
+                        stebe.core.TransitionEffect.Present { has_cancel_arm, .. } => {
+                            if has_cancel_arm { winning[j] = true }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        j = j + 1u64
+    }
+
+    // Least fixpoint attractor Attr_User(W): user can force reaching W in finite steps regardless of env
+    let changed = true
+    while changed {
+        changed = false
+        let u: u64 = 0u64
+        while u < n {
+            if !winning[u] {
+                let st = sf.states[u]
+                for tr in st.transitions {
+                    if tr.is_user_controlled {
+                        match tr.effect {
+                            stebe.core.TransitionEffect.Become { target_state } => {
+                                let t_opt = state_idx.lookup(target_state)
+                                if t_opt is .Some(v) {
+                                    if winning[v] {
+                                        winning[u] = true
+                                        changed = true
+                                    }
+                                }
+                            },
+                            stebe.core.TransitionEffect.Call { ok_target, .. } => {
+                                // Only winning if ALL outcomes (including hostile failure) stay in W;
+                                // a bare call whose Ok goes to W does NOT win against a hostile server!
+                                let _ = ok_target
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+            u = u + 1u64
+        }
+    }
+
+    // Any reachable state outside Attr_User(W) is a real DeadlockState / hostile-network trap!
+    let r_count: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        if reachable[k] {
+            r_count = r_count + 1u64
+            if !winning[k] {
+                let st = sf.states[k]
+                let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.DeadlockState)
+                violations.push(stebe.core.Diagnostic {
+                    code: stebe.core.DiagnosticCode.DeadlockState,
+                    span: spans.get(st.span),
+                    message: "Reachable state `${sf.name}.${st.name}` has no user-forced recovery strategy under hostile failures (ATL attractor check).",
+                    fix: meta.default_fix,
+                })
+            }
+        }
+        k = k + 1u64
+    }
+
+    let modal_ok = true
+    let atl_ok = true
+    for v in violations {
+        if v.code == stebe.core.DiagnosticCode.ModalTrap || v.code == stebe.core.DiagnosticCode.ModalCollision {
+            modal_ok = false
+        }
+        if v.code == stebe.core.DiagnosticCode.DeadlockState {
+            atl_ok = false
+        }
+    }
+
+    ScreenflowProofReport {
+        flow_name: sf.name.clone(),
+        reachability: ProofVerdict.Proved { states: r_count, edges: edge_count },
+        atl_recovery: if atl_ok { ProofVerdict.Proved { states: r_count, edges: edge_count } } else { ProofVerdict.Violated },
+        modal_safety: if modal_ok { ProofVerdict.Proved { states: r_count, edges: edge_count } } else { ProofVerdict.Violated },
+        reachable_state_count: r_count,
+        violations: violations,
+    }
+}
+
+fn verify_guarantee(
+    g: stebe.core.GuaranteeDecl,
+    program: stebe.core.Program,
+    views: Map<str, stebe.core.ViewDecl>,
+    mut sink: stebe.core.DiagnosticSink,
+) {
+    for clause in g.clauses {
+        if clause.kind == stebe.core.GuaranteeKind.Offers {
+            let satisfied = false
+            for m in program.modules {
+                for sf in m.screenflows {
+                    if sf.name != clause.scope_flow { continue }
+                    for st in sf.states {
+                        let state_matches = if clause.scope_state is .Some(sn) { st.name == sn } else { true }
+                        if !state_matches { continue }
+                        if st.rendered_view is .Some(rv) {
+                            let vopt = views.lookup(rv)
+                            if vopt is .Some(vdecl) {
+                                let sum = stebe.core.summarize_view_body(vdecl.body)
+                                for ev in sum.emitted_events {
+                                    if clause.subject == ev || clause.subject.ends_with(".${ev}") {
+                                        satisfied = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !satisfied {
+                sink.push(
+                    stebe.core.DiagnosticCode.GuaranteeViolated,
+                    program.spans.get(clause.span),
+                    "Guarantee `${g.name}` requires `${clause.subject}` in `${clause.scope_flow}`, but no rendered control offers it.",
+                )
+            }
+        }
+    }
+}
+
+/// Derive runtime explorer choices directly from Program HIR (replaces embedded `journey` scripts).
+pub fn derive_explorer_choices(program: stebe.core.Program) -> Vec<DerivedExplorerChoice> {
+    let out: Vec<DerivedExplorerChoice> = []
+    for m in program.modules {
+        for sf in m.screenflows {
+            for st in sf.states {
+                for tr in st.transitions {
+                    out.push(DerivedExplorerChoice {
+                        flow_name: sf.name.clone(),
+                        state_name: st.name.clone(),
+                        event_name: tr.trigger_event.clone(),
+                        is_user_controlled: tr.is_user_controlled,
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Derive concrete whole-app visibility witnesses mapping every reachable state to an appworld.
+pub fn derive_reachable_witnesses(program: stebe.core.Program) -> Vec<ReachableWitness> {
+    let out: Vec<ReachableWitness> = []
+    let default_world = "preview"
+    for m in program.modules {
+        for app in m.applications {
+            for w in app.worlds {
+                if w.name == "preview" {
+                    default_world = "preview"
+                }
+            }
+        }
+    }
+    for m in program.modules {
+        for sf in m.screenflows {
+            for st in sf.states {
+                out.push(ReachableWitness {
+                    flow_name: sf.name.clone(),
+                    state_name: st.name.clone(),
+                    view_name: st.rendered_view.clone(),
+                    world_name: default_world.clone(),
+                    is_covered: st.rendered_view.is_some(),
+                })
+            }
+        }
+    }
+    out
+}

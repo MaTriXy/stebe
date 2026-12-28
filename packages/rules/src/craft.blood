@@ -1,0 +1,191 @@
+/// Ring 3 configurable craft, Modem discoverability, design-system bloat, and HIG policy lints.
+/// Strictly separated from Ring 0 soundness so distinctive designs are never blocked by taste rules.
+namespace stebe.rules
+
+@derive(Copy, Eq)
+pub struct CraftPolicyConfig {
+    pub enforce_modem_naming: bool
+    pub enforce_doc_comments: bool
+    pub enforce_design_bloat_cap: bool
+    pub max_design_tokens_per_system: u64
+    pub enforce_metadata_cramming: bool
+    pub enforce_hidden_action_check: bool
+}
+
+pub fn CraftPolicyConfig.default() -> CraftPolicyConfig {
+    CraftPolicyConfig {
+        enforce_modem_naming: true,
+        enforce_doc_comments: true,
+        enforce_design_bloat_cap: true,
+        max_design_tokens_per_system: 64u64,
+        enforce_metadata_cramming: true,
+        enforce_hidden_action_check: true,
+    }
+}
+
+fn is_generic_single_word_export(name: str) -> bool {
+    name == "View" || name == "Detail" || name == "List" || name == "Item"
+        || name == "Data" || name == "State" || name == "Error" || name == "Config"
+        || name == "Helper" || name == "Manager" || name == "Model" || name == "Row"
+        || name == "Card" || name == "Sheet" || name == "Flow"
+}
+
+/// Evaluate all enabled Ring 3 policy lints over an immutable compiled Program.
+pub fn check_craft_rules(program: stebe.core.Program, config: CraftPolicyConfig) -> stebe.core.DiagnosticSink {
+    let sink = stebe.core.DiagnosticSink.new()
+
+    for m in program.modules {
+        // 1. Modem naming & /// contract doc checks on exported symbols
+        for v in m.views {
+            if v.is_exported {
+                if config.enforce_modem_naming && is_generic_single_word_export(v.name) {
+                    sink.push(
+                        stebe.core.DiagnosticCode.GenericExportName,
+                        program.spans.get(v.span),
+                        "Exported view `${v.name}` is too generic for ripgrep discovery; use a domain-qualified name.",
+                    )
+                }
+                if config.enforce_doc_comments && v.doc.is_none() {
+                    sink.push(
+                        stebe.core.DiagnosticCode.MissingDocComment,
+                        program.spans.get(v.span),
+                        "Exported view `${v.name}` is missing a one-line `///` contract comment.",
+                    )
+                }
+            }
+            if config.enforce_hidden_action_check {
+                check_hidden_actions_in_view(v, program.spans, mut sink)
+            }
+        }
+
+        for sf in m.screenflows {
+            if sf.is_exported {
+                if config.enforce_modem_naming && is_generic_single_word_export(sf.name) {
+                    sink.push(
+                        stebe.core.DiagnosticCode.GenericExportName,
+                        program.spans.get(sf.span),
+                        "Exported screenflow `${sf.name}` is too generic for ripgrep discovery.",
+                    )
+                }
+                if config.enforce_doc_comments && sf.doc.is_none() {
+                    sink.push(
+                        stebe.core.DiagnosticCode.MissingDocComment,
+                        program.spans.get(sf.span),
+                        "Exported screenflow `${sf.name}` is missing a one-line `///` contract comment.",
+                    )
+                }
+            }
+        }
+
+        // 2. Design-system bloat meta-lint (flags token explosion and duplicate token values)
+        if config.enforce_design_bloat_cap {
+            for ds in m.design_systems {
+                if ds.entries.len() > config.max_design_tokens_per_system {
+                    sink.push(
+                        stebe.core.DiagnosticCode.DesignSystemBloat,
+                        program.spans.get(ds.span),
+                        "`designsystem ${ds.name}` defines ${ds.entries.len()} tokens (cap ${config.max_design_tokens_per_system}); consolidate shared tokens.",
+                    )
+                }
+                let seen_colors = Set.new<str>()
+                for e in ds.entries {
+                    if e.category == stebe.core.TokenCategory.Color && e.primary_value.starts_with("#") {
+                        let key = "${e.primary_value}|${e.dark_value ?? ""}"
+                        if !seen_colors.insert(key) {
+                            sink.push(
+                                stebe.core.DiagnosticCode.DesignSystemBloat,
+                                program.spans.get(e.span),
+                                "Colour token `${e.name}` duplicates an existing colour pair in `${ds.name}`.",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Duplicate viewstyle check
+        let style_sigs = Set.new<str>()
+        for vs in m.view_styles {
+            let sig = "${vs.type_token ?? ""}|${vs.color_token ?? ""}|${vs.fill_token ?? ""}|${vs.radius_token ?? ""}|${vs.min_hit_token ?? ""}"
+            if !style_sigs.insert(sig) {
+                sink.push(
+                    stebe.core.DiagnosticCode.DuplicateStyleRole,
+                    program.spans.get(vs.span),
+                    "`viewstyle ${vs.name}` duplicates an existing style definition.",
+                )
+            }
+        }
+
+        // 4. Metadata cramming / middle-dot lint in copydeck entries
+        if config.enforce_metadata_cramming {
+            for cd in m.copy_decks {
+                for e in cd.entries {
+                    if e.template.contains("·") || e.template.contains("•") {
+                        sink.push(
+                            stebe.core.DiagnosticCode.MetadataCramming,
+                            program.spans.get(e.span),
+                            "Copy entry `${cd.name}.${e.key}` joins fields with a middle-dot/bullet separator; use structured layout views.",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    sink
+}
+
+fn check_hidden_actions_in_view(v: stebe.core.ViewDecl, spans: stebe.core.SpanTable, mut sink: stebe.core.DiagnosticSink) {
+    let direct_events = Set.new<str>()
+    let hidden_events: Vec<(str, stebe.core.SpanId)> = []
+    collect_action_visibility(v.body, false, mut direct_events, mut hidden_events)
+    for pair in hidden_events {
+        let (ev_name, sp) = pair
+        if !direct_events.contains(ev_name) {
+            sink.push(
+                stebe.core.DiagnosticCode.HiddenPrimaryAction,
+                spans.get(sp),
+                "Action `${ev_name}` in `${v.name}` is reachable only inside swipeActions or contextMenu.",
+            )
+        }
+    }
+}
+
+fn collect_action_visibility(
+    nodes: [stebe.core.ViewExpr],
+    in_hidden: bool,
+    mut direct_events: Set<str>,
+    mut hidden_events: Vec<(str, stebe.core.SpanId)>,
+) {
+    for node in nodes {
+        match node {
+            stebe.core.ViewExpr.Control { emits_event, children, modifiers, span, .. } => {
+                if emits_event is .Some(ev) {
+                    if in_hidden {
+                        hidden_events.push((ev.clone(), span))
+                    } else {
+                        let _ = direct_events.insert(ev.clone())
+                    }
+                }
+                for m in modifiers {
+                    let mod_hidden = in_hidden || m.name == "swipeActions" || m.name == "contextMenu"
+                    collect_action_visibility(m.children, mod_hidden, mut direct_events, mut hidden_events)
+                }
+                collect_action_visibility(children, in_hidden, mut direct_events, mut hidden_events)
+            },
+            stebe.core.ViewExpr.If { then_branch, else_branch, .. } => {
+                collect_action_visibility(then_branch, in_hidden, mut direct_events, mut hidden_events)
+                collect_action_visibility(else_branch, in_hidden, mut direct_events, mut hidden_events)
+            },
+            stebe.core.ViewExpr.Switch { cases, .. } => {
+                for c in cases {
+                    collect_action_visibility(c.body, in_hidden, mut direct_events, mut hidden_events)
+                }
+            },
+            stebe.core.ViewExpr.ForEach { body, .. } => {
+                collect_action_visibility(body, in_hidden, mut direct_events, mut hidden_events)
+            },
+            stebe.core.ViewExpr.Hole { .. } => {},
+        }
+    }
+}

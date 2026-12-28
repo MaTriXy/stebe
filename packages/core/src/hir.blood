@@ -1,0 +1,437 @@
+/// Immutable resolved High-Level Intermediate Representation (HIR) for Stebe.
+/// Zero stringly-typed discriminators: every node, type, transition, and hole is a closed enum.
+namespace stebe.core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ViewConformance {
+    View
+    Shape
+    Layout
+    ButtonStyle
+    ViewModifier
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PresentationStyle {
+    Sheet
+    Alert
+    Dialog
+    Popover
+    FullScreenCover
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AccessMode {
+    Direct
+    Menu
+    Swipe
+    Shortcut
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum InputPurpose {
+    FreeText
+    Username
+    ContactEmail
+    CurrentPassword
+    NewPassword
+    OneTimeCode
+    Decimal
+    Integer
+    Search
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TypedHoleKind {
+    Copy
+    Token
+    State
+    Effect
+    Navigation
+    View
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NumericDomain {
+    /// Free geometry math inside Shape, Canvas, Layout, Shader, or animation curves.
+    GeometryPt
+    /// Opaque design-system token boundary (Space, Radius, Stroke, HitTarget).
+    DesignToken
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TokenCategory {
+    Color
+    Surface
+    TypeStyle
+    Space
+    Radius
+    Stroke
+    HitTarget
+    Motion
+    Icon
+}
+
+/// Typed hole preserved verbatim from `stebe lift` until tightened by an agent or human.
+pub struct TypedHole {
+    pub kind: TypedHoleKind
+    pub payload: str
+    pub span: SpanId
+}
+
+/// One typed parameter on a view, copy entry, datastore member, or screenflow.
+pub struct ParamSpec {
+    pub name: str
+    pub type_name: str
+    pub is_binding: bool
+    pub is_commit: bool
+    pub span: SpanId
+}
+
+/// One design-system token entry.
+pub struct DesignTokenEntry {
+    pub category: TokenCategory
+    pub name: str
+    pub primary_value: str
+    pub dark_value: Option<str>
+    pub reduced_motion: Option<str>
+    pub numeric_value: Option<i64>
+    pub span: SpanId
+}
+
+pub struct DesignSystemDecl {
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub entries: Vec<DesignTokenEntry>
+    pub span: SpanId
+}
+
+/// Reusable visual style role composing tokens and typography hierarchy.
+pub struct ViewStyleDecl {
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub type_token: Option<str>
+    pub color_token: Option<str>
+    pub fill_token: Option<str>
+    pub radius_token: Option<str>
+    pub min_hit_token: Option<str>
+    pub span: SpanId
+}
+
+/// One entry in a simple copydeck (plain string, typed params, optional one/other plural).
+pub struct CopyEntryDecl {
+    pub key: str
+    pub params: Vec<ParamSpec>
+    pub template: str
+    pub plural_one: Option<str>
+    pub plural_other: Option<str>
+    pub span: SpanId
+}
+
+pub struct CopyDeckDecl {
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub entries: Vec<CopyEntryDecl>
+    pub span: SpanId
+}
+
+/// Closed typed failure enum returned by datastore or capability operations.
+pub struct FailureDecl {
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub cases: Vec<str>
+    pub span: SpanId
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StoreMemberKind {
+    Query
+    Command
+    Request
+}
+
+pub struct StoreMemberDecl {
+    pub kind: StoreMemberKind
+    pub name: str
+    pub params: Vec<ParamSpec>
+    pub return_type: Option<str>
+    /// Named closed `failure` enum OR inline narrowable failure set (`fails { Offline, Server }`).
+    pub failure_types: Vec<str>
+    pub span: SpanId
+}
+
+pub struct DataStoreDecl {
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub needs_caps: Vec<str>
+    pub members: Vec<StoreMemberDecl>
+    pub span: SpanId
+}
+
+pub struct CapabilityDecl {
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub members: Vec<StoreMemberDecl>
+    pub span: SpanId
+}
+
+/// One declared event emitted by a pure View.
+pub struct EmittedEventDecl {
+    pub name: str
+    pub from_collection: Option<str>
+    pub payload_type: Option<str>
+    pub span: SpanId
+}
+
+/// Typed call argument inside a SwiftUI view expression or modifier.
+pub struct ViewCallArg {
+    pub label: Option<str>
+    pub value: ViewValueExpr
+    pub span: SpanId
+}
+
+/// Closed expression AST for view arguments (zero raw unparsed expression strings).
+pub enum ViewValueExpr {
+    Ident { name: str, span: SpanId }
+    MemberPath { segments: Vec<str>, span: SpanId }
+    DotShorthand { name: str, span: SpanId }
+    BindingPath { segments: Vec<str>, span: SpanId }
+    StringLit { value: str, has_interpolation: bool, span: SpanId }
+    IntLit { value: i64, raw: str, span: SpanId }
+    FloatLit { raw: str, span: SpanId }
+    HexColor { raw: str, span: SpanId }
+    BoolLit { value: bool, span: SpanId }
+    NilLit { span: SpanId }
+    KeyPath { segments: Vec<str>, span: SpanId }
+    Call { callee: Vec<str>, args: Vec<ViewCallArg>, span: SpanId }
+    Hole { hole: TypedHole }
+    Unknown { span: SpanId }
+}
+
+/// One SwiftUI modifier attached to a view node.
+pub struct ViewModifierCall {
+    pub name: str
+    pub args: Vec<ViewCallArg>
+    pub children: Vec<ViewExpr>
+    pub span: SpanId
+}
+
+/// Closed pure View tree IR (SwiftUI-verbatim constructs + typed holes).
+pub enum ViewExpr {
+    Control {
+        id: NodeId
+        name: str
+        args: Vec<ViewCallArg>
+        emits_event: Option<str>
+        children: Vec<ViewExpr>
+        modifiers: Vec<ViewModifierCall>
+        span: SpanId
+    }
+    If {
+        id: NodeId
+        condition: ViewValueExpr
+        then_branch: Vec<ViewExpr>
+        else_branch: Vec<ViewExpr>
+        span: SpanId
+    }
+    Switch {
+        id: NodeId
+        subject: ViewValueExpr
+        cases: Vec<ViewSwitchCase>
+        span: SpanId
+    }
+    ForEach {
+        id: NodeId
+        collection: ViewValueExpr
+        id_keypath: Option<ViewValueExpr>
+        item_name: str
+        body: Vec<ViewExpr>
+        span: SpanId
+    }
+    Hole {
+        id: NodeId
+        hole: TypedHole
+    }
+}
+
+pub struct ViewSwitchCase {
+    pub pattern: str
+    pub body: Vec<ViewExpr>
+    pub span: SpanId
+}
+
+/// Pure SwiftUI-verbatim View / Shape / Layout / ButtonStyle / ViewModifier declaration.
+pub struct ViewDecl {
+    pub id: ViewId
+    pub name: str
+    pub conformance: ViewConformance
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub inputs: Vec<ParamSpec>
+    pub emits: Vec<EmittedEventDecl>
+    pub body: Vec<ViewExpr>
+    pub span: SpanId
+}
+
+/// One state inside a TORSM screenflow.
+pub struct FlowStateDecl {
+    pub id: StateId
+    pub name: str
+    pub is_initial: bool
+    pub is_terminal: bool
+    pub payload_type: Option<str>
+    pub rendered_view: Option<str>
+    pub transitions: Vec<FlowTransitionDecl>
+    pub after_ms: Option<u64>
+    pub after_target: Option<str>
+    pub span: SpanId
+}
+
+/// Closed set of TORSM transition targets/effects.
+pub enum TransitionEffect {
+    Stay
+    Become { target_state: str }
+    Push { child_flow: str }
+    Pop
+    ResetToRoot
+    Return { value: Option<str> }
+    Present { style: PresentationStyle, child_flow: str, has_cancel_arm: bool }
+    Call {
+        store_name: str
+        operation_name: str
+        ok_target: str
+        handled_failures: Vec<str>
+        has_wildcard_err: bool
+    }
+    Notify { child_flow: str }
+    DiscardDraft { draft_name: str, next_state: Option<str> }
+}
+
+pub struct FlowTransitionDecl {
+    pub trigger_event: str
+    pub is_user_controlled: bool
+    pub effect: TransitionEffect
+    pub span: SpanId
+}
+
+pub struct FlowLocalDecl {
+    pub name: str
+    pub type_name: str
+    pub is_draft: bool
+    pub span: SpanId
+}
+
+/// Canonical TORSM screenflow declaration.
+pub struct ScreenflowDecl {
+    pub id: FlowId
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub params: Vec<ParamSpec>
+    pub return_type: Option<str>
+    pub needs_interfaces: Vec<str>
+    pub locals: Vec<FlowLocalDecl>
+    pub states: Vec<FlowStateDecl>
+    pub tabs: Vec<str>
+    pub has_link_handler: bool
+    pub span: SpanId
+}
+
+pub struct ProviderBinding {
+    pub interface_name: str
+    pub provider_name: str
+    pub span: SpanId
+}
+
+/// Deterministic world binding capabilities/datastores + validated seed.
+pub struct AppWorldDecl {
+    pub name: str
+    pub parent_world: Option<str>
+    pub seed_name: Option<str>
+    pub providers: Vec<ProviderBinding>
+    pub span: SpanId
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GuaranteeKind {
+    Offers
+    Shows
+    Preserves
+    Enters
+}
+
+pub struct GuaranteeClause {
+    pub kind: GuaranteeKind
+    pub scope_flow: str
+    pub scope_state: Option<str>
+    pub subject: str
+    pub access_mode: AccessMode
+    pub span: SpanId
+}
+
+pub struct GuaranteeDecl {
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub clauses: Vec<GuaranteeClause>
+    pub span: SpanId
+}
+
+pub struct SampleDataDecl {
+    pub name: str
+    pub proto_message: str
+    pub file_path: str
+    pub is_exported: bool
+    pub span: SpanId
+}
+
+pub struct ApplicationDecl {
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub root_flow: str
+    pub worlds: Vec<AppWorldDecl>
+    pub span: SpanId
+}
+
+/// One resolved module inside a Stebe Program.
+pub struct ModuleHir {
+    pub id: ModuleId
+    pub file: FileId
+    pub path: str
+    pub name: str
+    pub imports: Vec<str>
+    pub proto_imports: Vec<str>
+    pub sample_data: Vec<SampleDataDecl>
+    pub design_systems: Vec<DesignSystemDecl>
+    pub view_styles: Vec<ViewStyleDecl>
+    pub copy_decks: Vec<CopyDeckDecl>
+    pub failures: Vec<FailureDecl>
+    pub data_stores: Vec<DataStoreDecl>
+    pub capabilities: Vec<CapabilityDecl>
+    pub views: Vec<ViewDecl>
+    pub screenflows: Vec<ScreenflowDecl>
+    pub guarantees: Vec<GuaranteeDecl>
+    pub applications: Vec<ApplicationDecl>
+}
+
+/// Single immutable resolved Stebe program shared by verify, swift emit/lift, rules, and driver.
+pub struct Program {
+    pub modules: Vec<ModuleHir>
+    pub spans: SpanTable
+    pub file_paths: Vec<str>
+    pub line_indices: Vec<LineIndex>
+    pub semantic_digest: ContentDigest
+}
+
+/// Input source file handed to the pure compiler core (zero IO inside stebe.core).
+pub struct SourceFileInput {
+    pub path: str
+    pub source: str
+}

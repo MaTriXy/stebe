@@ -1,0 +1,319 @@
+/// Generated offline `stebe guide`, `stebe catalog --json`, `SKILL.md`, and agent map/sig/impact projections.
+/// Derived directly from compiler IR and definitions so docs never drift.
+namespace stebe.core
+
+pub fn guide_topics() -> Vec<str> {
+    ["overview", "language", "keywords", "views", "screenflows", "lift", "verification"]
+}
+
+pub fn render_guide_topic(topic: str) -> str {
+    if topic == "overview" || topic.is_empty() {
+        return std.text.join([
+            "Stebe guide (offline)",
+            "",
+            "Views are verbatim SwiftUI (`struct TaskListView: View`, `Shape`, `Layout`, `ButtonStyle`).",
+            "Non-view primitives use ripgrep-clean keywords (`stebe guide keywords`).",
+            "",
+            "Commands:",
+            "  stebe check [--json] DIR          Pure type, purity, and screenflow check",
+            "  stebe build DIR --out OUT         Verify and emit clean native SwiftUI",
+            "  stebe lift SWIFT_DIR --out OUT    Oneshot convert SwiftUI -> Stebe with typed holes",
+            "  stebe fmt [--check] DIR           Canonical idempotent CST formatter",
+            "  stebe map / sig / impact DIR      Whole-app text map, signatures, blast radius",
+            "  stebe catalog DIR [--json]        Index all exported /// contracts",
+            "  stebe guide [TOPIC]               Topics: overview, language, keywords, views, screenflows, lift, verification",
+            "",
+        ], "\n")
+    }
+    if topic == "keywords" {
+        return std.text.join([
+            "# Stebe Canonical Keywords (Modem Ripgrep-Clean Lexicon)",
+            "",
+            "  struct X: View     Pure SwiftUI-verbatim view (also Shape, Layout, ButtonStyle, ViewModifier)",
+            "  screenflow         Typed hierarchical state & navigation machine (sole stateful UI unit)",
+            "  designsystem       Checked tokens: color, type, space, radius, stroke, hitTarget, motion, icon",
+            "  viewstyle          Reusable visual role composing tokens and hierarchy",
+            "  copydeck           Typed UI copy with parameter interpolation & optional one/other plural",
+            "  datastore          Observable domain queries and write commands/requests",
+            "  capability         External OS/IO interface (Clock, Persistence, Network, ImageLoader)",
+            "  failure            Closed typed error enum returned by operations",
+            "  appworld           Deterministic capability/datastore binding + .textproto seed",
+            "  sampledata         Schema-validated .textproto fixture binding",
+            "  guarantee          Declarative product obligation (offers, shows, preserves, enters)",
+            "  application        Thin composition root naming root screenflow and appworlds",
+            "",
+        ], "\n")
+    }
+    if topic == "views" {
+        return std.text.join([
+            "# Pure SwiftUI-Verbatim Views",
+            "",
+            "- Write ordinary SwiftUI: `struct TaskListView: View`, `if`, `if let`, `switch`, `ForEach`, `List`, `Button`, `Shape`, `Canvas`, `Layout`.",
+            "- Zero capabilities in view position: `.task`, `.onAppear`, `@State`, `@AppStorage`, `.sheet`, `.alert` are rejected.",
+            "- Declare `emits { Open from tasks; NewTask; }` and attach `emit: Open` to controls.",
+            "- Dual numeric domains: free `Pt`/`Double` math inside `Shape`/`Canvas`/`Layout`; opaque `designsystem` tokens at view boundaries.",
+            "",
+        ], "\n")
+    }
+    if topic == "screenflows" {
+        return std.text.join([
+            "# TORSM Screenflows",
+            "",
+            "- Mark exactly one `initial state ...;` (declaration order is never semantic).",
+            "- Presentation lives at the call site: `present sheet`, `present alert`, `present dialog`, `present popover`, `present cover`.",
+            "- Every `call` must exhaustively match every case of its `failure` enum (no wildcard `Err(_)`).",
+            "- Owned `Draft<T>` locals require explicit commit or user `discard` on exit.",
+            "",
+        ], "\n")
+    }
+    if topic == "lift" {
+        return std.text.join([
+            "# Bidirectional SwiftUI <-> Stebe (`stebe lift`)",
+            "",
+            "- `stebe lift` parses any SwiftUI codebase via pinned SwiftSyntax without dropping comments or `#if` blocks.",
+            "- Missing contracts become explicit typed holes: `?copy(...)`, `?token(...)`, `?state(...)`, `?effect(...)`, `?nav(...)`, `?view(...)`.",
+            "- `stebe check --json` lists every remaining hole with a concrete fix; `stebe build` passes once 0 holes remain.",
+            "",
+        ], "\n")
+    }
+    if topic == "verification" {
+        return std.text.join([
+            "# Honest Verification Verdicts",
+            "",
+            "  Unrepresentable   Rejected by grammar, types, or capability ceiling",
+            "  Proved            Exhaustively verified on exact finite model (Blood pkg/verify)",
+            "  Bounded           Explored up to an explicit state/depth cap (never called Proved)",
+            "  Sampled           Randomized or differential evidence (never called Proved)",
+            "  Observed          Measured natively on real iOS Simulator captures",
+            "  Violated          Concrete minimal counterexample trace",
+            "",
+        ], "\n")
+    }
+    render_guide_topic("overview")
+}
+
+/// Generate the canonical skills/stebe/SKILL.md directly from compiler metadata (drift-tested).
+pub fn generate_skill_markdown() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("---\nname: stebe\ndescription: Write, verify, and lift native iOS UIs in Stebe.\n---\n\n")
+    out.push_str("<!-- GENERATED by `stebe gen-docs` from `packages/core/src/guide.blood`. Do not edit by hand; drift tests fail CI. -->\n\n")
+    out.push_str("# Stebe Skill\n\n")
+    out.push_str(render_guide_topic("overview"))
+    out.push_str("\n")
+    out.push_str(render_guide_topic("keywords"))
+    out.push_str("\n")
+    out.push_str(render_guide_topic("views"))
+    out.push_str("\n")
+    out.push_str(render_guide_topic("screenflows"))
+    out.push_str("\n")
+    out.push_str(render_guide_topic("lift"))
+    out.push_str("\nRegistered diagnostic codes: **")
+    out.push_u64(diagnostic_all_codes().len())
+    out.push_str("** (see `docs/ERROR_CODES.md`).\n")
+    out.to_str() ?? ""
+}
+
+/// Render a whole-app plain-text structural map for agents (zero source scanning needed).
+pub fn format_program_map(program: Program) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Stebe Program Map\n")
+    out.push_str("semantic_digest: ")
+    out.push_str(program.semantic_digest.to_hex())
+    out.push_byte(10u8)
+    for m in program.modules {
+        out.push_str("\nmodule ")
+        out.push_str(m.name)
+        out.push_str(" (")
+        out.push_str(m.path)
+        out.push_str(")\n")
+        for v in m.views {
+            out.push_str("  view ")
+            out.push_str(v.name)
+            if v.emits.len() > 0u64 {
+                out.push_str(" emits [")
+                let idx: u64 = 0u64
+                while idx < v.emits.len() {
+                    if idx > 0u64 { out.push_str(", ") }
+                    out.push_str(v.emits[idx].name)
+                    idx = idx + 1u64
+                }
+                out.push_byte(93u8)
+            }
+            out.push_byte(10u8)
+        }
+        for sf in m.screenflows {
+            out.push_str("  screenflow ")
+            out.push_str(sf.name)
+            out.push_byte(10u8)
+            for st in sf.states {
+                out.push_str("    state ")
+                if st.is_initial { out.push_str("[initial] ") }
+                out.push_str(st.name)
+                if st.rendered_view is .Some(rv) {
+                    out.push_str(" -> view ")
+                    out.push_str(rv)
+                }
+                out.push_byte(10u8)
+                for tr in st.transitions {
+                    out.push_str("      on ")
+                    out.push_str(tr.trigger_event)
+                    out.push_str(" -> ")
+                    match tr.effect {
+                        TransitionEffect.Stay => out.push_str("stay"),
+                        TransitionEffect.Become { target_state } => { out.push_str("become "); out.push_str(target_state) },
+                        TransitionEffect.Push { child_flow } => { out.push_str("push "); out.push_str(child_flow) },
+                        TransitionEffect.Pop => out.push_str("pop"),
+                        TransitionEffect.ResetToRoot => out.push_str("resetToRoot"),
+                        TransitionEffect.Return { .. } => out.push_str("return"),
+                        TransitionEffect.Present { child_flow, .. } => { out.push_str("present "); out.push_str(child_flow) },
+                        TransitionEffect.Call { store_name, operation_name, .. } => {
+                            out.push_str("call "); out.push_str(store_name); out.push_byte(46u8); out.push_str(operation_name)
+                        },
+                        TransitionEffect.Notify { child_flow } => { out.push_str("notify "); out.push_str(child_flow) },
+                        TransitionEffect.DiscardDraft { draft_name, .. } => { out.push_str("discard "); out.push_str(draft_name) },
+                    }
+                    out.push_byte(10u8)
+                }
+            }
+        }
+        for app in m.applications {
+            out.push_str("  application ")
+            out.push_str(app.name)
+            out.push_str(" root=")
+            out.push_str(app.root_flow)
+            out.push_str(" worlds=[")
+            let wi: u64 = 0u64
+            while wi < app.worlds.len() {
+                if wi > 0u64 { out.push_str(", ") }
+                out.push_str(app.worlds[wi].name)
+                wi = wi + 1u64
+            }
+            out.push_str("]\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Render exported signature index for fast agent navigation (`stebe sig`).
+pub fn format_program_sig(program: Program) -> str {
+    let out = std.bytes.Bytes.new()
+    for m in program.modules {
+        for ds in m.design_systems {
+            if ds.is_exported { out.push_str("designsystem "); out.push_str(m.name); out.push_byte(46u8); out.push_str(ds.name); out.push_byte(10u8) }
+        }
+        for vs in m.view_styles {
+            if vs.is_exported { out.push_str("viewstyle "); out.push_str(m.name); out.push_byte(46u8); out.push_str(vs.name); out.push_byte(10u8) }
+        }
+        for cd in m.copy_decks {
+            if cd.is_exported { out.push_str("copydeck "); out.push_str(m.name); out.push_byte(46u8); out.push_str(cd.name); out.push_byte(10u8) }
+        }
+        for f in m.failures {
+            if f.is_exported { out.push_str("failure "); out.push_str(m.name); out.push_byte(46u8); out.push_str(f.name); out.push_byte(10u8) }
+        }
+        for st in m.data_stores {
+            if st.is_exported { out.push_str("datastore "); out.push_str(m.name); out.push_byte(46u8); out.push_str(st.name); out.push_byte(10u8) }
+        }
+        for cap in m.capabilities {
+            if cap.is_exported { out.push_str("capability "); out.push_str(m.name); out.push_byte(46u8); out.push_str(cap.name); out.push_byte(10u8) }
+        }
+        for v in m.views {
+            if v.is_exported { out.push_str("view "); out.push_str(m.name); out.push_byte(46u8); out.push_str(v.name); out.push_byte(10u8) }
+        }
+        for sf in m.screenflows {
+            if sf.is_exported { out.push_str("screenflow "); out.push_str(m.name); out.push_byte(46u8); out.push_str(sf.name); out.push_byte(10u8) }
+        }
+        for g in m.guarantees {
+            if g.is_exported { out.push_str("guarantee "); out.push_str(m.name); out.push_byte(46u8); out.push_str(g.name); out.push_byte(10u8) }
+        }
+        for a in m.applications {
+            if a.is_exported { out.push_str("application "); out.push_str(m.name); out.push_byte(46u8); out.push_str(a.name); out.push_byte(10u8) }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute reverse-dependency blast radius for any view, screenflow, or datastore symbol (`stebe impact`).
+pub fn format_symbol_impact(program: Program, symbol: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("impact ")
+    out.push_str(symbol)
+    out.push_byte(10u8)
+    let callers: u64 = 0u64
+    for m in program.modules {
+        for sf in m.screenflows {
+            let hit = sf.needs_interfaces.contains(symbol)
+            for st in sf.states {
+                if st.rendered_view is .Some(rv) {
+                    if rv == symbol { hit = true }
+                }
+                for tr in st.transitions {
+                    match tr.effect {
+                        TransitionEffect.Push { child_flow } => { if child_flow == symbol { hit = true } },
+                        TransitionEffect.Present { child_flow, .. } => { if child_flow == symbol { hit = true } },
+                        TransitionEffect.Call { store_name, .. } => { if store_name == symbol { hit = true } },
+                        _ => {},
+                    }
+                }
+            }
+            if hit {
+                callers = callers + 1u64
+                out.push_str("  affected screenflow ")
+                out.push_str(m.name)
+                out.push_byte(46u8)
+                out.push_str(sf.name)
+                out.push_byte(10u8)
+            }
+        }
+    }
+    out.push_str("total_affected: ")
+    out.push_u64(callers)
+    out.push_byte(10u8)
+    out.to_str() ?? ""
+}
+
+/// Machine-readable JSON catalog indexing all exported symbols and their `///` doc contracts.
+pub fn format_catalog_json(program: Program) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":1,\"symbols\":[")
+    let first = true
+    for m in program.modules {
+        for v in m.views {
+            if !v.is_exported { continue }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("{\"kind\":\"view\",\"module\":")
+            push_json_escaped(mut out, m.name)
+            out.push_str(",\"name\":")
+            push_json_escaped(mut out, v.name)
+            out.push_str(",\"doc\":")
+            push_json_escaped(mut out, v.doc ?? "")
+            out.push_byte(125u8)
+        }
+        for sf in m.screenflows {
+            if !sf.is_exported { continue }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("{\"kind\":\"screenflow\",\"module\":")
+            push_json_escaped(mut out, m.name)
+            out.push_str(",\"name\":")
+            push_json_escaped(mut out, sf.name)
+            out.push_str(",\"doc\":")
+            push_json_escaped(mut out, sf.doc ?? "")
+            out.push_byte(125u8)
+        }
+        for cd in m.copy_decks {
+            if !cd.is_exported { continue }
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str("{\"kind\":\"copydeck\",\"module\":")
+            push_json_escaped(mut out, m.name)
+            out.push_str(",\"name\":")
+            push_json_escaped(mut out, cd.name)
+            out.push_str(",\"doc\":")
+            push_json_escaped(mut out, cd.doc ?? "")
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str("]}\n")
+    out.to_str() ?? "{}\n"
+}

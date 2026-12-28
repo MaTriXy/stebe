@@ -1,0 +1,715 @@
+/// Pure immutable lowering and Ring 0 semantic checking (caps: [], zero IO).
+/// Produces one immutable Program HIR + deterministic DiagnosticSink.
+namespace stebe.core
+
+pub struct CompileOutput {
+    pub program: Program
+    pub diagnostics: DiagnosticSink
+    pub trees: Vec<SyntaxTree>
+}
+
+/// Compile in-memory Stebe source files cleanly with zero IO.
+pub fn compile_program(files: [SourceFileInput]) -> CompileOutput {
+    let spans = SpanTable.new()
+    let sink = DiagnosticSink.new()
+    let modules: Vec<ModuleHir> = []
+    let trees: Vec<SyntaxTree> = []
+    let file_paths: Vec<str> = []
+    let line_indices: Vec<LineIndex> = []
+
+    let i: u64 = 0u64
+    while i < files.len() {
+        let f = files[i]
+        let fid = FileId { raw: i.to_u32() }
+        let mid = ModuleId { raw: i.to_u32() }
+        file_paths.push(f.path.clone())
+        line_indices.push(LineIndex.from_source(f.source))
+        let parsed = parse_file(fid, mid, f.path, f.source, mut spans, mut sink)
+        trees.push(parsed.tree)
+        modules.push(parsed.module_hir)
+        i = i + 1u64
+    }
+
+    // 1. Module uniqueness & acyclic import graph
+    check_module_graph(modules, mut sink)
+
+    // 2. Design system, copy deck, view purity, screenflow & application soundness
+    check_all_modules(modules, spans, mut sink)
+
+    // 3. Span-free 256-bit semantic program digest
+    let digest = compute_program_semantic_digest(modules)
+
+    let program = Program {
+        modules: modules,
+        spans: spans,
+        file_paths: file_paths,
+        line_indices: line_indices,
+        semantic_digest: digest,
+    }
+    CompileOutput { program: program, diagnostics: sink, trees: trees }
+}
+
+fn check_module_graph(modules: [ModuleHir], mut sink: DiagnosticSink) {
+    let mod_index = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < modules.len() {
+        let m = modules[i]
+        if m.name.len() > 0u64 {
+            if mod_index.contains(m.name) {
+                sink.push(
+                    DiagnosticCode.DuplicateModule,
+                    SourceSpan { file: m.file, start: 0u32, end: 0u32 },
+                    "Duplicate module `${m.name}`.",
+                )
+            } else {
+                mod_index.insert(m.name.clone(), i)
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Check missing imports
+    for m in modules {
+        for imp in m.imports {
+            if !mod_index.contains(imp) {
+                sink.push(
+                    DiagnosticCode.ImportNotFound,
+                    SourceSpan { file: m.file, start: 0u32, end: 0u32 },
+                    "Module `${m.name}` imports unknown module `${imp}`.",
+                )
+            }
+        }
+    }
+
+    // DFS cycle check (0 = unvisited, 1 = visiting, 2 = visited)
+    let color = Vec.filled<u8>(modules.len(), 0u8)
+    let k: u64 = 0u64
+    while k < modules.len() {
+        if color[k] == 0u8 {
+            dfs_import_cycle(k, modules, mod_index, mut color, mut sink)
+        }
+        k = k + 1u64
+    }
+}
+
+fn dfs_import_cycle(
+    idx: u64,
+    modules: [ModuleHir],
+    mod_index: Map<str, u64>,
+    mut color: Vec<u8>,
+    mut sink: DiagnosticSink,
+) {
+    color[idx] = 1u8
+    let m = modules[idx]
+    for imp in m.imports {
+        let target_opt = mod_index.lookup(imp)
+        if target_opt is .Some(tidx) {
+            if color[tidx] == 1u8 {
+                sink.push(
+                    DiagnosticCode.ImportCycle,
+                    SourceSpan { file: m.file, start: 0u32, end: 0u32 },
+                    "Cyclic import detected between `${m.name}` and `${imp}`.",
+                )
+            } else if color[tidx] == 0u8 {
+                dfs_import_cycle(tidx, modules, mod_index, mut color, mut sink)
+            }
+        }
+    }
+    color[idx] = 2u8
+}
+
+fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: DiagnosticSink) {
+    // Build cross-module symbol tables for failures, views, stores, capabilities, and screenflows
+    let failures = Map.new<str, FailureDecl>()
+    let views = Map.new<str, ViewDecl>()
+    let stores = Map.new<str, DataStoreDecl>()
+    let flows = Map.new<str, ScreenflowDecl>()
+
+    for m in modules {
+        let local_syms = Set.new<str>()
+        for f in m.failures {
+            if !local_syms.insert(f.name.clone()) {
+                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(f.span), "Duplicate failure `${f.name}` in module `${m.name}`.")
+            }
+            failures.insert(f.name.clone(), f.clone())
+        }
+        for v in m.views {
+            if !local_syms.insert(v.name.clone()) {
+                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(v.span), "Duplicate view `${v.name}` in module `${m.name}`.")
+            }
+            views.insert(v.name.clone(), v.clone())
+        }
+        for ds in m.data_stores {
+            if !local_syms.insert(ds.name.clone()) {
+                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(ds.span), "Duplicate datastore `${ds.name}` in module `${m.name}`.")
+            }
+            stores.insert(ds.name.clone(), ds.clone())
+        }
+        for sf in m.screenflows {
+            if !local_syms.insert(sf.name.clone()) {
+                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(sf.span), "Duplicate screenflow `${sf.name}` in module `${m.name}`.")
+            }
+            flows.insert(sf.name.clone(), sf.clone())
+        }
+    }
+
+    for m in modules {
+        for ds in m.design_systems {
+            check_designsystem(ds, spans, mut sink)
+        }
+        for v in m.views {
+            check_view_purity(v, spans, mut sink)
+        }
+        for sf in m.screenflows {
+            check_screenflow_soundness(sf, views, stores, failures, flows, spans, mut sink)
+        }
+        for app in m.applications {
+            check_application_soundness(app, flows, stores, spans, mut sink)
+        }
+    }
+}
+
+fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: DiagnosticSink) {
+    let seen = Set.new<str>()
+    for e in ds.entries {
+        if !seen.insert(e.name.clone()) {
+            sink.push(DiagnosticCode.DuplicateSymbol, spans.get(e.span), "Duplicate token `${e.name}` in `designsystem`.")
+        }
+        if e.category == TokenCategory.HitTarget {
+            if e.numeric_value is .Some(v) {
+                if v < 44i64 {
+                    sink.push(
+                        DiagnosticCode.HitTargetBelowMinimum,
+                        spans.get(e.span),
+                        "Hit target `${e.name}` is ${v} pt; Apple minimum is 44 pt.",
+                    )
+                }
+            }
+        }
+        if e.category == TokenCategory.Motion {
+            if e.reduced_motion.is_none() {
+                sink.push(
+                    DiagnosticCode.MissingReducedMotion,
+                    spans.get(e.span),
+                    "Motion token `${e.name}` must declare a `reduced:` fallback.",
+                )
+            }
+        }
+        if e.category == TokenCategory.Color {
+            if e.primary_value.starts_with("#") {
+                // Check contrast against pure white/black extreme if pair is explicit light+dark on accent
+                if e.dark_value is .Some(dark_hex) {
+                    let ratio_light = wcag_contrast_ratio_x100(e.primary_value, "#FFFFFF")
+                    let ratio_dark = wcag_contrast_ratio_x100(dark_hex, "#000000")
+                    if ratio_light is .Some(rl) {
+                        if rl < 300u64 {
+                            sink.push(
+                                DiagnosticCode.ContrastBelowWcag,
+                                spans.get(e.span),
+                                "Light colour `${e.name}` (${e.primary_value}) has contrast below 3.0:1 against white.",
+                            )
+                        }
+                    }
+                    if ratio_dark is .Some(rd) {
+                        if rd < 300u64 {
+                            sink.push(
+                                DiagnosticCode.ContrastBelowWcag,
+                                spans.get(e.span),
+                                "Dark colour `${e.name}` (${dark_hex}) has contrast below 3.0:1 against black.",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn report_typed_hole(hole: TypedHole, spans: SpanTable, mut sink: DiagnosticSink) {
+    let code = match hole.kind {
+        TypedHoleKind.Copy => DiagnosticCode.UnresolvedCopyHole,
+        TypedHoleKind.Token => DiagnosticCode.UnresolvedTokenHole,
+        TypedHoleKind.State => DiagnosticCode.UnresolvedStateHole,
+        TypedHoleKind.Effect => DiagnosticCode.UnresolvedEffectHole,
+        TypedHoleKind.Navigation => DiagnosticCode.UnresolvedNavigationHole,
+        TypedHoleKind.View => DiagnosticCode.UnresolvedViewHole,
+    }
+    sink.push(code, spans.get(hole.span), "Unresolved lifted SwiftUI hole (${hole.payload}).")
+}
+
+fn check_view_purity(v: ViewDecl, spans: SpanTable, mut sink: DiagnosticSink) {
+    let is_drawing = v.conformance == ViewConformance.Shape || v.conformance == ViewConformance.Layout
+    check_view_expr_list(v.body, is_drawing, spans, mut sink)
+}
+
+fn check_view_expr_list(nodes: [ViewExpr], is_drawing: bool, spans: SpanTable, mut sink: DiagnosticSink) {
+    for node in nodes {
+        check_view_expr_node(node, is_drawing, spans, mut sink)
+    }
+}
+
+fn check_view_expr_node(node: ViewExpr, is_drawing: bool, spans: SpanTable, mut sink: DiagnosticSink) {
+    match node {
+        ViewExpr.Hole { hole, .. } => {
+            report_typed_hole(hole, spans, mut sink)
+        },
+        ViewExpr.ForEach { id_keypath, body, span, .. } => {
+            if id_keypath is .Some(kp) {
+                match kp {
+                    ViewValueExpr.KeyPath { segments, .. } => {
+                        if segments.len() == 1u64 && segments[0] == "self" {
+                            sink.push(
+                                DiagnosticCode.UnstableForEachIdentity,
+                                spans.get(span),
+                                "`ForEach(..., id: \\.self)` is forbidden; key rows by nominal `Id<T>` or Identifiable record.",
+                            )
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            check_view_expr_list(body, is_drawing, spans, mut sink)
+        },
+        ViewExpr.If { condition, then_branch, else_branch, .. } => {
+            check_value_holes_only(condition, spans, mut sink)
+            check_view_expr_list(then_branch, is_drawing, spans, mut sink)
+            check_view_expr_list(else_branch, is_drawing, spans, mut sink)
+        },
+        ViewExpr.Switch { subject, cases, .. } => {
+            check_value_holes_only(subject, spans, mut sink)
+            for c in cases {
+                check_view_expr_list(c.body, is_drawing, spans, mut sink)
+            }
+        },
+        ViewExpr.Control { name, args, children, modifiers, span, .. } => {
+            // Check raw copy / string prose assembly on Text & copy-bearing controls
+            if name == "Text" || control_requires_copy_first_arg(name) {
+                if args.len() > 0u64 {
+                    match args[0].value {
+                        ViewValueExpr.StringLit { has_interpolation, span: vspan, .. } => {
+                            if has_interpolation {
+                                sink.push(
+                                    DiagnosticCode.StringProseAssembly,
+                                    spans.get(vspan),
+                                    "Assembled string interpolation in `${name}`; use a parameterised `copydeck` template.",
+                                )
+                            } else {
+                                sink.push(
+                                    DiagnosticCode.RawCopyLiteral,
+                                    spans.get(vspan),
+                                    "Raw string literal in `${name}`; move user-facing text into a `copydeck`.",
+                                )
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+
+            // Check raw SF Symbol on Image(systemName: "...") or systemImage: "..."
+            for a in args {
+                check_value_holes_only(a.value, spans, mut sink)
+                if a.label is .Some(lbl) {
+                    if lbl == "systemName" || lbl == "systemImage" {
+                        if a.value is ViewValueExpr.StringLit { span: vspan, .. } {
+                            sink.push(
+                                DiagnosticCode.RawIconLiteral,
+                                spans.get(vspan),
+                                "Raw SF Symbol string in `${lbl}:`; declare an icon token in `designsystem`.",
+                            )
+                        }
+                    }
+                    if !is_drawing && (lbl == "spacing" || lbl == "lineWidth") {
+                        if a.value is ViewValueExpr.IntLit { span: vspan, .. } {
+                            sink.push(
+                                DiagnosticCode.RawSpacingLiteral,
+                                spans.get(vspan),
+                                "Raw numeric `${lbl}:` in `${name}`; reference a `designsystem` token.",
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Check explicit InputPurpose on TextField / SecureField
+            if name == "TextField" || name == "SecureField" {
+                let has_purpose = false
+                for a in args {
+                    if a.label is .Some(lbl) {
+                        if lbl == "purpose" { has_purpose = true }
+                    }
+                }
+                if !has_purpose {
+                    sink.push(
+                        DiagnosticCode.MissingInputPurpose,
+                        spans.get(span),
+                        "`${name}` must declare an explicit `purpose:` domain (e.g. `purpose: .contactEmail`).",
+                    )
+                }
+            }
+
+            // Check modifiers against SDK semantic classifier + dual numeric domains
+            let child_drawing = is_drawing || name == "Canvas"
+            for m in modifiers {
+                let cls = classify_sdk_modifier(m.name)
+                match cls {
+                    SdkSymbolClass.ForbiddenEffect => {
+                        sink.push(
+                            DiagnosticCode.ViewSideEffectForbidden,
+                            spans.get(m.span),
+                            "Modifier `.${m.name}` is forbidden in pure Views; lift effects and navigation into `screenflow`.",
+                        )
+                    },
+                    SdkSymbolClass.Unclassified => {
+                        sink.push(
+                            DiagnosticCode.UnclassifiedSdkModifier,
+                            spans.get(m.span),
+                            "Modifier `.${m.name}` is not classified in Stebe's SDK purity model (fail-closed).",
+                        )
+                    },
+                    _ => {},
+                }
+                for ma in m.args {
+                    check_value_holes_only(ma.value, spans, mut sink)
+                    if !child_drawing && modifier_requires_spacing_token(m.name) {
+                        if ma.value is ViewValueExpr.IntLit { span: vspan, .. } {
+                            sink.push(
+                                DiagnosticCode.RawSpacingLiteral,
+                                spans.get(vspan),
+                                "Raw numeric literal in `.${m.name}(...)`; use a `designsystem` space or radius token.",
+                            )
+                        }
+                    }
+                    if modifier_requires_color_token(m.name) {
+                        if ma.value is ViewValueExpr.HexColor { span: vspan, .. } {
+                            sink.push(
+                                DiagnosticCode.RawColorLiteral,
+                                spans.get(vspan),
+                                "Raw hex colour in `.${m.name}(...)`; declare a colour token in `designsystem`.",
+                            )
+                        }
+                    }
+                    if modifier_requires_font_token(m.name) {
+                        if ma.value is ViewValueExpr.Call { callee, span: vspan, .. } {
+                            if callee.len() > 0u64 && callee[0] == "system" {
+                                sink.push(
+                                    DiagnosticCode.RawFontLiteral,
+                                    spans.get(vspan),
+                                    "Raw `.font(.system(...))` literal; reference a typography token or `viewstyle`.",
+                                )
+                            }
+                        }
+                    }
+                    if m.name == "navigationTitle" || m.name == "accessibilityLabel" {
+                        if ma.value is ViewValueExpr.StringLit { span: vspan, .. } {
+                            sink.push(
+                                DiagnosticCode.RawCopyLiteral,
+                                spans.get(vspan),
+                                "Raw string in `.${m.name}(...)`; use a typed `copydeck` key.",
+                            )
+                        }
+                    }
+                }
+                check_view_expr_list(m.children, child_drawing, spans, mut sink)
+            }
+
+            check_view_expr_list(children, child_drawing, spans, mut sink)
+        },
+    }
+}
+
+fn check_value_holes_only(val: ViewValueExpr, spans: SpanTable, mut sink: DiagnosticSink) {
+    match val {
+        ViewValueExpr.Hole { hole } => { report_typed_hole(hole, spans, mut sink) },
+        ViewValueExpr.Call { args, .. } => {
+            for a in args {
+                check_value_holes_only(a.value, spans, mut sink)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn check_screenflow_soundness(
+    sf: ScreenflowDecl,
+    views: Map<str, ViewDecl>,
+    stores: Map<str, DataStoreDecl>,
+    failures: Map<str, FailureDecl>,
+    flows: Map<str, ScreenflowDecl>,
+    spans: SpanTable,
+    mut sink: DiagnosticSink,
+) {
+    // Explicit initial state required (declaration order must never be semantic)
+    let init_count: u64 = 0u64
+    let state_names = Set.new<str>()
+    for st in sf.states {
+        let _ = state_names.insert(st.name.clone())
+        if st.is_initial {
+            init_count = init_count + 1u64
+        }
+    }
+    if sf.states.len() > 0u64 && init_count != 1u64 {
+        sink.push(
+            DiagnosticCode.MissingInitialState,
+            spans.get(sf.span),
+            "`screenflow ${sf.name}` must mark exactly one `initial state` (found ${init_count}).",
+        )
+    }
+
+    let has_draft = false
+    for loc in sf.locals {
+        if loc.is_draft { has_draft = true }
+    }
+
+    for st in sf.states {
+        // Check all emitted view events are handled
+        if st.rendered_view is .Some(vname) {
+            let vopt = views.lookup(vname)
+            if vopt is .Some(vdecl) {
+                for ev in vdecl.emits {
+                    let handled = for tr in st.transitions {
+                        if tr.trigger_event == ev.name {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !handled {
+                        sink.push(
+                            DiagnosticCode.UnhandledEvent,
+                            spans.get(st.span),
+                            "State `${sf.name}.${st.name}` renders `${vname}` but does not handle emitted event `${ev.name}`.",
+                        )
+                    }
+                }
+            }
+        }
+
+        // Check transition targets, failure exhaustiveness, and draft discharge
+        for tr in st.transitions {
+            match tr.effect {
+                TransitionEffect.Become { target_state } => {
+                    if !state_names.contains(target_state) {
+                        sink.push(
+                            DiagnosticCode.UnknownStateTarget,
+                            spans.get(tr.span),
+                            "Transition in `${sf.name}.${st.name}` targets unknown state `${target_state}`.",
+                        )
+                    }
+                },
+                TransitionEffect.Push { child_flow } => {
+                    if !flows.contains(child_flow) {
+                        sink.push(
+                            DiagnosticCode.UnknownStateTarget,
+                            spans.get(tr.span),
+                            "Push in `${sf.name}.${st.name}` targets unknown screenflow `${child_flow}`.",
+                        )
+                    }
+                },
+                TransitionEffect.Return { .. } => {
+                    if has_draft && tr.trigger_event == "Discard" {
+                        sink.push(
+                            DiagnosticCode.DraftNotDischarged,
+                            spans.get(tr.span),
+                            "`screenflow ${sf.name}` returns without explicitly discharging its owned `Draft<T>`.",
+                        )
+                    }
+                },
+                TransitionEffect.Call { store_name, operation_name, handled_failures, has_wildcard_err, .. } => {
+                    if has_wildcard_err {
+                        sink.push(
+                            DiagnosticCode.UnhandledFailure,
+                            spans.get(tr.span),
+                            "Wildcard `Err(_)` is forbidden in `call ${store_name}.${operation_name}`; handle every failure case explicitly.",
+                        )
+                    }
+                    let sopt = stores.lookup(store_name)
+                    if sopt is .Some(sdecl) {
+                        for mem in sdecl.members {
+                            if mem.name == operation_name {
+                                for ftype in mem.failure_types {
+                                    let fopt = failures.lookup(ftype)
+                                    if fopt is .Some(fdecl) {
+                                        for fcase in fdecl.cases {
+                                            if !handled_failures.contains(fcase) {
+                                                sink.push(
+                                                    DiagnosticCode.UnhandledFailure,
+                                                    spans.get(tr.span),
+                                                    "`call ${store_name}.${operation_name}` does not handle `${ftype}.${fcase}`.",
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        // Inline narrowable failure set member (e.g. `fails { offline, timeout }`)
+                                        if !handled_failures.contains(ftype) {
+                                            sink.push(
+                                                DiagnosticCode.UnhandledFailure,
+                                                spans.get(tr.span),
+                                                "`call ${store_name}.${operation_name}` does not handle inline failure `${ftype}`.",
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn check_application_soundness(
+    app: ApplicationDecl,
+    flows: Map<str, ScreenflowDecl>,
+    stores: Map<str, DataStoreDecl>,
+    spans: SpanTable,
+    mut sink: DiagnosticSink,
+) {
+    if !flows.contains(app.root_flow) {
+        sink.push(
+            DiagnosticCode.UnknownStateTarget,
+            spans.get(app.span),
+            "`application ${app.name}` references unknown root screenflow `${app.root_flow}`.",
+        )
+    }
+
+    let has_preview = false
+    let world_map = Map.new<str, AppWorldDecl>()
+    for w in app.worlds {
+        if w.name == "preview" { has_preview = true }
+        world_map.insert(w.name.clone(), w.clone())
+    }
+    if !has_preview {
+        sink.push(
+            DiagnosticCode.MissingPreviewWorld,
+            spans.get(app.span),
+            "`application ${app.name}` must declare a deterministic `appworld preview`.",
+        )
+    }
+
+    // Verify every world supplies all required datastores (resolving single-level inheritance)
+    let required_ifaces: Vec<str> = []
+    let rf_opt = flows.lookup(app.root_flow)
+    if rf_opt is .Some(rf) {
+        for req in rf.needs_interfaces {
+            required_ifaces.push(req.clone())
+        }
+    }
+    for w in app.worlds {
+        let provided = Set.new<str>()
+        if w.parent_world is .Some(parent_name) {
+            let popt = world_map.lookup(parent_name)
+            if popt is .Some(pw) {
+                for pb in pw.providers {
+                    let _ = provided.insert(pb.interface_name.clone())
+                }
+            }
+        }
+        for pb in w.providers {
+            let _ = provided.insert(pb.interface_name.clone())
+        }
+        for req in required_ifaces {
+            if !provided.contains(req) {
+                sink.push(
+                    DiagnosticCode.MissingCapabilityProvider,
+                    spans.get(w.span),
+                    "`appworld ${w.name}` does not provide required interface `${req}`.",
+                )
+            }
+        }
+    }
+}
+
+/// Compute a canonical 256-bit span-free semantic digest of the resolved Program.
+pub fn compute_program_semantic_digest(modules: [ModuleHir]) -> ContentDigest {
+    let b = DigestBuilder.for_domain("stebe.program.semantic.v1")
+    b.push_u64(modules.len())
+    for m in modules {
+        b.push_digest(compute_module_interface_digest(m))
+        b.push_digest(compute_module_body_digest(m))
+    }
+    b.finish()
+}
+
+/// Interface-only 256-bit digest (signatures, token names, copy keys, state names).
+pub fn compute_module_interface_digest(m: ModuleHir) -> ContentDigest {
+    let b = DigestBuilder.for_domain("stebe.module.interface.v1")
+    b.push_str(m.name)
+    b.push_u64(m.imports.len())
+    for imp in m.imports { b.push_str(imp) }
+    b.push_u64(m.design_systems.len())
+    for ds in m.design_systems {
+        b.push_str(ds.name)
+        for e in ds.entries { b.push_str(e.name) }
+    }
+    b.push_u64(m.copy_decks.len())
+    for cd in m.copy_decks {
+        b.push_str(cd.name)
+        for e in cd.entries {
+            b.push_str(e.key)
+            b.push_u64(e.params.len())
+        }
+    }
+    b.push_u64(m.failures.len())
+    for f in m.failures {
+        b.push_str(f.name)
+        for c in f.cases { b.push_str(c) }
+    }
+    b.push_u64(m.views.len())
+    for v in m.views {
+        b.push_str(v.name)
+        for inp in v.inputs { b.push_str(inp.name); b.push_str(inp.type_name) }
+        for ev in v.emits { b.push_str(ev.name) }
+    }
+    b.push_u64(m.screenflows.len())
+    for sf in m.screenflows {
+        b.push_str(sf.name)
+        for st in sf.states { b.push_str(st.name); b.push_bool(st.is_initial) }
+    }
+    b.finish()
+}
+
+/// Body + value 256-bit digest (token values, copy wording, view trees, transitions; span-free).
+pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
+    let b = DigestBuilder.for_domain("stebe.module.body.v1")
+    b.push_str(m.name)
+    for ds in m.design_systems {
+        for e in ds.entries {
+            b.push_str(e.name)
+            b.push_str(e.primary_value)
+            b.push_str(e.dark_value ?? "")
+            b.push_str(e.reduced_motion ?? "")
+        }
+    }
+    for cd in m.copy_decks {
+        for e in cd.entries {
+            b.push_str(e.key)
+            b.push_str(e.template)
+            b.push_str(e.plural_one ?? "")
+            b.push_str(e.plural_other ?? "")
+        }
+    }
+    for v in m.views {
+        let sum = summarize_view_body(v.body)
+        b.push_str(v.name)
+        b.push_u64(sum.control_count)
+        b.push_u64(sum.modifier_count)
+        b.push_u64(sum.holes.len())
+        for ev in sum.emitted_events { b.push_str(ev) }
+    }
+    for sf in m.screenflows {
+        b.push_str(sf.name)
+        for st in sf.states {
+            b.push_str(st.name)
+            b.push_str(st.rendered_view ?? "")
+            b.push_u64(st.transitions.len())
+            for tr in st.transitions {
+                b.push_str(tr.trigger_event)
+                b.push_bool(tr.is_user_controlled)
+            }
+        }
+    }
+    b.finish()
+}

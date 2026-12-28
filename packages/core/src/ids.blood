@@ -1,0 +1,107 @@
+/// Interned numeric identifiers and span side-tables for stebe.core.
+/// Positions live strictly in SpanTable so whitespace and edits never taint semantic hashes.
+namespace stebe.core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FileId { pub raw: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ModuleId { pub raw: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DeclId { pub raw: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ViewId { pub raw: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FlowId { pub raw: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StateId { pub raw: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId { pub raw: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ControlId { pub raw: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SpanId { pub raw: u32 }
+
+/// Half-open byte range inside one source file.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SourceSpan {
+    pub file: FileId
+    pub start: u32
+    pub end: u32
+}
+
+/// Resolved 1-based line and column for human diagnostic display.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LineCol {
+    pub line: u32
+    pub column: u32
+}
+
+/// Side-table owning source spans separately from semantic IR nodes.
+pub struct SpanTable {
+    priv spans: Vec<SourceSpan>
+}
+
+pub fn SpanTable.new() -> SpanTable {
+    SpanTable { spans: [] }
+}
+
+pub fn SpanTable.alloc(mut table: SpanTable, span: SourceSpan) -> SpanId {
+    let id = SpanId { raw: table.spans.len().to_u32() }
+    table.spans.push(span)
+    id
+}
+
+pub fn SpanTable.get(table: SpanTable, id: SpanId) -> SourceSpan {
+    let idx = id.raw.to_u64()
+    if idx < table.spans.len() {
+        table.spans[idx]
+    } else {
+        SourceSpan { file: FileId { raw: 0u32 }, start: 0u32, end: 0u32 }
+    }
+}
+
+pub fn SpanTable.len(table: SpanTable) -> u64 {
+    table.spans.len()
+}
+
+/// Line index mapping byte offsets to 1-based line and column coordinates.
+pub struct LineIndex {
+    priv line_starts: Vec<u32>
+}
+
+pub fn LineIndex.from_source(source: str) -> LineIndex {
+    let starts: Vec<u32> = [0u32]
+    let bytes: [u8] = source
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 10u8 {
+            starts.push((i + 1u64).to_u32())
+        }
+        i = i + 1u64
+    }
+    LineIndex { line_starts: starts }
+}
+
+pub fn LineIndex.line_col(idx: LineIndex, offset: u32) -> LineCol {
+    let lo: u64 = 0u64
+    let hi: u64 = idx.line_starts.len()
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if idx.line_starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let line_start = idx.line_starts[lo]
+    let col = if offset >= line_start { offset - line_start + 1u32 } else { 1u32 }
+    LineCol { line: lo.to_u32() + 1u32, column: col }
+}

@@ -1,0 +1,277 @@
+/// Pure TestTier.Pure unit, property, mutation-gate, incremental-equivalence, and benchmark tests for stebe.core.
+namespace stebe.core
+
+fn sample_valid_source() -> str {
+    std.text.join([
+        "module FieldTasks;",
+        "/// Design system for FieldTasks.",
+        "export designsystem FieldTaskDesign {",
+        "    color accent #B23A1F #FF9A80;",
+        "    color ink #1A1A1A #F5F5F5;",
+        "    type rowTitle body;",
+        "    space m 16;",
+        "    hitTarget tap 44;",
+        "    motion settle spring(response: 0.28, damping: 0.85) reduced: dissolve(120ms);",
+        "    icon plus \"plus\";",
+        "}",
+        "/// Reusable row title style.",
+        "export viewstyle TaskRowTitleStyle {",
+        "    type: rowTitle;",
+        "    color: ink;",
+        "}",
+        "/// Copy deck for FieldTasks.",
+        "export copydeck FieldTaskCopy {",
+        "    tasksTitle = \"Tasks\";",
+        "    newTask = \"New task\";",
+        "    retry = \"Try again\";",
+        "}",
+        "/// Closed load failure enum.",
+        "export failure LoadTasksFailure {",
+        "    case offline;",
+        "    case server;",
+        "}",
+        "/// Observable task datastore.",
+        "export datastore FieldTaskStore {",
+        "    query tasks: [FieldTask];",
+        "    request load() fails LoadTasksFailure;",
+        "}",
+        "/// Pure SwiftUI-verbatim list view.",
+        "export struct FieldTaskListView: View {",
+        "    let tasks: [FieldTask]",
+        "    emits {",
+        "        NewTask;",
+        "    }",
+        "    var body: some View {",
+        "        List {",
+        "            Button(FieldTaskCopy.newTask, emit: NewTask)",
+        "        }",
+        "        .navigationTitle(FieldTaskCopy.tasksTitle)",
+        "    }",
+        "}",
+        "/// Error retry view.",
+        "export struct FieldTaskErrorView: View {",
+        "    emits {",
+        "        Retry;",
+        "    }",
+        "    var body: some View {",
+        "        Button(FieldTaskCopy.retry, emit: Retry)",
+        "    }",
+        "}",
+        "/// Root screenflow with explicit initial state.",
+        "export screenflow FieldTasksRootFlow() needs { FieldTaskStore } {",
+        "    initial state ready;",
+        "    state failed;",
+        "    at ready {",
+        "        show FieldTaskListView() {",
+        "            NewTask -> call FieldTaskStore.load() {",
+        "                Ok -> stay;",
+        "                Err(.offline) -> become failed;",
+        "                Err(.server) -> become failed;",
+        "            };",
+        "        }",
+        "    }",
+        "    at failed {",
+        "        show FieldTaskErrorView() {",
+        "            Retry -> become ready;",
+        "        }",
+        "    }",
+        "}",
+        "/// Application composition root.",
+        "export application FieldTasksApplication {",
+        "    root: FieldTasksRootFlow();",
+        "    appworld live {",
+        "        FieldTaskStore: LiveFieldTaskStore;",
+        "    }",
+        "    appworld preview {",
+        "        FieldTaskStore: InMemoryFieldTaskStore;",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+}
+
+test "lossless CST reconstructs exact input bytes" {
+    let src = sample_valid_source()
+    let out = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: src.clone() }])
+    assert !out.diagnostics.has_errors()
+    assert out.trees.len() == 1u64
+    assert out.trees[0].reconstruct_source() == src
+}
+
+test "formatter is idempotent and preserves semantic token digest" {
+    let messy = "module  FieldTasks;\n\n\nexport copydeck FieldTaskCopy {\ntasksTitle = \"Tasks\";\n}\n"
+    let once = format_source(messy)
+    let twice = format_source(once)
+    assert once == twice
+
+    let a = compile_program([SourceFileInput { path: "A.stebe", source: messy }])
+    let b = compile_program([SourceFileInput { path: "A.stebe", source: once }])
+    assert a.trees[0].semantic_token_digest() == b.trees[0].semantic_token_digest()
+}
+
+test "pure view rejects raw copy, raw spacing, raw hex, raw icon, .task, id:.self, missing purpose" {
+    let bad = std.text.join([
+        "module BadView;",
+        "export struct BrokenScreenView: View {",
+        "    var body: some View {",
+        "        VStack {",
+        "            Text(\"Raw string\")",
+        "            Image(systemName: \"trash\")",
+        "            TextField(BadCopy.email, text: $$email)",
+        "            ForEach(items, id: \\.self) { item in",
+        "                Text(item.title)",
+        "            }",
+        "        }",
+        "        .padding(14)",
+        "        .foregroundStyle(#FF0000)",
+        "        .task {}",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out = compile_program([SourceFileInput { path: "BadView.stebe", source: bad }])
+    assert out.diagnostics.contains_code(DiagnosticCode.RawCopyLiteral)
+    assert out.diagnostics.contains_code(DiagnosticCode.RawIconLiteral)
+    assert out.diagnostics.contains_code(DiagnosticCode.MissingInputPurpose)
+    assert out.diagnostics.contains_code(DiagnosticCode.UnstableForEachIdentity)
+    assert out.diagnostics.contains_code(DiagnosticCode.RawSpacingLiteral)
+    assert out.diagnostics.contains_code(DiagnosticCode.RawColorLiteral)
+    assert out.diagnostics.contains_code(DiagnosticCode.ViewSideEffectForbidden)
+}
+
+test "screenflow requires explicit initial state and exhaustive failure handling" {
+    let bad = std.text.join([
+        "module BadFlow;",
+        "export failure NetFailure { case offline; case timeout; }",
+        "export datastore DemoStore { request load() fails NetFailure; }",
+        "export struct DemoListView: View {",
+        "    emits { Reload; }",
+        "    var body: some View { Button(DemoCopy.reload, emit: Reload) }",
+        "}",
+        "export screenflow DemoRootFlow() needs { DemoStore } {",
+        "    state ready;",
+        "    at ready {",
+        "        show DemoListView() {",
+        "            Reload -> call DemoStore.load() {",
+        "                Ok -> stay;",
+        "                Err(.offline) -> stay;",
+        "            };",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out = compile_program([SourceFileInput { path: "BadFlow.stebe", source: bad }])
+    assert out.diagnostics.contains_code(DiagnosticCode.MissingInitialState)
+    assert out.diagnostics.contains_code(DiagnosticCode.UnhandledFailure)
+}
+
+test "inline narrowable failure sets work without wrapper enum boilerplate and reject missing arms" {
+    let bad_inline = std.text.join([
+        "module InlineFailDemo;",
+        "export datastore SyncStore { request sync() fails { offline, rateLimited }; }",
+        "export struct SyncPanelView: View {",
+        "    emits { SyncNow; }",
+        "    var body: some View { Button(SyncCopy.go, emit: SyncNow) }",
+        "}",
+        "export screenflow SyncRootFlow() needs { SyncStore } {",
+        "    initial state idle;",
+        "    at idle {",
+        "        show SyncPanelView() {",
+        "            SyncNow -> call SyncStore.sync() {",
+        "                Ok -> stay;",
+        "                Err(.offline) -> stay;",
+        "            };",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out = compile_program([SourceFileInput { path: "InlineFailDemo.stebe", source: bad_inline.clone() }])
+    assert out.diagnostics.contains_code(DiagnosticCode.UnhandledFailure)
+
+    let ok_inline = bad_inline.replace(
+        "Err(.offline) -> stay;",
+        "Err(.offline) -> stay;\n                Err(.rateLimited) -> stay;",
+    )
+    let out_ok = compile_program([SourceFileInput { path: "InlineFailDemo.stebe", source: ok_inline }])
+    assert !out_ok.diagnostics.has_errors()
+}
+
+test "incremental facet store cuts off whitespace edits and matches clean compile on mutations" {
+    let store = FacetStore.new()
+    let base = sample_valid_source()
+    let r1 = store.compile_incremental([SourceFileInput { path: "FieldTasks.stebe", source: base.clone() }])
+    assert r1.stats.rechecked_program
+    assert !r1.output.diagnostics.has_errors()
+
+    // Pure whitespace + comment edit must early-cut off program recheck
+    let ws = "// Comment that changes only trivia\n\n${base}\n"
+    let r2 = store.compile_incremental([SourceFileInput { path: "FieldTasks.stebe", source: ws.clone() }])
+    assert !r2.stats.rechecked_program
+    let clean2 = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: ws }])
+    assert incremental_matches_clean(r2.output, clean2)
+
+    // Semantic edit (breaking hitTarget to 32) must recheck and match clean compile byte-for-byte
+    let broken = base.replace("hitTarget tap 44;", "hitTarget tap 32;")
+    let r3 = store.compile_incremental([SourceFileInput { path: "FieldTasks.stebe", source: broken.clone() }])
+    assert r3.stats.rechecked_program
+    assert r3.output.diagnostics.contains_code(DiagnosticCode.HitTargetBelowMinimum)
+    let clean3 = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: broken }])
+    assert incremental_matches_clean(r3.output, clean3)
+}
+
+test "verify.property incremental equivalence across randomized edits" {
+    verify.property(seed: 20261228u64, trials: 40u64) { mut t =>
+        let store = FacetStore.new()
+        let base = sample_valid_source()
+        let _ = store.compile_incremental([SourceFileInput { path: "FieldTasks.stebe", source: base.clone() }])
+        let mode = t.pick(4u64)
+        let edited = if mode == 0u64 {
+            "// trivia\n${base}"
+        } else if mode == 1u64 {
+            base.replace("hitTarget tap 44;", "hitTarget tap 28;")
+        } else if mode == 2u64 {
+            base.replace("tasksTitle = \"Tasks\";", "tasksTitle = \"My Tasks\";")
+        } else {
+            base.replace("Err(.server) -> become failed;", "")
+        }
+        let inc = store.compile_incremental([SourceFileInput { path: "FieldTasks.stebe", source: edited.clone() }])
+        let clean = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: edited }])
+        incremental_matches_clean(inc.output, clean)
+    }
+}
+
+test "generated error docs and skill markdown cover every DiagnosticCode" {
+    let md = generate_error_codes_markdown()
+    for code in diagnostic_all_codes() {
+        let meta = diagnostic_meta(code)
+        assert md.contains(meta.id)
+    }
+    let skill = generate_skill_markdown()
+    assert skill.contains("screenflow")
+    assert skill.contains("copydeck")
+    assert skill.contains("designsystem")
+}
+
+@budget(max_steps: 200000)
+fn budgeted_digest_leaf(src: str) -> ContentDigest {
+    digest_str("stebe.budget.leaf.v1", src)
+}
+
+test "digest hot leaf stays within deterministic step budget" {
+    let d = budgeted_digest_leaf("hello stebe")
+    assert !d.is_zero()
+    assert d.to_hex().len() == 64u64
+}
+
+/// Benchmark pure compilation of the canonical FieldTasks module.
+pub fn bench_compile_field_tasks(mut b: std.perf.Bencher) -> u64 {
+    let src = sample_valid_source()
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: src.clone() }])
+        acc = acc.wrapping_add(out.program.modules.len())
+    }
+    acc
+}

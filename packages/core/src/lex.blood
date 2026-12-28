@@ -1,0 +1,513 @@
+/// Lossless lexer for Stebe source files.
+/// Sole place where keyword text is mapped to closed TokenKind variants. Zero regexes.
+namespace stebe.core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TokenKind {
+    // Structural & trivia
+    Eof
+    Error
+    Ident
+    IntLit
+    FloatLit
+    StringLit
+    HexColorLit
+    DocComment
+    LineComment
+    BlockComment
+    Whitespace
+    Newline
+
+    // Punctuation & operators
+    LBrace
+    RBrace
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Semicolon
+    Colon
+    Comma
+    Dot
+    DotDotDot
+    Arrow
+    At
+    Dollar
+    Question
+    Bang
+    Pipe
+    PipePipe
+    AmpAmp
+    Eq
+    EqEq
+    BangEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Backslash
+
+    // Canonical Stebe top-level keywords (Modem ripgrep-clean lexicon)
+    KwModule
+    KwImport
+    KwExport
+    KwProto
+    KwStruct
+    KwEnum
+    KwScreenflow
+    KwDesignsystem
+    KwViewstyle
+    KwCopydeck
+    KwDatastore
+    KwCapability
+    KwFailure
+    KwAppworld
+    KwSampledata
+    KwGuarantee
+    KwApplication
+
+    // SwiftUI-verbatim & flow keywords
+    KwLet
+    KwVar
+    KwFunc
+    KwSome
+    KwIf
+    KwElse
+    KwSwitch
+    KwCase
+    KwFor
+    KwIn
+    KwTrue
+    KwFalse
+    KwNil
+    KwEmits
+    KwInitial
+    KwState
+    KwLocal
+    KwOn
+    KwEnter
+    KwAt
+    KwShow
+    KwPresent
+    KwPush
+    KwPop
+    KwBecome
+    KwStay
+    KwReturn
+    KwCall
+    KwDiscard
+    KwAfter
+    KwNotify
+    KwLink
+    KwFrom
+    KwOffers
+    KwShows
+    KwPreserves
+    KwEnters
+    KwDirect
+    KwNeeds
+    KwFails
+    KwQuery
+    KwCommand
+    KwRequest
+    KwCommit
+    KwSeed
+    KwSheet
+    KwAlert
+    KwDialog
+    KwPopover
+    KwCover
+    KwTabs
+    KwColumns
+    KwOk
+    KwErr
+    KwWith
+    KwReduced
+    KwPrivate
+    KwDestructive
+    KwCancel
+    KwMessage
+    KwDefault
+    KwResetToRoot
+
+    // Explicitly recognised removed legacy keywords (for clear E_LEGACY_SYNTAX diagnostics)
+    KwLegacyWhen
+    KwLegacyUnless
+    KwLegacyComponent
+    KwLegacyJourney
+    KwLegacyRaw
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub start: u32
+    pub end: u32
+}
+
+pub fn TokenKind.is_trivia(kind: TokenKind) -> bool {
+    match kind {
+        TokenKind.Whitespace => true,
+        TokenKind.Newline => true,
+        TokenKind.LineComment => true,
+        TokenKind.BlockComment => true,
+        _ => false,
+    }
+}
+
+pub fn TokenKind.is_legacy(kind: TokenKind) -> bool {
+    match kind {
+        TokenKind.KwLegacyWhen => true,
+        TokenKind.KwLegacyUnless => true,
+        TokenKind.KwLegacyComponent => true,
+        TokenKind.KwLegacyJourney => true,
+        TokenKind.KwLegacyRaw => true,
+        _ => false,
+    }
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn classify_keyword(word: str) -> TokenKind {
+    if word == "module" { return TokenKind.KwModule }
+    if word == "import" { return TokenKind.KwImport }
+    if word == "export" { return TokenKind.KwExport }
+    if word == "proto" { return TokenKind.KwProto }
+    if word == "struct" { return TokenKind.KwStruct }
+    if word == "enum" { return TokenKind.KwEnum }
+    if word == "screenflow" { return TokenKind.KwScreenflow }
+    if word == "designsystem" { return TokenKind.KwDesignsystem }
+    if word == "viewstyle" { return TokenKind.KwViewstyle }
+    if word == "copydeck" { return TokenKind.KwCopydeck }
+    if word == "datastore" { return TokenKind.KwDatastore }
+    if word == "capability" { return TokenKind.KwCapability }
+    if word == "failure" { return TokenKind.KwFailure }
+    if word == "appworld" { return TokenKind.KwAppworld }
+    if word == "sampledata" { return TokenKind.KwSampledata }
+    if word == "guarantee" { return TokenKind.KwGuarantee }
+    if word == "application" { return TokenKind.KwApplication }
+    if word == "let" { return TokenKind.KwLet }
+    if word == "var" { return TokenKind.KwVar }
+    if word == "func" { return TokenKind.KwFunc }
+    if word == "some" { return TokenKind.KwSome }
+    if word == "if" { return TokenKind.KwIf }
+    if word == "else" { return TokenKind.KwElse }
+    if word == "switch" { return TokenKind.KwSwitch }
+    if word == "case" { return TokenKind.KwCase }
+    if word == "for" { return TokenKind.KwFor }
+    if word == "in" { return TokenKind.KwIn }
+    if word == "true" { return TokenKind.KwTrue }
+    if word == "false" { return TokenKind.KwFalse }
+    if word == "nil" { return TokenKind.KwNil }
+    if word == "emits" { return TokenKind.KwEmits }
+    if word == "initial" { return TokenKind.KwInitial }
+    if word == "state" { return TokenKind.KwState }
+    if word == "local" { return TokenKind.KwLocal }
+    if word == "on" { return TokenKind.KwOn }
+    if word == "enter" { return TokenKind.KwEnter }
+    if word == "at" { return TokenKind.KwAt }
+    if word == "show" { return TokenKind.KwShow }
+    if word == "present" { return TokenKind.KwPresent }
+    if word == "push" { return TokenKind.KwPush }
+    if word == "pop" { return TokenKind.KwPop }
+    if word == "become" { return TokenKind.KwBecome }
+    if word == "stay" { return TokenKind.KwStay }
+    if word == "return" { return TokenKind.KwReturn }
+    if word == "call" { return TokenKind.KwCall }
+    if word == "discard" { return TokenKind.KwDiscard }
+    if word == "after" { return TokenKind.KwAfter }
+    if word == "notify" { return TokenKind.KwNotify }
+    if word == "link" { return TokenKind.KwLink }
+    if word == "from" { return TokenKind.KwFrom }
+    if word == "offers" { return TokenKind.KwOffers }
+    if word == "shows" { return TokenKind.KwShows }
+    if word == "preserves" { return TokenKind.KwPreserves }
+    if word == "enters" { return TokenKind.KwEnters }
+    if word == "direct" { return TokenKind.KwDirect }
+    if word == "needs" { return TokenKind.KwNeeds }
+    if word == "fails" { return TokenKind.KwFails }
+    if word == "query" { return TokenKind.KwQuery }
+    if word == "command" { return TokenKind.KwCommand }
+    if word == "request" { return TokenKind.KwRequest }
+    if word == "commit" { return TokenKind.KwCommit }
+    if word == "seed" { return TokenKind.KwSeed }
+    if word == "sheet" { return TokenKind.KwSheet }
+    if word == "alert" { return TokenKind.KwAlert }
+    if word == "dialog" { return TokenKind.KwDialog }
+    if word == "popover" { return TokenKind.KwPopover }
+    if word == "cover" { return TokenKind.KwCover }
+    if word == "tabs" { return TokenKind.KwTabs }
+    if word == "columns" { return TokenKind.KwColumns }
+    if word == "Ok" { return TokenKind.KwOk }
+    if word == "Err" { return TokenKind.KwErr }
+    if word == "with" { return TokenKind.KwWith }
+    if word == "reduced" { return TokenKind.KwReduced }
+    if word == "private" { return TokenKind.KwPrivate }
+    if word == "destructive" { return TokenKind.KwDestructive }
+    if word == "cancel" { return TokenKind.KwCancel }
+    if word == "message" { return TokenKind.KwMessage }
+    if word == "default" { return TokenKind.KwDefault }
+    if word == "resetToRoot" { return TokenKind.KwResetToRoot }
+    if word == "when" { return TokenKind.KwLegacyWhen }
+    if word == "unless" { return TokenKind.KwLegacyUnless }
+    if word == "component" { return TokenKind.KwLegacyComponent }
+    if word == "journey" { return TokenKind.KwLegacyJourney }
+    if word == "raw" { return TokenKind.KwLegacyRaw }
+    TokenKind.Ident
+}
+
+/// Tokenise a Stebe source file losslessly (every byte belongs to exactly one token).
+pub fn lex_source(file: FileId, source: str, mut sink: DiagnosticSink) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let bytes: [u8] = source
+    let len = bytes.len()
+    let i: u64 = 0u64
+
+    while i < len {
+        let start = i
+        let b = bytes[i]
+
+        // Newlines
+        if b == 10u8 {
+            i = i + 1u64
+            tokens.push(Token { kind: TokenKind.Newline, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+        if b == 13u8 {
+            i = i + 1u64
+            if i < len && bytes[i] == 10u8 { i = i + 1u64 }
+            tokens.push(Token { kind: TokenKind.Newline, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+
+        // Horizontal whitespace
+        if b == 32u8 || b == 9u8 {
+            while i < len && (bytes[i] == 32u8 || bytes[i] == 9u8) {
+                i = i + 1u64
+            }
+            tokens.push(Token { kind: TokenKind.Whitespace, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+
+        // Line & doc comments
+        if b == 47u8 && i + 1u64 < len && bytes[i + 1u64] == 47u8 {
+            let is_doc = i + 2u64 < len && bytes[i + 2u64] == 47u8
+            i = i + 2u64
+            while i < len && bytes[i] != 10u8 && bytes[i] != 13u8 {
+                i = i + 1u64
+            }
+            let kind = if is_doc { TokenKind.DocComment } else { TokenKind.LineComment }
+            tokens.push(Token { kind: kind, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+
+        // Block comments (nested)
+        if b == 47u8 && i + 1u64 < len && bytes[i + 1u64] == 42u8 {
+            i = i + 2u64
+            let depth: u32 = 1u32
+            while i < len && depth > 0u32 {
+                if bytes[i] == 47u8 && i + 1u64 < len && bytes[i + 1u64] == 42u8 {
+                    depth = depth + 1u32
+                    i = i + 2u64
+                } else if bytes[i] == 42u8 && i + 1u64 < len && bytes[i + 1u64] == 47u8 {
+                    depth = depth - 1u32
+                    i = i + 2u64
+                } else {
+                    i = i + 1u64
+                }
+            }
+            if depth > 0u32 {
+                sink.push(DiagnosticCode.LexError, SourceSpan { file: file, start: start.to_u32(), end: i.to_u32() }, "Unterminated block comment.")
+                tokens.push(Token { kind: TokenKind.Error, start: start.to_u32(), end: i.to_u32() })
+            } else {
+                tokens.push(Token { kind: TokenKind.BlockComment, start: start.to_u32(), end: i.to_u32() })
+            }
+            continue
+        }
+
+        // String literal
+        if b == 34u8 {
+            i = i + 1u64
+            let closed = false
+            while i < len {
+                let c = bytes[i]
+                if c == 92u8 && i + 1u64 < len {
+                    i = i + 2u64
+                    continue
+                }
+                if c == 34u8 {
+                    i = i + 1u64
+                    closed = true
+                    break
+                }
+                if c == 10u8 {
+                    break
+                }
+                i = i + 1u64
+            }
+            if closed {
+                tokens.push(Token { kind: TokenKind.StringLit, start: start.to_u32(), end: i.to_u32() })
+            } else {
+                sink.push(DiagnosticCode.LexError, SourceSpan { file: file, start: start.to_u32(), end: i.to_u32() }, "Unterminated string literal.")
+                tokens.push(Token { kind: TokenKind.Error, start: start.to_u32(), end: i.to_u32() })
+            }
+            continue
+        }
+
+        // Hex colour literal (#RRGGBB or #RRGGBBAA)
+        if b == 35u8 {
+            i = i + 1u64
+            while i < len && is_ascii_hex(bytes[i]) {
+                i = i + 1u64
+            }
+            let hex_len = i - start - 1u64
+            if hex_len == 6u64 || hex_len == 8u64 {
+                tokens.push(Token { kind: TokenKind.HexColorLit, start: start.to_u32(), end: i.to_u32() })
+            } else {
+                sink.push(DiagnosticCode.LexError, SourceSpan { file: file, start: start.to_u32(), end: i.to_u32() }, "Hex colour literal must have 6 or 8 hex digits.")
+                tokens.push(Token { kind: TokenKind.Error, start: start.to_u32(), end: i.to_u32() })
+            }
+            continue
+        }
+
+        // Numbers (int or float, plus duration suffix e.g. 120ms / 5s)
+        if is_ascii_digit(b) {
+            let is_float = false
+            while i < len && is_ascii_digit(bytes[i]) {
+                i = i + 1u64
+            }
+            if i + 1u64 < len && bytes[i] == 46u8 && is_ascii_digit(bytes[i + 1u64]) {
+                is_float = true
+                i = i + 1u64
+                while i < len && is_ascii_digit(bytes[i]) {
+                    i = i + 1u64
+                }
+            }
+            while i < len && is_ascii_alpha(bytes[i]) {
+                i = i + 1u64
+            }
+            let kind = if is_float { TokenKind.FloatLit } else { TokenKind.IntLit }
+            tokens.push(Token { kind: kind, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+
+        // Identifiers and keywords
+        if is_ascii_alpha(b) {
+            i = i + 1u64
+            while i < len && is_ident_continue(bytes[i]) {
+                i = i + 1u64
+            }
+            let word = source[start..i].clone()
+            let kind = classify_keyword(word)
+            tokens.push(Token { kind: kind, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+
+        // Multi-character operators
+        if b == 45u8 && i + 1u64 < len && bytes[i + 1u64] == 62u8 {
+            i = i + 2u64
+            tokens.push(Token { kind: TokenKind.Arrow, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+        if b == 46u8 && i + 2u64 < len && bytes[i + 1u64] == 46u8 && bytes[i + 2u64] == 46u8 {
+            i = i + 3u64
+            tokens.push(Token { kind: TokenKind.DotDotDot, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+        if b == 61u8 && i + 1u64 < len && bytes[i + 1u64] == 61u8 {
+            i = i + 2u64
+            tokens.push(Token { kind: TokenKind.EqEq, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+        if b == 33u8 && i + 1u64 < len && bytes[i + 1u64] == 61u8 {
+            i = i + 2u64
+            tokens.push(Token { kind: TokenKind.BangEq, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+        if b == 60u8 && i + 1u64 < len && bytes[i + 1u64] == 61u8 {
+            i = i + 2u64
+            tokens.push(Token { kind: TokenKind.LtEq, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+        if b == 62u8 && i + 1u64 < len && bytes[i + 1u64] == 61u8 {
+            i = i + 2u64
+            tokens.push(Token { kind: TokenKind.GtEq, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+        if b == 38u8 && i + 1u64 < len && bytes[i + 1u64] == 38u8 {
+            i = i + 2u64
+            tokens.push(Token { kind: TokenKind.AmpAmp, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+        if b == 124u8 && i + 1u64 < len && bytes[i + 1u64] == 124u8 {
+            i = i + 2u64
+            tokens.push(Token { kind: TokenKind.PipePipe, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+
+        // Single-character punctuation
+        i = i + 1u64
+        let single = if b == 123u8 { TokenKind.LBrace }
+            else if b == 125u8 { TokenKind.RBrace }
+            else if b == 40u8 { TokenKind.LParen }
+            else if b == 41u8 { TokenKind.RParen }
+            else if b == 91u8 { TokenKind.LBracket }
+            else if b == 93u8 { TokenKind.RBracket }
+            else if b == 59u8 { TokenKind.Semicolon }
+            else if b == 58u8 { TokenKind.Colon }
+            else if b == 44u8 { TokenKind.Comma }
+            else if b == 46u8 { TokenKind.Dot }
+            else if b == 64u8 { TokenKind.At }
+            else if b == 36u8 { TokenKind.Dollar }
+            else if b == 63u8 { TokenKind.Question }
+            else if b == 33u8 { TokenKind.Bang }
+            else if b == 124u8 { TokenKind.Pipe }
+            else if b == 61u8 { TokenKind.Eq }
+            else if b == 60u8 { TokenKind.Lt }
+            else if b == 62u8 { TokenKind.Gt }
+            else if b == 43u8 { TokenKind.Plus }
+            else if b == 45u8 { TokenKind.Minus }
+            else if b == 42u8 { TokenKind.Star }
+            else if b == 47u8 { TokenKind.Slash }
+            else if b == 37u8 { TokenKind.Percent }
+            else if b == 92u8 { TokenKind.Backslash }
+            else {
+                sink.push(DiagnosticCode.LexError, SourceSpan { file: file, start: start.to_u32(), end: i.to_u32() }, "Unexpected character in Stebe source.")
+                TokenKind.Error
+            }
+        tokens.push(Token { kind: single, start: start.to_u32(), end: i.to_u32() })
+    }
+
+    tokens.push(Token { kind: TokenKind.Eof, start: len.to_u32(), end: len.to_u32() })
+    tokens
+}
+
+/// Extract exact slice text for one token.
+pub fn token_text(source: str, tok: Token) -> str {
+    let a = tok.start.to_u64()
+    let b = tok.end.to_u64()
+    if a <= b && b <= source.len() {
+        source[a..b].clone()
+    } else {
+        ""
+    }
+}

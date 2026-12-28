@@ -1,0 +1,1761 @@
+/// Single-pass resilient parser producing a lossless CST and parsed ModuleHir.
+/// Recovers from errors cleanly so every file yields a CST and full diagnostic list.
+namespace stebe.core
+
+pub struct ParseResult {
+    pub tree: SyntaxTree
+    pub module_hir: ModuleHir
+}
+
+struct Parser {
+    file: FileId
+    source: str
+    tokens: Vec<Token>
+    pos: u64
+    last_end: u32
+    next_node_id: u32
+    next_view_id: u32
+    next_flow_id: u32
+    next_state_id: u32
+}
+
+fn Parser.new(file: FileId, source: str, move tokens: Vec<Token>) -> Parser {
+    Parser {
+        file: file,
+        source: source.clone(),
+        tokens: move tokens,
+        pos: 0u64,
+        last_end: 0u32,
+        next_node_id: 1u32,
+        next_view_id: 1u32,
+        next_flow_id: 1u32,
+        next_state_id: 1u32,
+    }
+}
+
+fn Parser.alloc_node_id(mut p: Parser) -> NodeId {
+    let id = NodeId { raw: p.next_node_id }
+    p.next_node_id = p.next_node_id + 1u32
+    id
+}
+
+fn Parser.alloc_view_id(mut p: Parser) -> ViewId {
+    let id = ViewId { raw: p.next_view_id }
+    p.next_view_id = p.next_view_id + 1u32
+    id
+}
+
+fn Parser.alloc_flow_id(mut p: Parser) -> FlowId {
+    let id = FlowId { raw: p.next_flow_id }
+    p.next_flow_id = p.next_flow_id + 1u32
+    id
+}
+
+fn Parser.alloc_state_id(mut p: Parser) -> StateId {
+    let id = StateId { raw: p.next_state_id }
+    p.next_state_id = p.next_state_id + 1u32
+    id
+}
+
+fn Parser.skip_trivia(mut p: Parser) -> Option<str> {
+    let last_doc: Option<str> = .None
+    while p.pos < p.tokens.len() {
+        let tok = p.tokens[p.pos]
+        if tok.kind.is_trivia() {
+            p.pos = p.pos + 1u64
+        } else if tok.kind == TokenKind.DocComment {
+            let text = token_text(p.source, tok)
+            let stripped = if text.starts_with("///") {
+                text[3..text.len()].trim()
+            } else {
+                text.trim()
+            }
+            last_doc = .Some(stripped)
+            p.pos = p.pos + 1u64
+        } else {
+            break
+        }
+    }
+    last_doc
+}
+
+fn Parser.peek(mut p: Parser) -> Token {
+    let _ = p.skip_trivia()
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        Token { kind: TokenKind.Eof, start: p.source.len().to_u32(), end: p.source.len().to_u32() }
+    }
+}
+
+fn Parser.peek_raw(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx]
+    } else {
+        Token { kind: TokenKind.Eof, start: p.source.len().to_u32(), end: p.source.len().to_u32() }
+    }
+}
+
+fn Parser.bump(mut p: Parser) -> Token {
+    let tok = p.peek()
+    if p.pos < p.tokens.len() && tok.kind != TokenKind.Eof {
+        p.last_end = tok.end
+        p.pos = p.pos + 1u64
+    }
+    tok
+}
+
+fn Parser.span_of(p: Parser, start: u32, end: u32, mut spans: SpanTable) -> SpanId {
+    spans.alloc(SourceSpan { file: p.file, start: start, end: end })
+}
+
+fn Parser.expect_ident_like(mut p: Parser, mut sink: DiagnosticSink) -> (str, Token) {
+    let tok = p.bump()
+    if tok.kind == TokenKind.Eof {
+        sink.push(DiagnosticCode.ParseError, SourceSpan { file: p.file, start: tok.start, end: tok.end }, "Expected identifier before end of file.")
+        return ("", tok)
+    }
+    (token_text(p.source, tok), tok)
+}
+
+fn Parser.eat(mut p: Parser, kind: TokenKind) -> bool {
+    if p.peek().kind == kind {
+        let _ = p.bump()
+        true
+    } else {
+        false
+    }
+}
+
+fn Parser.skip_balanced_braces(mut p: Parser) {
+    if !p.eat(TokenKind.LBrace) {
+        return
+    }
+    let depth: u32 = 1u32
+    while depth > 0u32 {
+        let tok = p.bump()
+        if tok.kind == TokenKind.Eof { break }
+        if tok.kind == TokenKind.LBrace { depth = depth + 1u32 }
+        else if tok.kind == TokenKind.RBrace { depth = depth - 1u32 }
+    }
+}
+
+fn Parser.skip_balanced_parens(mut p: Parser) -> str {
+    if !p.eat(TokenKind.LParen) {
+        return ""
+    }
+    let start_pos = p.pos
+    let start_byte = if start_pos < p.tokens.len() { p.tokens[start_pos].start } else { p.source.len().to_u32() }
+    let end_byte = start_byte
+    let depth: u32 = 1u32
+    while depth > 0u32 {
+        let tok = p.bump()
+        if tok.kind == TokenKind.Eof { break }
+        if tok.kind == TokenKind.LParen {
+            depth = depth + 1u32
+            end_byte = tok.end
+        } else if tok.kind == TokenKind.RParen {
+            depth = depth - 1u32
+            if depth > 0u32 { end_byte = tok.end }
+        } else {
+            end_byte = tok.end
+        }
+    }
+    if start_byte <= end_byte && end_byte.to_u64() <= p.source.len() {
+        p.source[start_byte.to_u64()..end_byte.to_u64()].trim()
+    } else {
+        ""
+    }
+}
+
+fn unquote_string(raw: str) -> str {
+    if raw.len() >= 2u64 {
+        raw[1..raw.len() - 1u64].clone()
+    } else {
+        raw
+    }
+}
+
+fn parse_i64_prefix(raw: str) -> Option<i64> {
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    let neg = false
+    if i < bytes.len() && bytes[i] == 45u8 {
+        neg = true
+        i = i + 1u64
+    }
+    let start = i
+    while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+        i = i + 1u64
+    }
+    if i == start {
+        return .None
+    }
+    let digits = raw[start..i].clone()
+    let parsed: Option<i64> = try std.num.parse_i64(digits)
+    if parsed is .Some(v) {
+        .Some(if neg { 0i64 - v } else { v })
+    } else {
+        .None
+    }
+}
+
+fn parse_duration_ms(raw: str) -> Option<u64> {
+    let num_opt = parse_i64_prefix(raw)
+    if num_opt is .Some(n) {
+        if n < 0i64 { return .None }
+        if raw.ends_with("ms") {
+            return .Some(n.to_u64())
+        }
+        if raw.ends_with("s") {
+            return .Some(n.to_u64() * 1000u64)
+        }
+        return .Some(n.to_u64())
+    }
+    .None
+}
+
+fn Parser.parse_type_text(mut p: Parser) -> str {
+    let out = std.bytes.Bytes.new()
+    let angle: u32 = 0u32
+    let bracket: u32 = 0u32
+    let paren: u32 = 0u32
+    while true {
+        let tok = p.peek()
+        if tok.kind == TokenKind.Eof { break }
+        if angle == 0u32 && bracket == 0u32 && paren == 0u32 {
+            if tok.kind == TokenKind.Comma || tok.kind == TokenKind.RParen
+                || tok.kind == TokenKind.Semicolon || tok.kind == TokenKind.LBrace
+                || tok.kind == TokenKind.RBrace || tok.kind == TokenKind.Eq
+                || tok.kind == TokenKind.KwFails || tok.kind == TokenKind.KwNeeds
+                || tok.kind == TokenKind.Arrow || tok.kind == TokenKind.KwEmits
+                || tok.kind == TokenKind.KwVar || tok.kind == TokenKind.KwLet
+                || tok.kind == TokenKind.KwFunc || tok.kind == TokenKind.KwPrivate
+                || tok.kind == TokenKind.At || tok.kind == TokenKind.Question {
+                break
+            }
+        }
+        let consumed = p.bump()
+        if consumed.kind == TokenKind.Lt { angle = angle + 1u32 }
+        else if consumed.kind == TokenKind.Gt && angle > 0u32 { angle = angle - 1u32 }
+        else if consumed.kind == TokenKind.LBracket { bracket = bracket + 1u32 }
+        else if consumed.kind == TokenKind.RBracket && bracket > 0u32 { bracket = bracket - 1u32 }
+        else if consumed.kind == TokenKind.LParen { paren = paren + 1u32 }
+        else if consumed.kind == TokenKind.RParen && paren > 0u32 { paren = paren - 1u32 }
+        out.push_str(token_text(p.source, consumed))
+    }
+    (out.to_str() ?? "").trim()
+}
+
+fn Parser.parse_param_list(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> Vec<ParamSpec> {
+    let params: Vec<ParamSpec> = []
+    if !p.eat(TokenKind.LParen) {
+        return params
+    }
+    while p.peek().kind != TokenKind.RParen && p.peek().kind != TokenKind.Eof {
+        let start_tok = p.peek()
+        let is_commit = p.eat(TokenKind.KwCommit)
+        let (pname, _) = p.expect_ident_like(mut sink)
+        let ptype = ""
+        if p.eat(TokenKind.Colon) {
+            ptype = p.parse_type_text()
+        }
+        let end_tok = p.peek()
+        params.push(ParamSpec {
+            name: pname,
+            type_name: ptype,
+            is_binding: false,
+            is_commit: is_commit,
+            span: p.span_of(start_tok.start, end_tok.start, mut spans),
+        })
+        if !p.eat(TokenKind.Comma) {
+            break
+        }
+    }
+    let _ = p.eat(TokenKind.RParen)
+    params
+}
+
+fn classify_hole_kind(name: str) -> TypedHoleKind {
+    if name == "copy" { return TypedHoleKind.Copy }
+    if name == "token" || name == "space" || name == "type" || name == "color" { return TypedHoleKind.Token }
+    if name == "state" || name == "binding" { return TypedHoleKind.State }
+    if name == "effect" { return TypedHoleKind.Effect }
+    if name == "nav" || name == "presentation" { return TypedHoleKind.Navigation }
+    TypedHoleKind.View
+}
+
+fn Parser.parse_typed_hole(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> TypedHole {
+    let q = p.bump()
+    let (hname, htok) = p.expect_ident_like(mut sink)
+    let payload = p.skip_balanced_parens()
+    let end_b = if payload.len() > 0u64 { p.peek().start } else { htok.end }
+    TypedHole {
+        kind: classify_hole_kind(hname),
+        payload: payload,
+        span: p.span_of(q.start, end_b, mut spans),
+    }
+}
+
+fn Parser.parse_view_value_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+    let tok = p.peek()
+    if tok.kind == TokenKind.Question {
+        let hole = p.parse_typed_hole(mut spans, mut sink)
+        return ViewValueExpr.Hole { hole: hole }
+    }
+    if tok.kind == TokenKind.StringLit {
+        let t = p.bump()
+        let inner = unquote_string(token_text(p.source, t))
+        let has_interp = inner.contains("\\(")
+        return ViewValueExpr.StringLit {
+            value: inner,
+            has_interpolation: has_interp,
+            span: p.span_of(t.start, t.end, mut spans),
+        }
+    }
+    if tok.kind == TokenKind.HexColorLit {
+        let t = p.bump()
+        return ViewValueExpr.HexColor {
+            raw: token_text(p.source, t),
+            span: p.span_of(t.start, t.end, mut spans),
+        }
+    }
+    if tok.kind == TokenKind.IntLit {
+        let t = p.bump()
+        let raw = token_text(p.source, t)
+        let val = parse_i64_prefix(raw) ?? 0i64
+        return ViewValueExpr.IntLit { value: val, raw: raw, span: p.span_of(t.start, t.end, mut spans) }
+    }
+    if tok.kind == TokenKind.FloatLit {
+        let t = p.bump()
+        return ViewValueExpr.FloatLit { raw: token_text(p.source, t), span: p.span_of(t.start, t.end, mut spans) }
+    }
+    if tok.kind == TokenKind.KwTrue || tok.kind == TokenKind.KwFalse {
+        let t = p.bump()
+        return ViewValueExpr.BoolLit { value: t.kind == TokenKind.KwTrue, span: p.span_of(t.start, t.end, mut spans) }
+    }
+    if tok.kind == TokenKind.KwNil {
+        let t = p.bump()
+        return ViewValueExpr.NilLit { span: p.span_of(t.start, t.end, mut spans) }
+    }
+    if tok.kind == TokenKind.Backslash {
+        let bs = p.bump()
+        let segs: Vec<str> = []
+        let end_b = bs.end
+        while p.eat(TokenKind.Dot) {
+            let (seg, st) = p.expect_ident_like(mut sink)
+            segs.push(seg)
+            end_b = st.end
+        }
+        return ViewValueExpr.KeyPath { segments: segs, span: p.span_of(bs.start, end_b, mut spans) }
+    }
+    if tok.kind == TokenKind.Dollar {
+        let d = p.bump()
+        let (first, ft) = p.expect_ident_like(mut sink)
+        let segs: Vec<str> = [first]
+        let end_b = ft.end
+        while p.eat(TokenKind.Dot) {
+            let (seg, st) = p.expect_ident_like(mut sink)
+            segs.push(seg)
+            end_b = st.end
+        }
+        return ViewValueExpr.BindingPath { segments: segs, span: p.span_of(d.start, end_b, mut spans) }
+    }
+    if tok.kind == TokenKind.Dot {
+        let d = p.bump()
+        let (name, nt) = p.expect_ident_like(mut sink)
+        return ViewValueExpr.DotShorthand { name: name, span: p.span_of(d.start, nt.end, mut spans) }
+    }
+    if tok.kind == TokenKind.Bang || tok.kind == TokenKind.Minus {
+        let _ = p.bump()
+        return p.parse_view_value_expr(mut spans, mut sink)
+    }
+
+    // Identifier / member path / call
+    if tok.kind == TokenKind.Ident || tok.kind.is_legacy() {
+        let first = p.bump()
+        if first.kind == TokenKind.KwLegacyRaw {
+            sink.push(
+                DiagnosticCode.LegacySyntaxRemoved,
+                SourceSpan { file: p.file, start: first.start, end: first.end },
+                "`raw(...)` escape has been removed; use pure SwiftUI primitives or typed tokens.",
+            )
+        }
+        let segs: Vec<str> = [token_text(p.source, first)]
+        let end_b = first.end
+        while p.eat(TokenKind.Dot) {
+            let (seg, st) = p.expect_ident_like(mut sink)
+            segs.push(seg)
+            end_b = st.end
+        }
+        if p.peek().kind == TokenKind.LParen {
+            let args = p.parse_call_args(mut spans, mut sink)
+            return ViewValueExpr.Call {
+                callee: segs,
+                args: args,
+                span: p.span_of(first.start, p.peek().start, mut spans),
+            }
+        }
+        // Check string concatenation (`a + b`)
+        if p.peek().kind == TokenKind.Plus {
+            let _ = p.bump()
+            let rhs = p.parse_view_value_expr(mut spans, mut sink)
+            if rhs is ViewValueExpr.StringLit { .. } {
+                return ViewValueExpr.StringLit {
+                    value: "+",
+                    has_interpolation: true,
+                    span: p.span_of(first.start, p.peek().start, mut spans),
+                }
+            }
+        }
+        if segs.len() == 1u64 {
+            return ViewValueExpr.Ident { name: segs[0].clone(), span: p.span_of(first.start, end_b, mut spans) }
+        }
+        return ViewValueExpr.MemberPath { segments: segs, span: p.span_of(first.start, end_b, mut spans) }
+    }
+
+    let skipped = p.bump()
+    ViewValueExpr.Unknown { span: p.span_of(skipped.start, skipped.end, mut spans) }
+}
+
+fn Parser.parse_call_args(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> Vec<ViewCallArg> {
+    let args: Vec<ViewCallArg> = []
+    if !p.eat(TokenKind.LParen) {
+        return args
+    }
+    while p.peek().kind != TokenKind.RParen && p.peek().kind != TokenKind.Eof {
+        let start_tok = p.peek()
+        let label: Option<str> = .None
+        // Look ahead for `label: expr`
+        let saved = p.pos
+        let maybe_lbl = p.bump()
+        if p.peek().kind == TokenKind.Colon && maybe_lbl.kind != TokenKind.StringLit {
+            let _ = p.bump()
+            label = .Some(token_text(p.source, maybe_lbl))
+        } else {
+            p.pos = saved
+        }
+        let val = p.parse_view_value_expr(mut spans, mut sink)
+        let end_b = p.peek().start
+        args.push(ViewCallArg {
+            label: label,
+            value: val,
+            span: p.span_of(start_tok.start, end_b, mut spans),
+        })
+        if !p.eat(TokenKind.Comma) {
+            break
+        }
+    }
+    let _ = p.eat(TokenKind.RParen)
+    args
+}
+
+fn Parser.parse_view_block(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> Vec<ViewExpr> {
+    let items: Vec<ViewExpr> = []
+    if !p.eat(TokenKind.LBrace) {
+        return items
+    }
+    while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+        if p.eat(TokenKind.Semicolon) { continue }
+        let expr = p.parse_view_stmt(mut spans, mut sink)
+        items.push(expr)
+        let _ = p.eat(TokenKind.Semicolon)
+    }
+    let _ = p.eat(TokenKind.RBrace)
+    items
+}
+
+fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewExpr {
+    let tok = p.peek()
+
+    // Typed hole directly in view body
+    if tok.kind == TokenKind.Question {
+        let hole = p.parse_typed_hole(mut spans, mut sink)
+        return ViewExpr.Hole { id: p.alloc_node_id(), hole: hole }
+    }
+
+    // Removed legacy `when` / `unless`
+    if tok.kind == TokenKind.KwLegacyWhen || tok.kind == TokenKind.KwLegacyUnless {
+        let lt = p.bump()
+        sink.push(
+            DiagnosticCode.LegacySyntaxRemoved,
+            SourceSpan { file: p.file, start: lt.start, end: lt.end },
+            "Legacy `when`/`unless` conditional was removed; use SwiftUI `if` / `if let`.",
+        )
+        let cond = p.parse_view_value_expr(mut spans, mut sink)
+        let then_b = p.parse_view_block(mut spans, mut sink)
+        return ViewExpr.If {
+            id: p.alloc_node_id(),
+            condition: cond,
+            then_branch: then_b,
+            else_branch: [],
+            span: p.span_of(lt.start, p.peek().start, mut spans),
+        }
+    }
+
+    // SwiftUI `if` / `if let`
+    if tok.kind == TokenKind.KwIf {
+        let it = p.bump()
+        if p.eat(TokenKind.KwLet) {
+            let _ = p.bump()
+            let _ = p.eat(TokenKind.Eq)
+        }
+        let cond = p.parse_view_value_expr(mut spans, mut sink)
+        let then_b = p.parse_view_block(mut spans, mut sink)
+        let else_b: Vec<ViewExpr> = []
+        if p.eat(TokenKind.KwElse) {
+            if p.peek().kind == TokenKind.KwIf {
+                else_b.push(p.parse_view_stmt(mut spans, mut sink))
+            } else {
+                else_b = p.parse_view_block(mut spans, mut sink)
+            }
+        }
+        return ViewExpr.If {
+            id: p.alloc_node_id(),
+            condition: cond,
+            then_branch: then_b,
+            else_branch: else_b,
+            span: p.span_of(it.start, p.peek().start, mut spans),
+        }
+    }
+
+    // SwiftUI `switch`
+    if tok.kind == TokenKind.KwSwitch {
+        let st = p.bump()
+        let subj = p.parse_view_value_expr(mut spans, mut sink)
+        let cases: Vec<ViewSwitchCase> = []
+        if p.eat(TokenKind.LBrace) {
+            while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                if p.eat(TokenKind.KwCase) {
+                    let cstart = p.peek()
+                    let pat = std.bytes.Bytes.new()
+                    while p.peek().kind != TokenKind.Colon && p.peek().kind != TokenKind.Eof {
+                        let pt = p.bump()
+                        pat.push_str(token_text(p.source, pt))
+                    }
+                    let _ = p.eat(TokenKind.Colon)
+                    let cbody: Vec<ViewExpr> = []
+                    while p.peek().kind != TokenKind.KwCase && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        cbody.push(p.parse_view_stmt(mut spans, mut sink))
+                    }
+                    cases.push(ViewSwitchCase {
+                        pattern: (pat.to_str() ?? "").trim(),
+                        body: cbody,
+                        span: p.span_of(cstart.start, p.peek().start, mut spans),
+                    })
+                } else {
+                    let _ = p.bump()
+                }
+            }
+            let _ = p.eat(TokenKind.RBrace)
+        }
+        return ViewExpr.Switch {
+            id: p.alloc_node_id(),
+            subject: subj,
+            cases: cases,
+            span: p.span_of(st.start, p.peek().start, mut spans),
+        }
+    }
+
+    // SwiftUI `ForEach(coll, id: ...) { item in ... }`
+    let name_tok = p.bump()
+    let name = token_text(p.source, name_tok)
+    if name == "ForEach" {
+        let args = p.parse_call_args(mut spans, mut sink)
+        let coll = if args.len() > 0u64 { args[0].value } else { ViewValueExpr.Unknown { span: p.span_of(name_tok.start, name_tok.end, mut spans) } }
+        let id_kp: Option<ViewValueExpr> = .None
+        for a in args {
+            if a.label is .Some(lbl) {
+                if lbl == "id" {
+                    id_kp = .Some(a.value.clone())
+                }
+            }
+        }
+        let item_name = "item"
+        let body: Vec<ViewExpr> = []
+        if p.eat(TokenKind.LBrace) {
+            // Optional `item in` header
+            let saved = p.pos
+            let maybe_item = p.bump()
+            if p.peek().kind == TokenKind.KwIn {
+                item_name = token_text(p.source, maybe_item)
+                let _ = p.bump()
+            } else {
+                p.pos = saved
+            }
+            while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                if p.eat(TokenKind.Semicolon) { continue }
+                body.push(p.parse_view_stmt(mut spans, mut sink))
+            }
+            let _ = p.eat(TokenKind.RBrace)
+        }
+        return ViewExpr.ForEach {
+            id: p.alloc_node_id(),
+            collection: coll,
+            id_keypath: id_kp,
+            item_name: item_name,
+            body: body,
+            span: p.span_of(name_tok.start, p.peek().start, mut spans),
+        }
+    }
+
+    // Native SwiftUI control/view call + optional trailing closure + chained modifiers
+    let args: Vec<ViewCallArg> = []
+    if p.peek().kind == TokenKind.LParen {
+        args = p.parse_call_args(mut spans, mut sink)
+    }
+    let emits_event: Option<str> = .None
+    for a in args {
+        if a.label is .Some(lbl) {
+            if lbl == "emit" {
+                match a.value {
+                    ViewValueExpr.Ident { name: ev_name, .. } => { emits_event = .Some(ev_name.clone()) },
+                    ViewValueExpr.DotShorthand { name: ev_name, .. } => { emits_event = .Some(ev_name.clone()) },
+                    _ => {},
+                }
+            }
+        }
+    }
+    let children: Vec<ViewExpr> = []
+    if p.peek().kind == TokenKind.LBrace {
+        children = p.parse_view_block(mut spans, mut sink)
+    }
+    // Optional SwiftUI multiple trailing closures (e.g. `footer: { ... }`, `actions: { ... }`)
+    while p.peek().kind == TokenKind.Ident {
+        let saved = p.pos
+        let _ = p.bump()
+        if p.eat(TokenKind.Colon) && p.peek().kind == TokenKind.LBrace {
+            let extra = p.parse_view_block(mut spans, mut sink)
+            for child in extra {
+                children.push(child.clone())
+            }
+        } else {
+            p.pos = saved
+            break
+        }
+    }
+
+    let modifiers: Vec<ViewModifierCall> = []
+    while p.peek().kind == TokenKind.Dot {
+        let dot = p.bump()
+        let (mname, mtok) = p.expect_ident_like(mut sink)
+        let margs: Vec<ViewCallArg> = []
+        if p.peek().kind == TokenKind.LParen {
+            margs = p.parse_call_args(mut spans, mut sink)
+        }
+        let mchildren: Vec<ViewExpr> = []
+        if p.peek().kind == TokenKind.LBrace {
+            mchildren = p.parse_view_block(mut spans, mut sink)
+        }
+        modifiers.push(ViewModifierCall {
+            name: mname,
+            args: margs,
+            children: mchildren,
+            span: p.span_of(dot.start, mtok.end, mut spans),
+        })
+    }
+
+    ViewExpr.Control {
+        id: p.alloc_node_id(),
+        name: name,
+        args: args,
+        emits_event: emits_event,
+        children: children,
+        modifiers: modifiers,
+        span: p.span_of(name_tok.start, p.peek().start, mut spans),
+    }
+}
+
+fn Parser.parse_designsystem(mut p: Parser, is_exported: bool, doc: Option<str>, mut spans: SpanTable, mut sink: DiagnosticSink) -> DesignSystemDecl {
+    let start_tok = p.bump()
+    let name = "DesignSystem"
+    if p.peek().kind == TokenKind.Ident {
+        let (n, _) = p.expect_ident_like(mut sink)
+        name = n
+    }
+    let entries: Vec<DesignTokenEntry> = []
+    if p.eat(TokenKind.LBrace) {
+        while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            if p.eat(TokenKind.Semicolon) { continue }
+            let ktok = p.bump()
+            let kw = token_text(p.source, ktok)
+            let cat = if kw == "color" { TokenCategory.Color }
+                else if kw == "surface" { TokenCategory.Surface }
+                else if kw == "type" { TokenCategory.TypeStyle }
+                else if kw == "space" { TokenCategory.Space }
+                else if kw == "radius" { TokenCategory.Radius }
+                else if kw == "stroke" { TokenCategory.Stroke }
+                else if kw == "hitTarget" { TokenCategory.HitTarget }
+                else if kw == "motion" { TokenCategory.Motion }
+                else if kw == "icon" { TokenCategory.Icon }
+                else {
+                    while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        let _ = p.bump()
+                    }
+                    let _ = p.eat(TokenKind.Semicolon)
+                    continue
+                }
+            let (ename, _) = p.expect_ident_like(mut sink)
+            let primary = ""
+            let dark: Option<str> = .None
+            let reduced: Option<str> = .None
+            let numeric: Option<i64> = .None
+            let first_val = true
+            while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                if p.eat(TokenKind.KwReduced) {
+                    let _ = p.eat(TokenKind.Colon)
+                    let red_buf = std.bytes.Bytes.new()
+                    while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        let rt = p.bump()
+                        red_buf.push_str(token_text(p.source, rt))
+                    }
+                    reduced = .Some(red_buf.to_str() ?? "")
+                    break
+                }
+                let vt = p.bump()
+                let vtext = token_text(p.source, vt)
+                if first_val {
+                    primary = vtext.clone()
+                    numeric = parse_i64_prefix(vtext)
+                    first_val = false
+                } else if vt.kind == TokenKind.HexColorLit && dark.is_none() {
+                    dark = .Some(vtext.clone())
+                }
+            }
+            let end_b = p.peek().start
+            let _ = p.eat(TokenKind.Semicolon)
+            entries.push(DesignTokenEntry {
+                category: cat,
+                name: ename,
+                primary_value: primary,
+                dark_value: dark,
+                reduced_motion: reduced,
+                numeric_value: numeric,
+                span: p.span_of(ktok.start, end_b, mut spans),
+            })
+        }
+        let _ = p.eat(TokenKind.RBrace)
+    }
+    DesignSystemDecl {
+        name: name,
+        is_exported: is_exported,
+        doc: doc.clone(),
+        entries: entries,
+        span: p.span_of(start_tok.start, p.last_end, mut spans),
+    }
+}
+
+fn Parser.parse_viewstyle(mut p: Parser, is_exported: bool, doc: Option<str>, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewStyleDecl {
+    let start_tok = p.bump()
+    let (name, _) = p.expect_ident_like(mut sink)
+    let type_tok: Option<str> = .None
+    let color_tok: Option<str> = .None
+    let fill_tok: Option<str> = .None
+    let radius_tok: Option<str> = .None
+    let min_hit_tok: Option<str> = .None
+    if p.eat(TokenKind.LBrace) {
+        while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            if p.eat(TokenKind.Semicolon) { continue }
+            let (field, _) = p.expect_ident_like(mut sink)
+            let _ = p.eat(TokenKind.Colon)
+            let val = p.parse_type_text()
+            let _ = p.eat(TokenKind.Semicolon)
+            if field == "type" { type_tok = .Some(val) }
+            else if field == "color" { color_tok = .Some(val) }
+            else if field == "fill" { fill_tok = .Some(val) }
+            else if field == "radius" { radius_tok = .Some(val) }
+            else if field == "minHit" { min_hit_tok = .Some(val) }
+        }
+        let _ = p.eat(TokenKind.RBrace)
+    }
+    ViewStyleDecl {
+        name: name,
+        is_exported: is_exported,
+        doc: doc.clone(),
+        type_token: type_tok,
+        color_token: color_tok,
+        fill_token: fill_tok,
+        radius_token: radius_tok,
+        min_hit_token: min_hit_tok,
+        span: p.span_of(start_tok.start, p.last_end, mut spans),
+    }
+}
+
+fn Parser.parse_copydeck(mut p: Parser, is_exported: bool, doc: Option<str>, mut spans: SpanTable, mut sink: DiagnosticSink) -> CopyDeckDecl {
+    let start_tok = p.bump()
+    let (name, _) = p.expect_ident_like(mut sink)
+    let entries: Vec<CopyEntryDecl> = []
+    if p.eat(TokenKind.LBrace) {
+        while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            if p.eat(TokenKind.Semicolon) { continue }
+            let (key, ktok) = p.expect_ident_like(mut sink)
+            let params = if p.peek().kind == TokenKind.LParen {
+                p.parse_param_list(mut spans, mut sink)
+            } else {
+                []
+            }
+            let _ = p.eat(TokenKind.Eq)
+            let template = ""
+            let p_one: Option<str> = .None
+            let p_other: Option<str> = .None
+            if p.peek().kind == TokenKind.StringLit {
+                let st = p.bump()
+                template = unquote_string(token_text(p.source, st))
+            } else if p.eat(TokenKind.LBrace) {
+                while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                    if p.eat(TokenKind.Semicolon) { continue }
+                    let (branch, _) = p.expect_ident_like(mut sink)
+                    let _ = p.eat(TokenKind.Colon)
+                    if p.peek().kind == TokenKind.StringLit {
+                        let bt = p.bump()
+                        let bval = unquote_string(token_text(p.source, bt))
+                        if branch == "one" { p_one = .Some(bval) }
+                        else { p_other = .Some(bval.clone()); template = bval }
+                    }
+                    let _ = p.eat(TokenKind.Semicolon)
+                }
+                let _ = p.eat(TokenKind.RBrace)
+            }
+            let end_b = p.peek().start
+            let _ = p.eat(TokenKind.Semicolon)
+            entries.push(CopyEntryDecl {
+                key: key,
+                params: params,
+                template: template,
+                plural_one: p_one,
+                plural_other: p_other,
+                span: p.span_of(ktok.start, end_b, mut spans),
+            })
+        }
+        let _ = p.eat(TokenKind.RBrace)
+    }
+    CopyDeckDecl {
+        name: name,
+        is_exported: is_exported,
+        doc: doc.clone(),
+        entries: entries,
+        span: p.span_of(start_tok.start, p.last_end, mut spans),
+    }
+}
+
+fn Parser.parse_failure(mut p: Parser, is_exported: bool, doc: Option<str>, mut spans: SpanTable, mut sink: DiagnosticSink) -> FailureDecl {
+    let start_tok = p.bump()
+    let (name, _) = p.expect_ident_like(mut sink)
+    let cases: Vec<str> = []
+    if p.eat(TokenKind.LBrace) {
+        while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            let _ = p.eat(TokenKind.KwCase)
+            if p.eat(TokenKind.Semicolon) || p.eat(TokenKind.Comma) { continue }
+            if p.peek().kind == TokenKind.RBrace { break }
+            let (cname, _) = p.expect_ident_like(mut sink)
+            if cname.len() > 0u64 { cases.push(cname) }
+            let _ = p.eat(TokenKind.Semicolon)
+            let _ = p.eat(TokenKind.Comma)
+        }
+        let _ = p.eat(TokenKind.RBrace)
+    }
+    FailureDecl {
+        name: name,
+        is_exported: is_exported,
+        doc: doc.clone(),
+        cases: cases,
+        span: p.span_of(start_tok.start, p.last_end, mut spans),
+    }
+}
+
+fn Parser.parse_interface_members(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> Vec<StoreMemberDecl> {
+    let members: Vec<StoreMemberDecl> = []
+    if !p.eat(TokenKind.LBrace) { return members }
+    while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+        if p.eat(TokenKind.Semicolon) { continue }
+        let mtok = p.bump()
+        let kind = if mtok.kind == TokenKind.KwQuery { StoreMemberKind.Query }
+            else if mtok.kind == TokenKind.KwCommand { StoreMemberKind.Command }
+            else { StoreMemberKind.Request }
+        let (mname, _) = p.expect_ident_like(mut sink)
+        let params = if p.peek().kind == TokenKind.LParen {
+            p.parse_param_list(mut spans, mut sink)
+        } else {
+            []
+        }
+        let ret: Option<str> = .None
+        if p.eat(TokenKind.Colon) || p.eat(TokenKind.Arrow) {
+            ret = .Some(p.parse_type_text())
+        }
+        let fail_tys: Vec<str> = []
+        if p.eat(TokenKind.KwFails) {
+            if p.eat(TokenKind.LBrace) {
+                while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                    let (ft, _) = p.expect_ident_like(mut sink)
+                    if !ft.is_empty() { fail_tys.push(ft) }
+                    let _ = p.eat(TokenKind.Comma)
+                }
+                let _ = p.eat(TokenKind.RBrace)
+            } else {
+                let (ft, _) = p.expect_ident_like(mut sink)
+                if !ft.is_empty() { fail_tys.push(ft) }
+            }
+        }
+        let end_b = p.peek().start
+        let _ = p.eat(TokenKind.Semicolon)
+        members.push(StoreMemberDecl {
+            kind: kind,
+            name: mname,
+            params: params,
+            return_type: ret,
+            failure_types: fail_tys,
+            span: p.span_of(mtok.start, end_b, mut spans),
+        })
+    }
+    let _ = p.eat(TokenKind.RBrace)
+    members
+}
+
+fn Parser.parse_view_struct(mut p: Parser, is_exported: bool, doc: Option<str>, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewDecl {
+    let start_tok = p.bump()
+    let (name, _) = p.expect_ident_like(mut sink)
+    let conf = ViewConformance.View
+    if p.eat(TokenKind.Colon) {
+        let (cname, _) = p.expect_ident_like(mut sink)
+        if cname == "Shape" { conf = ViewConformance.Shape }
+        else if cname == "Layout" { conf = ViewConformance.Layout }
+        else if cname == "ButtonStyle" { conf = ViewConformance.ButtonStyle }
+        else if cname == "ViewModifier" { conf = ViewConformance.ViewModifier }
+    }
+    let inputs: Vec<ParamSpec> = []
+    let emits: Vec<EmittedEventDecl> = []
+    let body: Vec<ViewExpr> = []
+
+    if p.eat(TokenKind.LBrace) {
+        while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            if p.eat(TokenKind.Semicolon) { continue }
+            let tok = p.peek()
+            // @Binding var / @State / etc.
+            if tok.kind == TokenKind.At {
+                let at_tok = p.bump()
+                let (attr, _) = p.expect_ident_like(mut sink)
+                let _ = p.skip_balanced_parens()
+                let _ = p.eat(TokenKind.KwPrivate)
+                let _ = p.eat(TokenKind.KwVar)
+                let _ = p.eat(TokenKind.KwLet)
+                let (pname, _) = p.expect_ident_like(mut sink)
+                let pty = ""
+                if p.eat(TokenKind.Colon) { pty = p.parse_type_text() }
+                if p.eat(TokenKind.Eq) {
+                    let _ = p.parse_view_value_expr(mut spans, mut sink)
+                }
+                let _ = p.eat(TokenKind.Semicolon)
+                if attr == "State" || attr == "AppStorage" || attr == "SceneStorage" || attr == "EnvironmentObject" {
+                    sink.push(
+                        DiagnosticCode.ViewSideEffectForbidden,
+                        SourceSpan { file: p.file, start: at_tok.start, end: p.peek().start },
+                        "Ambient/durable `@${attr}` storage is forbidden inside pure Views; own state in `screenflow`.",
+                    )
+                }
+                inputs.push(ParamSpec {
+                    name: pname,
+                    type_name: pty,
+                    is_binding: attr == "Binding",
+                    is_commit: false,
+                    span: p.span_of(at_tok.start, p.peek().start, mut spans),
+                })
+                continue
+            }
+            if tok.kind == TokenKind.KwLet {
+                let lt = p.bump()
+                let (pname, _) = p.expect_ident_like(mut sink)
+                let pty = ""
+                if p.eat(TokenKind.Colon) { pty = p.parse_type_text() }
+                let _ = p.eat(TokenKind.Semicolon)
+                inputs.push(ParamSpec {
+                    name: pname,
+                    type_name: pty,
+                    is_binding: false,
+                    is_commit: false,
+                    span: p.span_of(lt.start, p.peek().start, mut spans),
+                })
+                continue
+            }
+            if tok.kind == TokenKind.KwEmits {
+                let _ = p.bump()
+                if p.eat(TokenKind.LBrace) {
+                    while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        if p.eat(TokenKind.Semicolon) { continue }
+                        let (ev, ev_tok) = p.expect_ident_like(mut sink)
+                        let from_coll: Option<str> = .None
+                        let payload: Option<str> = .None
+                        if p.eat(TokenKind.KwFrom) {
+                            let (c, _) = p.expect_ident_like(mut sink)
+                            from_coll = .Some(c)
+                        } else if p.peek().kind == TokenKind.LParen {
+                            payload = .Some(p.skip_balanced_parens())
+                        }
+                        let _ = p.eat(TokenKind.Semicolon)
+                        emits.push(EmittedEventDecl {
+                            name: ev,
+                            from_collection: from_coll,
+                            payload_type: payload,
+                            span: p.span_of(ev_tok.start, p.peek().start, mut spans),
+                        })
+                    }
+                    let _ = p.eat(TokenKind.RBrace)
+                }
+                continue
+            }
+            if tok.kind == TokenKind.KwVar {
+                let _ = p.bump()
+                let (vname, _) = p.expect_ident_like(mut sink)
+                let _ = p.eat(TokenKind.Colon)
+                let _ = p.eat(TokenKind.KwSome)
+                let _ = p.parse_type_text()
+                if vname == "body" {
+                    let body_items = p.parse_view_block(mut spans, mut sink)
+                    for bi in body_items {
+                        body.push(bi.clone())
+                    }
+                } else {
+                    p.skip_balanced_braces()
+                }
+                continue
+            }
+            if tok.kind == TokenKind.KwFunc {
+                let _ = p.bump()
+                while p.peek().kind != TokenKind.LBrace && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                    let _ = p.bump()
+                }
+                p.skip_balanced_braces()
+                continue
+            }
+            // Typed hole inside view struct
+            if tok.kind == TokenKind.Question {
+                let hole = p.parse_typed_hole(mut spans, mut sink)
+                body.push(ViewExpr.Hole { id: p.alloc_node_id(), hole: hole })
+                continue
+            }
+            let _ = p.bump()
+        }
+        let _ = p.eat(TokenKind.RBrace)
+    }
+
+    ViewDecl {
+        id: p.alloc_view_id(),
+        name: name,
+        conformance: conf,
+        is_exported: is_exported,
+        doc: doc.clone(),
+        inputs: inputs,
+        emits: emits,
+        body: body,
+        span: p.span_of(start_tok.start, p.last_end, mut spans),
+    }
+}
+
+fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> TransitionEffect {
+    let tok = p.peek()
+    if tok.kind == TokenKind.KwStay {
+        let _ = p.bump()
+        return TransitionEffect.Stay
+    }
+    if tok.kind == TokenKind.KwBecome {
+        let _ = p.bump()
+        let (target, _) = p.expect_ident_like(mut sink)
+        let _ = p.skip_balanced_parens()
+        return TransitionEffect.Become { target_state: target }
+    }
+    if tok.kind == TokenKind.KwPush {
+        let _ = p.bump()
+        let (child, _) = p.expect_ident_like(mut sink)
+        let _ = p.skip_balanced_parens()
+        return TransitionEffect.Push { child_flow: child }
+    }
+    if tok.kind == TokenKind.KwPop {
+        let _ = p.bump()
+        return TransitionEffect.Pop
+    }
+    if tok.kind == TokenKind.KwResetToRoot {
+        let _ = p.bump()
+        return TransitionEffect.ResetToRoot
+    }
+    if tok.kind == TokenKind.KwReturn {
+        let _ = p.bump()
+        let val: Option<str> = .None
+        if p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace {
+            val = .Some(p.parse_type_text())
+        }
+        return TransitionEffect.Return { value: val }
+    }
+    if tok.kind == TokenKind.KwDiscard {
+        let _ = p.bump()
+        let (dname, _) = p.expect_ident_like(mut sink)
+        let next_s: Option<str> = .None
+        if p.eat(TokenKind.Comma) {
+            let eff = p.parse_transition_effect(mut spans, mut sink)
+            match eff {
+                TransitionEffect.Become { target_state } => { next_s = .Some(target_state) },
+                _ => {},
+            }
+        }
+        return TransitionEffect.DiscardDraft { draft_name: dname, next_state: next_s }
+    }
+    if tok.kind == TokenKind.KwNotify {
+        let _ = p.bump()
+        let (child, _) = p.expect_ident_like(mut sink)
+        let _ = p.skip_balanced_parens()
+        return TransitionEffect.Notify { child_flow: child }
+    }
+    if tok.kind == TokenKind.KwPresent {
+        let _ = p.bump()
+        let style = if p.eat(TokenKind.KwAlert) { PresentationStyle.Alert }
+            else if p.eat(TokenKind.KwDialog) { PresentationStyle.Dialog }
+            else if p.eat(TokenKind.KwPopover) { PresentationStyle.Popover }
+            else if p.eat(TokenKind.KwCover) { PresentationStyle.FullScreenCover }
+            else { let _ = p.eat(TokenKind.KwSheet); PresentationStyle.Sheet }
+        let (child, _) = p.expect_ident_like(mut sink)
+        while p.eat(TokenKind.Dot) {
+            let (seg, _) = p.expect_ident_like(mut sink)
+            child = "${child}.${seg}"
+        }
+        let _ = p.skip_balanced_parens()
+        let has_cancel = false
+        if p.eat(TokenKind.LBrace) {
+            let depth: u32 = 1u32
+            while depth > 0u32 {
+                let bt = p.bump()
+                if bt.kind == TokenKind.Eof { break }
+                if bt.kind == TokenKind.KwCancel { has_cancel = true }
+                if bt.kind == TokenKind.LBrace { depth = depth + 1u32 }
+                else if bt.kind == TokenKind.RBrace { depth = depth - 1u32 }
+            }
+        }
+        return TransitionEffect.Present { style: style, child_flow: child, has_cancel_arm: has_cancel }
+    }
+    if tok.kind == TokenKind.KwCall {
+        let _ = p.bump()
+        let (sname, _) = p.expect_ident_like(mut sink)
+        let op = ""
+        if p.eat(TokenKind.Dot) {
+            let (o, _) = p.expect_ident_like(mut sink)
+            op = o
+        }
+        let _ = p.skip_balanced_parens()
+        let ok_target = ""
+        let handled: Vec<str> = []
+        let has_wild = false
+        if p.eat(TokenKind.LBrace) {
+            while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                if p.eat(TokenKind.Semicolon) { continue }
+                if p.eat(TokenKind.KwOk) {
+                    let _ = p.skip_balanced_parens()
+                    let _ = p.eat(TokenKind.Arrow)
+                    let eff = p.parse_transition_effect(mut spans, mut sink)
+                    match eff {
+                        TransitionEffect.Become { target_state } => { ok_target = target_state },
+                        TransitionEffect.Stay => { ok_target = "stay" },
+                        TransitionEffect.Return { .. } => { ok_target = "return" },
+                        _ => {},
+                    }
+                    let _ = p.eat(TokenKind.Semicolon)
+                } else if p.eat(TokenKind.KwErr) {
+                    let pat = p.skip_balanced_parens()
+                    if pat == "_" {
+                        has_wild = true
+                    } else if pat.starts_with(".") {
+                        let case_name = pat[1..pat.len()].clone()
+                        let comma = try case_name.find(",")
+                        if comma is .Ok(ci) {
+                            handled.push(case_name[0..ci].trim())
+                        } else {
+                            handled.push(case_name.trim())
+                        }
+                    } else if pat.len() > 0u64 {
+                        handled.push(pat)
+                    }
+                    let _ = p.eat(TokenKind.Arrow)
+                    let _ = p.parse_transition_effect(mut spans, mut sink)
+                    let _ = p.eat(TokenKind.Semicolon)
+                } else {
+                    let _ = p.bump()
+                }
+            }
+            let _ = p.eat(TokenKind.RBrace)
+        }
+        return TransitionEffect.Call {
+            store_name: sname,
+            operation_name: op,
+            ok_target: ok_target,
+            handled_failures: handled,
+            has_wildcard_err: has_wild,
+        }
+    }
+    let _ = p.bump()
+    TransitionEffect.Stay
+}
+
+fn Parser.parse_screenflow(mut p: Parser, is_exported: bool, doc: Option<str>, mut spans: SpanTable, mut sink: DiagnosticSink) -> ScreenflowDecl {
+    let start_tok = p.bump()
+    let (name, _) = p.expect_ident_like(mut sink)
+    let params = if p.peek().kind == TokenKind.LParen {
+        p.parse_param_list(mut spans, mut sink)
+    } else {
+        []
+    }
+    let ret: Option<str> = .None
+    if p.eat(TokenKind.Arrow) {
+        ret = .Some(p.parse_type_text())
+    }
+    let needs_list: Vec<str> = []
+    if p.eat(TokenKind.KwNeeds) && p.eat(TokenKind.LBrace) {
+        while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            let (iface, _) = p.expect_ident_like(mut sink)
+            if iface.len() > 0u64 { needs_list.push(iface) }
+            let _ = p.eat(TokenKind.Comma)
+        }
+        let _ = p.eat(TokenKind.RBrace)
+    }
+
+    let locals: Vec<FlowLocalDecl> = []
+    let states: Vec<FlowStateDecl> = []
+    let tabs: Vec<str> = []
+    let has_link = false
+
+    if p.eat(TokenKind.LBrace) {
+        while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            if p.eat(TokenKind.Semicolon) { continue }
+            let tok = p.peek()
+
+            if tok.kind == TokenKind.KwLocal {
+                let lt = p.bump()
+                let (lname, _) = p.expect_ident_like(mut sink)
+                let lty = ""
+                if p.eat(TokenKind.Colon) { lty = p.parse_type_text() }
+                if p.eat(TokenKind.Eq) {
+                    while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        let _ = p.bump()
+                    }
+                }
+                let _ = p.eat(TokenKind.Semicolon)
+                locals.push(FlowLocalDecl {
+                    name: lname,
+                    type_name: lty,
+                    is_draft: lty.starts_with("Draft<"),
+                    span: p.span_of(lt.start, p.peek().start, mut spans),
+                })
+                continue
+            }
+
+            if tok.kind == TokenKind.KwInitial || tok.kind == TokenKind.KwState {
+                let st_start = tok.start
+                let is_init = p.eat(TokenKind.KwInitial)
+                let _ = p.eat(TokenKind.KwState)
+                let (sname, _) = p.expect_ident_like(mut sink)
+                let payload: Option<str> = .None
+                if p.peek().kind == TokenKind.LParen {
+                    payload = .Some(p.skip_balanced_parens())
+                }
+                let _ = p.eat(TokenKind.Semicolon)
+                states.push(FlowStateDecl {
+                    id: p.alloc_state_id(),
+                    name: sname,
+                    is_initial: is_init,
+                    is_terminal: false,
+                    payload_type: payload,
+                    rendered_view: .None,
+                    transitions: [],
+                    after_ms: .None,
+                    after_target: .None,
+                    span: p.span_of(st_start, p.peek().start, mut spans),
+                })
+                continue
+            }
+
+            if tok.kind == TokenKind.KwAt {
+                let _ = p.bump()
+                let (sname, _) = p.expect_ident_like(mut sink)
+                let _ = p.skip_balanced_parens()
+                let rview: Option<str> = .None
+                let trans: Vec<FlowTransitionDecl> = []
+                let after_ms: Option<u64> = .None
+                let after_tgt: Option<str> = .None
+                if p.eat(TokenKind.LBrace) {
+                    while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        if p.eat(TokenKind.Semicolon) { continue }
+                        if p.eat(TokenKind.KwShow) {
+                            let (vname, _) = p.expect_ident_like(mut sink)
+                            rview = .Some(vname)
+                            let _ = p.skip_balanced_parens()
+                            if p.eat(TokenKind.LBrace) {
+                                while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                                    if p.eat(TokenKind.Semicolon) { continue }
+                                    let (ev, ev_tok) = p.expect_ident_like(mut sink)
+                                    let _ = p.skip_balanced_parens()
+                                    // Optional `| OtherEvent`
+                                    while p.eat(TokenKind.Pipe) {
+                                        let _ = p.expect_ident_like(mut sink)
+                                    }
+                                    let _ = p.eat(TokenKind.Arrow)
+                                    let eff = p.parse_transition_effect(mut spans, mut sink)
+                                    let _ = p.eat(TokenKind.Semicolon)
+                                    trans.push(FlowTransitionDecl {
+                                        trigger_event: ev,
+                                        is_user_controlled: true,
+                                        effect: eff,
+                                        span: p.span_of(ev_tok.start, p.peek().start, mut spans),
+                                    })
+                                }
+                                let _ = p.eat(TokenKind.RBrace)
+                            }
+                        } else if p.eat(TokenKind.KwAfter) {
+                            let dt = p.bump()
+                            after_ms = parse_duration_ms(token_text(p.source, dt))
+                            let _ = p.eat(TokenKind.Arrow)
+                            let eff = p.parse_transition_effect(mut spans, mut sink)
+                            match eff {
+                                TransitionEffect.Become { target_state } => { after_tgt = .Some(target_state) },
+                                _ => {},
+                            }
+                            let _ = p.eat(TokenKind.Semicolon)
+                        } else {
+                            let _ = p.bump()
+                        }
+                    }
+                    let _ = p.eat(TokenKind.RBrace)
+                }
+                // Attach to existing state or create it
+                let idx: u64 = 0u64
+                let found = false
+                while idx < states.len() {
+                    if states[idx].name == sname {
+                        let st = states[idx].clone()
+                        st.rendered_view = rview.clone()
+                        for tr in trans { st.transitions.push(tr.clone()) }
+                        st.after_ms = after_ms
+                        st.after_target = after_tgt.clone()
+                        states[idx] = st
+                        found = true
+                        break
+                    }
+                    idx = idx + 1u64
+                }
+                if !found {
+                    states.push(FlowStateDecl {
+                        id: p.alloc_state_id(),
+                        name: sname,
+                        is_initial: false,
+                        is_terminal: false,
+                        payload_type: .None,
+                        rendered_view: rview,
+                        transitions: trans,
+                        after_ms: after_ms,
+                        after_target: after_tgt,
+                        span: p.span_of(tok.start, p.peek().start, mut spans),
+                    })
+                }
+                continue
+            }
+
+            if tok.kind == TokenKind.KwOn {
+                let ot = p.bump()
+                if p.eat(TokenKind.KwEnter) {
+                    let (sname, _) = p.expect_ident_like(mut sink)
+                    let _ = p.eat(TokenKind.Arrow)
+                    let eff = p.parse_transition_effect(mut spans, mut sink)
+                    let _ = p.eat(TokenKind.Semicolon)
+                    let idx: u64 = 0u64
+                    while idx < states.len() {
+                        if states[idx].name == sname {
+                            let st = states[idx].clone()
+                            st.transitions.push(FlowTransitionDecl {
+                                trigger_event: "enter",
+                                is_user_controlled: false,
+                                effect: eff,
+                                span: p.span_of(ot.start, p.peek().start, mut spans),
+                            })
+                            states[idx] = st
+                            break
+                        }
+                        idx = idx + 1u64
+                    }
+                } else if p.eat(TokenKind.KwLink) {
+                    has_link = true
+                    while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.LBrace && p.peek().kind != TokenKind.Eof {
+                        let _ = p.bump()
+                    }
+                    if p.peek().kind == TokenKind.LBrace { p.skip_balanced_braces() }
+                    let _ = p.eat(TokenKind.Semicolon)
+                }
+                continue
+            }
+
+            if tok.kind == TokenKind.KwTabs {
+                let _ = p.bump()
+                if p.eat(TokenKind.LBrace) {
+                    while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        let (tname, _) = p.expect_ident_like(mut sink)
+                        if tname.len() > 0u64 { tabs.push(tname) }
+                        let _ = p.skip_balanced_parens()
+                        let _ = p.eat(TokenKind.Arrow)
+                        while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                            let _ = p.bump()
+                        }
+                        let _ = p.eat(TokenKind.Semicolon)
+                    }
+                    let _ = p.eat(TokenKind.RBrace)
+                }
+                continue
+            }
+
+            let _ = p.bump()
+        }
+        let _ = p.eat(TokenKind.RBrace)
+    }
+
+    ScreenflowDecl {
+        id: p.alloc_flow_id(),
+        name: name,
+        is_exported: is_exported,
+        doc: doc.clone(),
+        params: params,
+        return_type: ret,
+        needs_interfaces: needs_list,
+        locals: locals,
+        states: states,
+        tabs: tabs,
+        has_link_handler: has_link,
+        span: p.span_of(start_tok.start, p.last_end, mut spans),
+    }
+}
+
+fn Parser.parse_guarantee(mut p: Parser, is_exported: bool, doc: Option<str>, mut spans: SpanTable, mut sink: DiagnosticSink) -> GuaranteeDecl {
+    let start_tok = p.bump()
+    let (name, _) = p.expect_ident_like(mut sink)
+    let clauses: Vec<GuaranteeClause> = []
+    if p.eat(TokenKind.LBrace) {
+        while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            if p.eat(TokenKind.Semicolon) { continue }
+            let ct = p.peek()
+            let _ = p.eat(TokenKind.KwAt)
+            let (flow_name, _) = p.expect_ident_like(mut sink)
+            let state_name: Option<str> = .None
+            if p.eat(TokenKind.Dot) {
+                let (sn, _) = p.expect_ident_like(mut sink)
+                state_name = .Some(sn)
+            }
+            let _ = p.skip_balanced_parens()
+            let kind = if p.eat(TokenKind.KwOffers) { GuaranteeKind.Offers }
+                else if p.eat(TokenKind.KwShows) { GuaranteeKind.Shows }
+                else if p.eat(TokenKind.KwPreserves) { GuaranteeKind.Preserves }
+                else { let _ = p.eat(TokenKind.KwEnters); GuaranteeKind.Enters }
+            let subj = std.bytes.Bytes.new()
+            let mode = AccessMode.Direct
+            while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                if p.eat(TokenKind.KwDirect) {
+                    mode = AccessMode.Direct
+                } else {
+                    let st = p.bump()
+                    subj.push_str(token_text(p.source, st))
+                }
+            }
+            let _ = p.eat(TokenKind.Semicolon)
+            clauses.push(GuaranteeClause {
+                kind: kind,
+                scope_flow: flow_name,
+                scope_state: state_name,
+                subject: (subj.to_str() ?? "").trim(),
+                access_mode: mode,
+                span: p.span_of(ct.start, p.peek().start, mut spans),
+            })
+        }
+        let _ = p.eat(TokenKind.RBrace)
+    }
+    GuaranteeDecl {
+        name: name,
+        is_exported: is_exported,
+        doc: doc.clone(),
+        clauses: clauses,
+        span: p.span_of(start_tok.start, p.last_end, mut spans),
+    }
+}
+
+fn Parser.parse_application(mut p: Parser, is_exported: bool, doc: Option<str>, mut spans: SpanTable, mut sink: DiagnosticSink) -> ApplicationDecl {
+    let start_tok = p.bump()
+    let (name, _) = p.expect_ident_like(mut sink)
+    let root_flow = ""
+    let worlds: Vec<AppWorldDecl> = []
+    if p.eat(TokenKind.LBrace) {
+        while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            if p.eat(TokenKind.Semicolon) { continue }
+            let tok = p.peek()
+            if tok.kind == TokenKind.KwAppworld {
+                let wt = p.bump()
+                let (wname, _) = p.expect_ident_like(mut sink)
+                let parent_w: Option<str> = .None
+                if p.eat(TokenKind.Colon) {
+                    let (pw, _) = p.expect_ident_like(mut sink)
+                    parent_w = .Some(pw)
+                }
+                let seed: Option<str> = .None
+                let providers: Vec<ProviderBinding> = []
+                if p.eat(TokenKind.LBrace) {
+                    while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                        if p.eat(TokenKind.Semicolon) { continue }
+                        if p.eat(TokenKind.KwSeed) {
+                            let _ = p.eat(TokenKind.Colon)
+                            let (sn, _) = p.expect_ident_like(mut sink)
+                            seed = .Some(sn)
+                            let _ = p.eat(TokenKind.Semicolon)
+                        } else {
+                            let (iname, itok) = p.expect_ident_like(mut sink)
+                            let _ = p.eat(TokenKind.Colon)
+                            let (pname, _) = p.expect_ident_like(mut sink)
+                            let _ = p.skip_balanced_parens()
+                            let _ = p.eat(TokenKind.Semicolon)
+                            providers.push(ProviderBinding {
+                                interface_name: iname,
+                                provider_name: pname,
+                                span: p.span_of(itok.start, p.peek().start, mut spans),
+                            })
+                        }
+                    }
+                    let _ = p.eat(TokenKind.RBrace)
+                }
+                worlds.push(AppWorldDecl {
+                    name: wname,
+                    parent_world: parent_w,
+                    seed_name: seed,
+                    providers: providers,
+                    span: p.span_of(wt.start, p.peek().start, mut spans),
+                })
+                continue
+            }
+            if tok.kind == TokenKind.KwLegacyJourney {
+                let jt = p.bump()
+                sink.push(
+                    DiagnosticCode.LegacySyntaxRemoved,
+                    SourceSpan { file: p.file, start: jt.start, end: jt.end },
+                    "Embedded `journey` scripts were removed; use `guarantee` and compiler-derived verification.",
+                )
+                while p.peek().kind != TokenKind.LBrace && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                    let _ = p.bump()
+                }
+                p.skip_balanced_braces()
+                continue
+            }
+            let (field, _) = p.expect_ident_like(mut sink)
+            if field == "root" {
+                let _ = p.eat(TokenKind.Colon)
+                let _ = p.eat(TokenKind.Arrow)
+                let (rf, _) = p.expect_ident_like(mut sink)
+                root_flow = rf
+                let _ = p.skip_balanced_parens()
+                let _ = p.eat(TokenKind.Semicolon)
+            } else {
+                while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                    let _ = p.bump()
+                }
+                let _ = p.eat(TokenKind.Semicolon)
+            }
+        }
+        let _ = p.eat(TokenKind.RBrace)
+    }
+    ApplicationDecl {
+        name: name,
+        is_exported: is_exported,
+        doc: doc.clone(),
+        root_flow: root_flow,
+        worlds: worlds,
+        span: p.span_of(start_tok.start, p.last_end, mut spans),
+    }
+}
+
+/// Parse one Stebe source file into a lossless CST and structured ModuleHir.
+pub fn parse_file(
+    file: FileId,
+    mod_id: ModuleId,
+    path: str,
+    source: str,
+    mut spans: SpanTable,
+    mut sink: DiagnosticSink,
+) -> ParseResult {
+    let tokens = lex_source(file, source, mut sink)
+
+    // Build flat lossless root CST containing every token byte-for-byte
+    let root_elems: Vec<CstElement> = []
+    let ti: u64 = 0u64
+    while ti < tokens.len() {
+        root_elems.push(CstElement.Tok { index: ti.to_u32() })
+        ti = ti + 1u64
+    }
+    let root_node = CstNode {
+        kind: SyntaxKind.SourceFile,
+        start: 0u32,
+        end: source.len().to_u32(),
+        children: root_elems,
+    }
+    let tree = SyntaxTree {
+        file: file,
+        source: source.clone(),
+        tokens: tokens.clone(),
+        nodes: [root_node],
+        root: 0u32,
+    }
+
+    let p = Parser.new(file, source, move tokens)
+    let mod_name = ""
+    let imports: Vec<str> = []
+    let proto_imports: Vec<str> = []
+    let samples: Vec<SampleDataDecl> = []
+    let design_systems: Vec<DesignSystemDecl> = []
+    let view_styles: Vec<ViewStyleDecl> = []
+    let copy_decks: Vec<CopyDeckDecl> = []
+    let failures: Vec<FailureDecl> = []
+    let data_stores: Vec<DataStoreDecl> = []
+    let capabilities: Vec<CapabilityDecl> = []
+    let views: Vec<ViewDecl> = []
+    let screenflows: Vec<ScreenflowDecl> = []
+    let guarantees: Vec<GuaranteeDecl> = []
+    let applications: Vec<ApplicationDecl> = []
+
+    while true {
+        let doc = p.skip_trivia()
+        let tok = p.peek()
+        if tok.kind == TokenKind.Eof { break }
+        if p.eat(TokenKind.Semicolon) { continue }
+
+        if tok.kind == TokenKind.KwModule {
+            let _ = p.bump()
+            let (mn, _) = p.expect_ident_like(mut sink)
+            mod_name = mn
+            let _ = p.eat(TokenKind.Semicolon)
+            continue
+        }
+        if tok.kind == TokenKind.KwImport {
+            let _ = p.bump()
+            if p.eat(TokenKind.KwProto) {
+                let pt = p.bump()
+                proto_imports.push(unquote_string(token_text(source, pt)))
+            } else {
+                let (imp, _) = p.expect_ident_like(mut sink)
+                imports.push(imp)
+            }
+            let _ = p.eat(TokenKind.Semicolon)
+            continue
+        }
+
+        let is_exported = p.eat(TokenKind.KwExport)
+        let decl_tok = p.peek()
+
+        if decl_tok.kind == TokenKind.KwDesignsystem {
+            design_systems.push(p.parse_designsystem(is_exported, doc, mut spans, mut sink))
+        } else if decl_tok.kind == TokenKind.KwViewstyle {
+            view_styles.push(p.parse_viewstyle(is_exported, doc, mut spans, mut sink))
+        } else if decl_tok.kind == TokenKind.KwCopydeck {
+            copy_decks.push(p.parse_copydeck(is_exported, doc, mut spans, mut sink))
+        } else if decl_tok.kind == TokenKind.KwFailure {
+            failures.push(p.parse_failure(is_exported, doc, mut spans, mut sink))
+        } else if decl_tok.kind == TokenKind.KwDatastore {
+            let dt = p.bump()
+            let (dname, _) = p.expect_ident_like(mut sink)
+            let needs_c: Vec<str> = []
+            if p.eat(TokenKind.KwNeeds) && p.eat(TokenKind.LBrace) {
+                while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                    let (cn, _) = p.expect_ident_like(mut sink)
+                    if cn.len() > 0u64 { needs_c.push(cn) }
+                    let _ = p.eat(TokenKind.Comma)
+                }
+                let _ = p.eat(TokenKind.RBrace)
+            }
+            let members = p.parse_interface_members(mut spans, mut sink)
+            data_stores.push(DataStoreDecl {
+                name: dname,
+                is_exported: is_exported,
+                doc: doc,
+                needs_caps: needs_c,
+                members: members,
+                span: p.span_of(dt.start, p.last_end, mut spans),
+            })
+        } else if decl_tok.kind == TokenKind.KwCapability {
+            let ct = p.bump()
+            let (cname, _) = p.expect_ident_like(mut sink)
+            let members = p.parse_interface_members(mut spans, mut sink)
+            capabilities.push(CapabilityDecl {
+                name: cname,
+                is_exported: is_exported,
+                doc: doc,
+                members: members,
+                span: p.span_of(ct.start, p.last_end, mut spans),
+            })
+        } else if decl_tok.kind == TokenKind.KwStruct {
+            views.push(p.parse_view_struct(is_exported, doc, mut spans, mut sink))
+        } else if decl_tok.kind == TokenKind.KwEnum {
+            let _ = p.bump()
+            let _ = p.expect_ident_like(mut sink)
+            p.skip_balanced_braces()
+        } else if decl_tok.kind == TokenKind.KwScreenflow {
+            screenflows.push(p.parse_screenflow(is_exported, doc, mut spans, mut sink))
+        } else if decl_tok.kind == TokenKind.KwGuarantee {
+            guarantees.push(p.parse_guarantee(is_exported, doc, mut spans, mut sink))
+        } else if decl_tok.kind == TokenKind.KwApplication {
+            applications.push(p.parse_application(is_exported, doc, mut spans, mut sink))
+        } else if decl_tok.kind == TokenKind.KwSampledata {
+            let st = p.bump()
+            let (sname, _) = p.expect_ident_like(mut sink)
+            let _ = p.eat(TokenKind.Colon)
+            let (mtype, _) = p.expect_ident_like(mut sink)
+            let _ = p.eat(TokenKind.KwFrom)
+            let ftok = p.bump()
+            let _ = p.eat(TokenKind.Semicolon)
+            samples.push(SampleDataDecl {
+                name: sname,
+                proto_message: mtype,
+                file_path: unquote_string(token_text(source, ftok)),
+                is_exported: is_exported,
+                span: p.span_of(st.start, p.last_end, mut spans),
+            })
+        } else if decl_tok.kind.is_legacy() {
+            let lt = p.bump()
+            sink.push(
+                DiagnosticCode.LegacySyntaxRemoved,
+                SourceSpan { file: file, start: lt.start, end: lt.end },
+                "Legacy keyword `${token_text(source, lt)}` has been removed; use canonical Stebe syntax.",
+            )
+            while p.peek().kind != TokenKind.LBrace && p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.Eof {
+                let _ = p.bump()
+            }
+            if p.peek().kind == TokenKind.LBrace { p.skip_balanced_braces() }
+            let _ = p.eat(TokenKind.Semicolon)
+        } else {
+            let bad = p.bump()
+            sink.push(
+                DiagnosticCode.ParseError,
+                SourceSpan { file: file, start: bad.start, end: bad.end },
+                "Unexpected top-level token `${token_text(source, bad)}`.",
+            )
+        }
+    }
+
+    if mod_name.is_empty() {
+        sink.push(DiagnosticCode.MissingModuleHeader, SourceSpan { file: file, start: 0u32, end: 0u32 }, "Missing `module Name;` header.")
+    }
+
+    let hir = ModuleHir {
+        id: mod_id,
+        file: file,
+        path: path.clone(),
+        name: mod_name,
+        imports: imports,
+        proto_imports: proto_imports,
+        sample_data: samples,
+        design_systems: design_systems,
+        view_styles: view_styles,
+        copy_decks: copy_decks,
+        failures: failures,
+        data_stores: data_stores,
+        capabilities: capabilities,
+        views: views,
+        screenflows: screenflows,
+        guarantees: guarantees,
+        applications: applications,
+    }
+    ParseResult { tree: tree, module_hir: hir }
+}

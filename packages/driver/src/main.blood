@@ -1,0 +1,237 @@
+/// Single-registry CLI driver for Stebe (`check`, `build`, `lift`, `fmt`, `map`, `sig`, `impact`, `catalog`, `guide`, `gen-docs`).
+namespace stebe.driver
+
+fn load_stebe_sources(dir: str) -> Vec<stebe.core.SourceFileInput> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<stebe.core.SourceFileInput> = []
+    if !std.sys.Fs.exists(dir)? {
+        return files
+    }
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".stebe") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let full = std.path.join(dir, name)
+        let text = std.sys.Fs.read_text(full)?
+        files.push(stebe.core.SourceFileInput { path: full, source: text })
+    }
+    files
+}
+
+fn run_check(dir: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let sources = load_stebe_sources(dir)?
+    if sources.is_empty() {
+        std.sys.Stdio.eprintln("error: no .stebe files found in ${dir}")
+        return 1u8
+    }
+    let out = stebe.core.compile_program(sources)
+    let (verified, vsink) = stebe.verify.verify_program(out.program)
+    for vf in move verified { vf.release() }
+    let rules_sink = stebe.rules.check_craft_rules(out.program, stebe.rules.CraftPolicyConfig.default())
+
+    let all = out.diagnostics
+    for d in vsink.items { all.items.push(d.clone()) }
+    for d in rules_sink.items { all.items.push(d.clone()) }
+
+    if as_json {
+        let js = stebe.core.format_diagnostics_json(all, out.program.file_paths, out.program.line_indices)
+        std.sys.Stdio.write_out(js)?
+    } else if all.items.is_empty() {
+        std.sys.Stdio.write_out("ok: ${sources.len()} module(s) checked, 0 errors, 0 warnings (${out.program.semantic_digest.to_hex()})\n")?
+    } else {
+        let txt = stebe.core.format_diagnostics_text(all, out.program.file_paths, out.program.line_indices)
+        std.sys.Stdio.write_out(txt)?
+    }
+    if all.has_errors() { 1u8 } else { 0u8 }
+}
+
+fn run_build(dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let sources = load_stebe_sources(dir)?
+    let out = stebe.core.compile_program(sources)
+    let (verified, vsink) = stebe.verify.verify_program(out.program)
+
+    let all = out.diagnostics
+    for d in vsink.items { all.items.push(d.clone()) }
+    if all.has_errors() {
+        for vf in move verified { vf.release() }
+        let txt = stebe.core.format_diagnostics_text(all, out.program.file_paths, out.program.line_indices)
+        std.sys.Stdio.write_out(txt)?
+        return 1u8
+    }
+
+    let emitted = stebe.swift.emit_verified_program(out.program, move verified)
+    if emitted.blocked_by_holes > 0u64 {
+        std.sys.Stdio.eprintln("error: ${emitted.blocked_by_holes} unresolved typed hole(s) block `stebe build`")
+        return 1u8
+    }
+
+    std.sys.Fs.make_dir_all(out_dir)?
+    for f in emitted.files {
+        std.sys.write_text(std.path.join(out_dir, f.file_name), f.contents)?
+    }
+    std.sys.write_text(std.path.join(out_dir, "copy_catalog.json"), emitted.copy_catalog_json)?
+    std.sys.write_text(std.path.join(out_dir, "map.txt"), stebe.core.format_program_map(out.program))?
+    std.sys.write_text(std.path.join(out_dir, "app.sig"), stebe.core.format_program_sig(out.program))?
+    std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) to ${out_dir}\n")?
+    0u8
+}
+
+fn run_lift(swift_dir: str, out_dir: str, syntax_bin: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(swift_dir)?
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".swift") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    std.sys.Fs.make_dir_all(out_dir)?
+    let total_holes: u64 = 0u64
+    let lifted_count: u64 = 0u64
+
+    for name in names {
+        let full = std.path.join(swift_dir, name)
+        let cmd = std.sys.command(syntax_bin)
+        std.sys.arg(mut cmd, full)
+        let proc: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if proc is .Some(res) {
+            let json_text = res.stdout.clone()
+            let mod_name = name[0..name.len() - 6u64].clone()
+            let lifted = try stebe.swift.lift_swiftsyntax_json(mod_name, json_text)
+            if lifted is .Ok(lr) {
+                std.sys.write_text(std.path.join(out_dir, "${lr.module_name}.stebe"), lr.stebe_source)?
+                total_holes = total_holes + lr.hole_count
+                lifted_count = lifted_count + 1u64
+            } else {
+                std.sys.Stdio.eprintln("error: failed to decode stebe-syntax JSON for ${full}: ${json_text}")
+                return 1u8
+            }
+        } else {
+            std.sys.Stdio.eprintln("error: stebe-syntax failed on ${full}")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.write_out("ok: lifted ${lifted_count} SwiftUI file(s) into ${out_dir} (${total_holes} typed holes to tighten; run `stebe check --json ${out_dir}`)\n")?
+    0u8
+}
+
+fn run_fmt(dir: str, check_only: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let sources = load_stebe_sources(dir)?
+    let dirty: u64 = 0u64
+    for s in sources {
+        let formatted = stebe.core.format_source(s.source)
+        if formatted != s.source {
+            dirty = dirty + 1u64
+            if !check_only {
+                std.sys.write_text(s.path, formatted)?
+            } else {
+                std.sys.Stdio.write_out("needs fmt: ${s.path}\n")?
+            }
+        }
+    }
+    if check_only && dirty > 0u64 { 1u8 } else { 0u8 }
+}
+
+fn run_gen_docs() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("docs")?
+    std.sys.Fs.make_dir_all("skills/stebe")?
+    std.sys.write_text("docs/ERROR_CODES.md", stebe.core.generate_error_codes_markdown())?
+    std.sys.write_text("skills/stebe/SKILL.md", stebe.core.generate_skill_markdown())?
+    std.sys.Stdio.write_out("ok: generated docs/ERROR_CODES.md and skills/stebe/SKILL.md\n")?
+    0u8
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.write_out(stebe.core.render_guide_topic("overview"))?
+            return 0u8
+        }
+        let verb = args[0]
+        if verb == "guide" {
+            let topic = if args.len() > 1u64 { args[1] } else { "overview" }
+            std.sys.Stdio.write_out(stebe.core.render_guide_topic(topic))?
+            return 0u8
+        }
+        if verb == "gen-docs" {
+            return run_gen_docs()?
+        }
+        if verb == "check" {
+            let as_json = false
+            let dir = "."
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "--json" { as_json = true } else { dir = args[i] }
+                i = i + 1u64
+            }
+            return run_check(dir, as_json)?
+        }
+        if verb == "build" {
+            let dir = "."
+            let out_dir = "dist/swift"
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "--out" && i + 1u64 < args.len() {
+                    out_dir = args[i + 1u64]
+                    i = i + 2u64
+                } else {
+                    dir = args[i]
+                    i = i + 1u64
+                }
+            }
+            return run_build(dir, out_dir)?
+        }
+        if verb == "lift" {
+            let swift_dir = "."
+            let out_dir = "lifted_stebe"
+            let syntax_bin = "tools/stebe-syntax/.build/release/stebe-syntax"
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "--out" && i + 1u64 < args.len() {
+                    out_dir = args[i + 1u64]
+                    i = i + 2u64
+                } else if args[i] == "--syntax-bin" && i + 1u64 < args.len() {
+                    syntax_bin = args[i + 1u64]
+                    i = i + 2u64
+                } else {
+                    swift_dir = args[i]
+                    i = i + 1u64
+                }
+            }
+            return run_lift(swift_dir, out_dir, syntax_bin)?
+        }
+        if verb == "fmt" {
+            let check_only = false
+            let dir = "."
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "--check" { check_only = true } else { dir = args[i] }
+                i = i + 1u64
+            }
+            return run_fmt(dir, check_only)?
+        }
+        if verb == "map" || verb == "sig" || verb == "catalog" || verb == "impact" {
+            let dir = if args.len() > 1u64 { args[1] } else { "." }
+            let sources = load_stebe_sources(dir)?
+            let out = stebe.core.compile_program(sources)
+            if verb == "map" {
+                std.sys.Stdio.write_out(stebe.core.format_program_map(out.program))?
+            } else if verb == "sig" {
+                std.sys.Stdio.write_out(stebe.core.format_program_sig(out.program))?
+            } else if verb == "catalog" {
+                std.sys.Stdio.write_out(stebe.core.format_catalog_json(out.program))?
+            } else {
+                let sym = if args.len() > 2u64 { args[2] } else { "" }
+                std.sys.Stdio.write_out(stebe.core.format_symbol_impact(out.program, sym))?
+            }
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("error: unknown stebe command `${verb}` (run `stebe guide`)")
+        1u8
+    }
+}

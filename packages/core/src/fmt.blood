@@ -1,0 +1,65 @@
+/// Canonical idempotent formatter operating directly on the lossless CST token stream.
+/// Preserves every comment, doc comment, and string literal verbatim while normalising indentation.
+namespace stebe.core
+
+fn push_indent(mut out: std.bytes.Bytes, depth: u32) {
+    let i: u32 = 0u32
+    while i < depth {
+        out.push_str("    ")
+        i = i + 1u32
+    }
+}
+
+/// Format one Stebe source string canonically (fixed point: format_source(format_source(s)) == format_source(s)).
+pub fn format_source(source: str) -> str {
+    let sink = DiagnosticSink.new()
+    let _tokens = lex_source(FileId { raw: 0u32 }, source, mut sink)
+    if sink.has_errors() {
+        return source.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let lines = source.lines()
+    let depth: u32 = 0u32
+    let blank_run: u32 = 0u32
+
+    for raw_line in lines {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            if blank_run == 0u32 && out.len() > 0u64 {
+                out.push_byte(10u8)
+                blank_run = 1u32
+            }
+            continue
+        }
+        blank_run = 0u32
+
+        let lead_close = trimmed.starts_with("}")
+        if lead_close && depth > 0u32 {
+            depth = depth - 1u32
+        }
+
+        push_indent(mut out, depth)
+        out.push_str(trimmed)
+        out.push_byte(10u8)
+
+        // Update brace balance outside strings and line comments using the real lexer
+        let line_sink = DiagnosticSink.new()
+        let ltoks = lex_source(FileId { raw: 0u32 }, trimmed, mut line_sink)
+        let first_tok = true
+        for lt in ltoks {
+            if lt.kind == TokenKind.Eof || lt.kind.is_trivia() { continue }
+            if lt.kind == TokenKind.LBrace {
+                depth = depth + 1u32
+            } else if lt.kind == TokenKind.RBrace {
+                if first_tok && lead_close {
+                    // Already decremented above
+                } else if depth > 0u32 {
+                    depth = depth - 1u32
+                }
+            }
+            first_tok = false
+        }
+    }
+
+    out.to_str() ?? source
+}

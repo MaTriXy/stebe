@@ -1,0 +1,634 @@
+/// Closed diagnostic registry, factory, JSON renderer, and ERROR_CODES.md generator.
+/// This is the sole owner of all E_* and W_* diagnostic code spellings in Stebe.
+namespace stebe.core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Severity {
+    Error
+    Warning
+}
+
+/// Closed set of every diagnostic code Stebe can emit.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DiagnosticCode {
+    // Lexing, parsing, and canonical syntax
+    LexError
+    ParseError
+    LegacySyntaxRemoved
+    MissingModuleHeader
+    // Module boundaries and Modem discoverability
+    DuplicateModule
+    DuplicateSymbol
+    ImportNotFound
+    ImportCycle
+    PrivateSymbol
+    UnresolvedSymbol
+    GenericExportName
+    MissingDocComment
+    // View purity, design tokens, and copy decks
+    RawCopyLiteral
+    RawColorLiteral
+    RawSpacingLiteral
+    RawFontLiteral
+    RawIconLiteral
+    StringProseAssembly
+    ViewSideEffectForbidden
+    UnknownSdkModifier
+    UnclassifiedSdkModifier
+    UnstableForEachIdentity
+    MissingInputPurpose
+    SecretLeakage
+    ContrastBelowWcag
+    HitTargetBelowMinimum
+    MissingReducedMotion
+    IncompletePalette
+    DesignSystemBloat
+    LockedCopyModified
+    // Screenflows, TORSM, ownership, and verification
+    MissingInitialState
+    UnknownStateTarget
+    UnhandledEvent
+    UnhandledFailure
+    ModalCollision
+    ModalTrap
+    DeadlockState
+    NavigationCycle
+    DraftNotDischarged
+    StaleRequestReply
+    GuaranteeViolated
+    VerificationBounded
+    // Interfaces, worlds, and schemas
+    MissingPreviewWorld
+    MissingCapabilityProvider
+    InvalidProtoContract
+    DanglingSampleReference
+    // Bidirectional SwiftUI lift typed holes
+    UnresolvedCopyHole
+    UnresolvedTokenHole
+    UnresolvedStateHole
+    UnresolvedEffectHole
+    UnresolvedNavigationHole
+    UnresolvedViewHole
+    // Craft & discoverability warnings (Ring 3)
+    HiddenPrimaryAction
+    MetadataCramming
+    DuplicateStyleRole
+}
+
+/// Static metadata row for one diagnostic code.
+pub struct DiagnosticMeta {
+    pub code: DiagnosticCode
+    pub id: str
+    pub severity: Severity
+    pub summary: str
+    pub default_fix: str
+}
+
+pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
+    [
+        DiagnosticCode.LexError,
+        DiagnosticCode.ParseError,
+        DiagnosticCode.LegacySyntaxRemoved,
+        DiagnosticCode.MissingModuleHeader,
+        DiagnosticCode.DuplicateModule,
+        DiagnosticCode.DuplicateSymbol,
+        DiagnosticCode.ImportNotFound,
+        DiagnosticCode.ImportCycle,
+        DiagnosticCode.PrivateSymbol,
+        DiagnosticCode.UnresolvedSymbol,
+        DiagnosticCode.GenericExportName,
+        DiagnosticCode.MissingDocComment,
+        DiagnosticCode.RawCopyLiteral,
+        DiagnosticCode.RawColorLiteral,
+        DiagnosticCode.RawSpacingLiteral,
+        DiagnosticCode.RawFontLiteral,
+        DiagnosticCode.RawIconLiteral,
+        DiagnosticCode.StringProseAssembly,
+        DiagnosticCode.ViewSideEffectForbidden,
+        DiagnosticCode.UnknownSdkModifier,
+        DiagnosticCode.UnclassifiedSdkModifier,
+        DiagnosticCode.UnstableForEachIdentity,
+        DiagnosticCode.MissingInputPurpose,
+        DiagnosticCode.SecretLeakage,
+        DiagnosticCode.ContrastBelowWcag,
+        DiagnosticCode.HitTargetBelowMinimum,
+        DiagnosticCode.MissingReducedMotion,
+        DiagnosticCode.IncompletePalette,
+        DiagnosticCode.DesignSystemBloat,
+        DiagnosticCode.LockedCopyModified,
+        DiagnosticCode.MissingInitialState,
+        DiagnosticCode.UnknownStateTarget,
+        DiagnosticCode.UnhandledEvent,
+        DiagnosticCode.UnhandledFailure,
+        DiagnosticCode.ModalCollision,
+        DiagnosticCode.ModalTrap,
+        DiagnosticCode.DeadlockState,
+        DiagnosticCode.NavigationCycle,
+        DiagnosticCode.DraftNotDischarged,
+        DiagnosticCode.StaleRequestReply,
+        DiagnosticCode.GuaranteeViolated,
+        DiagnosticCode.VerificationBounded,
+        DiagnosticCode.MissingPreviewWorld,
+        DiagnosticCode.MissingCapabilityProvider,
+        DiagnosticCode.InvalidProtoContract,
+        DiagnosticCode.DanglingSampleReference,
+        DiagnosticCode.UnresolvedCopyHole,
+        DiagnosticCode.UnresolvedTokenHole,
+        DiagnosticCode.UnresolvedStateHole,
+        DiagnosticCode.UnresolvedEffectHole,
+        DiagnosticCode.UnresolvedNavigationHole,
+        DiagnosticCode.UnresolvedViewHole,
+        DiagnosticCode.HiddenPrimaryAction,
+        DiagnosticCode.MetadataCramming,
+        DiagnosticCode.DuplicateStyleRole,
+    ]
+}
+
+pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
+    match code {
+        DiagnosticCode.LexError => DiagnosticMeta {
+            code: code, id: "E_LEX", severity: Severity.Error,
+            summary: "Invalid character or unterminated literal in source.",
+            default_fix: "Close the literal or remove the illegal character.",
+        },
+        DiagnosticCode.ParseError => DiagnosticMeta {
+            code: code, id: "E_PARSE", severity: Severity.Error,
+            summary: "Unexpected token while parsing Stebe syntax.",
+            default_fix: "Check braces, declaration header, and SwiftUI expression syntax.",
+        },
+        DiagnosticCode.LegacySyntaxRemoved => DiagnosticMeta {
+            code: code, id: "E_LEGACY_SYNTAX", severity: Severity.Error,
+            summary: "Removed legacy dialect keyword (when/unless, component, export sheet, journey, or old 1-word keyword).",
+            default_fix: "Use SwiftUI if/struct: View and canonical Stebe keywords from `stebe guide language`.",
+        },
+        DiagnosticCode.MissingModuleHeader => DiagnosticMeta {
+            code: code, id: "E_MISSING_MODULE", severity: Severity.Error,
+            summary: "File does not begin with a `module Name;` declaration.",
+            default_fix: "Add `module YourModuleName;` at the top of the file.",
+        },
+        DiagnosticCode.DuplicateModule => DiagnosticMeta {
+            code: code, id: "E_DUP_MODULE", severity: Severity.Error,
+            summary: "Two source files declare the same module name.",
+            default_fix: "Give each file a unique descriptive module name.",
+        },
+        DiagnosticCode.DuplicateSymbol => DiagnosticMeta {
+            code: code, id: "E_DUP_SYMBOL", severity: Severity.Error,
+            summary: "Duplicate declaration name within the same scope.",
+            default_fix: "Rename one declaration with a distinct domain-qualified name.",
+        },
+        DiagnosticCode.ImportNotFound => DiagnosticMeta {
+            code: code, id: "E_IMPORT_NOT_FOUND", severity: Severity.Error,
+            summary: "Imported module does not exist in this project.",
+            default_fix: "Check the module name spelling or add the missing module file.",
+        },
+        DiagnosticCode.ImportCycle => DiagnosticMeta {
+            code: code, id: "E_IMPORT_CYCLE", severity: Severity.Error,
+            summary: "Cyclic import between modules breaks acyclic incremental builds.",
+            default_fix: "Extract shared types or tokens into a lower-layer module.",
+        },
+        DiagnosticCode.PrivateSymbol => DiagnosticMeta {
+            code: code, id: "E_PRIVATE_SYMBOL", severity: Severity.Error,
+            summary: "Reference to a non-exported symbol from another module.",
+            default_fix: "Mark the declaration `export` if it belongs on the module boundary.",
+        },
+        DiagnosticCode.UnresolvedSymbol => DiagnosticMeta {
+            code: code, id: "E_UNRESOLVED_SYMBOL", severity: Severity.Error,
+            summary: "Referenced type, view, token, copy key, or flow is not declared.",
+            default_fix: "Import the owning module or declare the symbol.",
+        },
+        DiagnosticCode.GenericExportName => DiagnosticMeta {
+            code: code, id: "W_GENERIC_EXPORT_NAME", severity: Severity.Warning,
+            summary: "Single generic exported name harms ripgrep discoverability (Modem naming law).",
+            default_fix: "Use a 2 to 3 word domain-qualified name such as `TaskListView` or `SaveTaskFailure`.",
+        },
+        DiagnosticCode.MissingDocComment => DiagnosticMeta {
+            code: code, id: "W_MISSING_DOC", severity: Severity.Warning,
+            summary: "Exported declaration lacks a one-line `///` contract comment for `stebe catalog`.",
+            default_fix: "Add a concise `///` comment directly above the declaration.",
+        },
+        DiagnosticCode.RawCopyLiteral => DiagnosticMeta {
+            code: code, id: "E_RAW_COPY", severity: Severity.Error,
+            summary: "Raw string literal used where a typed `copydeck` symbol is required.",
+            default_fix: "Move the string into a `copydeck` declaration and reference the typed key.",
+        },
+        DiagnosticCode.RawColorLiteral => DiagnosticMeta {
+            code: code, id: "E_RAW_COLOR", severity: Severity.Error,
+            summary: "Raw colour literal used outside a `designsystem` declaration.",
+            default_fix: "Declare a Light/Dark colour token in `designsystem` and reference it.",
+        },
+        DiagnosticCode.RawSpacingLiteral => DiagnosticMeta {
+            code: code, id: "E_RAW_SPACING", severity: Severity.Error,
+            summary: "Raw numeric spacing/radius literal used at a view layout boundary.",
+            default_fix: "Reference a spacing or radius token from `designsystem`.",
+        },
+        DiagnosticCode.RawFontLiteral => DiagnosticMeta {
+            code: code, id: "E_RAW_FONT", severity: Severity.Error,
+            summary: "Raw font size/weight literal used outside `designsystem`.",
+            default_fix: "Reference a typography token or `viewstyle` from `designsystem`.",
+        },
+        DiagnosticCode.RawIconLiteral => DiagnosticMeta {
+            code: code, id: "E_RAW_ICON", severity: Severity.Error,
+            summary: "Raw SF Symbol string used outside `designsystem`.",
+            default_fix: "Declare a typed icon token in `designsystem` so symbol availability is checked.",
+        },
+        DiagnosticCode.StringProseAssembly => DiagnosticMeta {
+            code: code, id: "E_STRING_PROSE_ASSEMBLY", severity: Severity.Error,
+            summary: "String concatenation or interpolation assembled in UI view code.",
+            default_fix: "Use a parameterised `copydeck` template or separate layout `Text` nodes.",
+        },
+        DiagnosticCode.ViewSideEffectForbidden => DiagnosticMeta {
+            code: code, id: "E_VIEW_SIDE_EFFECT", severity: Severity.Error,
+            summary: "Imperative side effect, ambient storage, or capability call inside a pure `View`.",
+            default_fix: "Emit a typed event from the view and handle the effect in its owning `screenflow`.",
+        },
+        DiagnosticCode.UnknownSdkModifier => DiagnosticMeta {
+            code: code, id: "E_UNKNOWN_SDK_MODIFIER", severity: Severity.Error,
+            summary: "SwiftUI modifier does not exist in the installed iOS SDK symbol graph.",
+            default_fix: "Check the spelling against the iOS SDK (`stebe catalog`).",
+        },
+        DiagnosticCode.UnclassifiedSdkModifier => DiagnosticMeta {
+            code: code, id: "E_UNCLASSIFIED_SDK_MODIFIER", severity: Severity.Error,
+            summary: "SDK modifier exists but has no semantic purity classification yet (fail-closed).",
+            default_fix: "Classify the modifier in `stebe.swift/sdk_surface.blood`.",
+        },
+        DiagnosticCode.UnstableForEachIdentity => DiagnosticMeta {
+            code: code, id: "E_UNSTABLE_FOREACH_ID", severity: Severity.Error,
+            summary: "`ForEach` uses `id: \\.self` or an unstable key on a mutable collection.",
+            default_fix: "Key rows by a nominal `Id<T>` or `Identifiable` protobuf record.",
+        },
+        DiagnosticCode.MissingInputPurpose => DiagnosticMeta {
+            code: code, id: "E_MISSING_INPUT_PURPOSE", severity: Severity.Error,
+            summary: "Editable text input omits an explicit `purpose:` domain.",
+            default_fix: "Pass `purpose: .freeText`, `.contactEmail`, `.username`, `.currentPassword`, `.oneTimeCode`, etc.",
+        },
+        DiagnosticCode.SecretLeakage => DiagnosticMeta {
+            code: code, id: "E_SECRET_LEAKAGE", severity: Severity.Error,
+            summary: "`Secret<T>` value passed to ordinary text, copy, or trace output.",
+            default_fix: "Keep `Secret<T>` confined to secure fields and typed authentication commands.",
+        },
+        DiagnosticCode.ContrastBelowWcag => DiagnosticMeta {
+            code: code, id: "E_CONTRAST_WCAG", severity: Severity.Error,
+            summary: "Foreground/background colour pair falls below WCAG contrast ratio in Light or Dark mode.",
+            default_fix: "Adjust Light/Dark colour values in `designsystem` to reach at least 4.5:1 (or 3.0:1 large).",
+        },
+        DiagnosticCode.HitTargetBelowMinimum => DiagnosticMeta {
+            code: code, id: "E_HIT_TARGET_MIN", severity: Severity.Error,
+            summary: "Interactive hit target token is below Apple's 44 pt floor.",
+            default_fix: "Set `hitTarget` to at least 44 pt.",
+        },
+        DiagnosticCode.MissingReducedMotion => DiagnosticMeta {
+            code: code, id: "E_MISSING_REDUCED_MOTION", severity: Severity.Error,
+            summary: "Motion token does not declare a `reduced:` fallback for Reduce Motion.",
+            default_fix: "Add `reduced: dissolve(120ms)` or `reduced: instant` to the motion declaration.",
+        },
+        DiagnosticCode.IncompletePalette => DiagnosticMeta {
+            code: code, id: "E_INCOMPLETE_PALETTE", severity: Severity.Error,
+            summary: "Palette does not cover every case of its protobuf enum.",
+            default_fix: "Add explicit Light/Dark colour pairs for every missing enum case.",
+        },
+        DiagnosticCode.DesignSystemBloat => DiagnosticMeta {
+            code: code, id: "W_DESIGN_SYSTEM_BLOAT", severity: Severity.Warning,
+            summary: "Design system contains near-duplicate tokens or excessive single-use style sprawl.",
+            default_fix: "Consolidate duplicate colours/styles into shared semantic tokens and `viewstyle`s.",
+        },
+        DiagnosticCode.LockedCopyModified => DiagnosticMeta {
+            code: code, id: "E_LOCKED_COPY", severity: Severity.Error,
+            summary: "Copy key is locked by a human edit and cannot be overwritten by an agent.",
+            default_fix: "Revert the wording edit or ask the human to unlock the key.",
+        },
+        DiagnosticCode.MissingInitialState => DiagnosticMeta {
+            code: code, id: "E_MISSING_INITIAL_STATE", severity: Severity.Error,
+            summary: "`screenflow` does not declare an explicit `initial` state.",
+            default_fix: "Mark one state `initial state ...;` so startup never depends on declaration order.",
+        },
+        DiagnosticCode.UnknownStateTarget => DiagnosticMeta {
+            code: code, id: "E_UNKNOWN_STATE_TARGET", severity: Severity.Error,
+            summary: "Transition targets a state or child `screenflow` that does not exist.",
+            default_fix: "Declare the state or fix the target name.",
+        },
+        DiagnosticCode.UnhandledEvent => DiagnosticMeta {
+            code: code, id: "E_UNHANDLED_EVENT", severity: Severity.Error,
+            summary: "Event emitted by a view is not handled in its owning `screenflow` state.",
+            default_fix: "Add an explicit transition arm for the emitted event.",
+        },
+        DiagnosticCode.UnhandledFailure => DiagnosticMeta {
+            code: code, id: "E_UNHANDLED_FAILURE", severity: Severity.Error,
+            summary: "`call` does not exhaustively handle every case of the callee's `failure` enum.",
+            default_fix: "Handle every failure case explicitly (no wildcard `Err(_)` swallowing).",
+        },
+        DiagnosticCode.ModalCollision => DiagnosticMeta {
+            code: code, id: "E_MODAL_COLLISION", severity: Severity.Error,
+            summary: "Transition attempts to open a second modal while the presenter's modal slot is occupied.",
+            default_fix: "Dismiss or return from the active modal before presenting another.",
+        },
+        DiagnosticCode.ModalTrap => DiagnosticMeta {
+            code: code, id: "E_MODAL_TRAP", severity: Severity.Error,
+            summary: "Presented modal has no user-forced exit strategy under hostile failures (ATL check).",
+            default_fix: "Provide a user-controlled cancel/dismiss path that does not depend on network success.",
+        },
+        DiagnosticCode.DeadlockState => DiagnosticMeta {
+            code: code, id: "E_DEADLOCK_STATE", severity: Severity.Error,
+            summary: "Non-terminal state has no user-forced recovery path to a live interactive state.",
+            default_fix: "Add an enabled retry, cancel, or back transition.",
+        },
+        DiagnosticCode.NavigationCycle => DiagnosticMeta {
+            code: code, id: "E_NAV_CYCLE", severity: Severity.Error,
+            summary: "Unbounded push cycle detected in a non-recursive `screenflow`.",
+            default_fix: "Use `pop`/`return` or declare recursive drill-down explicitly.",
+        },
+        DiagnosticCode.DraftNotDischarged => DiagnosticMeta {
+            code: code, id: "E_DRAFT_NOT_DISCHARGED", severity: Severity.Error,
+            summary: "Exit path drops an owned `Draft<T>` without committing or explicit user `discard`.",
+            default_fix: "Commit the draft or confirm discard on cancel/back/reset paths.",
+        },
+        DiagnosticCode.StaleRequestReply => DiagnosticMeta {
+            code: code, id: "E_STALE_REQUEST_REPLY", severity: Severity.Error,
+            summary: "Request re-entry inside the same frame lacks active ticket fencing.",
+            default_fix: "Gate concurrent requests via the frame's `(FrameId, RequestId)` pending ticket.",
+        },
+        DiagnosticCode.GuaranteeViolated => DiagnosticMeta {
+            code: code, id: "E_GUARANTEE_VIOLATED", severity: Severity.Error,
+            summary: "Declared `guarantee` (`offers`, `shows`, `preserves`) failed in a reachable context.",
+            default_fix: "Expose the required control/fact in every matching context or update the guarantee.",
+        },
+        DiagnosticCode.VerificationBounded => DiagnosticMeta {
+            code: code, id: "W_VERIFICATION_BOUNDED", severity: Severity.Warning,
+            summary: "State exploration stopped at a budget cap (`Bounded`, not `Proved`).",
+            default_fix: "Tighten finite abstractions or increase exploration budget if full proof is required.",
+        },
+        DiagnosticCode.MissingPreviewWorld => DiagnosticMeta {
+            code: code, id: "E_MISSING_PREVIEW_WORLD", severity: Severity.Error,
+            summary: "`application` does not declare a deterministic `appworld preview`.",
+            default_fix: "Add `appworld preview { seed: ...; ... }` so the compiler can derive whole-app captures.",
+        },
+        DiagnosticCode.MissingCapabilityProvider => DiagnosticMeta {
+            code: code, id: "E_MISSING_PROVIDER", severity: Severity.Error,
+            summary: "`appworld` omits a provider for a required `datastore` or `capability`.",
+            default_fix: "Bind every required `datastore` and `capability` in the `appworld`.",
+        },
+        DiagnosticCode.InvalidProtoContract => DiagnosticMeta {
+            code: code, id: "E_PROTO_CONTRACT", severity: Severity.Error,
+            summary: "Imported `.proto` schema failed descriptor compilation or validation rules.",
+            default_fix: "Fix the `.proto` file syntax or validation constraints.",
+        },
+        DiagnosticCode.DanglingSampleReference => DiagnosticMeta {
+            code: code, id: "E_DANGLING_SAMPLE_REF", severity: Severity.Error,
+            summary: "`.textproto` `sampledata` references a record ID that does not exist.",
+            default_fix: "Ensure every foreign-key ID in `sampledata` matches a defined record.",
+        },
+        DiagnosticCode.UnresolvedCopyHole => DiagnosticMeta {
+            code: code, id: "E_HOLE_COPY", severity: Severity.Error,
+            summary: "Lifted SwiftUI raw string (`?copy(...)`) not yet moved to a `copydeck`.",
+            default_fix: "Add the string to `copydeck` and replace `?copy(...)` with the typed key.",
+        },
+        DiagnosticCode.UnresolvedTokenHole => DiagnosticMeta {
+            code: code, id: "E_HOLE_TOKEN", severity: Severity.Error,
+            summary: "Lifted SwiftUI raw colour/spacing/font/icon (`?token(...)`) not yet tokenised.",
+            default_fix: "Replace `?token(...)` with a semantic token from `designsystem`.",
+        },
+        DiagnosticCode.UnresolvedStateHole => DiagnosticMeta {
+            code: code, id: "E_HOLE_STATE", severity: Severity.Error,
+            summary: "Lifted SwiftUI `@State`/`@Bindable`/`@AppStorage` (`?state(...)`) not yet lifted to a `screenflow`.",
+            default_fix: "Own durable state in `screenflow` or `datastore` and pass read-only/binding inputs.",
+        },
+        DiagnosticCode.UnresolvedEffectHole => DiagnosticMeta {
+            code: code, id: "E_HOLE_EFFECT", severity: Severity.Error,
+            summary: "Lifted SwiftUI `.task`/`.onAppear`/imperative callback (`?effect(...)`) not yet moved to `screenflow`.",
+            default_fix: "Emit a typed view event and invoke the `datastore`/`capability` in `screenflow`.",
+        },
+        DiagnosticCode.UnresolvedNavigationHole => DiagnosticMeta {
+            code: code, id: "E_HOLE_NAV", severity: Severity.Error,
+            summary: "Lifted SwiftUI navigation/sheet presentation (`?nav(...)`) not yet modelled as a `screenflow` transition.",
+            default_fix: "Replace `?nav(...)` with `push` or `present` in the owning `screenflow`.",
+        },
+        DiagnosticCode.UnresolvedViewHole => DiagnosticMeta {
+            code: code, id: "E_HOLE_VIEW", severity: Severity.Error,
+            summary: "Lifted SwiftUI construct (`?view(...)`) needs explicit typing or adapter classification.",
+            default_fix: "Rewrite using pure SwiftUI primitives or expose behind a typed `capability` adapter.",
+        },
+        DiagnosticCode.HiddenPrimaryAction => DiagnosticMeta {
+            code: code, id: "W_HIDDEN_PRIMARY_ACTION", severity: Severity.Warning,
+            summary: "Primary or destructive action is reachable only through a hidden gesture or context menu.",
+            default_fix: "Expose a direct visible control or declare the access mode intentionally.",
+        },
+        DiagnosticCode.MetadataCramming => DiagnosticMeta {
+            code: code, id: "W_METADATA_CRAMMING", severity: Severity.Warning,
+            summary: "Copy entry joins multiple fields with decorative middle-dot or bullet separators.",
+            default_fix: "Split distinct fields into separate structured layout views.",
+        },
+        DiagnosticCode.DuplicateStyleRole => DiagnosticMeta {
+            code: code, id: "W_DUP_VIEWSTYLE", severity: Severity.Warning,
+            summary: "Two `viewstyle` declarations define identical visual properties.",
+            default_fix: "Consolidate duplicate styles into one reusable `viewstyle`.",
+        },
+    }
+}
+
+/// One structured compiler diagnostic.
+pub struct Diagnostic {
+    pub code: DiagnosticCode
+    pub span: SourceSpan
+    pub message: str
+    pub fix: str
+}
+
+/// Deterministic accumulator for compiler diagnostics.
+pub struct DiagnosticSink {
+    pub items: Vec<Diagnostic>
+}
+
+pub fn DiagnosticSink.new() -> DiagnosticSink {
+    DiagnosticSink { items: [] }
+}
+
+pub fn DiagnosticSink.push(mut sink: DiagnosticSink, code: DiagnosticCode, span: SourceSpan, message: str) {
+    let meta = diagnostic_meta(code)
+    sink.items.push(Diagnostic {
+        code: code,
+        span: span,
+        message: message.clone(),
+        fix: meta.default_fix,
+    })
+}
+
+pub fn DiagnosticSink.push_with_fix(mut sink: DiagnosticSink, code: DiagnosticCode, span: SourceSpan, message: str, fix: str) {
+    sink.items.push(Diagnostic {
+        code: code,
+        span: span,
+        message: message.clone(),
+        fix: fix.clone(),
+    })
+}
+
+pub fn DiagnosticSink.has_errors(sink: DiagnosticSink) -> bool {
+    for item in sink.items {
+        if diagnostic_meta(item.code).severity == Severity.Error {
+            return true
+        }
+    }
+    false
+}
+
+pub fn DiagnosticSink.error_count(sink: DiagnosticSink) -> u64 {
+    let n: u64 = 0u64
+    for item in sink.items {
+        if diagnostic_meta(item.code).severity == Severity.Error {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn DiagnosticSink.warning_count(sink: DiagnosticSink) -> u64 {
+    let n: u64 = 0u64
+    for item in sink.items {
+        if diagnostic_meta(item.code).severity == Severity.Warning {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn DiagnosticSink.contains_code(sink: DiagnosticSink, code: DiagnosticCode) -> bool {
+    for item in sink.items {
+        if item.code == code {
+            return true
+        }
+    }
+    false
+}
+
+/// Render human-readable diagnostics using file names and line tables.
+pub fn format_diagnostics_text(sink: DiagnosticSink, file_paths: [str], indices: [LineIndex]) -> str {
+    let out = std.bytes.Bytes.new()
+    for item in sink.items {
+        let meta = diagnostic_meta(item.code)
+        let fidx = item.span.file.raw.to_u64()
+        let path = if fidx < file_paths.len() { file_paths[fidx] } else { "<unknown>" }
+        let lc = if fidx < indices.len() {
+            indices[fidx].line_col(item.span.start)
+        } else {
+            LineCol { line: 1u32, column: 1u32 }
+        }
+        let sev = match meta.severity {
+            Severity.Error => "error",
+            Severity.Warning => "warning",
+        }
+        out.push_str(path)
+        out.push_byte(58u8)
+        out.push_u64(lc.line.to_u64())
+        out.push_byte(58u8)
+        out.push_u64(lc.column.to_u64())
+        out.push_str(": ")
+        out.push_str(sev)
+        out.push_str(" [")
+        out.push_str(meta.id)
+        out.push_str("] ")
+        out.push_str(item.message)
+        out.push_str("\n  fix: ")
+        out.push_str(item.fix)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+fn push_json_escaped(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(34u8)
+    let bytes: [u8] = text
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+/// Render machine-readable JSON diagnostics (schema_version: 1).
+pub fn format_diagnostics_json(sink: DiagnosticSink, file_paths: [str], indices: [LineIndex]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":1,\"ok\":")
+    if sink.has_errors() { out.push_str("false") } else { out.push_str("true") }
+    out.push_str(",\"errors\":")
+    out.push_u64(sink.error_count())
+    out.push_str(",\"warnings\":")
+    out.push_u64(sink.warning_count())
+    out.push_str(",\"diagnostics\":[")
+    let i: u64 = 0u64
+    while i < sink.items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let item = sink.items[i]
+        let meta = diagnostic_meta(item.code)
+        let fidx = item.span.file.raw.to_u64()
+        let path = if fidx < file_paths.len() { file_paths[fidx] } else { "<unknown>" }
+        let lc = if fidx < indices.len() {
+            indices[fidx].line_col(item.span.start)
+        } else {
+            LineCol { line: 1u32, column: 1u32 }
+        }
+        let sev = match meta.severity {
+            Severity.Error => "error",
+            Severity.Warning => "warning",
+        }
+        out.push_str("{\"code\":")
+        push_json_escaped(mut out, meta.id)
+        out.push_str(",\"severity\":")
+        push_json_escaped(mut out, sev)
+        out.push_str(",\"file\":")
+        push_json_escaped(mut out, path)
+        out.push_str(",\"line\":")
+        out.push_u64(lc.line.to_u64())
+        out.push_str(",\"column\":")
+        out.push_u64(lc.column.to_u64())
+        out.push_str(",\"message\":")
+        push_json_escaped(mut out, item.message)
+        out.push_str(",\"fix\":")
+        push_json_escaped(mut out, item.fix)
+        out.push_byte(125u8)
+        i = i + 1u64
+    }
+    out.push_str("]}\n")
+    out.to_str() ?? "{}\n"
+}
+
+/// Generate the canonical docs/ERROR_CODES.md directly from the closed DiagnosticCode enum.
+pub fn generate_error_codes_markdown() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Stebe Diagnostic Codes\n\n")
+    out.push_str("<!-- GENERATED by `stebe gen-docs` from `packages/core/src/diagnostic.blood`. Do not edit by hand; drift tests fail CI. -->\n\n")
+    let all = diagnostic_all_codes()
+    out.push_str("Total registered codes: **")
+    out.push_u64(all.len())
+    out.push_str("** (every code lives in the closed `stebe.core.DiagnosticCode` enum).\n\n")
+    out.push_str("| Code | Severity | Meaning | Default Fix |\n")
+    out.push_str("|---|---|---|---|\n")
+    for code in all {
+        let meta = diagnostic_meta(code)
+        let sev = match meta.severity {
+            Severity.Error => "error",
+            Severity.Warning => "warning",
+        }
+        out.push_str("| `")
+        out.push_str(meta.id)
+        out.push_str("` | ")
+        out.push_str(sev)
+        out.push_str(" | ")
+        out.push_str(meta.summary)
+        out.push_str(" | ")
+        out.push_str(meta.default_fix)
+        out.push_str(" |\n")
+    }
+    out.to_str() ?? ""
+}

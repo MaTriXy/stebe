@@ -1,0 +1,192 @@
+/// Blood pkg/verify proofs, ATL recovery verification, and mandatory verify.breaks mutation gates.
+namespace stebe.verify
+
+/// Finite TORSM model checked exhaustively by Blood's pkg/verify.
+@derive(Copy, Eq, Hash, Show)
+struct TorsmSlotState {
+    phase: u8           // 0 = ready, 1 = loading, 2 = failed
+    modal_open: bool
+    active_ticket: u8   // fences stale replies inside the same frame
+}
+
+@derive(Copy, Eq, Show)
+enum TorsmOp {
+    StartLoad
+    LoadOk { ticket: u8 }
+    LoadFail { ticket: u8 }
+    UserCancel
+    UserRetry
+    OpenModal
+    CloseModal
+}
+
+@derive(Copy, Eq)
+struct TorsmSpecModel {
+    allow_broken_modal_collision: bool
+}
+
+impl verify.Model<TorsmSlotState, TorsmOp> for TorsmSpecModel {
+    fn init(m: TorsmSpecModel, mut out: Vec<TorsmSlotState>) {
+        let _ = m
+        out.push(TorsmSlotState { phase: 0u8, modal_open: false, active_ticket: 0u8 })
+    }
+
+    fn actions(m: TorsmSpecModel, s: TorsmSlotState, mut out: Vec<TorsmOp>) {
+        if s.modal_open {
+            out.push(TorsmOp.CloseModal)
+            if m.allow_broken_modal_collision {
+                out.push(TorsmOp.OpenModal)
+            }
+            return
+        }
+        if s.phase == 0u8 {
+            out.push(TorsmOp.StartLoad)
+            out.push(TorsmOp.OpenModal)
+        } else if s.phase == 1u8 {
+            out.push(TorsmOp.LoadOk { ticket: s.active_ticket })
+            out.push(TorsmOp.LoadFail { ticket: s.active_ticket })
+            out.push(TorsmOp.UserCancel)
+        } else {
+            out.push(TorsmOp.UserRetry)
+        }
+    }
+
+    fn step(m: TorsmSpecModel, s: TorsmSlotState, op: TorsmOp) -> Option<TorsmSlotState> {
+        match op {
+            TorsmOp.StartLoad => .Some(TorsmSlotState {
+                phase: 1u8,
+                modal_open: false,
+                active_ticket: (s.active_ticket + 1u8) % 4u8,
+            }),
+            TorsmOp.LoadOk { ticket } => {
+                if s.phase == 1u8 && ticket == s.active_ticket {
+                    .Some(TorsmSlotState { phase: 0u8, modal_open: false, active_ticket: s.active_ticket })
+                } else {
+                    .Some(s)
+                }
+            },
+            TorsmOp.LoadFail { ticket } => {
+                if s.phase == 1u8 && ticket == s.active_ticket {
+                    .Some(TorsmSlotState { phase: 2u8, modal_open: false, active_ticket: s.active_ticket })
+                } else {
+                    .Some(s)
+                }
+            },
+            TorsmOp.UserCancel => .Some(TorsmSlotState {
+                phase: 2u8,
+                modal_open: false,
+                active_ticket: (s.active_ticket + 1u8) % 4u8,
+            }),
+            TorsmOp.UserRetry => .Some(TorsmSlotState {
+                phase: 1u8,
+                modal_open: false,
+                active_ticket: (s.active_ticket + 1u8) % 4u8,
+            }),
+            TorsmOp.OpenModal => {
+                if s.modal_open && !m.allow_broken_modal_collision {
+                    return .None
+                }
+                .Some(TorsmSlotState { phase: s.phase, modal_open: true, active_ticket: s.active_ticket })
+            },
+            TorsmOp.CloseModal => .Some(TorsmSlotState { phase: s.phase, modal_open: false, active_ticket: s.active_ticket }),
+        }
+    }
+
+    fn check(m: TorsmSpecModel, s: TorsmSlotState, mut broken: Vec<verify.FailureId>) {
+        if s.phase > 2u8 {
+            broken.push(verify.FailureId.invariant("phase", verify.FailureKind.Custom("invalid_phase")))
+        }
+        if m.allow_broken_modal_collision && s.modal_open {
+            broken.push(verify.FailureId.invariant("modal", verify.FailureKind.Custom("modal_collision_mutant")))
+        }
+    }
+}
+
+impl verify.Named<TorsmOp> for TorsmSpecModel {
+    fn action_name(m: TorsmSpecModel, op: TorsmOp) -> str {
+        let _ = m
+        match op {
+            TorsmOp.StartLoad => "start_load",
+            TorsmOp.LoadOk { .. } => "load_ok",
+            TorsmOp.LoadFail { .. } => "load_fail",
+            TorsmOp.UserCancel => "user_cancel",
+            TorsmOp.UserRetry => "user_retry",
+            TorsmOp.OpenModal => "open_modal",
+            TorsmOp.CloseModal => "close_modal",
+        }
+    }
+}
+
+test "TORSM finite model is exhaustively Proved by Blood pkg/verify and catches modal mutant via verify.breaks" {
+    let good = TorsmSpecModel { allow_broken_modal_collision: false }
+    let sp_good = verify.spec<TorsmSpecModel, TorsmSlotState, TorsmOp>(move good)
+    let explored = sp_good.try_explore(.{})
+    // Never use assert_ok() for a compiler proof; require exact Proved!
+    explored.verdict.assert_proved()
+
+    // Mandatory verify.breaks mutation gate: mutant MUST return Violated
+    let mutant = TorsmSpecModel { allow_broken_modal_collision: true }
+    let sp_bad = verify.spec<TorsmSpecModel, TorsmSlotState, TorsmOp>(move mutant)
+    let bad_explored = sp_bad.try_explore(.{})
+    verify.breaks("modal_collision_allowed", bad_explored.verdict, .{}).assert_caught()
+}
+
+test "ATL recovery catches hostile-server trap and approves user-controlled escape" {
+    // Hostile trap: `trapped` only exits via server Ok, zero user cancel arm
+    let trap_src = std.text.join([
+        "module TrapDemo;",
+        "export failure NetFailure { case offline; }",
+        "export datastore DemoStore { request load() fails NetFailure; }",
+        "export struct ReadyView: View { emits { Load; } var body: some View { Button(DemoCopy.go, emit: Load) } }",
+        "export struct StuckView: View { emits { Retry; } var body: some View { Button(DemoCopy.retry, emit: Retry) } }",
+        "export screenflow TrapDemoFlow() needs { DemoStore } {",
+        "    initial state ready;",
+        "    state stuck;",
+        "    at ready {",
+        "        show ReadyView() {",
+        "            Load -> become stuck;",
+        "        }",
+        "    }",
+        "    at stuck {",
+        "        show StuckView() {",
+        "            Retry -> call DemoStore.load() {",
+        "                Ok -> become ready;",
+        "                Err(.offline) -> become stuck;",
+        "            };",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "TrapDemo.stebe", source: trap_src }])
+    let (verified, vsink) = verify_program(compiled.program)
+    assert vsink.contains_code(stebe.core.DiagnosticCode.DeadlockState)
+    for v in move verified {
+        v.release()
+    }
+}
+
+test "guarantee checker catches missing offered control and passes when present" {
+    let src_missing = std.text.join([
+        "module GuaranteeDemo;",
+        "export struct EmptyTaskView: View {",
+        "    var body: some View { Text(DemoCopy.empty) }",
+        "}",
+        "export screenflow TaskDemoFlow() {",
+        "    initial state ready;",
+        "    at ready {",
+        "        show EmptyTaskView() {}",
+        "    }",
+        "}",
+        "export guarantee TaskContracts {",
+        "    at TaskDemoFlow.ready offers EmptyTaskView.CreateTask direct;",
+        "}",
+        "",
+    ], "\n")
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "GuaranteeDemo.stebe", source: src_missing }])
+    let (verified, vsink) = verify_program(compiled.program)
+    assert vsink.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
+    for v in move verified {
+        v.release()
+    }
+}

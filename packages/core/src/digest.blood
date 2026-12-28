@@ -1,0 +1,110 @@
+/// Canonical 256-bit length-framed, domain-separated BLAKE3 digest owner.
+/// Never truncate digests; never construct raw BLAKE3 keys outside this module.
+namespace stebe.core
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct ContentDigest {
+    pub bytes: [u8; 32]
+}
+
+pub fn ContentDigest.zero() -> ContentDigest {
+    ContentDigest {
+        bytes: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ],
+    }
+}
+
+pub fn ContentDigest.is_zero(d: ContentDigest) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if d.bytes[i] != 0u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Full 64-character lowercase hex encoding (never truncated).
+pub fn ContentDigest.to_hex(d: ContentDigest) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = d.bytes[i]
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 15u8))
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Length-framed, variant-tagged domain-separated BLAKE3 builder.
+pub struct DigestBuilder {
+    priv hasher: std.hash.Blake3
+}
+
+pub fn DigestBuilder.for_domain(domain: str) -> DigestBuilder {
+    DigestBuilder { hasher: std.hash.Blake3.derive_key(domain) }
+}
+
+pub fn DigestBuilder.push_tag(mut db: DigestBuilder, tag: u8) {
+    let buf: [u8; 1] = [tag]
+    db.hasher.update(buf)
+}
+
+pub fn DigestBuilder.push_u32(mut db: DigestBuilder, value: u32) {
+    let buf: [u8; 4] = [
+        (value & 255u32).to_u8(),
+        ((value >> 8u32) & 255u32).to_u8(),
+        ((value >> 16u32) & 255u32).to_u8(),
+        ((value >> 24u32) & 255u32).to_u8(),
+    ]
+    db.hasher.update(buf)
+}
+
+pub fn DigestBuilder.push_u64(mut db: DigestBuilder, value: u64) {
+    let buf: [u8; 8] = [
+        (value & 255u64).to_u8(),
+        ((value >> 8u64) & 255u64).to_u8(),
+        ((value >> 16u64) & 255u64).to_u8(),
+        ((value >> 24u64) & 255u64).to_u8(),
+        ((value >> 32u64) & 255u64).to_u8(),
+        ((value >> 40u64) & 255u64).to_u8(),
+        ((value >> 48u64) & 255u64).to_u8(),
+        ((value >> 56u64) & 255u64).to_u8(),
+    ]
+    db.hasher.update(buf)
+}
+
+pub fn DigestBuilder.push_bool(mut db: DigestBuilder, value: bool) {
+    db.push_tag(if value { 1u8 } else { 0u8 })
+}
+
+pub fn DigestBuilder.push_str(mut db: DigestBuilder, text: str) {
+    let raw: [u8] = text
+    db.push_u64(raw.len())
+    db.hasher.update(raw)
+}
+
+pub fn DigestBuilder.push_digest(mut db: DigestBuilder, digest: ContentDigest) {
+    db.hasher.update(digest.bytes)
+}
+
+pub fn DigestBuilder.finish(db: DigestBuilder) -> ContentDigest {
+    ContentDigest { bytes: db.hasher.finish() }
+}
+
+/// Convenience helper hashing raw text under an explicit versioned domain.
+pub fn digest_str(domain: str, text: str) -> ContentDigest {
+    let b = DigestBuilder.for_domain(domain)
+    b.push_str(text)
+    b.finish()
+}

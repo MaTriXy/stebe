@@ -1,0 +1,86 @@
+/// Resilient lossless Concrete Syntax Tree (CST) shared by parser, formatter, copy-edit lens, and stebe lift.
+namespace stebe.core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SyntaxKind {
+    SourceFile
+    ModuleDecl
+    ImportDecl
+    ProtoImportDecl
+    SampledataDecl
+    DesignsystemDecl
+    ViewstyleDecl
+    CopydeckDecl
+    FailureDecl
+    DatastoreDecl
+    CapabilityDecl
+    ViewStructDecl
+    EnumDecl
+    ScreenflowDecl
+    GuaranteeDecl
+    ApplicationDecl
+    AppworldDecl
+    TypedHole
+    Block
+    ItemBody
+    ErrorNode
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CstElement {
+    Tok { index: u32 }
+    Node { index: u32 }
+}
+
+pub struct CstNode {
+    pub kind: SyntaxKind
+    pub start: u32
+    pub end: u32
+    pub children: Vec<CstElement>
+}
+
+/// Complete lossless syntax tree for one source file.
+/// Joining all token slices recovers the original file byte-for-byte.
+pub struct SyntaxTree {
+    pub file: FileId
+    pub source: str
+    pub tokens: Vec<Token>
+    pub nodes: Vec<CstNode>
+    pub root: u32
+}
+
+/// Reconstruct the exact source text from a lossless CST (must equal tree.source byte-for-byte).
+pub fn SyntaxTree.reconstruct_source(tree: SyntaxTree) -> str {
+    let out = std.bytes.Bytes.with_capacity(tree.source.len())
+    reconstruct_node(tree, tree.root, mut out)
+    out.to_str() ?? ""
+}
+
+fn reconstruct_node(tree: SyntaxTree, node_idx: u32, mut out: std.bytes.Bytes) {
+    let node = tree.nodes[node_idx.to_u64()]
+    for elem in node.children {
+        match elem {
+            CstElement.Tok { index } => {
+                let tok = tree.tokens[index.to_u64()]
+                if tok.kind != TokenKind.Eof {
+                    out.push_str(token_text(tree.source, tok))
+                }
+            },
+            CstElement.Node { index } => {
+                reconstruct_node(tree, index, mut out)
+            },
+        }
+    }
+}
+
+/// Compute a span-free semantic digest of the CST (ignores whitespace, comments, and byte offsets).
+pub fn SyntaxTree.semantic_token_digest(tree: SyntaxTree) -> ContentDigest {
+    let b = DigestBuilder.for_domain("stebe.cst.semantic.v1")
+    for tok in tree.tokens {
+        if tok.kind == TokenKind.Eof || tok.kind.is_trivia() || tok.kind == TokenKind.DocComment {
+            continue
+        }
+        b.push_str(token_text(tree.source, tok))
+    }
+    b.finish()
+}

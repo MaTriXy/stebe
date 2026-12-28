@@ -1,0 +1,128 @@
+/// Shared typed SwiftUIAppIR sitting between Stebe HIR and SwiftSyntax.
+/// Used identically by forward emission (`stebe build`) and reverse lifting (`stebe lift`).
+namespace stebe.swift
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AttrKind {
+    State
+    Binding
+    Bindable
+    Environment
+    AppStorage
+    SceneStorage
+    ObservedObject
+    MainActor
+}
+
+pub struct PropertyIr {
+    pub attr: Option<AttrKind>
+    pub is_var: bool
+    pub name: str
+    pub type_name: str
+    pub default_expr: Option<str>
+}
+
+pub struct ArgIr {
+    pub label: Option<str>
+    pub expr: ExprIr
+}
+
+pub enum ExprIr {
+    Ident { name: str }
+    Member { segments: Vec<str> }
+    Dot { name: str }
+    Binding { segments: Vec<str> }
+    StringLit { value: str, has_interpolation: bool }
+    IntLit { value: i64 }
+    FloatLit { raw: str }
+    HexColor { raw: str }
+    BoolLit { value: bool }
+    NilLit
+    KeyPath { segments: Vec<str> }
+    Call { callee: Vec<str>, args: Vec<ArgIr> }
+    Hole { kind: stebe.core.TypedHoleKind, payload: str }
+}
+
+pub struct ModifierIr {
+    pub name: str
+    pub args: Vec<ArgIr>
+    pub children: Vec<NodeIr>
+}
+
+pub enum NodeIr {
+    Call {
+        semantic_id: Option<str>
+        name: str
+        args: Vec<ArgIr>
+        children: Vec<NodeIr>
+        modifiers: Vec<ModifierIr>
+    }
+    If {
+        condition: ExprIr
+        then_nodes: Vec<NodeIr>
+        else_nodes: Vec<NodeIr>
+    }
+    Switch {
+        subject: ExprIr
+        cases: Vec<(str, Vec<NodeIr>)>
+    }
+    ForEach {
+        collection: ExprIr
+        id_keypath: Option<ExprIr>
+        item_name: str
+        body: Vec<NodeIr>
+    }
+    Hole {
+        kind: stebe.core.TypedHoleKind
+        payload: str
+    }
+}
+
+pub struct ViewStructIr {
+    pub name: str
+    pub conformance: stebe.core.ViewConformance
+    pub doc: Option<str>
+    pub properties: Vec<PropertyIr>
+    pub emits: Vec<str>
+    pub body: Vec<NodeIr>
+}
+
+pub struct MachineStateIr {
+    pub name: str
+    pub is_initial: bool
+    pub transitions: Vec<(str, str)>
+}
+
+pub struct MachineIr {
+    pub name: str
+    pub states: Vec<MachineStateIr>
+}
+
+pub struct CopyEntryIr {
+    pub key: str
+    pub params: Vec<str>
+    pub template: str
+}
+
+pub struct CopyDeckIr {
+    pub name: str
+    pub entries: Vec<CopyEntryIr>
+}
+
+pub struct TokenIr {
+    pub category: stebe.core.TokenCategory
+    pub name: str
+    pub primary_value: str
+    pub dark_value: Option<str>
+}
+
+pub struct FileIr {
+    pub module_name: str
+    pub file_name: str
+    pub imports: Vec<str>
+    pub tokens: Vec<TokenIr>
+    pub copy_decks: Vec<CopyDeckIr>
+    pub views: Vec<ViewStructIr>
+    pub machines: Vec<MachineIr>
+    pub preserved_comments: Vec<str>
+}

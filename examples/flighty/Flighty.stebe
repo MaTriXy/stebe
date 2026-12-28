@@ -1,0 +1,139 @@
+module Flighty;
+
+/// Design system for the Flighty live flight tracker example.
+export designsystem FlightBoardDesign {
+    color accent #1B4F72 #7FB3D5;
+    color ink #101418 #F0F4F8;
+    type rowTitle body;
+    space s 8;
+    space m 16;
+    hitTarget tap 44;
+    motion glide spring(response: 0.30, damping: 0.86) reduced: dissolve(120ms);
+    icon plane "airplane";
+}
+
+/// Flight card row visual style.
+export viewstyle FlightRowTitleStyle {
+    type: rowTitle;
+    color: ink;
+}
+
+/// Copy deck for Flighty.
+export copydeck FlightBoardCopy {
+    flightsTitle = "My Flights";
+    refreshAction = "Refresh Status";
+    closeDetail = "All Flights";
+    offlineNotice = "Live radar unavailable.";
+    retryAction = "Retry Radar";
+}
+
+/// Observable flight status datastore.
+export datastore FlightBoardStore {
+    query flights: [FlightLeg];
+    request refreshFlights() fails { offline, rateLimited };
+}
+
+/// Flights overview board view.
+export struct FlightBoardListView: View {
+    let flights: [FlightLeg]
+    emits {
+        OpenFlight from flights;
+        RefreshRadar;
+    }
+    var body: some View {
+        List {
+            ForEach(flights, id: \.id) { flight in
+                Button(FlightBoardCopy.flightsTitle, emit: OpenFlight) {
+                    Text(flight.code)
+                    .viewstyle(FlightRowTitleStyle)
+                }
+            }
+        }
+        .navigationTitle(FlightBoardCopy.flightsTitle)
+        .toolbar {
+            Button(FlightBoardCopy.refreshAction, emit: RefreshRadar)
+        }
+    }
+}
+
+/// Flight detail screen.
+export struct FlightDetailBoardView: View {
+    emits {
+        CloseDetail;
+    }
+    var body: some View {
+        VStack(spacing: FlightBoardDesign.m) {
+            Text(FlightBoardCopy.flightsTitle)
+            Button(FlightBoardCopy.closeDetail, emit: CloseDetail)
+        }
+        .padding(FlightBoardDesign.m)
+    }
+}
+
+/// Radar offline recovery screen.
+export struct FlightRadarErrorView: View {
+    emits {
+        RetryRadar;
+        ReturnToBoard;
+    }
+    var body: some View {
+        VStack(spacing: FlightBoardDesign.m) {
+            Text(FlightBoardCopy.offlineNotice)
+            Button(FlightBoardCopy.retryAction, emit: RetryRadar)
+            Button(FlightBoardCopy.closeDetail, emit: ReturnToBoard)
+        }
+        .padding(FlightBoardDesign.m)
+    }
+}
+
+/// Root screenflow for Flighty with inline failure sets and ATL user-forced recovery.
+export screenflow FlightBoardRootFlow() needs { FlightBoardStore } {
+    initial state board;
+    state detail;
+    state radarError;
+    at board {
+        show FlightBoardListView() {
+            OpenFlight -> become detail;
+            RefreshRadar -> call FlightBoardStore.refreshFlights() {
+                Ok -> stay;
+                Err(.offline) -> become radarError;
+                Err(.rateLimited) -> become radarError;
+            };
+        }
+    }
+    at detail {
+        show FlightDetailBoardView() {
+            CloseDetail -> become board;
+        }
+    }
+    at radarError {
+        show FlightRadarErrorView() {
+            RetryRadar -> call FlightBoardStore.refreshFlights() {
+                Ok -> become board;
+                Err(.offline) -> become radarError;
+                Err(.rateLimited) -> become radarError;
+            };
+            ReturnToBoard -> become board;
+        }
+    }
+}
+
+/// Guarantees for Flighty.
+export guarantee FlightBoardContracts {
+    at FlightBoardRootFlow.board offers FlightBoardListView.RefreshRadar direct;
+    at FlightBoardRootFlow.radarError offers FlightRadarErrorView.ReturnToBoard direct;
+}
+
+/// Flighty application composition root.
+export application FlightyApplication {
+    root: FlightBoardRootFlow();
+    appworld live {
+        FlightBoardStore: LiveFlightBoardStore;
+    }
+    appworld preview {
+        FlightBoardStore: InMemoryFlightBoardStore;
+    }
+    appworld offline : preview {
+        FlightBoardStore: OfflineFlightBoardStore;
+    }
+}
