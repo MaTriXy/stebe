@@ -1,6 +1,7 @@
 import { $, escape, icon, mobile } from './ui.js'
 import { device, inspect } from './device.js'
 import { fitBounds, move } from './viewport.js'
+import { pathMenu, bindPathMenu } from './comparison_menu.js'
 import { visits } from './journey.js'
 
 const sides = ['before', 'after']
@@ -25,19 +26,6 @@ export function loadComparison(model) {
   })
   const featured = paths.filter(p => p.kind === 'journey' && p.keyframes.length)
   return {...diff, paths, featured, available:true}
-}
-
-function pathMenu(diff, active) {
-  const groups = new Map()
-  for (const [i,p] of diff.paths.entries()) {
-    const group = p.kind === 'test' ? 'Test cases' : p.reason ? 'Separate routes' :
-      p.kind === 'screen' ? 'Screens' : p.keyframes.length ? 'Review' : 'Other journeys'
-    if (!groups.has(group)) groups.set(group, [])
-    const suffix = p.world !== 'preview' ? ' · ' + p.sample : ''
-    groups.get(group).push(new Option(p.title + suffix, i, p === active).outerHTML)
-  }
-  return ['Review','Other journeys','Screens','Separate routes','Test cases'].map(g => groups.has(g)
-    ? '<optgroup label="'+g+'">'+groups.get(g).join('')+'</optgroup>' : '').join('')
 }
 
 // The compiler pairs visits. The two routes retain their own intervening
@@ -130,9 +118,10 @@ function controls(model,view,set) {
     </div>` : ''
   container.innerHTML = `<div class="compareControls">
     ${featured.map(p => `<button data-review="${diff.paths.indexOf(p)}" aria-pressed="${p===path}">${escape(p.title)}</button>`).join('')}
-    <label class="choice"><b>${featured.includes(path)?'More':escape(path.title)}</b>
-      <select id="comparePath" aria-label="Choose a journey or screen">${pathMenu(diff,path)}</select>
-    </label>
+    <button class="choice" id="comparePath" popovertarget="reviewMenu" aria-haspopup="dialog">
+      <b>${featured.includes(path)?'More':escape(path.title)}</b>
+    </button>
+    ${pathMenu(diff,path)}
     ${!path.reason ? '<span class="compareScope">Same sample and device</span>' : ''}
     ${hasRoute ? `<button id="routeMode" aria-pressed="${overview}">${overview?'Compare views':'Full journey'}</button>` : ''}
     <button id="compareInfo" aria-expanded="${!!view.info}">Details</button>
@@ -147,8 +136,7 @@ function controls(model,view,set) {
     const path = diff.paths[index]
     set({path,pair:null,overview:showRoute(path) || path.steps.length > 1 && !path.stops.length,side:0,info:false})
   }
-  $('#comparePath').onchange = e => choose(e.target.value)
-  for (const b of container.querySelectorAll('[data-review]')) b.onclick = () => choose(b.dataset.review)
+  bindPathMenu(container,choose)
   if ($('#routeMode')) $('#routeMode').onclick = () => set({overview:!overview, pair:overview && current < 0 ? path.stops[0] : pair})
   if ($('#compareJump')) $('#compareJump').onclick = () => view.cycle(current ? -1 : 1)
   for (const b of container.querySelectorAll('[data-side]')) b.onclick = () => set({side:Number(b.dataset.side)})
@@ -266,7 +254,10 @@ function routeSheet(model,path,set,width,height) {
   }
   $('#phones').replaceChildren(...nodes)
   if (portrait) {
-    const scale = Math.min(.65,($('#stage').clientWidth-24)/(rows.length*pitch-48))
+    const stage = $('#stage')
+    const lead = Math.max(...rows.map(row => columns.get(row.steps[0].pair)))
+    const firstViews = Math.min(lead,1)*rowHeight+height
+    const scale = Math.min(.65,(stage.clientWidth-24)/(rows.length*pitch-48),Math.max(.26,(stage.clientHeight-100)/firstViews))
     move(($('#stage').clientWidth-(rows.length*pitch-48)*scale)/2,66,scale)
   } else fitBounds({left:0,top:0,right:length*pitch-146,bottom:(rows.length-1)*rowHeight+height},
     {padding:42,header:54,maxZoom:.72})

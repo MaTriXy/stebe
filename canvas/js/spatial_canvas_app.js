@@ -420,6 +420,7 @@ for (const el of [outline,$('#phones')]) {
   el.onmouseleave = () => { if (model && !state.journey && !state.mode) trace(null) }
 }
 window.onkeydown = e => {
+  if ($('#reviewMenu:popover-open')) return
   if (!model || e.altKey || e.ctrlKey || e.metaKey || e.target.matches('select')) return
   const key = e.key.toLowerCase()
   if (key === 'enter' && e.target.matches('.phone')) e.target.click()
