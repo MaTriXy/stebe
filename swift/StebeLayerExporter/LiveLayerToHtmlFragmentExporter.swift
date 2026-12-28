@@ -5005,6 +5005,7 @@ public final class LiveLayerToHtmlFragmentExporter {
 
     private func stitchScrollContentImage(
         stepImages: [(offsetY: CGFloat, image: UIImage)],
+        frames: [ProtoScrollOffsetFrame],
         viewportRectPt: CGRect,
         windowSizePt: CGSize,
         scale: CGFloat,
@@ -5028,18 +5029,19 @@ public final class LiveLayerToHtmlFragmentExporter {
         return UIGraphicsImageRenderer(size: CGSize(width: windowSizePt.width, height: totalHeightPt), format: format).image { ctx in
             first.image.draw(in: CGRect(origin: .zero, size: windowSizePt))
             guard stepImages.count > 1 else { return }
-            // The overlap is already present in the previous viewport. Do
-            // not paint the next viewport's grabber or floating controls over it.
             // Work in device pixels. Offsets can be thirds of a point on a
             // 2x capture. Resampling fractional tiles leaves grey seams in text.
             let top = ceil(safeTopPt * scale)
             let bottom = floor(safeBottomPt * scale)
             var paintedThrough = bottom
-            for step in stepImages.dropFirst() {
+            for (step, frame) in zip(stepImages.dropFirst(), frames.dropFirst()) {
                 let delta = (max(0, step.offsetY - baseOffsetY) * scale).rounded()
-                // Replace the previous viewport's last pixel (sheet border)
-                // with the same row from the interior of the next capture.
-                let sourceTop = max(top, paintedThrough - delta - 1)
+                // iOS fades text at scroll edges. Join inside the shared
+                // unobscured content, never across that fade or a sticky header.
+                let belowHeader = frame.pinned_top_pt.map { ceil(CGFloat($0.y + $0.height) * scale) } ?? top
+                let start = max(top, belowHeader)
+                let overlap = max(0, paintedThrough - delta - start)
+                let sourceTop = start + floor(overlap / 2)
                 let stripHeight = bottom - sourceTop
                 guard stripHeight > 0 else { continue }
                 let srcCropPx = CGRect(
@@ -6011,6 +6013,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 if stepImages.count == offsetFrames.count && currentOffsetY >= dynamicMaxY - 1,
                    let stitched = stitchScrollContentImage(
                        stepImages: stepImages,
+                       frames: offsetFrames,
                        viewportRectPt: viewportFramePt,
                        windowSizePt: window.bounds.size,
                        scale: nativeCaptureScale,
