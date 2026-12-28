@@ -28,16 +28,21 @@ struct SyncUpsEndToEndRunner {
         await root.runOnEnter()
         expect(root.machine.phase == .ready, "Expected .ready after on enter load(), got \(root.machine.phase)")
         expect(previewStore.syncUps.count == 2, "Expected 2 seeded sync-ups from default_syncups.textproto")
-        expect(previewStore.syncUp(syncUpId: "design").title == "Design", "Expected second seeded sync-up 'Design'")
+        expect(previewStore.syncUp(syncUpId: Id<SyncUp>(rawValue: "design")).title == "Design", "Expected second seeded sync-up 'Design'")
 
         // 2. Edit the SECOND record ("design") in place from root via parent -> modal wiring + double-tap guard!
-        root.dispatch(.editSyncUp("design"))
+        root.dispatch(.editSyncUp(Id<SyncUp>(rawValue: "design")))
         guard let editModal = root.machine.activeModal,
               case .syncUpEditorFlow(let editFlow) = root.makeModalRuntime(for: editModal) else {
             fail("Expected root.activeModal to present SyncUpEditorFlow for 'design'")
         }
-        expect(editFlow.machine.draft.value.id == "design", "Expected editor draft initialized with existing id 'design'")
+        expect(editFlow.machine.draft.value.id == Id<SyncUp>(rawValue: "design"), "Expected editor draft initialized with existing id 'design'")
         expect(editFlow.machine.draft.value.title == "Design", "Expected editor draft initialized with existing title 'Design'")
+        // Empty title transitions to .invalidTitle so user gets clear feedback
+        editFlow.machine.draft.value.title = ""
+        editFlow.dispatch(.saveSyncUp)
+        await editFlow.waitForIdle()
+        expect(editFlow.machine.phase == .invalidTitle, "Expected empty title to transition to .invalidTitle")
         editFlow.machine.draft.value.title = "Design Critique"
         editFlow.dispatch(.saveSyncUp)
         // Double-tap while in flight must be ignored by machine shift-left guard
@@ -49,17 +54,17 @@ struct SyncUpsEndToEndRunner {
         expect(editFlow.machine.didReturn, "Expected editor flow to return on save")
         expect(root.machine.activeModal == nil, "Expected parent modal dismissed automatically via onReturn")
         expect(previewStore.syncUps.count == 2, "Expected in-place edit + double-tap guard to keep exactly 2 records (no duplicate!)")
-        expect(previewStore.syncUp(syncUpId: "design").title == "Design Critique", "Expected updated title in place")
+        expect(previewStore.syncUp(syncUpId: Id<SyncUp>(rawValue: "design")).title == "Design Critique", "Expected updated title in place")
 
         // 3. Push Detail for "eng" from root via parent -> child wiring
-        root.dispatch(.openSyncUp("eng"))
+        root.dispatch(.openSyncUp(Id<SyncUp>(rawValue: "eng")))
         guard let detailRoute = root.machine.navigationPath.last,
               case .syncUpsDetailFlow(let detail) = root.makeChildRuntime(for: detailRoute) else {
             fail("Expected root.navigationPath to push SyncUpsDetailFlow for 'eng'")
         }
 
         // 4. Push Transcript from detail and verify ReturnToList pops parent navigationPath via onReturn
-        detail.dispatch(.openMeeting("m1"))
+        detail.dispatch(.openMeeting(Id<Meeting>(rawValue: "m1")))
         guard let transcriptRoute = detail.machine.navigationPath.last,
               case .syncUpsTranscriptFlow(let transcript) = detail.makeChildRuntime(for: transcriptRoute) else {
             fail("Expected detail.navigationPath to push SyncUpsTranscriptFlow for 'm1'")
@@ -68,7 +73,7 @@ struct SyncUpsEndToEndRunner {
         expect(transcript.machine.didReturn, "Expected transcript flow to set didReturn")
         expect(detail.machine.navigationPath.isEmpty, "Expected ReturnToList onReturn to pop detail.navigationPath")
 
-        // 5. Real meeting recording on "eng": 1-tap StartMeeting pushes recording -> speech permission -> startRecording -> advanceSpeaker -> endMeeting alert (Resume, then Save and End) -> saves & pops!
+        // 5. Real meeting recording on "eng": 1-tap StartMeeting pushes recording -> speech permission -> startRecording -> advanceSpeaker (no fake timer jump!) -> endMeeting alert (Resume, then Save and End) -> saves & pops!
         detail.dispatch(.startMeeting)
         guard let recRoute = detail.machine.navigationPath.last,
               case .syncUpsRecordingFlow(let recording) = detail.makeChildRuntime(for: recRoute) else {
@@ -78,10 +83,13 @@ struct SyncUpsEndToEndRunner {
         await recording.runOnEnter()
         expect(recording.machine.phase == .recording, "Expected .recording after authorized speech permission")
         await recording.runOnEnter()
-        expect(previewStore.recordingSpeakerIndex(syncUpId: "eng") == 0, "Expected speaker index 0 initially")
+        let engId = Id<SyncUp>(rawValue: "eng")
+        expect(previewStore.recordingSpeakerIndex(syncUpId: engId) == 0, "Expected speaker index 0 initially")
+        let elapsedBefore = previewStore.recordingElapsedSeconds(syncUpId: engId)
         recording.dispatch(.nextSpeaker)
         await recording.waitForIdle()
-        expect(previewStore.recordingSpeakerIndex(syncUpId: "eng") == 1, "Expected NextSpeaker to advance speaker index to 1")
+        expect(previewStore.recordingSpeakerIndex(syncUpId: engId) == 1, "Expected NextSpeaker to advance speaker index to 1")
+        expect(previewStore.recordingElapsedSeconds(syncUpId: engId) == elapsedBefore, "NextSpeaker must not jump elapsed timer")
         recording.dispatch(.endMeeting)
         guard let endModal1 = recording.machine.activeModal,
               case .syncUpsEndMeetingAlertFlow(let endAlert1) = recording.makeModalRuntime(for: endModal1) else {
@@ -97,16 +105,16 @@ struct SyncUpsEndToEndRunner {
               case .syncUpsEndMeetingAlertFlow(let endAlert2) = recording.makeModalRuntime(for: endModal2) else {
             fail("Expected second EndMeeting alert")
         }
-        expect(endAlert2.machine.draft.value.syncUpId == "eng", "Expected recording draft initialized with syncUpId 'eng'")
+        expect(endAlert2.machine.draft.value.syncUpId == engId, "Expected recording draft initialized with syncUpId 'eng'")
         endAlert2.dispatch(.saveAndEnd)
         await endAlert2.waitForIdle()
         expect(recording.machine.didReturn, "Expected SaveAndEnd ok -> pop to pop SyncUpsRecordingFlow")
         expect(detail.machine.navigationPath.isEmpty, "Expected recording pop to pop detail.navigationPath via onReturn")
-        expect(previewStore.meetings(syncUpId: "eng").count == 2, "Expected recorded meeting appended to 'eng' (1 -> 2)")
+        expect(previewStore.meetings(syncUpId: engId).count == 2, "Expected recorded meeting appended to 'eng' (1 -> 2)")
 
         // 6. Proto field length constraints live in Swift models
         expect(SyncUp.titleMaxLength == 80, "Expected SyncUp.titleMaxLength emitted from syncups.proto")
-        let tooLong = SyncUp(id: "x", title: String(repeating: "a", count: 81), durationMinutes: 5)
+        let tooLong = SyncUp(id: Id<SyncUp>(rawValue: "x"), title: String(repeating: "a", count: 81), durationMinutes: 5)
         expect(tooLong.validateFieldConstraints().contains("title.max_len"), "Expected title.max_len violation on 81-char title")
 
         // 7. Real disk persistence round-trip from root: create -> reload fresh store -> edit -> reload -> delete
@@ -185,7 +193,7 @@ struct SyncUpsEndToEndRunner {
         failEditor.dispatch(.discardEdits)
         expect(failingRoot.machine.activeModal == nil, "Expected discardEdits to dismiss modal")
 
-        failingRoot.dispatch(.openSyncUp("eng"))
+        failingRoot.dispatch(.openSyncUp(Id<SyncUp>(rawValue: "eng")))
         guard let failDetailRoute = failingRoot.machine.navigationPath.last,
               case .syncUpsDetailFlow(let failDetail) = failingRoot.makeChildRuntime(for: failDetailRoute) else {
             fail("Expected detail route on failing root")

@@ -19,12 +19,13 @@ Stebe is structured as an onion with a strict one-way dependency:
 | Failure class | Prevented in Stebe |
 |---|---|
 | Unhandled async failures and store contract drift | Closed `failure` enums and inline `fails { ... }` sets compile to Swift 6 `async throws(<Failure>)` protocols; every `Err(.case)` must be handled (`E_UNHANDLED_FAILURE`, `E_UNRESOLVED_SYMBOL`) |
-| Undischarged editing drafts | `Draft<T>` is affine: every `return`/`pop`/error path must `commit` or `discard` it (`E_DRAFT_NOT_DISCHARGED`) |
-| Modal traps, deadlocks, and unreachable screens | Structural screenflow verifier checks reachability, modal cancellation, and deadlock freedom (`E_DEADLOCK_STATE`, `E_UNREACHABLE_STATE`, `E_MODAL_NO_CANCEL`) |
+| Nominal ID mix-ups (`SyncUp` vs `Meeting`) | Primary IDs and `[(stebe.id) = "T"]` references compile to nominal `Id<T>` structs checked in both Stebe and Swift 6 (`E_NOMINAL_ID_MISMATCH`) |
+| Undischarged editing drafts and dropped editor fields | `Draft<T>` is affine (`E_DRAFT_NOT_DISCHARGED`), and every `@Binding` on a view must be bound in `var body` (`E_UNWIRED_BINDING`) |
+| Modal traps, deadlocks, unreachable states, and dead controls | Structural screenflow verifier checks reachability (`E_UNREACHABLE_STATE`), modal cancellation (`E_MODAL_TRAP`), deadlock freedom (`E_DEADLOCK_STATE`), and rejects controls under `if false` or constant `.disabled(true)` (`E_DEAD_CONTROL`) |
 | Double-firing `List` row taps | Multiple unstyled `Button`s inside a `List`/`Form` row fail at compile time (`E_AMBIGUOUS_LIST_ROW_BUTTONS`) |
-| Dead buttons and unwired view events | Every event in `emits { ... }` must be emitted by a view control and handled by every hosting state (`E_UNWIRED_EVENT`) |
-| UI or ambient OS state leaking into domain stores | Pure Blood Swift boundary verifier rejects `SwiftUI`/`UIKit` imports and ambient `Date.now`/`UUID()`/`FileManager.default` in stores (`E_SWIFT_BOUNDARY`, `E_AMBIENT_SIDE_EFFECT`, `E_EMPTY_ADAPTER_BODY`) |
-| Design drift, broken contrast, and raw literals | Design tokens, WCAG Light/Dark contrast, typography hierarchy, Reduce Motion fallbacks, exhaustive `.proto` enum palettes, and copy decks are checked before Swift compiles (`E_RAW_COLOR`, `E_RAW_SPACING`, `E_RAW_COPY`, `E_CONTRAST`, `E_TYPE_HIERARCHY`, `E_INCOMPLETE_PALETTE`, `E_METADATA_CRAMMING`, `E_COPY_OVERFLOW`) |
+| Dead buttons and unwired view events | Every event in `emits { ... }` must be emitted by a reachable enabled control and handled by every hosting state (`E_UNWIRED_EVENT`) |
+| UI, ambient OS state, or preview doubles leaking into production | Pure Blood Swift boundary verifier rejects `SwiftUI`/`UIKit` and ambient `Date.now`/`UUID()`/`FileManager.default` in stores (`E_SWIFT_BOUNDARY`, `E_AMBIENT_SIDE_EFFECT`, `E_EMPTY_ADAPTER_BODY`), and `appworld live` cannot reuse preview/test providers (`E_LIVE_PROVIDER_CONFLICT`) |
+| Design drift, broken contrast, and raw literals | Design tokens, WCAG Light/Dark contrast, explicit-rank typography hierarchy, Reduce Motion fallbacks, exhaustive `.proto` enum palettes, and copy decks fail before Swift compiles (`E_RAW_COLOR`, `E_RAW_SPACING`, `E_RAW_FONT`, `E_RAW_COPY`, `E_CONTRAST`, `E_TYPE_HIERARCHY`, `E_INCOMPLETE_PALETTE`, `E_METADATA_CRAMMING`, `E_COPY_OVERFLOW`) |
 | Broken sample fixtures and invalid field bounds | Pure Blood `.proto` / `.textproto` validator enforces required fields, min/max lengths (propagated to Swift bindings via `.stebeMaxLength`), and nominal ID references (`E_PROTO_CONTRACT`, `E_DANGLING_SAMPLE_REF`) |
 
 ## SwiftUI expressiveness without escape hatches
@@ -55,6 +56,7 @@ blood build --release stebe.driver.main -o dist/stebe
 stebe fmt examples/syncups
 stebe check examples/syncups
 stebe build examples/syncups --out .stebe-out --typecheck
+stebe build examples/syncups --out .stebe-out --app
 stebe map examples/syncups
 stebe sig examples/syncups
 stebe impact examples/syncups SyncUpCopy

@@ -4,14 +4,16 @@ import ReminderDesign;
 import ReminderStrings;
 import ReminderDomain;
 
-/// New-reminder composer sheet with explicit InputPurpose fields, list picker, and flag toggle.
+/// New-reminder composer sheet with InputPurpose fields, native DatePicker, list picker, and validation feedback.
 export struct ReminderComposerView: View {
     @Binding var draftTitle: String
     @Binding var draftNotes: String
     @Binding var draftFlagged: Bool
-    @Binding var draftDueIso: String
-    @Binding var draftListId: String
+    @Binding var hasDueDate: Bool
+    @Binding var dueDate: Date
+    @Binding var draftListId: Id<ReminderList>
     let lists: [ReminderList]
+    let showValidationError: Bool
     emits {
         SaveReminder;
         CancelComposer;
@@ -19,10 +21,18 @@ export struct ReminderComposerView: View {
     var body: some View {
         Form {
             Section(ReminderCopy.composerTitle) {
-                TextField(ReminderCopy.reminderTitlePrompt, text: $draftTitle, purpose: .freeText)
+                TextField(ReminderCopy.reminderTitlePrompt, text: $draftTitle, purpose: .shortTitle)
+                if showValidationError {
+                    Text(ReminderCopy.invalidTitleHint)
+                    .font(ReminderDesign.rowMeta)
+                    .foregroundStyle(ReminderDesign.danger)
+                }
                 TextField(ReminderCopy.reminderNotesPrompt, text: $draftNotes, purpose: .freeText)
                 Toggle(ReminderCopy.flagToggle, isOn: $draftFlagged)
-                TextField(ReminderCopy.dueDatePicker, text: $draftDueIso, purpose: .freeText)
+                Toggle(ReminderCopy.hasDueDateToggle, isOn: $hasDueDate)
+                if hasDueDate {
+                    DatePicker(ReminderCopy.dueDatePicker, selection: $dueDate)
+                }
             }
             Section(ReminderCopy.listPicker) {
                 Picker(ReminderCopy.listPicker, selection: $draftListId) {
@@ -45,9 +55,10 @@ export struct ReminderComposerView: View {
     }
 }
 
-/// Add-list sheet with explicit InputPurpose text entry and cancel/save controls.
+/// Add-list sheet with InputPurpose text entry, validation feedback, and cancel/save controls.
 export struct ReminderAddListView: View {
     @Binding var listName: String
+    let showValidationError: Bool
     emits {
         SaveList;
         CancelAddList;
@@ -55,7 +66,12 @@ export struct ReminderAddListView: View {
     var body: some View {
         Form {
             Section(ReminderCopy.addListTitle) {
-                TextField(ReminderCopy.listNamePrompt, text: $listName, purpose: .freeText)
+                TextField(ReminderCopy.listNamePrompt, text: $listName, purpose: .shortTitle)
+                if showValidationError {
+                    Text(ReminderCopy.invalidListNameHint)
+                    .font(ReminderDesign.rowMeta)
+                    .foregroundStyle(ReminderDesign.danger)
+                }
             }
         }
         .navigationTitle(ReminderCopy.addListTitle)

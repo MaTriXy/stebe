@@ -832,12 +832,18 @@ fn proto_scalar_swift_type(scalar: stebe.core.ProtoScalar) -> str {
     }
 }
 
-fn proto_field_swift_type(field: stebe.core.ProtoField) -> str {
-    let base = match field.field_type {
-        stebe.core.ProtoFieldType.Scalar { scalar } => proto_scalar_swift_type(scalar),
-        stebe.core.ProtoFieldType.EnumType { enum_name } => enum_name.clone(),
-        stebe.core.ProtoFieldType.MessageType { message_name } => message_name.clone(),
-        stebe.core.ProtoFieldType.Named { type_name } => type_name.clone(),
+fn proto_field_swift_type(field: stebe.core.ProtoField, owner_msg: str) -> str {
+    let base = if field.is_primary_id {
+        "Id<${swift_ident(owner_msg)}>"
+    } else if field.id_target is .Some(target) {
+        "Id<${swift_ident(target)}>"
+    } else {
+        match field.field_type {
+            stebe.core.ProtoFieldType.Scalar { scalar } => proto_scalar_swift_type(scalar),
+            stebe.core.ProtoFieldType.EnumType { enum_name } => enum_name.clone(),
+            stebe.core.ProtoFieldType.MessageType { message_name } => message_name.clone(),
+            stebe.core.ProtoFieldType.Named { type_name } => type_name.clone(),
+        }
     }
     match field.cardinality {
         stebe.core.ProtoFieldCardinality.Repeated => "[${base}]",
@@ -864,11 +870,17 @@ fn proto_find_message_in_schemas(schemas: [stebe.core.ProtoSchema], name: str) -
     .None
 }
 
-fn proto_field_default_expr(field: stebe.core.ProtoField, schemas: [stebe.core.ProtoSchema]) -> str {
+fn proto_field_default_expr(field: stebe.core.ProtoField, owner_msg: str, schemas: [stebe.core.ProtoSchema]) -> str {
     match field.cardinality {
         stebe.core.ProtoFieldCardinality.Repeated => return "[]",
         stebe.core.ProtoFieldCardinality.Optional => return "nil",
         stebe.core.ProtoFieldCardinality.Singular => {},
+    }
+    if field.is_primary_id {
+        return "Id<${swift_ident(owner_msg)}>()"
+    }
+    if field.id_target is .Some(target) {
+        return "Id<${swift_ident(target)}>()"
     }
     match field.field_type {
         stebe.core.ProtoFieldType.Scalar { scalar } => default_swift_value(proto_scalar_swift_type(scalar)),
@@ -929,7 +941,7 @@ fn render_proto_models_file(schemas: [stebe.core.ProtoSchema]) -> str {
                 out.push_str("    public var ")
                 out.push_str(swift_ident(prop))
                 out.push_str(": ")
-                out.push_str(proto_field_swift_type(f))
+                out.push_str(proto_field_swift_type(f, msg.name))
                 out.push_byte(10u8)
             }
             for f in msg.fields {
@@ -995,9 +1007,9 @@ fn render_proto_models_file(schemas: [stebe.core.ProtoSchema]) -> str {
                     out.push_str("        ")
                     out.push_str(swift_ident(prop))
                     out.push_str(": ")
-                    out.push_str(proto_field_swift_type(f))
+                    out.push_str(proto_field_swift_type(f, msg.name))
                     out.push_str(" = ")
-                    out.push_str(proto_field_default_expr(f, schemas))
+                    out.push_str(proto_field_default_expr(f, msg.name, schemas))
                     if fi + 1u64 < msg.fields.len() { out.push_byte(44u8) }
                     out.push_byte(10u8)
                     fi = fi + 1u64
@@ -1023,11 +1035,36 @@ fn render_proto_models_file(schemas: [stebe.core.ProtoSchema]) -> str {
 
 fn render_sample_value(
     field: stebe.core.ProtoField,
+    owner_msg: str,
     val: stebe.core.ProtoSampleValue,
     schemas: [stebe.core.ProtoSchema],
     depth: u32,
     mut out: std.bytes.Bytes,
 ) {
+    if field.is_primary_id {
+        out.push_str("Id<")
+        out.push_str(swift_ident(owner_msg))
+        out.push_str(">(rawValue: ")
+        if val is stebe.core.ProtoSampleValue.Text { value: tv } {
+            push_swift_string(mut out, tv)
+        } else {
+            out.push_str("\"\"")
+        }
+        out.push_byte(41u8)
+        return
+    }
+    if field.id_target is .Some(target) {
+        out.push_str("Id<")
+        out.push_str(swift_ident(target))
+        out.push_str(">(rawValue: ")
+        if val is stebe.core.ProtoSampleValue.Text { value: tv } {
+            push_swift_string(mut out, tv)
+        } else {
+            out.push_str("\"\"")
+        }
+        out.push_byte(41u8)
+        return
+    }
     match field.field_type {
         stebe.core.ProtoFieldType.Scalar { scalar } => {
             match scalar {
@@ -1075,7 +1112,7 @@ fn render_sample_value(
                 out.push_byte(46u8)
                 out.push_str(swift_ident(proto_enum_swift_case(enum_name, iv)))
             } else {
-                out.push_str(proto_field_default_expr(field, schemas))
+                out.push_str(proto_field_default_expr(field, owner_msg, schemas))
             }
         },
         stebe.core.ProtoFieldType.MessageType { message_name } => {
@@ -1127,7 +1164,7 @@ fn render_sample_record_expr(
             let mi: u64 = 0u64
             while mi < matched.len() {
                 push_swift_indent(mut out, depth + 2u32)
-                render_sample_value(pf, matched[mi], schemas, depth + 2u32, mut out)
+                render_sample_value(pf, msg.name, matched[mi], schemas, depth + 2u32, mut out)
                 if mi + 1u64 < matched.len() { out.push_byte(44u8) }
                 out.push_byte(10u8)
                 mi = mi + 1u64
@@ -1135,7 +1172,7 @@ fn render_sample_record_expr(
             push_swift_indent(mut out, depth + 1u32)
             out.push_byte(93u8)
         } else {
-            render_sample_value(pf, matched[0], schemas, depth + 1u32, mut out)
+            render_sample_value(pf, msg.name, matched[0], schemas, depth + 1u32, mut out)
         }
     }
     if emitted_any { out.push_byte(10u8) }
@@ -1180,6 +1217,41 @@ import UIKit
 public final class StebeNavigationCoordinator {
     public var path = NavigationPath()
     public init() {}
+}
+
+public struct Id<Tag>: RawRepresentable, Codable, Equatable, Hashable, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public init() { self.rawValue = "" }
+    public var isEmpty: Bool { rawValue.isEmpty }
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.rawValue = try container.decode(String.self)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+public enum StebeSystemCapabilities {
+    @MainActor
+    public static func openAppSettings() -> Bool {
+        #if canImport(UIKit)
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return false }
+        UIApplication.shared.open(url)
+        return true
+        #else
+        return false
+        #endif
+    }
+}
+
+public func stebeFormatIsoDate(_ iso: String) -> String {
+    guard !iso.isEmpty else { return "" }
+    let parser = ISO8601DateFormatter()
+    guard let date = parser.date(from: iso) else { return iso }
+    return date.formatted(date: .abbreviated, time: .shortened)
 }
 
 public struct Draft<Value: Equatable & Sendable>: Equatable, Sendable {

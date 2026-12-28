@@ -222,19 +222,12 @@ grep -q "@FocusState private var isFocused" "$WORK/out_expr/Expressive.swift"
 grep -q ".glassEffect()" "$WORK/out_expr/Expressive.swift"
 echo "ok: full SwiftUI expressiveness suite compiled & iOS-typechecked"
 
-echo "=== 5. Compile real iOS Simulator @main apps + EXECUTE root-driven SyncUps & Reminders E2E binaries ==="
-IOS_SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-xcrun swiftc -sdk "$IOS_SIM_SDK" -target arm64-apple-ios27.0-simulator -swift-version 6 -warnings-as-errors -parse-as-library \
-    "$WORK/out_syncups"/*.swift \
-    examples/syncups/SyncUpsStore.swift \
-    examples/syncups/SyncUpsAdapters.swift \
-    -o "$WORK/SyncUpsAppSim"
-xcrun swiftc -sdk "$IOS_SIM_SDK" -target arm64-apple-ios27.0-simulator -swift-version 6 -warnings-as-errors -parse-as-library \
-    "$WORK/out_apple_reminders"/*.swift \
-    examples/apple_reminders/RemindersStore.swift \
-    examples/apple_reminders/RemindersAdapters.swift \
-    -o "$WORK/RemindersAppSim"
-echo "ok: both @main iOS 27 Simulator app binaries linked cleanly with Swift 6 -warnings-as-errors"
+echo "=== 5. Build real iOS Simulator .app via stebe build --app + EXECUTE root-driven SyncUps & Reminders E2E binaries ==="
+"$WORK/stebe" build examples/syncups --out "$WORK/app_syncups" --app
+test -x "$WORK/app_syncups/SyncUpsApplication.app/SyncUpsApplication"
+"$WORK/stebe" build examples/apple_reminders --out "$WORK/app_reminders" --app
+test -x "$WORK/app_reminders/RemindersApplication.app/RemindersApplication"
+echo "ok: stebe build --app produced signed Swift 6 iOS 27 Simulator .app bundles for both SyncUps and Apple Reminders"
 
 xcrun swiftc -swift-version 6 -warnings-as-errors -D STEBE_LIBRARY_TARGET -parse-as-library \
     "$WORK/out_syncups"/*.swift \
@@ -253,7 +246,7 @@ xcrun swiftc -swift-version 6 -warnings-as-errors -D STEBE_LIBRARY_TARGET -parse
     -o "$WORK/reminders_e2e"
 "$WORK/reminders_e2e"
 
-echo "=== 7. Planted-bug negative mutation gates (29 fail-closed checks + build parity) ==="
+echo "=== 7. Planted-bug negative mutation gates (37 fail-closed checks + build parity) ==="
 python3 - "$WORK/stebe" "$WORK" <<'PY'
 import json, os, shutil, subprocess, sys
 
@@ -278,6 +271,14 @@ def replace_in(d, fname, old, new):
     txt = open(p).read()
     assert old in txt, f"Target {old!r} not found in {fname}"
     open(p, "w").write(txt.replace(old, new, 1))
+
+def replace_all(d, fname, pairs):
+    p = os.path.join(d, fname)
+    txt = open(p).read()
+    for old, new in pairs:
+        assert old in txt, f"Target {old!r} not found in {fname}"
+        txt = txt.replace(old, new)
+    open(p, "w").write(txt)
 
 run_check_expect("missing_err_arm", "examples/syncups",
     lambda d: replace_in(d, "SyncUpsFlows.stebe", "Err(.storageFull) -> become saveFailed;", ""),
@@ -327,7 +328,7 @@ run_check_expect("unknown_store_op", "examples/syncups",
 
 run_check_expect("guaranteed_action_noop_stay", "examples/syncups",
     lambda d: replace_in(d, "SyncUpsFlows.stebe",
-        'AddSyncUp -> present sheet SyncUpEditorFlow(syncUpId: "") {\n                cancel -> stay;\n            };',
+        'AddSyncUp -> present sheet SyncUpEditorFlow(syncUpId: nil) {\n                cancel -> stay;\n            };',
         "AddSyncUp -> stay;"),
     "E_GUARANTEE_VIOLATED")
 
@@ -338,11 +339,18 @@ run_check_expect("guarantee_shows_nonexistent", "examples/syncups",
     "E_GUARANTEE_VIOLATED")
 
 run_check_expect("editor_initial_no_exit", "examples/syncups",
-    lambda d: replace_in(d, "SyncUpsFlows.stebe", "CancelEdit -> discard draft, return;", "CancelEdit -> stay;"),
+    lambda d: replace_all(d, "SyncUpsFlows.stebe", [
+        ("CancelEdit -> discard draft, return;", "CancelEdit -> stay;"),
+        ("DiscardEdits -> discard draft, return;", "DiscardEdits -> stay;"),
+    ]),
     "E_DEADLOCK_STATE")
 
 run_check_expect("heading_smaller_than_body", "examples/syncups",
-    lambda d: replace_in(d, "SyncUpsDesign.stebe", "type screenTitle title2;", "type screenTitle caption2;"),
+    lambda d: replace_in(d, "SyncUpsDesign.stebe", "type screenTitle title2 rank 3;", "type screenTitle caption2 rank 3;"),
+    "E_TYPE_HIERARCHY")
+
+run_check_expect("renamed_heading_smaller_than_body", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsDesign.stebe", "type screenTitle title2 rank 3;", "type bigLine caption2 rank 3;"),
     "E_TYPE_HIERARCHY")
 
 run_check_expect("incomplete_palette", "examples/syncups",
@@ -407,6 +415,34 @@ run_check_expect("unknown_appworld_provider", "examples/syncups",
 run_check_expect("overlong_button_copy", "examples/syncups",
     lambda d: replace_in(d, "SyncUpsDesign.stebe", 'newSyncUp = "New Sync-up";', 'newSyncUp = "Create a Brand New Daily Standup Meeting Right Now";'),
     "E_COPY_OVERFLOW", also_check_build=True)
+
+run_check_expect("unreachable_state", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsFlows.stebe", "    state loadError;", "    state loadError;\n    state ghostUnreachable;"),
+    "E_UNREACHABLE_STATE", also_check_build=True)
+
+run_check_expect("raw_font_system_size", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", ".font(SyncUpDesign.rowTitle)", ".font(.system(size: 9))"),
+    "E_RAW_FONT", also_check_build=True)
+
+run_check_expect("disabled_true_save_button", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", "Button(SyncUpCopy.saveAction, emit: SaveSyncUp)", "Button(SyncUpCopy.saveAction, emit: SaveSyncUp)\n                .disabled(true)"),
+    "E_DEAD_CONTROL", also_check_build=True)
+
+run_check_expect("if_false_delete_button", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", "Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteSyncUp)", "if false {\n                Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteSyncUp)\n            }"),
+    "E_DEAD_CONTROL", also_check_build=True)
+
+run_check_expect("deleted_editor_title_field", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", "TextField(SyncUpCopy.titlePrompt, text: $draftTitle, purpose: .shortTitle)", "EmptyView()"),
+    "E_UNWIRED_BINDING", also_check_build=True)
+
+run_check_expect("live_world_uses_preview_provider", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsApp.stebe", "Persistence: FilePersistence;", "Persistence: InMemoryPersistence;"),
+    "E_LIVE_PROVIDER_CONFLICT", also_check_build=True)
+
+run_check_expect("nominal_id_mismatch", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsFlows.stebe", "OpenMeeting(meetingId) -> push SyncUpsTranscriptFlow(meetingId: meetingId);", "OpenMeeting(meetingId) -> push SyncUpsDetailFlow(syncUpId: meetingId);"),
+    "E_NOMINAL_ID_MISMATCH", also_check_build=True)
 PY
 
 echo "=== 8. Verify native stdio MCP server & Ring 4 JSON APIs ==="

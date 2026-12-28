@@ -6,6 +6,7 @@ pub struct ViewWalkSummary {
     pub emitted_events: Vec<str>
     pub control_names: Vec<str>
     pub referenced_copy_keys: Vec<str>
+    pub referenced_bindings: Vec<str>
     pub holes: Vec<TypedHole>
     pub control_count: u64
     pub modifier_count: u64
@@ -60,6 +61,7 @@ pub fn summarize_view_body(nodes: [ViewExpr]) -> ViewWalkSummary {
         emitted_events: [],
         control_names: [],
         referenced_copy_keys: [],
+        referenced_bindings: [],
         holes: [],
         control_count: 0u64,
         modifier_count: 0u64,
@@ -74,6 +76,17 @@ fn collect_summary_list(nodes: [ViewExpr], mut summary: ViewWalkSummary) {
     }
 }
 
+fn modifier_is_statically_disabled(m: ViewModifierCall) -> bool {
+    if m.name == "hidden" && m.args.is_empty() { return true }
+    if m.name == "disabled" && m.args.len() == 1u64 {
+        if m.args[0].value is ViewValueExpr.BoolLit { value: true, .. } { return true }
+    }
+    if m.name == "allowsHitTesting" && m.args.len() == 1u64 {
+        if m.args[0].value is ViewValueExpr.BoolLit { value: false, .. } { return true }
+    }
+    false
+}
+
 fn collect_summary_node(node: ViewExpr, mut summary: ViewWalkSummary) {
     match node {
         ViewExpr.Control { name, args, emits_event, children, modifiers, .. } => {
@@ -81,9 +94,15 @@ fn collect_summary_node(node: ViewExpr, mut summary: ViewWalkSummary) {
             if !summary.control_names.contains(name) {
                 summary.control_names.push(name.clone())
             }
-            if emits_event is .Some(ev) {
-                if !summary.emitted_events.contains(ev) {
-                    summary.emitted_events.push(ev.clone())
+            let is_dead = false
+            for m in modifiers {
+                if modifier_is_statically_disabled(m) { is_dead = true }
+            }
+            if !is_dead {
+                if emits_event is .Some(ev) {
+                    if !summary.emitted_events.contains(ev) {
+                        summary.emitted_events.push(ev.clone())
+                    }
                 }
             }
             for a in args {
@@ -100,8 +119,18 @@ fn collect_summary_node(node: ViewExpr, mut summary: ViewWalkSummary) {
         },
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
             collect_value_holes(condition, mut summary)
-            collect_summary_list(then_branch, mut summary)
-            collect_summary_list(else_branch, mut summary)
+            match condition {
+                ViewValueExpr.BoolLit { value: false, .. } => {
+                    collect_summary_list(else_branch, mut summary)
+                },
+                ViewValueExpr.BoolLit { value: true, .. } => {
+                    collect_summary_list(then_branch, mut summary)
+                },
+                _ => {
+                    collect_summary_list(then_branch, mut summary)
+                    collect_summary_list(else_branch, mut summary)
+                },
+            }
         },
         ViewExpr.Switch { subject, cases, .. } => {
             collect_value_holes(subject, mut summary)
@@ -122,6 +151,11 @@ fn collect_summary_node(node: ViewExpr, mut summary: ViewWalkSummary) {
 fn collect_value_holes(val: ViewValueExpr, mut summary: ViewWalkSummary) {
     match val {
         ViewValueExpr.Hole { hole } => { summary.holes.push(hole.clone()) },
+        ViewValueExpr.BindingPath { segments, .. } => {
+            if !segments.is_empty() && !summary.referenced_bindings.contains(segments[0]) {
+                summary.referenced_bindings.push(segments[0].clone())
+            }
+        },
         ViewValueExpr.MemberPath { segments, .. } => {
             if segments.len() == 2u64 {
                 let ref_key = "${segments[0]}.${segments[1]}"

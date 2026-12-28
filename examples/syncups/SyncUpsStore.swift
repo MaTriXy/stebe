@@ -2,18 +2,17 @@ import Foundation
 import Observation
 
 /// Live SyncUps datastore conforming directly to the Stebe-emitted `SyncUpsStore` protocol
-/// and `.proto`-generated `SyncUp`, `Meeting`, `SyncUpsData`, and `Draft<T>` types.
+/// and `.proto`-generated `SyncUp`, `Meeting`, `SyncUpsData`, `Id<T>`, and `Draft<T>` types.
 @MainActor
 @Observable
 public final class LiveSyncUpsStore: SyncUpsStore {
     private let persistence: any Persistence
     private let clock: any MeetingClock
     private let speech: any SpeechRecognizer
-    private let openSettingsHandler: @MainActor () async throws(SettingsFailure) -> Void
+    private let settings: any SystemSettings
     private var catalog: SyncUpsData
-    private var speakerIndices: [String: Int] = [:]
-    private var elapsedBySyncUp: [String: Int] = [:]
-    private var startedEpochBySyncUp: [String: Int] = [:]
+    private var speakerIndices: [Id<SyncUp>: Int] = [:]
+    private var startedEpochBySyncUp: [Id<SyncUp>: Int] = [:]
     private var nextIdSequence: Int = 1
 
     public convenience init() {
@@ -21,6 +20,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
             persistence: FilePersistence(),
             clock: SystemMeetingClock(),
             speech: LiveSpeechRecognizer(),
+            settings: LiveSystemSettings(),
             initialData: SyncUpsData()
         )
     }
@@ -29,13 +29,13 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         persistence: any Persistence,
         clock: any MeetingClock,
         speech: any SpeechRecognizer,
-        initialData: SyncUpsData = SyncUpsData(),
-        openSettings: @escaping @MainActor () async throws(SettingsFailure) -> Void = { throw .unavailable }
+        settings: any SystemSettings = PreviewSystemSettings(),
+        initialData: SyncUpsData = SyncUpsData()
     ) {
         self.persistence = persistence
         self.clock = clock
         self.speech = speech
-        self.openSettingsHandler = openSettings
+        self.settings = settings
         self.catalog = initialData
     }
 
@@ -43,25 +43,24 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         catalog.syncUps
     }
 
-    public func syncUp(syncUpId: String) -> SyncUp {
+    public func syncUp(syncUpId: Id<SyncUp>) -> SyncUp {
         catalog.syncUps.first(where: { $0.id == syncUpId }) ?? SyncUp()
     }
 
-    public func draftSyncUp(syncUpId: String) -> Draft<SyncUp> {
-        if !syncUpId.isEmpty, let existing = catalog.syncUps.first(where: { $0.id == syncUpId }) {
+    public func draftSyncUp(syncUpId: Id<SyncUp>?) -> Draft<SyncUp> {
+        if let id = syncUpId, !id.isEmpty, let existing = catalog.syncUps.first(where: { $0.id == id }) {
             return Draft(existing)
         }
         return Draft(SyncUp(durationMinutes: 5, theme: .poppy))
     }
 
-    public func draftMeeting(syncUpId: String) -> Draft<Meeting> {
+    public func draftMeeting(syncUpId: Id<SyncUp>) -> Draft<Meeting> {
         let su = syncUp(syncUpId: syncUpId)
         let started = startedEpochBySyncUp[syncUpId] ?? clock.nowEpochSeconds
-        let liveDelta = max(0, clock.nowEpochSeconds - started)
-        let recordedSeconds = max(elapsedBySyncUp[syncUpId] ?? 0, liveDelta, 1)
+        let recordedSeconds = max(1, clock.nowEpochSeconds - started)
         let iso = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(clock.nowEpochSeconds)))
         return Draft(Meeting(
-            id: "",
+            id: Id<Meeting>(),
             syncUpId: syncUpId,
             dateIso8601: iso,
             durationSeconds: recordedSeconds,
@@ -70,63 +69,61 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         ))
     }
 
-    public func recordingStartedEpochSeconds(syncUpId: String) -> Int {
+    public func recordingStartedEpochSeconds(syncUpId: Id<SyncUp>) -> Int {
         startedEpochBySyncUp[syncUpId] ?? clock.nowEpochSeconds
     }
 
-    public func startRecording(syncUpId: String) async throws(SyncUpsStoreStartRecordingFailure) {
+    public func startRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreStartRecordingFailure) {
         guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
             throw .teamRemoved
         }
         speakerIndices[syncUpId] = 0
-        elapsedBySyncUp[syncUpId] = 0
         startedEpochBySyncUp[syncUpId] = clock.nowEpochSeconds
     }
 
-    public func discardRecording(syncUpId: String) async throws(SyncUpsStoreDiscardRecordingFailure) {
+    public func discardRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreDiscardRecordingFailure) {
         guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
             throw .teamRemoved
         }
         speakerIndices.removeValue(forKey: syncUpId)
-        elapsedBySyncUp.removeValue(forKey: syncUpId)
         startedEpochBySyncUp.removeValue(forKey: syncUpId)
     }
 
-    public func recordingElapsedSeconds(syncUpId: String) -> Int {
-        elapsedBySyncUp[syncUpId] ?? 0
+    public func recordingElapsedSeconds(syncUpId: Id<SyncUp>) -> Int {
+        guard let started = startedEpochBySyncUp[syncUpId] else { return 0 }
+        return max(0, clock.nowEpochSeconds - started)
     }
 
-    public func recordingRemainingSeconds(syncUpId: String) -> Int {
+    public func recordingRemainingSeconds(syncUpId: Id<SyncUp>) -> Int {
         let total = max(syncUp(syncUpId: syncUpId).durationMinutes * 60, 60)
         return max(total - recordingElapsedSeconds(syncUpId: syncUpId), 0)
     }
 
-    public func recordingSpeakerIndex(syncUpId: String) -> Int {
+    public func recordingSpeakerIndex(syncUpId: Id<SyncUp>) -> Int {
         speakerIndices[syncUpId] ?? 0
     }
 
-    public func recordingSpeakerTotal(syncUpId: String) -> Int {
+    public func recordingSpeakerTotal(syncUpId: Id<SyncUp>) -> Int {
         max(syncUp(syncUpId: syncUpId).attendees.count, 1)
     }
 
-    public func recordingHasMoreSpeakers(syncUpId: String) -> Bool {
+    public func recordingHasMoreSpeakers(syncUpId: Id<SyncUp>) -> Bool {
         recordingSpeakerIndex(syncUpId: syncUpId) + 1 < recordingSpeakerTotal(syncUpId: syncUpId)
     }
 
-    public func advanceSpeaker(syncUpId: String) async throws(SyncUpsStoreAdvanceSpeakerFailure) {
+    public func advanceSpeaker(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreAdvanceSpeakerFailure) {
         guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
             throw .teamRemoved
         }
         let nextIdx = recordingSpeakerIndex(syncUpId: syncUpId) + 1
         speakerIndices[syncUpId] = min(nextIdx, recordingSpeakerTotal(syncUpId: syncUpId) - 1)
-        elapsedBySyncUp[syncUpId] = recordingElapsedSeconds(syncUpId: syncUpId) + 60
     }
 
-    public func meetings(syncUpId: String) -> [Meeting] {
+    public func meetings(syncUpId: Id<SyncUp>) -> [Meeting] {
         catalog.meetings.filter { $0.syncUpId == syncUpId }
     }
 
-    public func meeting(meetingId: String) -> Meeting {
+    public func meeting(meetingId: Id<Meeting>) -> Meeting {
         catalog.meetings.first(where: { $0.id == meetingId }) ?? Meeting()
     }
 
@@ -157,7 +154,27 @@ public final class LiveSyncUpsStore: SyncUpsStore {
     }
 
     public func openSettings() async throws(SettingsFailure) {
-        try await openSettingsHandler()
+        try await settings.openAppSettings()
+    }
+
+    private func allocateSyncUpId(in data: SyncUpsData) -> Id<SyncUp> {
+        var candidate = Id<SyncUp>(rawValue: "syncup-\(clock.nowEpochSeconds)-\(nextIdSequence)")
+        while data.syncUps.contains(where: { $0.id == candidate }) {
+            nextIdSequence += 1
+            candidate = Id<SyncUp>(rawValue: "syncup-\(clock.nowEpochSeconds)-\(nextIdSequence)")
+        }
+        nextIdSequence += 1
+        return candidate
+    }
+
+    private func allocateMeetingId(in data: SyncUpsData) -> Id<Meeting> {
+        var candidate = Id<Meeting>(rawValue: "meeting-\(clock.nowEpochSeconds)-\(nextIdSequence)")
+        while data.meetings.contains(where: { $0.id == candidate }) {
+            nextIdSequence += 1
+            candidate = Id<Meeting>(rawValue: "meeting-\(clock.nowEpochSeconds)-\(nextIdSequence)")
+        }
+        nextIdSequence += 1
+        return candidate
     }
 
     public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) {
@@ -173,8 +190,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
             next.syncUps[idx] = proposed
         } else {
             if proposed.id.isEmpty {
-                proposed.id = "syncup-\(clock.nowEpochSeconds)-\(nextIdSequence)"
-                nextIdSequence += 1
+                proposed.id = allocateSyncUpId(in: next)
             }
             proposed.revision = max(proposed.revision, 1)
             next.syncUps.append(proposed)
@@ -183,7 +199,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         catalog = next
     }
 
-    public func deleteSyncUp(syncUpId: String) async throws(SyncUpsStoreDeleteSyncUpFailure) {
+    public func deleteSyncUp(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreDeleteSyncUpFailure) {
         guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
             throw .alreadyRemoved
         }
@@ -204,8 +220,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
             throw .teamRemoved
         }
         if proposed.id.isEmpty {
-            proposed.id = "meeting-\(clock.nowEpochSeconds)-\(nextIdSequence)"
-            nextIdSequence += 1
+            proposed.id = allocateMeetingId(in: catalog)
         }
         var next = catalog
         next.meetings.append(proposed)
@@ -217,7 +232,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         catalog = next
     }
 
-    public func deleteMeeting(meetingId: String) async throws(SyncUpsStoreDeleteMeetingFailure) {
+    public func deleteMeeting(meetingId: Id<Meeting>) async throws(SyncUpsStoreDeleteMeetingFailure) {
         guard catalog.meetings.contains(where: { $0.id == meetingId }) else {
             throw .alreadyRemoved
         }

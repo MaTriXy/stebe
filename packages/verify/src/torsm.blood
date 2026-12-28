@@ -268,6 +268,22 @@ pub fn verify_screenflow_with_role(
         }
     }
 
+    // 1b. Report every declared state unreachable from `initial state`
+    let ui: u64 = 0u64
+    while ui < n {
+        if !reachable[ui] {
+            let st = sf.states[ui]
+            let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.UnreachableState)
+            violations.push(stebe.core.Diagnostic {
+                code: stebe.core.DiagnosticCode.UnreachableState,
+                span: spans.get(st.span),
+                message: "State `${sf.name}.${st.name}` is unreachable from `initial state`.",
+                fix: meta.default_fix,
+            })
+        }
+        ui = ui + 1u64
+    }
+
     // 2. ATL turn-based User-vs-Environment attractor:
     // Winning set W = safe resting/exit states where the user can leave or navigate without relying on
     // a hostile server succeeding. Neither `st.is_initial` nor pure `Stay` EVER gets a free pass!

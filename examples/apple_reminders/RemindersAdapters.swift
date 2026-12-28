@@ -8,7 +8,10 @@ public final class SystemReminderClock: ReminderClock {
         ISO8601DateFormatter().string(from: Date())
     }
     public var tomorrowIso: String {
-        ISO8601DateFormatter().string(from: Date().addingTimeInterval(86_400))
+        ISO8601DateFormatter().string(from: tomorrowDate)
+    }
+    public var tomorrowDate: Date {
+        Date().addingTimeInterval(86_400)
     }
 }
 
@@ -16,9 +19,11 @@ public final class SystemReminderClock: ReminderClock {
 public final class FixedReminderClock: ReminderClock {
     public let nowIso: String
     public let tomorrowIso: String
+    public let tomorrowDate: Date
     public init(nowIso: String = "2026-12-28T12:00:00Z", tomorrowIso: String = "2026-12-29T12:00:00Z") {
         self.nowIso = nowIso
         self.tomorrowIso = tomorrowIso
+        self.tomorrowDate = ISO8601DateFormatter().date(from: tomorrowIso) ?? Date(timeIntervalSince1970: 1_798_545_600)
     }
 }
 

@@ -51,29 +51,34 @@ export capability SpeechRecognizer {
     request permission() -> SpeechAuthStatus fails SpeechPermission;
 }
 
-/// Observable sync-up datastore with closed failures and inline narrowable failure sets.
-export datastore SyncUpsStore needs { Persistence, MeetingClock, SpeechRecognizer } {
+/// External system settings capability for opening app settings when speech access is denied.
+export capability SystemSettings {
+    request openAppSettings() fails SettingsFailure;
+}
+
+/// Observable sync-up datastore with closed failures, nominal entity IDs, and inline narrowable failure sets.
+export datastore SyncUpsStore needs { Persistence, MeetingClock, SpeechRecognizer, SystemSettings } {
     query syncUps: [SyncUp];
-    query syncUp(syncUpId: String) -> SyncUp;
-    query draftSyncUp(syncUpId: String) -> Draft<SyncUp>;
-    query draftMeeting(syncUpId: String) -> Draft<Meeting>;
-    query recordingStartedEpochSeconds(syncUpId: String) -> Int;
-    query recordingElapsedSeconds(syncUpId: String) -> Int;
-    query recordingRemainingSeconds(syncUpId: String) -> Int;
-    query recordingSpeakerIndex(syncUpId: String) -> Int;
-    query recordingSpeakerTotal(syncUpId: String) -> Int;
-    query recordingHasMoreSpeakers(syncUpId: String) -> Bool;
-    query meetings(syncUpId: String) -> [Meeting];
-    query meeting(meetingId: String) -> Meeting;
+    query syncUp(syncUpId: Id<SyncUp>) -> SyncUp;
+    query draftSyncUp(syncUpId: Id<SyncUp>?) -> Draft<SyncUp>;
+    query draftMeeting(syncUpId: Id<SyncUp>) -> Draft<Meeting>;
+    query recordingStartedEpochSeconds(syncUpId: Id<SyncUp>) -> Int;
+    query recordingElapsedSeconds(syncUpId: Id<SyncUp>) -> Int;
+    query recordingRemainingSeconds(syncUpId: Id<SyncUp>) -> Int;
+    query recordingSpeakerIndex(syncUpId: Id<SyncUp>) -> Int;
+    query recordingSpeakerTotal(syncUpId: Id<SyncUp>) -> Int;
+    query recordingHasMoreSpeakers(syncUpId: Id<SyncUp>) -> Bool;
+    query meetings(syncUpId: Id<SyncUp>) -> [Meeting];
+    query meeting(meetingId: Id<Meeting>) -> Meeting;
     request load() fails SyncUpLoadFailure;
     request refresh() fails { offline, timeout };
     request requestSpeechPermission() fails { denied, restricted };
     request openSettings() fails SettingsFailure;
-    command startRecording(syncUpId: String) fails { teamRemoved };
-    command discardRecording(syncUpId: String) fails { teamRemoved };
-    command advanceSpeaker(syncUpId: String) fails { teamRemoved };
+    command startRecording(syncUpId: Id<SyncUp>) fails { teamRemoved };
+    command discardRecording(syncUpId: Id<SyncUp>) fails { teamRemoved };
+    command advanceSpeaker(syncUpId: Id<SyncUp>) fails { teamRemoved };
     command saveSyncUp(commit draft: Draft<SyncUp>) fails SyncUpWriteFailure;
-    command deleteSyncUp(syncUpId: String) fails { alreadyRemoved, writeFailed };
+    command deleteSyncUp(syncUpId: Id<SyncUp>) fails { alreadyRemoved, writeFailed };
     command appendMeeting(commit draft: Draft<Meeting>) fails MeetingWriteFailure;
-    command deleteMeeting(meetingId: String) fails { alreadyRemoved, writeFailed };
+    command deleteMeeting(meetingId: Id<Meeting>) fails { alreadyRemoved, writeFailed };
 }

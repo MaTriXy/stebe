@@ -16,7 +16,12 @@ public final class LiveFieldTaskStore: FieldTaskStore {
     public func saveTask(draft: Draft<FieldTask>) async throws(SaveTaskFailure) {
         var next = draft.value
         if next.id.isEmpty {
-            next.id = "task-\(nextIdSequence)"
+            var candidate = Id<FieldTask>(rawValue: "task-\(nextIdSequence)")
+            while tasks.contains(where: { $0.id == candidate }) {
+                nextIdSequence += 1
+                candidate = Id<FieldTask>(rawValue: "task-\(nextIdSequence)")
+            }
+            next.id = candidate
             nextIdSequence += 1
         }
         tasks.append(next)

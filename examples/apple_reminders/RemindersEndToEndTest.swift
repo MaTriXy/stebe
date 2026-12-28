@@ -2,7 +2,8 @@ import Foundation
 
 /// Root-driven end-to-end test compiled in ONE swiftc invocation alongside ALL emitted
 /// Apple Reminders SwiftUI/Machine/Runtime/ProtoModels/SampleData files and RemindersStore.swift.
-/// Drives every child screen and modal through parent `makeChildRuntime` / `makeModalRuntime` + `onReturn`.
+/// Drives every child screen and modal through parent `makeChildRuntime` / `makeModalRuntime` + `onReturn`,
+/// verifying nominal IDs, typed SmartListKind routing, cross-relaunch ID non-reuse, full editing, and failure recovery.
 @main
 struct RemindersEndToEndRunner {
     static func fail(_ message: String) -> Never {
@@ -16,7 +17,7 @@ struct RemindersEndToEndRunner {
 
     @MainActor
     static func main() async {
-        let clock = FixedReminderClock(nowIso: "2026-12-28T12:00:00Z")
+        let clock = FixedReminderClock(nowIso: "2026-12-28T12:00:00Z", tomorrowIso: "2026-12-29T12:00:00Z")
         let previewStore = InMemoryRemindersStore(catalog: StebeSampleData.defaultReminders)
         let root = RemindersRootFlowRuntime(remindersStore: previewStore, reminderClock: clock)
         expect(previewStore.lists.isEmpty, "Store must not be pre-populated before on enter refresh()")
@@ -25,103 +26,138 @@ struct RemindersEndToEndRunner {
         expect(previewStore.lists.count == 3, "Expected 3 seeded lists from default_reminders.textproto")
         expect(previewStore.openReminderCount == 4, "Expected 4 open seeded reminders")
 
-        // 1. Smart lists route to distinct smart:* views and BackToOverview pops navigationPath via onReturn
+        // 1. Typed SmartListKind routing (zero magic strings) and BackToOverview pop
         root.dispatch(.openFlagged)
         guard let flagRoute = root.machine.navigationPath.last,
-              case .reminderListDetailFlow(let flaggedDetail) = root.makeChildRuntime(for: flagRoute) else {
-            fail("Expected root.navigationPath to push Flagged smart list")
+              case .reminderSmartListDetailFlow(let flaggedDetail) = root.makeChildRuntime(for: flagRoute) else {
+            fail("Expected root.navigationPath to push ReminderSmartListDetailFlow for Flagged")
         }
-        expect(flaggedDetail.machine.listId == "smart:flagged", "Expected smart:flagged listId")
-        expect(previewStore.reminders(listId: flaggedDetail.machine.listId).count == 2, "Expected 2 flagged open reminders")
+        expect(flaggedDetail.machine.kind == .flagged, "Expected .flagged SmartListKind")
+        expect(previewStore.smartListReminders(kind: .flagged).count == 2, "Expected 2 flagged open reminders")
         flaggedDetail.dispatch(.backToOverview)
         expect(flaggedDetail.machine.didReturn, "Expected BackToOverview to set didReturn")
         expect(root.machine.navigationPath.isEmpty, "Expected BackToOverview onReturn to pop root.navigationPath")
 
         root.dispatch(.openScheduled)
         guard let schedRoute = root.machine.navigationPath.last,
-              case .reminderListDetailFlow(let schedDetail) = root.makeChildRuntime(for: schedRoute) else {
+              case .reminderSmartListDetailFlow(let schedDetail) = root.makeChildRuntime(for: schedRoute) else {
             fail("Expected root.navigationPath to push Scheduled smart list")
         }
-        expect(schedDetail.machine.listId == "smart:scheduled", "Expected smart:scheduled listId")
-        expect(previewStore.reminders(listId: schedDetail.machine.listId).count == 4, "Expected 4 scheduled open reminders")
+        expect(schedDetail.machine.kind == .scheduled, "Expected .scheduled SmartListKind")
+        expect(previewStore.smartListReminders(kind: .scheduled).count == 4, "Expected 4 scheduled open reminders")
         schedDetail.dispatch(.backToOverview)
         expect(root.machine.navigationPath.isEmpty, "Expected pop after Scheduled")
 
-        // 2. Push custom list "list-work" -> toggleComplete -> open inspector modal -> flag, priority, setDueDate
-        root.dispatch(.openList("list-work"))
+        // 2. Push custom list -> toggleComplete -> open inspector -> edit title/notes/date/flag/priority -> SaveChanges
+        let workId = Id<ReminderList>(rawValue: "list-work")
+        let homeId = Id<ReminderList>(rawValue: "list-home")
+        let shipId = Id<ReminderItem>(rawValue: "item-ship-reminders")
+        let plantsId = Id<ReminderItem>(rawValue: "item-water-plants")
+
+        root.dispatch(.openList(workId))
         guard let workRoute = root.machine.navigationPath.last,
               case .reminderListDetailFlow(let detail) = root.makeChildRuntime(for: workRoute) else {
             fail("Expected root.navigationPath to push list-work")
         }
-        expect(previewStore.reminders(listId: "list-work").count == 1, "Expected 1 open work reminder")
-        detail.dispatch(.toggleComplete("item-ship-reminders"))
+        expect(previewStore.reminders(listId: workId).count == 1, "Expected 1 open work reminder")
+        detail.dispatch(.toggleComplete(shipId))
         await detail.waitForIdle()
-        expect(previewStore.reminders(listId: "list-work").isEmpty, "Expected item-ship-reminders to become completed")
-        expect(previewStore.completedReminders(listId: "list-work").count == 2, "Expected 2 completed work reminders")
+        expect(previewStore.reminders(listId: workId).isEmpty, "Expected item-ship-reminders to become completed")
+        expect(previewStore.completedReminders(listId: workId).count == 2, "Expected 2 completed work reminders")
 
-        detail.dispatch(.openInspector("item-water-plants"))
+        detail.dispatch(.openInspector(plantsId))
         guard let inspModal = detail.machine.activeModal,
               case .reminderInspectorFlow(let inspector) = detail.makeModalRuntime(for: inspModal) else {
             fail("Expected detail.activeModal to present ReminderInspectorFlow")
         }
-        expect(!previewStore.reminder(id: "item-water-plants").isFlagged, "Expected unflagged initially")
+        expect(!previewStore.reminder(id: plantsId).isFlagged, "Expected unflagged initially")
         inspector.dispatch(.toggleFlag)
         await inspector.waitForIdle()
-        expect(previewStore.reminder(id: "item-water-plants").isFlagged, "Expected flagged after toggleFlag")
+        expect(previewStore.reminder(id: plantsId).isFlagged, "Expected flagged after toggleFlag")
         inspector.dispatch(.cyclePriority)
         await inspector.waitForIdle()
-        expect(previewStore.reminder(id: "item-water-plants").priority == .medium, "Expected priority .low -> .medium")
+        expect(previewStore.reminder(id: plantsId).priority == .medium, "Expected priority .low -> .medium")
         inspector.dispatch(.setDueDate)
         await inspector.waitForIdle()
-        expect(previewStore.reminder(id: "item-water-plants").dueDateIso8601 == "2026-12-29T12:00:00Z", "Expected SetDueDate to save ReminderClock.tomorrowIso (tomorrow, not today)")
-        inspector.dispatch(.closeInspector)
-        expect(detail.machine.activeModal == nil, "Expected CloseInspector to dismiss parent modal via onReturn")
+        expect(previewStore.reminder(id: plantsId).dueDateIso8601 == "2026-12-29T12:00:00Z", "Expected SetDueDate to save ReminderClock.tomorrowIso")
+        // Edit title & notes in inspector + reject empty title with .invalidTitle
+        inspector.machine.draft.value.title = ""
+        inspector.dispatch(.saveChanges)
+        await inspector.waitForIdle()
+        expect(inspector.machine.phase == .invalidTitle, "Expected empty title in inspector to transition to .invalidTitle")
+        inspector.machine.draft.value.title = "Water all balcony plants"
+        inspector.machine.draft.value.notes = "Check soil first"
+        inspector.machine.hasDueDate = true
+        inspector.machine.dueDate = clock.tomorrowDate
+        inspector.dispatch(.saveChanges)
+        await inspector.waitForIdle()
+        expect(detail.machine.activeModal == nil, "Expected SaveChanges to dismiss inspector modal via onReturn")
+        expect(previewStore.reminder(id: plantsId).title == "Water all balcony plants", "Expected updated title saved")
+        expect(previewStore.reminder(id: plantsId).notes == "Check soil first", "Expected updated notes saved")
 
         // 3. Proto field constraints live in Swift models
         expect(ReminderItem.titleMaxLength == 120, "Expected ReminderItem.titleMaxLength from reminders.proto")
         expect(ReminderList.nameMaxLength == 60, "Expected ReminderList.nameMaxLength from reminders.proto")
 
-        // 4. Real disk persistence round-trip + double-tap guard -> reload fresh FileReminderPersistence -> delete via alert
+        // 4. Cross-relaunch ID non-reuse test (add "Buy milk", relaunch fresh store, add "Pay rent", delete "Pay rent" -> "Buy milk" MUST survive!)
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("stebe-reminders-e2e-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
-        let diskStore = LiveRemindersStore(clock: clock, persistence: FileReminderPersistence(fileURL: tempURL))
-        let diskRoot = RemindersRootFlowRuntime(remindersStore: diskStore, reminderClock: clock)
-        await diskRoot.runOnEnter()
-
-        diskRoot.dispatch(.createReminder)
-        guard let compModal = diskRoot.machine.activeModal,
-              case .reminderComposerFlow(let composer) = diskRoot.makeModalRuntime(for: compModal) else {
-            fail("Expected composer modal from root")
+        let store1 = LiveRemindersStore(clock: clock, persistence: FileReminderPersistence(fileURL: tempURL))
+        let root1 = RemindersRootFlowRuntime(remindersStore: store1, reminderClock: clock)
+        await root1.runOnEnter()
+        root1.dispatch(.createReminder)
+        guard let compModal1 = root1.machine.activeModal,
+              case .reminderComposerFlow(let comp1) = root1.makeModalRuntime(for: compModal1) else {
+            fail("Expected composer modal 1")
         }
-        composer.machine.draft.value.title = "Buy espresso beans"
-        composer.machine.draft.value.listId = "list-home"
-        composer.machine.draft.value.isFlagged = true
-        composer.dispatch(.saveReminder)
-        composer.dispatch(.saveReminder) // double-tap in-flight must be ignored
-        await composer.waitForIdle()
-        composer.dispatch(.saveReminder) // post-return tap must be ignored
-        await composer.waitForIdle()
-        expect(diskRoot.machine.activeModal == nil, "Expected composer modal dismissed via onReturn")
+        // Empty title transitions to .invalidTitle
+        comp1.machine.draft.value.title = ""
+        comp1.dispatch(.saveReminder)
+        await comp1.waitForIdle()
+        expect(comp1.machine.phase == .invalidTitle, "Expected empty composer title to transition to .invalidTitle")
+        comp1.machine.draft.value.title = "Buy milk"
+        comp1.machine.draft.value.listId = homeId
+        comp1.dispatch(.saveReminder)
+        comp1.dispatch(.saveReminder) // double-tap in-flight must be ignored
+        await comp1.waitForIdle()
+        comp1.dispatch(.saveReminder) // post-return tap must be ignored
+        await comp1.waitForIdle()
+        expect(root1.machine.activeModal == nil, "Expected composer modal 1 dismissed")
 
-        let reloadedStore = LiveRemindersStore(clock: clock, persistence: FileReminderPersistence(fileURL: tempURL))
-        let reloadedRoot = RemindersRootFlowRuntime(remindersStore: reloadedStore, reminderClock: clock)
-        await reloadedRoot.runOnEnter()
-        let matches = reloadedStore.reminders(listId: "list-home").filter { $0.title == "Buy espresso beans" }
-        expect(matches.count == 1 && matches[0].isFlagged, "Expected exactly 1 saved reminder surviving disk reload (no duplicate!)")
-        let createdId = matches[0].id
+        // Fresh launch 2 from disk: add "Pay rent"
+        let store2 = LiveRemindersStore(clock: clock, persistence: FileReminderPersistence(fileURL: tempURL))
+        let root2 = RemindersRootFlowRuntime(remindersStore: store2, reminderClock: clock)
+        await root2.runOnEnter()
+        root2.dispatch(.createReminder)
+        guard let compModal2 = root2.machine.activeModal,
+              case .reminderComposerFlow(let comp2) = root2.makeModalRuntime(for: compModal2) else {
+            fail("Expected composer modal 2")
+        }
+        comp2.machine.draft.value.title = "Pay rent"
+        comp2.machine.draft.value.listId = homeId
+        comp2.dispatch(.saveReminder)
+        await comp2.waitForIdle()
+        expect(root2.machine.activeModal == nil, "Expected composer modal 2 dismissed")
 
-        reloadedRoot.dispatch(.openList("list-home"))
-        guard let homeRoute = reloadedRoot.machine.navigationPath.last,
-              case .reminderListDetailFlow(let homeDetail) = reloadedRoot.makeChildRuntime(for: homeRoute) else {
+        let milkItems = store2.reminders(listId: homeId).filter { $0.title == "Buy milk" }
+        let rentItems = store2.reminders(listId: homeId).filter { $0.title == "Pay rent" }
+        expect(milkItems.count == 1 && rentItems.count == 1, "Expected both Buy milk and Pay rent present")
+        expect(milkItems[0].id != rentItems[0].id, "CRITICAL: relaunched store must NEVER reuse item-1 across launches!")
+        let rentId = rentItems[0].id
+
+        root2.dispatch(.openList(homeId))
+        guard let homeRoute = root2.machine.navigationPath.last,
+              case .reminderListDetailFlow(let homeDetail) = root2.makeChildRuntime(for: homeRoute) else {
             fail("Expected home detail route")
         }
-        homeDetail.dispatch(.openInspector(createdId))
+        homeDetail.dispatch(.openInspector(rentId))
         guard let relInspModal = homeDetail.machine.activeModal,
               case .reminderInspectorFlow(let relInsp) = homeDetail.makeModalRuntime(for: relInspModal) else {
             fail("Expected inspector modal on reloaded store")
         }
+        expect(relInsp.machine.draft.value.title == "Pay rent", "Opening Pay rent must show Pay rent, not Buy milk")
         relInsp.dispatch(.requestDelete)
         guard let delModal = relInsp.machine.activeModal,
               case .reminderDeleteConfirmFlow(let delAlert) = relInsp.makeModalRuntime(for: delModal) else {
@@ -130,9 +166,10 @@ struct RemindersEndToEndRunner {
         delAlert.dispatch(.confirmDelete)
         await delAlert.waitForIdle()
         expect(relInsp.machine.activeModal == nil, "Expected delete alert dismissed via onReturn")
-        expect(relInsp.machine.didReturn, "Expected confirmed delete alert ok -> return to close inspector")
+        expect(relInsp.machine.didReturn, "Expected confirmed delete alert Ok -> discard draft, return to close inspector")
         expect(homeDetail.machine.activeModal == nil, "Expected inspector modal dismissed after delete confirmation")
-        expect(reloadedStore.reminders(listId: "list-home").allSatisfy { $0.id != createdId }, "Expected reminder deleted")
+        expect(store2.reminders(listId: homeId).allSatisfy { $0.id != rentId }, "Expected Pay rent deleted")
+        expect(store2.reminders(listId: homeId).contains { $0.title == "Buy milk" }, "Expected Buy milk to survive deleting Pay rent!")
 
         // 5. Offline world: boot -> .loadError -> dismiss; delete offline -> .deleteOffline -> cancel
         let offlineStore = OfflineRemindersStore()
@@ -142,7 +179,7 @@ struct RemindersEndToEndRunner {
         offlineRoot.dispatch(.dismissError)
         expect(offlineRoot.machine.phase == .overview, "Expected dismissError to recover to .overview")
 
-        let offlineDel = ReminderDeleteConfirmFlowRuntime(reminderId: "item-water-plants", remindersStore: offlineStore)
+        let offlineDel = ReminderDeleteConfirmFlowRuntime(reminderId: plantsId, remindersStore: offlineStore)
         offlineDel.dispatch(.confirmDelete)
         await offlineDel.waitForIdle()
         expect(offlineDel.machine.phase == .deleteOffline, "Expected .deleteOffline on thrown .offline delete")

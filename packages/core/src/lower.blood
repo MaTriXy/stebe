@@ -560,23 +560,8 @@ fn check_viewstyle_contrast(
     }
 }
 
-priv fn inferred_type_rank(name: str, explicit_rank: Option<u64>) -> Option<u64> {
-    if explicit_rank is .Some(r) { return .Some(r) }
-    let low = name.lower()
-    if low.contains("hero") || low.contains("screentitle") || low.contains("pagetitle")
-        || low.contains("heading") || low.contains("display") {
-        return .Some(3u64)
-    }
-    if low.contains("sectiontitle") || low.contains("cardtitle") || low.contains("subtitle") {
-        return .Some(2u64)
-    }
-    if low.contains("rowtitle") || low == "body" || low.contains("bodytext") {
-        return .Some(1u64)
-    }
-    if low.contains("meta") || low.contains("caption") || low.contains("footnote") || low.contains("badge") {
-        return .Some(0u64)
-    }
-    .None
+priv fn explicit_type_rank(explicit_rank: Option<u64>) -> Option<u64> {
+    explicit_rank
 }
 
 priv struct TypeStyleInfo {
@@ -612,7 +597,7 @@ fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: Diagnost
         if e.category == TokenCategory.TypeStyle {
             let pt_opt = apple_text_style_point_size(e.primary_value)
             if pt_opt is .Some(pt) {
-                if inferred_type_rank(e.name, e.type_rank) is .Some(rk) {
+                if explicit_type_rank(e.type_rank) is .Some(rk) {
                     type_infos.push(TypeStyleInfo { name: e.name.clone(), rank: rk, pt: pt, span: e.span })
                 }
             }
@@ -813,34 +798,53 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
             var_types.insert(inp.name.clone(), inp.type_name.clone())
         }
     }
-    check_view_expr_list(v.body, is_drawing, syms, var_types, spans, mut sink)
+    check_view_expr_list(v.body, is_drawing, false, syms, var_types, spans, mut sink)
     check_list_row_buttons(v.body, false, v.name, spans, mut sink)
 
-    // Verify every declared event in `emits { ... }` is actually emitted by a control in `var body`
+    let sum = summarize_view_body(v.body)
+    // Verify every declared event in `emits { ... }` is actually emitted by a reachable enabled control in `var body`
     if !v.emits.is_empty() {
-        let sum = summarize_view_body(v.body)
         for ev in v.emits {
             if !sum.emitted_events.contains(ev.name) {
                 sink.push(
                     DiagnosticCode.UnwiredViewEvent,
                     spans.get(ev.span),
-                    "View `${v.name}` declares emitted event `${ev.name}` but no control in `var body` emits it.",
+                    "View `${v.name}` declares emitted event `${ev.name}` but no reachable enabled control in `var body` emits it.",
+                )
+            }
+        }
+    }
+    // Verify every declared `@Binding` input is actually bound/used in `var body` (e.g. catches deleted editor fields)
+    for inp in v.inputs {
+        if inp.is_binding {
+            let used = sum.referenced_bindings.contains(inp.name)
+            if !used {
+                for rm in v.raw_members {
+                    if rm.raw_swift.contains(inp.name) { used = true }
+                }
+            }
+            if !used {
+                sink.push(
+                    DiagnosticCode.UnwiredBinding,
+                    spans.get(inp.span),
+                    "View `${v.name}` declares `@Binding var ${inp.name}` but never binds or uses it in `var body`.",
                 )
             }
         }
     }
 }
 
-fn check_view_expr_list(
+priv fn check_view_expr_list(
     nodes: [ViewExpr],
     is_drawing: bool,
+    in_dead_branch: bool,
     syms: SymbolTables,
     var_types: Map<str, str>,
     spans: SpanTable,
     mut sink: DiagnosticSink,
 ) {
     for node in nodes {
-        check_view_expr_node(node, is_drawing, syms, var_types, spans, mut sink)
+        check_view_expr_node(node, is_drawing, in_dead_branch, syms, var_types, spans, mut sink)
     }
 }
 
@@ -947,9 +951,10 @@ fn check_value_refs(
     }
 }
 
-fn check_view_expr_node(
+priv fn check_view_expr_node(
     node: ViewExpr,
     is_drawing: bool,
+    in_dead_branch: bool,
     syms: SymbolTables,
     var_types: Map<str, str>,
     spans: SpanTable,
@@ -980,22 +985,37 @@ fn check_view_expr_node(
                     inner_vars.insert(item_name.clone(), unwrap_proto_element_type(cty))
                 }
             }
-            check_view_expr_list(body, is_drawing, syms, inner_vars, spans, mut sink)
+            check_view_expr_list(body, is_drawing, in_dead_branch, syms, inner_vars, spans, mut sink)
         },
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
             check_value_holes_only(condition, spans, mut sink)
             check_value_refs(condition, syms, var_types, spans, mut sink)
-            check_view_expr_list(then_branch, is_drawing, syms, var_types, spans, mut sink)
-            check_view_expr_list(else_branch, is_drawing, syms, var_types, spans, mut sink)
+            let then_dead = in_dead_branch || match condition {
+                ViewValueExpr.BoolLit { value: false, .. } => true,
+                _ => false,
+            }
+            let else_dead = in_dead_branch || match condition {
+                ViewValueExpr.BoolLit { value: true, .. } => true,
+                _ => false,
+            }
+            check_view_expr_list(then_branch, is_drawing, then_dead, syms, var_types, spans, mut sink)
+            check_view_expr_list(else_branch, is_drawing, else_dead, syms, var_types, spans, mut sink)
         },
         ViewExpr.Switch { subject, cases, .. } => {
             check_value_holes_only(subject, spans, mut sink)
             check_value_refs(subject, syms, var_types, spans, mut sink)
             for c in cases {
-                check_view_expr_list(c.body, is_drawing, syms, var_types, spans, mut sink)
+                check_view_expr_list(c.body, is_drawing, in_dead_branch, syms, var_types, spans, mut sink)
             }
         },
-        ViewExpr.Control { name, args, raw_closure_body, raw_action_body, children, modifiers, span, .. } => {
+        ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, modifiers, span, .. } => {
+            if in_dead_branch && emits_event is .Some(ev) {
+                sink.push(
+                    DiagnosticCode.DeadControl,
+                    spans.get(span),
+                    "Control `${name}` emitting `${ev}` is inside a statically unreachable constant branch (`if false` / dead `else`).",
+                )
+            }
             if raw_closure_body is .Some(raw_body) {
                 let sp = spans.get(span)
                 check_pure_swift_drawing_snippet(sp.file, sp.start, raw_body, name, false, mut sink)
@@ -1157,14 +1177,17 @@ fn check_view_expr_node(
                         }
                     }
                     if modifier_requires_font_token(m.name) {
-                        if ma.value is ViewValueExpr.Call { callee, span: vspan, .. } {
-                            if callee.len() > 0u64 && callee[0] == "system" {
+                        match ma.value {
+                            ViewValueExpr.Call { span: vspan, .. }
+                            | ViewValueExpr.IntLit { span: vspan, .. }
+                            | ViewValueExpr.FloatLit { span: vspan, .. } => {
                                 sink.push(
                                     DiagnosticCode.RawFontLiteral,
                                     spans.get(vspan),
-                                    "Raw `.font(.system(...))` literal; reference a typography token or `viewstyle`.",
+                                    "Raw `.font(...)` size/constructor literal; reference a typography token or `viewstyle` from `designsystem`.",
                                 )
-                            }
+                            },
+                            _ => {},
                         }
                     }
                     if m.name == "navigationTitle" || m.name == "accessibilityLabel" {
@@ -1177,14 +1200,26 @@ fn check_view_expr_node(
                         }
                     }
                 }
+                if emits_event is .Some(ev) {
+                    let const_disabled = (m.name == "hidden" && m.args.is_empty())
+                        || (m.name == "disabled" && m.args.len() == 1u64 && match m.args[0].value { ViewValueExpr.BoolLit { value: true, .. } => true, _ => false })
+                        || (m.name == "allowsHitTesting" && m.args.len() == 1u64 && match m.args[0].value { ViewValueExpr.BoolLit { value: false, .. } => true, _ => false })
+                    if const_disabled {
+                        sink.push(
+                            DiagnosticCode.DeadControl,
+                            spans.get(m.span),
+                            "Control `${name}` emitting `${ev}` is permanently unreachable via constant `.${m.name}`.",
+                        )
+                    }
+                }
                 if m.raw_closure is .Some(rc) {
                     let msp = spans.get(m.span)
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, false, mut sink)
                 }
-                check_view_expr_list(m.children, child_drawing, syms, var_types, spans, mut sink)
+                check_view_expr_list(m.children, child_drawing, in_dead_branch, syms, var_types, spans, mut sink)
             }
 
-            check_view_expr_list(children, child_drawing, syms, var_types, spans, mut sink)
+            check_view_expr_list(children, child_drawing, in_dead_branch, syms, var_types, spans, mut sink)
         },
     }
 }
@@ -1271,6 +1306,80 @@ fn check_call_arguments(
                 span,
                 "Missing required argument `${ep.name}` in ${kind_label} `${target_name}`.",
             )
+        }
+        ei = ei + 1u64
+    }
+}
+
+priv fn extract_nominal_id_tag(raw_type: str) -> Option<str> {
+    let trimmed = raw_type.trim()
+    let base = if trimmed.ends_with("?") {
+        trimmed[0..trimmed.len() - 1u64].trim()
+    } else {
+        trimmed
+    }
+    if base.starts_with("Id<") && base.ends_with(">") && base.len() > 4u64 {
+        return .Some(base[3..base.len() - 1u64].trim())
+    }
+    if base.ends_with(".ID") && base.len() > 3u64 {
+        return .Some(base[0..base.len() - 3u64].trim())
+    }
+    .None
+}
+
+fn check_nominal_id_args(
+    kind_label: str,
+    target_name: str,
+    expected: [ParamSpec],
+    given: [ViewCallArg],
+    var_types: Map<str, str>,
+    span: SourceSpan,
+    mut sink: DiagnosticSink,
+) {
+    let ei: u64 = 0u64
+    while ei < expected.len() {
+        let ep = expected[ei]
+        if extract_nominal_id_tag(ep.type_name) is .Some(exp_tag) {
+            let matched_val: Option<ViewValueExpr> = .None
+            for g in given {
+                if g.label is .Some(lbl) {
+                    if lbl == ep.name { matched_val = .Some(g.value.clone()); break }
+                }
+            }
+            if matched_val.is_none() && ei < given.len() && given[ei].label.is_none() {
+                matched_val = .Some(given[ei].value.clone())
+            }
+            if matched_val is .Some(val) {
+                match val {
+                    ViewValueExpr.StringLit { .. } => {
+                        sink.push(
+                            DiagnosticCode.NominalIdMismatch,
+                            span,
+                            "Argument `${ep.name}` in ${kind_label} `${target_name}` expects nominal `Id<${exp_tag}>`, not a raw `String` literal.",
+                        )
+                    },
+                    ViewValueExpr.Ident { name, .. } => {
+                        if var_types.lookup(name) is .Some(actual_ty) {
+                            if extract_nominal_id_tag(actual_ty) is .Some(act_tag) {
+                                if act_tag != exp_tag {
+                                    sink.push(
+                                        DiagnosticCode.NominalIdMismatch,
+                                        span,
+                                        "Argument `${ep.name}` in ${kind_label} `${target_name}` expects `Id<${exp_tag}>`, got `Id<${act_tag}>` (`${name}`).",
+                                    )
+                                }
+                            } else if actual_ty.trim() == "String" {
+                                sink.push(
+                                    DiagnosticCode.NominalIdMismatch,
+                                    span,
+                                    "Argument `${ep.name}` in ${kind_label} `${target_name}` expects `Id<${exp_tag}>`, got plain `String` (`${name}`).",
+                                )
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
         }
         ei = ei + 1u64
     }
@@ -1593,7 +1702,23 @@ fn check_screenflow_soundness(
         }
 
         // Check transition targets, argument contracts, failure exhaustiveness, visibility, and affine Draft<T> discharge
+        let event_payload_types = Map.new<str, str>()
+        if st.rendered_view is .Some(vname) {
+            if views.lookup(vname) is .Some(vdecl) {
+                for ev in vdecl.emits {
+                    if ev.payload_type is .Some(pt) {
+                        event_payload_types.insert(ev.name.clone(), pt.clone())
+                    }
+                }
+            }
+        }
         for tr in st.transitions {
+            let tr_vars = flow_vars.clone()
+            if tr.payload_binding is .Some(pb) {
+                if event_payload_types.lookup(tr.trigger_event) is .Some(pt) {
+                    tr_vars.insert(pb.clone(), pt.clone())
+                }
+            }
             match tr.effect {
                 TransitionEffect.Become { target_state } => {
                     if !state_names.contains(target_state) {
@@ -1608,6 +1733,7 @@ fn check_screenflow_soundness(
                     check_symbol_visibility(child_flow, current_module, access, spans.get(tr.span), mut sink)
                     if flows.lookup(child_flow) is .Some(cf) {
                         check_call_arguments("push", child_flow, cf.params, args, spans.get(tr.span), mut sink)
+                        check_nominal_id_args("push", child_flow, cf.params, args, tr_vars, spans.get(tr.span), mut sink)
                         for a in args {
                             check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
                         }
@@ -1623,6 +1749,7 @@ fn check_screenflow_soundness(
                     check_symbol_visibility(child_flow, current_module, access, spans.get(tr.span), mut sink)
                     if flows.lookup(child_flow) is .Some(cf) {
                         check_call_arguments("present", child_flow, cf.params, args, spans.get(tr.span), mut sink)
+                        check_nominal_id_args("present", child_flow, cf.params, args, tr_vars, spans.get(tr.span), mut sink)
                         for a in args {
                             check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
                         }
@@ -1696,6 +1823,7 @@ fn check_screenflow_soundness(
                         }
                         if found_mem is .Some(mem) {
                             check_call_arguments("call", "${store_name}.${operation_name}", mem.params, args, spans.get(tr.span), mut sink)
+                            check_nominal_id_args("call", "${store_name}.${operation_name}", mem.params, args, tr_vars, spans.get(tr.span), mut sink)
                             for a in args {
                                 check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
                             }
@@ -1857,6 +1985,27 @@ fn check_application_soundness(
                     DiagnosticCode.MissingCapabilityProvider,
                     spans.get(w.span),
                     "`appworld ${w.name}` does not provide required interface `${req}`.",
+                )
+            }
+        }
+    }
+
+    // Non-stringly check: `appworld live` must not bind the same provider type as any non-live preview/test world.
+    let preview_pairs = Set.new<str>()
+    for w in app.worlds {
+        if w.name == "live" { continue }
+        for pb in w.providers {
+            let _ = preview_pairs.insert("${pb.interface_name}::${pb.provider_name}")
+        }
+    }
+    for w in app.worlds {
+        if w.name != "live" { continue }
+        for pb in w.providers {
+            if preview_pairs.contains("${pb.interface_name}::${pb.provider_name}") {
+                sink.push(
+                    DiagnosticCode.LiveWorldUsesPreviewProvider,
+                    spans.get(pb.span),
+                    "`appworld live` binds `${pb.interface_name}` to `${pb.provider_name}`, which is already bound in a non-live preview/test world.",
                 )
             }
         }

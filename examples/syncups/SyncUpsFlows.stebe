@@ -20,7 +20,7 @@ export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
     at ready {
         show SyncUpsListView(syncUps: SyncUpsStore.syncUps) {
             OpenSyncUp(syncUpId) -> push SyncUpsDetailFlow(syncUpId: syncUpId);
-            AddSyncUp -> present sheet SyncUpEditorFlow(syncUpId: "") {
+            AddSyncUp -> present sheet SyncUpEditorFlow(syncUpId: nil) {
                 cancel -> stay;
             };
             EditSyncUp(syncUpId) -> present sheet SyncUpEditorFlow(syncUpId: syncUpId) {
@@ -46,7 +46,7 @@ export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
 }
 
 /// Detail screenflow for one sync-up with meetings, attendees, editing, recording, and delete alerts.
-export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
+export screenflow SyncUpsDetailFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStore } {
     initial state detail;
     at detail {
         show SyncUpsDetailView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), meetings: SyncUpsStore.meetings(syncUpId: syncUpId)) {
@@ -67,13 +67,25 @@ export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
 }
 
 /// Sheet screenflow owning an affine Draft<SyncUp> initialized from an existing record or blank for creation.
-export screenflow SyncUpEditorFlow(syncUpId: String) needs { SyncUpsStore } {
+export screenflow SyncUpEditorFlow(syncUpId: Id<SyncUp>?) needs { SyncUpsStore } {
     local draft: Draft<SyncUp> = SyncUpsStore.draftSyncUp(syncUpId: syncUpId);
     local newAttendeeName: String;
     initial state editing;
+    state invalidTitle;
     state saveFailed;
     at editing {
-        show SyncUpEditorView(draftTitle: $draft.title, draftDurationMinutes: $draft.durationMinutes, draftTheme: $draft.theme, draftAttendees: $draft.attendees, newAttendeeName: $newAttendeeName) {
+        show SyncUpEditorView(draftTitle: $draft.title, draftDurationMinutes: $draft.durationMinutes, draftTheme: $draft.theme, draftAttendees: $draft.attendees, newAttendeeName: $newAttendeeName, showValidationError: false) {
+            SaveSyncUp -> call SyncUpsStore.saveSyncUp(draft: draft) {
+                Ok -> return;
+                Err(.storageFull) -> become saveFailed;
+                Err(.invalidTitle) -> become invalidTitle;
+                Err(.writeFailed) -> become saveFailed;
+            };
+            CancelEdit -> discard draft, return;
+        }
+    }
+    at invalidTitle {
+        show SyncUpEditorView(draftTitle: $draft.title, draftDurationMinutes: $draft.durationMinutes, draftTheme: $draft.theme, draftAttendees: $draft.attendees, newAttendeeName: $newAttendeeName, showValidationError: true) {
             SaveSyncUp -> call SyncUpsStore.saveSyncUp(draft: draft) {
                 Ok -> return;
                 Err(.storageFull) -> become saveFailed;
@@ -88,7 +100,7 @@ export screenflow SyncUpEditorFlow(syncUpId: String) needs { SyncUpsStore } {
             RetrySaveSyncUp -> call SyncUpsStore.saveSyncUp(draft: draft) {
                 Ok -> return;
                 Err(.storageFull) -> stay;
-                Err(.invalidTitle) -> stay;
+                Err(.invalidTitle) -> become invalidTitle;
                 Err(.writeFailed) -> stay;
             };
             DiscardEdits -> discard draft, return;
@@ -97,7 +109,7 @@ export screenflow SyncUpEditorFlow(syncUpId: String) needs { SyncUpsStore } {
 }
 
 /// Active meeting recording screenflow with speech permission check, live timer, and end-meeting alert.
-export screenflow SyncUpsRecordingFlow(syncUpId: String) needs { SyncUpsStore, MeetingClock } {
+export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStore, MeetingClock } {
     initial state checkingSpeech;
     state recording;
     state speechDenied;
@@ -152,7 +164,7 @@ export screenflow SyncUpsRecordingFlow(syncUpId: String) needs { SyncUpsStore, M
 }
 
 /// End-meeting confirmation alert owning the affine Draft<Meeting> for save, discard, or resume.
-export screenflow SyncUpsEndMeetingAlertFlow(syncUpId: String) needs { SyncUpsStore } {
+export screenflow SyncUpsEndMeetingAlertFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStore } {
     local draft: Draft<Meeting> = SyncUpsStore.draftMeeting(syncUpId: syncUpId);
     initial state confirming;
     state unsaved;
@@ -189,7 +201,7 @@ export screenflow SyncUpsEndMeetingAlertFlow(syncUpId: String) needs { SyncUpsSt
 }
 
 /// Past meeting transcript screenflow pushed from a sync-up detail screen.
-export screenflow SyncUpsTranscriptFlow(meetingId: String) needs { SyncUpsStore } {
+export screenflow SyncUpsTranscriptFlow(meetingId: Id<Meeting>) needs { SyncUpsStore } {
     initial state transcript;
     at transcript {
         show SyncUpsTranscriptView(meeting: SyncUpsStore.meeting(meetingId: meetingId)) {
@@ -199,7 +211,7 @@ export screenflow SyncUpsTranscriptFlow(meetingId: String) needs { SyncUpsStore 
 }
 
 /// Delete confirmation alert flow for a sync-up with exhaustive failure recovery.
-export screenflow SyncUpsDeleteAlertFlow(syncUpId: String) needs { SyncUpsStore } {
+export screenflow SyncUpsDeleteAlertFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStore } {
     initial state confirming;
     state deleteFailed;
     at confirming {
@@ -220,7 +232,7 @@ export screenflow SyncUpsDeleteAlertFlow(syncUpId: String) needs { SyncUpsStore 
 }
 
 /// Delete confirmation alert flow for a past meeting with exhaustive failure recovery.
-export screenflow SyncUpsDeleteMeetingAlertFlow(meetingId: String) needs { SyncUpsStore } {
+export screenflow SyncUpsDeleteMeetingAlertFlow(meetingId: Id<Meeting>) needs { SyncUpsStore } {
     initial state confirming;
     at confirming {
         show SyncUpsDeleteMeetingConfirmView() {

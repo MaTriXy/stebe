@@ -9,6 +9,7 @@ export sampledata defaultReminders: RemindersCatalog from "default_reminders.tex
 export capability ReminderClock {
     query nowIso: String;
     query tomorrowIso: String;
+    query tomorrowDate: Date;
 }
 
 /// External persistence capability implemented by the pure-Swift adapter.
@@ -19,38 +20,47 @@ export capability ReminderPersistence {
 
 /// Closed failure enum for reminder mutations that may conflict with sync.
 export failure ReminderMutationFailure {
+    case invalidTitle;
     case storageFull;
     case syncConflict;
     case notFound;
     case offline;
 }
 
-/// Observable reminders datastore with queries, affine draft commits, and narrow failure sets.
+/// Observable reminders datastore with typed smart-list queries, nominal entity IDs, and affine draft commits.
 export datastore RemindersStore needs { ReminderClock, ReminderPersistence } {
     query smartLists: [ReminderSmartList];
     query lists: [ReminderList];
-    query reminderList(listId: String) -> ReminderList;
-    query draftReminder(defaultListId: String) -> Draft<ReminderItem>;
-    query reminder(id: String) -> ReminderItem;
-    query hasDueDate(id: String) -> Bool;
-    query reminders(listId: String) -> [ReminderItem];
-    query completedReminders(listId: String) -> [ReminderItem];
+    query reminderList(listId: Id<ReminderList>) -> ReminderList;
+    query smartListHeader(kind: SmartListKind) -> ReminderList;
+    query draftReminder(defaultListId: Id<ReminderList>?) -> Draft<ReminderItem>;
+    query draftExistingReminder(id: Id<ReminderItem>) -> Draft<ReminderItem>;
+    query reminder(id: Id<ReminderItem>) -> ReminderItem;
+    query hasDueDate(id: Id<ReminderItem>) -> Bool;
+    query dueDateFor(id: Id<ReminderItem>) -> Date;
+    query reminders(listId: Id<ReminderList>) -> [ReminderItem];
+    query completedReminders(listId: Id<ReminderList>) -> [ReminderItem];
+    query smartListReminders(kind: SmartListKind) -> [ReminderItem];
+    query smartListCompletedReminders(kind: SmartListKind) -> [ReminderItem];
     query flaggedReminders: [ReminderItem];
     query todayReminders: [ReminderItem];
     query scheduledReminders: [ReminderItem];
     query openReminders: [ReminderItem];
     query openReminderCount: Int;
-    query isListEmpty(listId: String) -> Bool;
-    query hasCompletedInList(listId: String) -> Bool;
-    query isCompletedEmpty(listId: String) -> Bool;
-    command createReminder(commit draft: Draft<ReminderItem>) fails { storageFull, syncConflict };
-    command saveReminder(commit draft: Draft<ReminderItem>) fails ReminderMutationFailure;
-    command deleteReminder(id: String) fails ReminderMutationFailure;
-    command toggleComplete(id: String) fails { storageFull, syncConflict };
-    command toggleFlag(id: String) fails { storageFull, syncConflict };
-    command cyclePriority(id: String) fails { storageFull, syncConflict };
-    command setDueDate(id: String, isoDate: String) fails { storageFull, syncConflict };
-    command createList(commit draft: Draft<ReminderList>) fails { storageFull, syncConflict };
+    query isListEmpty(listId: Id<ReminderList>) -> Bool;
+    query hasCompletedInList(listId: Id<ReminderList>) -> Bool;
+    query isCompletedEmpty(listId: Id<ReminderList>) -> Bool;
+    query isSmartListEmpty(kind: SmartListKind) -> Bool;
+    query hasCompletedInSmartList(kind: SmartListKind) -> Bool;
+    query isSmartCompletedEmpty(kind: SmartListKind) -> Bool;
+    command createReminder(commit draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) fails { invalidTitle, storageFull, syncConflict };
+    command saveReminder(commit draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) fails ReminderMutationFailure;
+    command deleteReminder(id: Id<ReminderItem>) fails ReminderMutationFailure;
+    command toggleComplete(id: Id<ReminderItem>) fails { storageFull, syncConflict };
+    command toggleFlag(id: Id<ReminderItem>) fails { storageFull, syncConflict };
+    command cyclePriority(id: Id<ReminderItem>) fails { storageFull, syncConflict };
+    command setDueDate(id: Id<ReminderItem>, isoDate: String) fails { storageFull, syncConflict };
+    command createList(commit draft: Draft<ReminderList>) fails { invalidName, storageFull, syncConflict };
     request refresh() fails { offline, storageFull, syncConflict };
     request sync() fails ReminderMutationFailure;
 }

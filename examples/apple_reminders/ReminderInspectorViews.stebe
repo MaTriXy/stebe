@@ -4,11 +4,17 @@ import ReminderDesign;
 import ReminderStrings;
 import ReminderDomain;
 
-/// Reminder inspector sheet with flag, priority, due date, and delete confirmation trigger.
+/// Reminder inspector sheet supporting title, notes, flag, priority, native DatePicker, and delete confirmation.
 export struct ReminderInspectorView: View {
+    @Binding var draftTitle: String
+    @Binding var draftNotes: String
+    @Binding var draftFlagged: Bool
+    @Binding var hasDueDate: Bool
+    @Binding var dueDate: Date
     let reminder: ReminderItem
-    let hasDueDate: Bool
+    let showValidationError: Bool
     emits {
+        SaveChanges;
         ToggleFlag;
         CyclePriority;
         SetDueDate;
@@ -18,12 +24,14 @@ export struct ReminderInspectorView: View {
     var body: some View {
         Form {
             Section(ReminderCopy.inspectorTitle) {
-                Text(reminder.title)
-                .viewstyle(ReminderRowTitleStyle)
-                if reminder.isFlagged {
-                    Label(ReminderCopy.flagToggle, systemImage: ReminderDesign.flag)
-                    .foregroundStyle(ReminderDesign.flaggedInk)
+                TextField(ReminderCopy.reminderTitlePrompt, text: $draftTitle, purpose: .shortTitle)
+                if showValidationError {
+                    Text(ReminderCopy.invalidTitleHint)
+                    .font(ReminderDesign.rowMeta)
+                    .foregroundStyle(ReminderDesign.danger)
                 }
+                TextField(ReminderCopy.reminderNotesPrompt, text: $draftNotes, purpose: .freeText)
+                Toggle(ReminderCopy.flagToggle, isOn: $draftFlagged)
                 switch reminder.priority {
                     case .none:
                     Text(ReminderCopy.priorityNone)
@@ -38,25 +46,32 @@ export struct ReminderInspectorView: View {
                     Text(ReminderCopy.priorityHigh)
                     .viewstyle(ReminderRowMetaStyle)
                 }
+                Toggle(ReminderCopy.hasDueDateToggle, isOn: $hasDueDate)
                 if hasDueDate {
-                    LabeledContent(ReminderCopy.dueDatePicker, value: reminder.dueDateIso8601)
+                    DatePicker(ReminderCopy.dueDatePicker, selection: $dueDate)
                 } else {
                     Text(ReminderCopy.dueDateUnset)
                     .viewstyle(ReminderRowMetaStyle)
+                }
+                if !reminder.dueDateIso8601.isEmpty {
+                    LabeledContent(ReminderCopy.dueDatePicker, value: stebeFormatIsoDate(reminder.dueDateIso8601))
                 }
             }
             Section(ReminderCopy.priorityPicker) {
                 Button(ReminderCopy.flagAction, emit: ToggleFlag)
                 Button(ReminderCopy.cyclePriorityAction, emit: CyclePriority)
                 Button(ReminderCopy.setDueDateAction, emit: SetDueDate)
-                Button(ReminderCopy.deleteReminderAction, emit: RequestDelete)
+                Button(ReminderCopy.deleteReminderAction, role: .destructive, emit: RequestDelete)
                 .foregroundStyle(ReminderDesign.danger)
             }
         }
         .navigationTitle(ReminderCopy.inspectorTitle)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
+            ToolbarItem(placement: .cancellationAction) {
                 Button(ReminderCopy.closeAction, emit: CloseInspector)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(ReminderCopy.saveAction, emit: SaveChanges)
             }
         }
     }

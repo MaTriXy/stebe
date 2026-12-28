@@ -6,13 +6,28 @@ import ReminderComposerViews;
 import ReminderInspectorViews;
 
 /// New-reminder sheet flow owning an affine Draft<ReminderItem> targeted to defaultListId.
-export screenflow ReminderComposerFlow(defaultListId: String) needs { RemindersStore } {
+export screenflow ReminderComposerFlow(defaultListId: Id<ReminderList>?) needs { RemindersStore, ReminderClock } {
     local draft: Draft<ReminderItem> = RemindersStore.draftReminder(defaultListId: defaultListId);
+    local hasDueDate: Bool;
+    local dueDate: Date = ReminderClock.tomorrowDate;
     initial state composing;
+    state invalidTitle;
     at composing {
-        show ReminderComposerView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, draftDueIso: $draft.dueDateIso8601, draftListId: $draft.listId, lists: RemindersStore.lists) {
-            SaveReminder -> call RemindersStore.createReminder(draft) {
+        show ReminderComposerView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, hasDueDate: $hasDueDate, dueDate: $dueDate, draftListId: $draft.listId, lists: RemindersStore.lists, showValidationError: false) {
+            SaveReminder -> call RemindersStore.createReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) {
                 Ok -> return;
+                Err(.invalidTitle) -> become invalidTitle;
+                Err(.storageFull) -> stay;
+                Err(.syncConflict) -> stay;
+            };
+            CancelComposer -> discard draft, return;
+        }
+    }
+    at invalidTitle {
+        show ReminderComposerView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, hasDueDate: $hasDueDate, dueDate: $dueDate, draftListId: $draft.listId, lists: RemindersStore.lists, showValidationError: true) {
+            SaveReminder -> call RemindersStore.createReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) {
+                Ok -> return;
+                Err(.invalidTitle) -> stay;
                 Err(.storageFull) -> stay;
                 Err(.syncConflict) -> stay;
             };
@@ -25,10 +40,23 @@ export screenflow ReminderComposerFlow(defaultListId: String) needs { RemindersS
 export screenflow ReminderAddListFlow() needs { RemindersStore } {
     local listDraft: Draft<ReminderList>;
     initial state addingList;
+    state invalidName;
     at addingList {
-        show ReminderAddListView(listName: $listDraft.name) {
+        show ReminderAddListView(listName: $listDraft.name, showValidationError: false) {
             SaveList -> call RemindersStore.createList(listDraft) {
                 Ok -> return;
+                Err(.invalidName) -> become invalidName;
+                Err(.storageFull) -> stay;
+                Err(.syncConflict) -> stay;
+            };
+            CancelAddList -> discard listDraft, return;
+        }
+    }
+    at invalidName {
+        show ReminderAddListView(listName: $listDraft.name, showValidationError: true) {
+            SaveList -> call RemindersStore.createList(listDraft) {
+                Ok -> return;
+                Err(.invalidName) -> stay;
                 Err(.storageFull) -> stay;
                 Err(.syncConflict) -> stay;
             };
@@ -38,13 +66,14 @@ export screenflow ReminderAddListFlow() needs { RemindersStore } {
 }
 
 /// Delete confirmation flow with exhaustive closed failure handling and offline recovery.
-export screenflow ReminderDeleteConfirmFlow(reminderId: String) needs { RemindersStore } {
+export screenflow ReminderDeleteConfirmFlow(reminderId: Id<ReminderItem>) needs { RemindersStore } {
     initial state confirming;
     state deleteOffline;
     at confirming {
         show ReminderDeleteConfirmView() {
             ConfirmDelete -> call RemindersStore.deleteReminder(id: reminderId) {
                 Ok -> return;
+                Err(.invalidTitle) -> stay;
                 Err(.storageFull) -> stay;
                 Err(.syncConflict) -> stay;
                 Err(.notFound) -> stay;
@@ -57,6 +86,7 @@ export screenflow ReminderDeleteConfirmFlow(reminderId: String) needs { Reminder
         show ReminderDeleteOfflineView() {
             RetryDelete -> call RemindersStore.deleteReminder(id: reminderId) {
                 Ok -> return;
+                Err(.invalidTitle) -> stay;
                 Err(.storageFull) -> stay;
                 Err(.syncConflict) -> stay;
                 Err(.notFound) -> stay;
@@ -67,12 +97,24 @@ export screenflow ReminderDeleteConfirmFlow(reminderId: String) needs { Reminder
     }
 }
 
-/// Reminder inspector sheet flow with flag, priority, due date, and delete confirmation presentation.
-export screenflow ReminderInspectorFlow(reminderId: String) needs { RemindersStore, ReminderClock } {
+/// Reminder inspector sheet flow owning an affine Draft<ReminderItem> for full editing and delete confirmation.
+export screenflow ReminderInspectorFlow(reminderId: Id<ReminderItem>) needs { RemindersStore, ReminderClock } {
+    local draft: Draft<ReminderItem> = RemindersStore.draftExistingReminder(id: reminderId);
+    local hasDueDate: Bool = RemindersStore.hasDueDate(id: reminderId);
+    local dueDate: Date = RemindersStore.dueDateFor(id: reminderId);
     local nextDueIso: String = ReminderClock.tomorrowIso;
     initial state inspecting;
+    state invalidTitle;
     at inspecting {
-        show ReminderInspectorView(reminder: RemindersStore.reminder(id: reminderId), hasDueDate: RemindersStore.hasDueDate(id: reminderId)) {
+        show ReminderInspectorView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, hasDueDate: $hasDueDate, dueDate: $dueDate, reminder: RemindersStore.reminder(id: reminderId), showValidationError: false) {
+            SaveChanges -> call RemindersStore.saveReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) {
+                Ok -> return;
+                Err(.invalidTitle) -> become invalidTitle;
+                Err(.storageFull) -> stay;
+                Err(.syncConflict) -> stay;
+                Err(.notFound) -> discard draft, return;
+                Err(.offline) -> stay;
+            };
             ToggleFlag -> call RemindersStore.toggleFlag(id: reminderId) {
                 Ok -> stay;
                 Err(.storageFull) -> stay;
@@ -89,16 +131,103 @@ export screenflow ReminderInspectorFlow(reminderId: String) needs { RemindersSto
                 Err(.syncConflict) -> stay;
             };
             RequestDelete -> present alert ReminderDeleteConfirmFlow(reminderId: reminderId) {
-                Ok -> return;
+                Ok -> discard draft, return;
                 cancel -> stay;
             };
-            CloseInspector -> return;
+            CloseInspector -> discard draft, return;
+        }
+    }
+    at invalidTitle {
+        show ReminderInspectorView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, hasDueDate: $hasDueDate, dueDate: $dueDate, reminder: RemindersStore.reminder(id: reminderId), showValidationError: true) {
+            SaveChanges -> call RemindersStore.saveReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) {
+                Ok -> return;
+                Err(.invalidTitle) -> stay;
+                Err(.storageFull) -> stay;
+                Err(.syncConflict) -> stay;
+                Err(.notFound) -> discard draft, return;
+                Err(.offline) -> stay;
+            };
+            ToggleFlag -> call RemindersStore.toggleFlag(id: reminderId) {
+                Ok -> stay;
+                Err(.storageFull) -> stay;
+                Err(.syncConflict) -> stay;
+            };
+            CyclePriority -> call RemindersStore.cyclePriority(id: reminderId) {
+                Ok -> stay;
+                Err(.storageFull) -> stay;
+                Err(.syncConflict) -> stay;
+            };
+            SetDueDate -> call RemindersStore.setDueDate(id: reminderId, isoDate: nextDueIso) {
+                Ok -> stay;
+                Err(.storageFull) -> stay;
+                Err(.syncConflict) -> stay;
+            };
+            RequestDelete -> present alert ReminderDeleteConfirmFlow(reminderId: reminderId) {
+                Ok -> discard draft, return;
+                cancel -> stay;
+            };
+            CloseInspector -> discard draft, return;
         }
     }
 }
 
-/// Custom or smart list detail screenflow pushed from overview with real listId payload.
-export screenflow ReminderListDetailFlow(listId: String) needs { RemindersStore, ReminderClock } {
+/// Typed smart-list detail screenflow pushed from overview using closed SmartListKind enum (zero magic strings).
+export screenflow ReminderSmartListDetailFlow(kind: SmartListKind) needs { RemindersStore, ReminderClock } {
+    initial state listDetail;
+    state completed;
+    state loadError;
+    at listDetail {
+        show ReminderListDetailView(list: RemindersStore.smartListHeader(kind: kind), reminders: RemindersStore.smartListReminders(kind: kind), completedReminders: RemindersStore.smartListCompletedReminders(kind: kind), isEmpty: RemindersStore.isSmartListEmpty(kind: kind), hasCompleted: RemindersStore.hasCompletedInSmartList(kind: kind)) {
+            BackToOverview -> pop;
+            CreateReminder -> present sheet ReminderComposerFlow(defaultListId: nil) {
+                cancel -> stay;
+            };
+            OpenInspector(reminderId) -> present sheet ReminderInspectorFlow(reminderId: reminderId) {
+                cancel -> stay;
+            };
+            ToggleComplete(reminderId) -> call RemindersStore.toggleComplete(id: reminderId) {
+                Ok -> stay;
+                Err(.storageFull) -> stay;
+                Err(.syncConflict) -> stay;
+            };
+            ShowCompleted -> become completed;
+            RefreshReminders -> call RemindersStore.refresh() {
+                Ok -> stay;
+                Err(.offline) -> become loadError;
+                Err(.storageFull) -> become loadError;
+                Err(.syncConflict) -> become loadError;
+            };
+        }
+    }
+    at completed {
+        show ReminderCompletedView(list: RemindersStore.smartListHeader(kind: kind), completedReminders: RemindersStore.smartListCompletedReminders(kind: kind), isEmpty: RemindersStore.isSmartCompletedEmpty(kind: kind)) {
+            BackToList -> become listDetail;
+            OpenInspector(reminderId) -> present sheet ReminderInspectorFlow(reminderId: reminderId) {
+                cancel -> stay;
+            };
+            RefreshReminders -> call RemindersStore.refresh() {
+                Ok -> stay;
+                Err(.offline) -> become loadError;
+                Err(.storageFull) -> become loadError;
+                Err(.syncConflict) -> become loadError;
+            };
+        }
+    }
+    at loadError {
+        show ReminderLoadErrorView() {
+            RetryRefresh -> call RemindersStore.refresh() {
+                Ok -> become listDetail;
+                Err(.offline) -> become loadError;
+                Err(.storageFull) -> become loadError;
+                Err(.syncConflict) -> become loadError;
+            };
+            DismissError -> become listDetail;
+        }
+    }
+}
+
+/// Custom list detail screenflow pushed from overview with nominal Id<ReminderList> payload.
+export screenflow ReminderListDetailFlow(listId: Id<ReminderList>) needs { RemindersStore, ReminderClock } {
     initial state listDetail;
     state completed;
     state loadError;
@@ -164,12 +293,12 @@ export screenflow RemindersRootFlow() needs { RemindersStore, ReminderClock } {
     };
     at overview {
         show ReminderSmartListsView(smartLists: RemindersStore.smartLists, lists: RemindersStore.lists, openReminders: RemindersStore.openReminders, todayCount: RemindersStore.todayReminders.count, scheduledCount: RemindersStore.scheduledReminders.count, allCount: RemindersStore.openReminderCount, flaggedCount: RemindersStore.flaggedReminders.count, isOffline: false) {
-            OpenToday -> push ReminderListDetailFlow(listId: "smart:today");
-            OpenScheduled -> push ReminderListDetailFlow(listId: "smart:scheduled");
-            OpenAll -> push ReminderListDetailFlow(listId: "smart:all");
-            OpenFlagged -> push ReminderListDetailFlow(listId: "smart:flagged");
+            OpenToday -> push ReminderSmartListDetailFlow(kind: .today);
+            OpenScheduled -> push ReminderSmartListDetailFlow(kind: .scheduled);
+            OpenAll -> push ReminderSmartListDetailFlow(kind: .all);
+            OpenFlagged -> push ReminderSmartListDetailFlow(kind: .flagged);
             OpenList(listId) -> push ReminderListDetailFlow(listId: listId);
-            CreateReminder -> present sheet ReminderComposerFlow(defaultListId: "") {
+            CreateReminder -> present sheet ReminderComposerFlow(defaultListId: nil) {
                 cancel -> stay;
             };
             AddList -> present sheet ReminderAddListFlow() {

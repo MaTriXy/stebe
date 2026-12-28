@@ -43,6 +43,8 @@ pub enum DiagnosticCode {
     UnstableForEachIdentity
     AmbiguousListRowButtons
     UnwiredViewEvent
+    DeadControl
+    UnwiredBinding
     CopyOverflow
     MissingInputPurpose
     SecretLeakage
@@ -54,6 +56,7 @@ pub enum DiagnosticCode {
     LockedCopyModified
     // Screenflows, TORSM, ownership, and verification
     MissingInitialState
+    UnreachableState
     UnknownStateTarget
     UnhandledEvent
     UnhandledFailure
@@ -67,9 +70,11 @@ pub enum DiagnosticCode {
     VerificationBounded
     // Interfaces, worlds, and schemas
     MissingPreviewWorld
+    LiveWorldUsesPreviewProvider
     MissingCapabilityProvider
     InvalidProtoContract
     DanglingSampleReference
+    NominalIdMismatch
     // Bidirectional SwiftUI lift typed holes
     UnresolvedCopyHole
     UnresolvedTokenHole
@@ -123,6 +128,8 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.UnstableForEachIdentity,
         DiagnosticCode.AmbiguousListRowButtons,
         DiagnosticCode.UnwiredViewEvent,
+        DiagnosticCode.DeadControl,
+        DiagnosticCode.UnwiredBinding,
         DiagnosticCode.CopyOverflow,
         DiagnosticCode.MissingInputPurpose,
         DiagnosticCode.SecretLeakage,
@@ -133,6 +140,7 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.DesignSystemBloat,
         DiagnosticCode.LockedCopyModified,
         DiagnosticCode.MissingInitialState,
+        DiagnosticCode.UnreachableState,
         DiagnosticCode.UnknownStateTarget,
         DiagnosticCode.UnhandledEvent,
         DiagnosticCode.UnhandledFailure,
@@ -145,9 +153,11 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.GuaranteeViolated,
         DiagnosticCode.VerificationBounded,
         DiagnosticCode.MissingPreviewWorld,
+        DiagnosticCode.LiveWorldUsesPreviewProvider,
         DiagnosticCode.MissingCapabilityProvider,
         DiagnosticCode.InvalidProtoContract,
         DiagnosticCode.DanglingSampleReference,
+        DiagnosticCode.NominalIdMismatch,
         DiagnosticCode.UnresolvedCopyHole,
         DiagnosticCode.UnresolvedTokenHole,
         DiagnosticCode.UnresolvedStateHole,
@@ -307,6 +317,16 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             summary: "View declares an event in `emits { ... }` that no control in `var body` actually emits.",
             default_fix: "Wire a control with `emit: <Event>` in `var body` or remove the unused event declaration.",
         },
+        DiagnosticCode.DeadControl => DiagnosticMeta {
+            code: code, id: "E_DEAD_CONTROL", severity: Severity.Error,
+            summary: "Emitting control is statically unreachable (`if false`) or permanently disabled (`.disabled(true)` / `.hidden()` / `.allowsHitTesting(false)`).",
+            default_fix: "Remove the dead guard/modifier or drive it from live state.",
+        },
+        DiagnosticCode.UnwiredBinding => DiagnosticMeta {
+            code: code, id: "E_UNWIRED_BINDING", severity: Severity.Error,
+            summary: "View declares a `@Binding` input that is never bound to any control in `var body`.",
+            default_fix: "Bind the `@Binding` to an input control in `var body` or remove the unused binding.",
+        },
         DiagnosticCode.CopyOverflow => DiagnosticMeta {
             code: code, id: "E_COPY_OVERFLOW", severity: Severity.Error,
             summary: "Button label copy exceeds the maximum concise action length (32 characters).",
@@ -356,6 +376,11 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             code: code, id: "E_MISSING_INITIAL_STATE", severity: Severity.Error,
             summary: "`screenflow` does not declare an explicit `initial` state.",
             default_fix: "Mark one state `initial state ...;` so startup never depends on declaration order.",
+        },
+        DiagnosticCode.UnreachableState => DiagnosticMeta {
+            code: code, id: "E_UNREACHABLE_STATE", severity: Severity.Error,
+            summary: "Declared `screenflow` state is unreachable from `initial state`.",
+            default_fix: "Add a transition to the state or remove the dead state declaration.",
         },
         DiagnosticCode.UnknownStateTarget => DiagnosticMeta {
             code: code, id: "E_UNKNOWN_STATE_TARGET", severity: Severity.Error,
@@ -417,6 +442,11 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             summary: "`application` does not declare a deterministic `appworld preview`.",
             default_fix: "Add `appworld preview { seed: ...; ... }` so the compiler can derive whole-app captures.",
         },
+        DiagnosticCode.LiveWorldUsesPreviewProvider => DiagnosticMeta {
+            code: code, id: "E_LIVE_PROVIDER_CONFLICT", severity: Severity.Error,
+            summary: "`appworld live` reuses a provider bound in a non-live preview or test world.",
+            default_fix: "Bind a distinct live production provider in `appworld live`.",
+        },
         DiagnosticCode.MissingCapabilityProvider => DiagnosticMeta {
             code: code, id: "E_MISSING_PROVIDER", severity: Severity.Error,
             summary: "`appworld` omits a provider for a required `datastore` or `capability`.",
@@ -431,6 +461,11 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             code: code, id: "E_DANGLING_SAMPLE_REF", severity: Severity.Error,
             summary: "`.textproto` `sampledata` references a record ID that does not exist.",
             default_fix: "Ensure every foreign-key ID in `sampledata` matches a defined record.",
+        },
+        DiagnosticCode.NominalIdMismatch => DiagnosticMeta {
+            code: code, id: "E_NOMINAL_ID_MISMATCH", severity: Severity.Error,
+            summary: "Argument passes the wrong nominal `Id<T>` entity type or a plain `String` where `Id<T>` is required.",
+            default_fix: "Pass the matching nominal `Id<T>` value from the owning record or event payload.",
         },
         DiagnosticCode.UnresolvedCopyHole => DiagnosticMeta {
             code: code, id: "E_HOLE_COPY", severity: Severity.Error,

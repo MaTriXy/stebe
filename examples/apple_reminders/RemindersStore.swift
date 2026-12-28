@@ -28,66 +28,86 @@ public final class LiveRemindersStore: RemindersStore {
 
     public var smartLists: [ReminderSmartList] {
         [
-            ReminderSmartList(id: "today", kind: .today),
-            ReminderSmartList(id: "scheduled", kind: .scheduled),
-            ReminderSmartList(id: "all", kind: .all),
-            ReminderSmartList(id: "flagged", kind: .flagged),
+            ReminderSmartList(id: Id<ReminderSmartList>(rawValue: "today"), kind: .today),
+            ReminderSmartList(id: Id<ReminderSmartList>(rawValue: "scheduled"), kind: .scheduled),
+            ReminderSmartList(id: Id<ReminderSmartList>(rawValue: "all"), kind: .all),
+            ReminderSmartList(id: Id<ReminderSmartList>(rawValue: "flagged"), kind: .flagged),
         ]
     }
 
     public var lists: [ReminderList] { catalog.lists }
 
-    public func reminderList(listId: String) -> ReminderList {
-        switch listId {
-        case "smart:today": return ReminderList(id: "smart:today", name: "Today", color: .blue)
-        case "smart:scheduled": return ReminderList(id: "smart:scheduled", name: "Scheduled", color: .orange)
-        case "smart:all": return ReminderList(id: "smart:all", name: "All", color: .purple)
-        case "smart:flagged": return ReminderList(id: "smart:flagged", name: "Flagged", color: .orange)
-        default: return catalog.lists.first(where: { $0.id == listId }) ?? ReminderList()
+    public func reminderList(listId: Id<ReminderList>) -> ReminderList {
+        catalog.lists.first(where: { $0.id == listId }) ?? ReminderList()
+    }
+
+    public func smartListHeader(kind: SmartListKind) -> ReminderList {
+        switch kind {
+        case .today: return ReminderList(id: Id<ReminderList>(rawValue: "today"), name: "Today", color: .blue)
+        case .scheduled: return ReminderList(id: Id<ReminderList>(rawValue: "scheduled"), name: "Scheduled", color: .orange)
+        case .all: return ReminderList(id: Id<ReminderList>(rawValue: "all"), name: "All", color: .purple)
+        case .flagged: return ReminderList(id: Id<ReminderList>(rawValue: "flagged"), name: "Flagged", color: .orange)
         }
     }
 
-    public func draftReminder(defaultListId: String) -> Draft<ReminderItem> {
-        let resolvedListId: String
-        if catalog.lists.contains(where: { $0.id == defaultListId }) {
-            resolvedListId = defaultListId
+    public func draftReminder(defaultListId: Id<ReminderList>?) -> Draft<ReminderItem> {
+        let resolvedListId: Id<ReminderList>
+        if let requested = defaultListId, catalog.lists.contains(where: { $0.id == requested }) {
+            resolvedListId = requested
         } else {
-            resolvedListId = catalog.lists.first?.id ?? "list-today"
+            resolvedListId = catalog.lists.first?.id ?? Id<ReminderList>(rawValue: "list-today")
         }
         return Draft(ReminderItem(listId: resolvedListId))
     }
 
-    public func reminder(id: String) -> ReminderItem {
+    public func draftExistingReminder(id: Id<ReminderItem>) -> Draft<ReminderItem> {
+        Draft(reminder(id: id))
+    }
+
+    public func reminder(id: Id<ReminderItem>) -> ReminderItem {
         catalog.items.first(where: { $0.id == id }) ?? ReminderItem()
     }
 
-    public func hasDueDate(id: String) -> Bool {
+    public func hasDueDate(id: Id<ReminderItem>) -> Bool {
         !reminder(id: id).dueDateIso8601.isEmpty
     }
 
-    public func reminders(listId: String) -> [ReminderItem] {
-        switch listId {
-        case "smart:today": return todayReminders
-        case "smart:scheduled": return scheduledReminders
-        case "smart:all": return catalog.items.filter { !$0.isCompleted }
-        case "smart:flagged": return flaggedReminders
-        default: return catalog.items.filter { $0.listId == listId && !$0.isCompleted }
+    public func dueDateFor(id: Id<ReminderItem>) -> Date {
+        let iso = reminder(id: id).dueDateIso8601
+        if !iso.isEmpty, let parsed = ISO8601DateFormatter().date(from: iso) {
+            return parsed
+        }
+        return clock.tomorrowDate
+    }
+
+    public func reminders(listId: Id<ReminderList>) -> [ReminderItem] {
+        catalog.items.filter { $0.listId == listId && !$0.isCompleted }
+    }
+
+    public func completedReminders(listId: Id<ReminderList>) -> [ReminderItem] {
+        catalog.items.filter { $0.listId == listId && $0.isCompleted }
+    }
+
+    public func smartListReminders(kind: SmartListKind) -> [ReminderItem] {
+        switch kind {
+        case .today: return todayReminders
+        case .scheduled: return scheduledReminders
+        case .all: return catalog.items.filter { !$0.isCompleted }
+        case .flagged: return flaggedReminders
         }
     }
 
-    public func completedReminders(listId: String) -> [ReminderItem] {
-        switch listId {
-        case "smart:today":
+    public func smartListCompletedReminders(kind: SmartListKind) -> [ReminderItem] {
+        switch kind {
+        case .today:
             let dayPrefix = String(clock.nowIso.prefix(10))
             return catalog.items.filter { $0.isCompleted && $0.dueDateIso8601.hasPrefix(dayPrefix) }
-        case "smart:scheduled":
+        case .scheduled:
             return catalog.items.filter { $0.isCompleted && !$0.dueDateIso8601.isEmpty }
-        case "smart:all":
+        case .all:
             return catalog.items.filter { $0.isCompleted }
-        case "smart:flagged":
+        case .flagged:
             return catalog.items.filter { $0.isCompleted && $0.isFlagged }
-        default:
-            return catalog.items.filter { $0.listId == listId && $0.isCompleted }
         }
     }
 
@@ -112,29 +132,65 @@ public final class LiveRemindersStore: RemindersStore {
         openReminders.count
     }
 
-    public func isListEmpty(listId: String) -> Bool {
+    public func isListEmpty(listId: Id<ReminderList>) -> Bool {
         reminders(listId: listId).isEmpty
     }
 
-    public func hasCompletedInList(listId: String) -> Bool {
+    public func hasCompletedInList(listId: Id<ReminderList>) -> Bool {
         !completedReminders(listId: listId).isEmpty
     }
 
-    public func isCompletedEmpty(listId: String) -> Bool {
+    public func isCompletedEmpty(listId: Id<ReminderList>) -> Bool {
         completedReminders(listId: listId).isEmpty
     }
 
-    public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) {
+    public func isSmartListEmpty(kind: SmartListKind) -> Bool {
+        smartListReminders(kind: kind).isEmpty
+    }
+
+    public func hasCompletedInSmartList(kind: SmartListKind) -> Bool {
+        !smartListCompletedReminders(kind: kind).isEmpty
+    }
+
+    public func isSmartCompletedEmpty(kind: SmartListKind) -> Bool {
+        smartListCompletedReminders(kind: kind).isEmpty
+    }
+
+    private func allocateItemId(in next: RemindersCatalog) -> Id<ReminderItem> {
+        var candidate = Id<ReminderItem>(rawValue: "item-\(nextIdSequence)")
+        while next.items.contains(where: { $0.id == candidate }) {
+            nextIdSequence += 1
+            candidate = Id<ReminderItem>(rawValue: "item-\(nextIdSequence)")
+        }
+        nextIdSequence += 1
+        return candidate
+    }
+
+    private func allocateListId(in next: RemindersCatalog) -> Id<ReminderList> {
+        var candidate = Id<ReminderList>(rawValue: "list-\(nextIdSequence)")
+        while next.lists.contains(where: { $0.id == candidate }) {
+            nextIdSequence += 1
+            candidate = Id<ReminderList>(rawValue: "list-\(nextIdSequence)")
+        }
+        nextIdSequence += 1
+        return candidate
+    }
+
+    public func createReminder(
+        draft: Draft<ReminderItem>,
+        hasDueDate: Bool,
+        dueDate: Date
+    ) async throws(RemindersStoreCreateReminderFailure) {
         var item = draft.value
         item.title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard item.validateFieldConstraints().isEmpty else { throw .syncConflict }
-        if item.id.isEmpty {
-            item.id = "item-\(nextIdSequence)"
-            nextIdSequence += 1
-        }
-        if item.listId.isEmpty { item.listId = catalog.lists.first?.id ?? "list-today" }
-        if item.createdAtIso8601.isEmpty { item.createdAtIso8601 = clock.nowIso }
+        guard item.validateFieldConstraints().isEmpty else { throw .invalidTitle }
+        item.dueDateIso8601 = hasDueDate ? ISO8601DateFormatter().string(from: dueDate) : ""
         var next = catalog
+        if item.id.isEmpty || next.items.contains(where: { $0.id == item.id }) {
+            item.id = allocateItemId(in: next)
+        }
+        if item.listId.isEmpty { item.listId = next.lists.first?.id ?? Id<ReminderList>(rawValue: "list-today") }
+        if item.createdAtIso8601.isEmpty { item.createdAtIso8601 = clock.nowIso }
         next.items.append(item)
         do {
             try await persistence.saveCatalog(catalog: next)
@@ -147,12 +203,22 @@ public final class LiveRemindersStore: RemindersStore {
         catalog = next
     }
 
-    public func saveReminder(draft: Draft<ReminderItem>) async throws(ReminderMutationFailure) {
+    public func saveReminder(
+        draft: Draft<ReminderItem>,
+        hasDueDate: Bool,
+        dueDate: Date
+    ) async throws(ReminderMutationFailure) {
         if isOffline { throw .offline }
-        let proposed = draft.value
+        var proposed = draft.value
+        proposed.title = proposed.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard proposed.validateFieldConstraints().isEmpty else { throw .invalidTitle }
+        proposed.dueDateIso8601 = hasDueDate ? ISO8601DateFormatter().string(from: dueDate) : ""
         guard let idx = catalog.items.firstIndex(where: { $0.id == proposed.id }) else {
             throw .notFound
         }
+        // Preserve live priority/completion updates applied while inspector was open
+        proposed.priority = catalog.items[idx].priority
+        proposed.isCompleted = catalog.items[idx].isCompleted
         var next = catalog
         next.items[idx] = proposed
         do {
@@ -166,7 +232,7 @@ public final class LiveRemindersStore: RemindersStore {
         catalog = next
     }
 
-    public func deleteReminder(id: String) async throws(ReminderMutationFailure) {
+    public func deleteReminder(id: Id<ReminderItem>) async throws(ReminderMutationFailure) {
         if isOffline { throw .offline }
         guard catalog.items.contains(where: { $0.id == id }) else { throw .notFound }
         var next = catalog
@@ -182,7 +248,7 @@ public final class LiveRemindersStore: RemindersStore {
         catalog = next
     }
 
-    public func toggleComplete(id: String) async throws(RemindersStoreToggleCompleteFailure) {
+    public func toggleComplete(id: Id<ReminderItem>) async throws(RemindersStoreToggleCompleteFailure) {
         guard let idx = catalog.items.firstIndex(where: { $0.id == id }) else { throw .syncConflict }
         var next = catalog
         next.items[idx].isCompleted.toggle()
@@ -197,7 +263,7 @@ public final class LiveRemindersStore: RemindersStore {
         catalog = next
     }
 
-    public func toggleFlag(id: String) async throws(RemindersStoreToggleFlagFailure) {
+    public func toggleFlag(id: Id<ReminderItem>) async throws(RemindersStoreToggleFlagFailure) {
         guard let idx = catalog.items.firstIndex(where: { $0.id == id }) else { throw .syncConflict }
         var next = catalog
         next.items[idx].isFlagged.toggle()
@@ -212,7 +278,7 @@ public final class LiveRemindersStore: RemindersStore {
         catalog = next
     }
 
-    public func cyclePriority(id: String) async throws(RemindersStoreCyclePriorityFailure) {
+    public func cyclePriority(id: Id<ReminderItem>) async throws(RemindersStoreCyclePriorityFailure) {
         guard let idx = catalog.items.firstIndex(where: { $0.id == id }) else { throw .syncConflict }
         var next = catalog
         switch next.items[idx].priority {
@@ -232,8 +298,9 @@ public final class LiveRemindersStore: RemindersStore {
         catalog = next
     }
 
-    public func setDueDate(id: String, isoDate: String) async throws(RemindersStoreSetDueDateFailure) {
+    public func setDueDate(id: Id<ReminderItem>, isoDate: String) async throws(RemindersStoreSetDueDateFailure) {
         guard let idx = catalog.items.firstIndex(where: { $0.id == id }) else { throw .syncConflict }
+        guard isoDate.isEmpty || ISO8601DateFormatter().date(from: isoDate) != nil else { throw .syncConflict }
         var next = catalog
         next.items[idx].dueDateIso8601 = isoDate
         do {
@@ -250,12 +317,11 @@ public final class LiveRemindersStore: RemindersStore {
     public func createList(draft: Draft<ReminderList>) async throws(RemindersStoreCreateListFailure) {
         var list = draft.value
         list.name = list.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard list.validateFieldConstraints().isEmpty else { throw .syncConflict }
-        if list.id.isEmpty {
-            list.id = "list-\(nextIdSequence)"
-            nextIdSequence += 1
-        }
+        guard list.validateFieldConstraints().isEmpty else { throw .invalidName }
         var next = catalog
+        if list.id.isEmpty || next.lists.contains(where: { $0.id == list.id }) {
+            list.id = allocateListId(in: next)
+        }
         next.lists.append(list)
         do {
             try await persistence.saveCatalog(catalog: next)
@@ -293,27 +359,35 @@ public final class InMemoryRemindersStore: RemindersStore {
 
     public var smartLists: [ReminderSmartList] { backing.smartLists }
     public var lists: [ReminderList] { backing.lists }
-    public func reminderList(listId: String) -> ReminderList { backing.reminderList(listId: listId) }
-    public func draftReminder(defaultListId: String) -> Draft<ReminderItem> { backing.draftReminder(defaultListId: defaultListId) }
-    public func reminder(id: String) -> ReminderItem { backing.reminder(id: id) }
-    public func hasDueDate(id: String) -> Bool { backing.hasDueDate(id: id) }
-    public func reminders(listId: String) -> [ReminderItem] { backing.reminders(listId: listId) }
-    public func completedReminders(listId: String) -> [ReminderItem] { backing.completedReminders(listId: listId) }
+    public func reminderList(listId: Id<ReminderList>) -> ReminderList { backing.reminderList(listId: listId) }
+    public func smartListHeader(kind: SmartListKind) -> ReminderList { backing.smartListHeader(kind: kind) }
+    public func draftReminder(defaultListId: Id<ReminderList>?) -> Draft<ReminderItem> { backing.draftReminder(defaultListId: defaultListId) }
+    public func draftExistingReminder(id: Id<ReminderItem>) -> Draft<ReminderItem> { backing.draftExistingReminder(id: id) }
+    public func reminder(id: Id<ReminderItem>) -> ReminderItem { backing.reminder(id: id) }
+    public func hasDueDate(id: Id<ReminderItem>) -> Bool { backing.hasDueDate(id: id) }
+    public func dueDateFor(id: Id<ReminderItem>) -> Date { backing.dueDateFor(id: id) }
+    public func reminders(listId: Id<ReminderList>) -> [ReminderItem] { backing.reminders(listId: listId) }
+    public func completedReminders(listId: Id<ReminderList>) -> [ReminderItem] { backing.completedReminders(listId: listId) }
+    public func smartListReminders(kind: SmartListKind) -> [ReminderItem] { backing.smartListReminders(kind: kind) }
+    public func smartListCompletedReminders(kind: SmartListKind) -> [ReminderItem] { backing.smartListCompletedReminders(kind: kind) }
     public var flaggedReminders: [ReminderItem] { backing.flaggedReminders }
     public var todayReminders: [ReminderItem] { backing.todayReminders }
     public var scheduledReminders: [ReminderItem] { backing.scheduledReminders }
     public var openReminders: [ReminderItem] { backing.openReminders }
     public var openReminderCount: Int { backing.openReminderCount }
-    public func isListEmpty(listId: String) -> Bool { backing.isListEmpty(listId: listId) }
-    public func hasCompletedInList(listId: String) -> Bool { backing.hasCompletedInList(listId: listId) }
-    public func isCompletedEmpty(listId: String) -> Bool { backing.isCompletedEmpty(listId: listId) }
-    public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) { try await backing.createReminder(draft: draft) }
-    public func saveReminder(draft: Draft<ReminderItem>) async throws(ReminderMutationFailure) { try await backing.saveReminder(draft: draft) }
-    public func deleteReminder(id: String) async throws(ReminderMutationFailure) { try await backing.deleteReminder(id: id) }
-    public func toggleComplete(id: String) async throws(RemindersStoreToggleCompleteFailure) { try await backing.toggleComplete(id: id) }
-    public func toggleFlag(id: String) async throws(RemindersStoreToggleFlagFailure) { try await backing.toggleFlag(id: id) }
-    public func cyclePriority(id: String) async throws(RemindersStoreCyclePriorityFailure) { try await backing.cyclePriority(id: id) }
-    public func setDueDate(id: String, isoDate: String) async throws(RemindersStoreSetDueDateFailure) { try await backing.setDueDate(id: id, isoDate: isoDate) }
+    public func isListEmpty(listId: Id<ReminderList>) -> Bool { backing.isListEmpty(listId: listId) }
+    public func hasCompletedInList(listId: Id<ReminderList>) -> Bool { backing.hasCompletedInList(listId: listId) }
+    public func isCompletedEmpty(listId: Id<ReminderList>) -> Bool { backing.isCompletedEmpty(listId: listId) }
+    public func isSmartListEmpty(kind: SmartListKind) -> Bool { backing.isSmartListEmpty(kind: kind) }
+    public func hasCompletedInSmartList(kind: SmartListKind) -> Bool { backing.hasCompletedInSmartList(kind: kind) }
+    public func isSmartCompletedEmpty(kind: SmartListKind) -> Bool { backing.isSmartCompletedEmpty(kind: kind) }
+    public func createReminder(draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) async throws(RemindersStoreCreateReminderFailure) { try await backing.createReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) }
+    public func saveReminder(draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) async throws(ReminderMutationFailure) { try await backing.saveReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) }
+    public func deleteReminder(id: Id<ReminderItem>) async throws(ReminderMutationFailure) { try await backing.deleteReminder(id: id) }
+    public func toggleComplete(id: Id<ReminderItem>) async throws(RemindersStoreToggleCompleteFailure) { try await backing.toggleComplete(id: id) }
+    public func toggleFlag(id: Id<ReminderItem>) async throws(RemindersStoreToggleFlagFailure) { try await backing.toggleFlag(id: id) }
+    public func cyclePriority(id: Id<ReminderItem>) async throws(RemindersStoreCyclePriorityFailure) { try await backing.cyclePriority(id: id) }
+    public func setDueDate(id: Id<ReminderItem>, isoDate: String) async throws(RemindersStoreSetDueDateFailure) { try await backing.setDueDate(id: id, isoDate: isoDate) }
     public func createList(draft: Draft<ReminderList>) async throws(RemindersStoreCreateListFailure) { try await backing.createList(draft: draft) }
     public func refresh() async throws(RemindersStoreRefreshFailure) { try await backing.refresh() }
     public func sync() async throws(ReminderMutationFailure) { try await backing.sync() }
@@ -333,27 +407,35 @@ public final class OfflineRemindersStore: RemindersStore {
 
     public var smartLists: [ReminderSmartList] { backing.smartLists }
     public var lists: [ReminderList] { backing.lists }
-    public func reminderList(listId: String) -> ReminderList { backing.reminderList(listId: listId) }
-    public func draftReminder(defaultListId: String) -> Draft<ReminderItem> { backing.draftReminder(defaultListId: defaultListId) }
-    public func reminder(id: String) -> ReminderItem { backing.reminder(id: id) }
-    public func hasDueDate(id: String) -> Bool { backing.hasDueDate(id: id) }
-    public func reminders(listId: String) -> [ReminderItem] { backing.reminders(listId: listId) }
-    public func completedReminders(listId: String) -> [ReminderItem] { backing.completedReminders(listId: listId) }
+    public func reminderList(listId: Id<ReminderList>) -> ReminderList { backing.reminderList(listId: listId) }
+    public func smartListHeader(kind: SmartListKind) -> ReminderList { backing.smartListHeader(kind: kind) }
+    public func draftReminder(defaultListId: Id<ReminderList>?) -> Draft<ReminderItem> { backing.draftReminder(defaultListId: defaultListId) }
+    public func draftExistingReminder(id: Id<ReminderItem>) -> Draft<ReminderItem> { backing.draftExistingReminder(id: id) }
+    public func reminder(id: Id<ReminderItem>) -> ReminderItem { backing.reminder(id: id) }
+    public func hasDueDate(id: Id<ReminderItem>) -> Bool { backing.hasDueDate(id: id) }
+    public func dueDateFor(id: Id<ReminderItem>) -> Date { backing.dueDateFor(id: id) }
+    public func reminders(listId: Id<ReminderList>) -> [ReminderItem] { backing.reminders(listId: listId) }
+    public func completedReminders(listId: Id<ReminderList>) -> [ReminderItem] { backing.completedReminders(listId: listId) }
+    public func smartListReminders(kind: SmartListKind) -> [ReminderItem] { backing.smartListReminders(kind: kind) }
+    public func smartListCompletedReminders(kind: SmartListKind) -> [ReminderItem] { backing.smartListCompletedReminders(kind: kind) }
     public var flaggedReminders: [ReminderItem] { backing.flaggedReminders }
     public var todayReminders: [ReminderItem] { backing.todayReminders }
     public var scheduledReminders: [ReminderItem] { backing.scheduledReminders }
     public var openReminders: [ReminderItem] { backing.openReminders }
     public var openReminderCount: Int { backing.openReminderCount }
-    public func isListEmpty(listId: String) -> Bool { backing.isListEmpty(listId: listId) }
-    public func hasCompletedInList(listId: String) -> Bool { backing.hasCompletedInList(listId: listId) }
-    public func isCompletedEmpty(listId: String) -> Bool { backing.isCompletedEmpty(listId: listId) }
-    public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) { try await backing.createReminder(draft: draft) }
-    public func saveReminder(draft: Draft<ReminderItem>) async throws(ReminderMutationFailure) { try await backing.saveReminder(draft: draft) }
-    public func deleteReminder(id: String) async throws(ReminderMutationFailure) { try await backing.deleteReminder(id: id) }
-    public func toggleComplete(id: String) async throws(RemindersStoreToggleCompleteFailure) { try await backing.toggleComplete(id: id) }
-    public func toggleFlag(id: String) async throws(RemindersStoreToggleFlagFailure) { try await backing.toggleFlag(id: id) }
-    public func cyclePriority(id: String) async throws(RemindersStoreCyclePriorityFailure) { try await backing.cyclePriority(id: id) }
-    public func setDueDate(id: String, isoDate: String) async throws(RemindersStoreSetDueDateFailure) { try await backing.setDueDate(id: id, isoDate: isoDate) }
+    public func isListEmpty(listId: Id<ReminderList>) -> Bool { backing.isListEmpty(listId: listId) }
+    public func hasCompletedInList(listId: Id<ReminderList>) -> Bool { backing.hasCompletedInList(listId: listId) }
+    public func isCompletedEmpty(listId: Id<ReminderList>) -> Bool { backing.isCompletedEmpty(listId: listId) }
+    public func isSmartListEmpty(kind: SmartListKind) -> Bool { backing.isSmartListEmpty(kind: kind) }
+    public func hasCompletedInSmartList(kind: SmartListKind) -> Bool { backing.hasCompletedInSmartList(kind: kind) }
+    public func isSmartCompletedEmpty(kind: SmartListKind) -> Bool { backing.isSmartCompletedEmpty(kind: kind) }
+    public func createReminder(draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) async throws(RemindersStoreCreateReminderFailure) { try await backing.createReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) }
+    public func saveReminder(draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) async throws(ReminderMutationFailure) { try await backing.saveReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) }
+    public func deleteReminder(id: Id<ReminderItem>) async throws(ReminderMutationFailure) { try await backing.deleteReminder(id: id) }
+    public func toggleComplete(id: Id<ReminderItem>) async throws(RemindersStoreToggleCompleteFailure) { try await backing.toggleComplete(id: id) }
+    public func toggleFlag(id: Id<ReminderItem>) async throws(RemindersStoreToggleFlagFailure) { try await backing.toggleFlag(id: id) }
+    public func cyclePriority(id: Id<ReminderItem>) async throws(RemindersStoreCyclePriorityFailure) { try await backing.cyclePriority(id: id) }
+    public func setDueDate(id: Id<ReminderItem>, isoDate: String) async throws(RemindersStoreSetDueDateFailure) { try await backing.setDueDate(id: id, isoDate: isoDate) }
     public func createList(draft: Draft<ReminderList>) async throws(RemindersStoreCreateListFailure) { try await backing.createList(draft: draft) }
     public func refresh() async throws(RemindersStoreRefreshFailure) { try await backing.refresh() }
     public func sync() async throws(ReminderMutationFailure) { try await backing.sync() }

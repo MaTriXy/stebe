@@ -154,7 +154,7 @@ fn run_check(dir: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     if all.has_errors() { 1u8 } else { 0u8 }
 }
 
-fn run_build(dir: str, out_dir: str, do_typecheck: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn run_build(dir: str, out_dir: str, do_typecheck: bool, do_app: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let sources = load_stebe_sources(dir)?
     let out = compile_dir_with_contracts(dir, sources)?
     let (verified, vsink) = stebe.verify.verify_program(out.program)
@@ -200,7 +200,25 @@ fn run_build(dir: str, out_dir: str, do_typecheck: bool) -> u8 needs { std.sys.F
     std.sys.write_text(std.path.join(out_dir, "app.sig"), stebe.core.format_program_sig(out.program))?
     let graph = stebe.viewer.derive_application_screen_graph(out.program)
     std.sys.write_text(std.path.join(out_dir, "application_screen_graph.json"), std.json.encode(graph))?
-    if do_typecheck {
+    if do_app {
+        let app_name = "StebeApp"
+        for m in out.program.modules {
+            for app in m.applications { app_name = app.name.clone() }
+        }
+        let app_path = std.path.join(out_dir, "${app_name}.app")
+        let req = stebe.swift.IosSimAppRequest.ios27(
+            app_name,
+            "dev.stebe.app.${app_name.lower()}",
+            app_path,
+            swift_paths,
+        )
+        let built = stebe.swift.build_ios_sim_app(req)
+        if !built.succeeded {
+            std.sys.Stdio.eprintln("error: iOS Simulator .app build failed (${built.elapsed_ms}ms):\n${built.stderr}")
+            return 1u8
+        }
+        std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) + ${host_swift_names.len()} host Swift file(s) and built ${built.app_path} (${built.elapsed_ms}ms)\n")?
+    } else if do_typecheck {
         let tc = stebe.swift.typecheck_swift_sources(swift_paths, stebe.swift.TypecheckConfig.ios_simulator("StebeApp"))
         if !tc.succeeded {
             std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${tc.stderr}")
@@ -213,8 +231,38 @@ fn run_build(dir: str, out_dir: str, do_typecheck: bool) -> u8 needs { std.sys.F
     0u8
 }
 
-fn run_lift(swift_dir: str, out_dir: str, syntax_bin: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let entries = std.sys.Fs.list(swift_dir)?
+fn run_lift(swift_input: str, out_path: str, syntax_bin: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if swift_input.ends_with(".swift") {
+        let cmd = std.sys.command(syntax_bin)
+        std.sys.arg(mut cmd, swift_input)
+        let proc: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if proc is .Some(res) {
+            let base = if swift_input.contains("/") {
+                let slash = try swift_input.rfind("/")
+                if slash is .Ok(si) { swift_input[si + 1u64..swift_input.len()].clone() } else { swift_input.clone() }
+            } else { swift_input.clone() }
+            let mod_name = base[0..base.len() - 6u64].clone()
+            let lifted = try stebe.swift.lift_swiftsyntax_json(mod_name, res.stdout)
+            if lifted is .Ok(lr) {
+                let target_file = if out_path.ends_with(".stebe") {
+                    out_path.clone()
+                } else {
+                    std.sys.Fs.make_dir_all(out_path)?
+                    std.path.join(out_path, "${lr.module_name}.stebe")
+                }
+                std.sys.write_text(target_file, lr.stebe_source)?
+                std.sys.Stdio.write_out("ok: lifted 1 SwiftUI file into ${target_file} (${lr.hole_count} typed holes to tighten)\n")?
+                return 0u8
+            } else {
+                std.sys.Stdio.eprintln("error: failed to decode stebe-syntax JSON for ${swift_input}: ${res.stdout}")
+                return 1u8
+            }
+        } else {
+            std.sys.Stdio.eprintln("error: stebe-syntax failed on ${swift_input} (build `tools/stebe-syntax` or pass --syntax-bin)")
+            return 1u8
+        }
+    }
+    let entries = std.sys.Fs.list(swift_input)?
     let names: Vec<str> = []
     for e in entries {
         if e.name.ends_with(".swift") {
@@ -222,12 +270,12 @@ fn run_lift(swift_dir: str, out_dir: str, syntax_bin: str) -> u8 needs { std.sys
         }
     }
     names.sort()
-    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.Fs.make_dir_all(out_path)?
     let total_holes: u64 = 0u64
     let lifted_count: u64 = 0u64
 
     for name in names {
-        let full = std.path.join(swift_dir, name)
+        let full = std.path.join(swift_input, name)
         let cmd = std.sys.command(syntax_bin)
         std.sys.arg(mut cmd, full)
         let proc: Option<std.sys.Output> = try std.sys.Process.run(cmd)
@@ -236,7 +284,7 @@ fn run_lift(swift_dir: str, out_dir: str, syntax_bin: str) -> u8 needs { std.sys
             let mod_name = name[0..name.len() - 6u64].clone()
             let lifted = try stebe.swift.lift_swiftsyntax_json(mod_name, json_text)
             if lifted is .Ok(lr) {
-                std.sys.write_text(std.path.join(out_dir, "${lr.module_name}.stebe"), lr.stebe_source)?
+                std.sys.write_text(std.path.join(out_path, "${lr.module_name}.stebe"), lr.stebe_source)?
                 total_holes = total_holes + lr.hole_count
                 lifted_count = lifted_count + 1u64
             } else {
@@ -248,7 +296,7 @@ fn run_lift(swift_dir: str, out_dir: str, syntax_bin: str) -> u8 needs { std.sys
             return 1u8
         }
     }
-    std.sys.Stdio.write_out("ok: lifted ${lifted_count} SwiftUI file(s) into ${out_dir} (${total_holes} typed holes to tighten; run `stebe check --json ${out_dir}`)\n")?
+    std.sys.Stdio.write_out("ok: lifted ${lifted_count} SwiftUI file(s) into ${out_path} (${total_holes} typed holes to tighten; run `stebe check --json ${out_path}`)\n")?
     0u8
 }
 
@@ -344,6 +392,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
             let dir = "."
             let out_dir = "dist/swift"
             let do_typecheck = false
+            let do_app = false
             let i: u64 = 1u64
             while i < args.len() {
                 if args[i] == "--out" && i + 1u64 < args.len() {
@@ -352,12 +401,15 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
                 } else if args[i] == "--typecheck" {
                     do_typecheck = true
                     i = i + 1u64
+                } else if args[i] == "--app" {
+                    do_app = true
+                    i = i + 1u64
                 } else {
                     dir = args[i]
                     i = i + 1u64
                 }
             }
-            return run_build(dir, out_dir, do_typecheck)?
+            return run_build(dir, out_dir, do_typecheck, do_app)?
         }
         if verb == "lift" {
             let swift_dir = "."
