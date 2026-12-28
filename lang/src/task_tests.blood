@@ -97,6 +97,12 @@ test "tasks flag commands that could write to a different selection, including i
     let checked = compile_modules([parse_module("Library.stebe", bound)?])?
     assert checked.warnings.is_empty()
     assert format_text_map(checked, "base").contains("Passed to: store.add")
+    let sibling = bound.replace("action add(book: Book) from results {", r#"
+    action quickAdd(book: Book) from results title: Words.search { emit store.read(book), stay; }
+    action add(book: Book) from results title: Words.search {"#)
+        .replace("Button(book.title) { add(book) }", "Button(Words.search) { add(book) }\n                Button(Words.search) { quickAdd(book) }")
+    let split = compile_modules([parse_module("Library.stebe", sibling)?])?
+    assert split.warnings.len() == 1 && split.warnings[0].message.contains("quickAdd")
     let interrupt = scoped.replace("task addBook from search using preview {", "journey addBook from search using preview {")
         .replace("        tap each add;\n        require store.contains(book.id);", "        tap add;")
     let again = compile_modules([parse_module("Library.stebe", interrupt)?])?

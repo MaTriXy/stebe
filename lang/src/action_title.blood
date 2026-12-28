@@ -21,6 +21,10 @@ fn bind_action_titles(f: FlowDecl, state: str, mut ctx: FieldWalkCtx, mut displa
 }
 
 priv fn check_bound_title(ctx: FieldWalkCtx, target: str, label: str, at: SourceSpan, mut problems: Vec<Problem>) {
+    // A caller can select one branch of a reusable control. Keep checking
+    // both labels unless the caller rules one out.
+    let reachable = coverage(ctx.guard_expr, "true")
+    if !reachable.possible && reachable.failure.is_empty() { return }
     let action = subst_guard_params(target, ctx.display.origins)
     let title = subst_guard_params(label, ctx.display.origins)
     if ctx.titles.lookup(action) is .Some(expected) {

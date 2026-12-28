@@ -101,7 +101,9 @@ function phone(node, current, entry, path, state) {
   const action = s?.link?.humanLabel || s?.link?.actionName
   const subtitle = visit ? [title !== node.label && title, node.elapsed && node.elapsed+' ms'].filter(Boolean).join(' · ') :
     node.common ? '' :
-    shared && !match ? 'Declared only' : s.link?.unavailableInSample ? 'Unavailable in sample' :
+    shared && !match ? 'Declared only' :
+    s.state?.stateGroup === 'journey' && s.image ? 'Via ' + s.state.displayTitle :
+    s.link?.unavailableInSample ? 'Unavailable at start' :
     action && action.toLowerCase() !== title.toLowerCase() ? action : ''
   const caption = visit ? node.label : title
   const heading = [numbers.join(', '),caption,subtitle, !frame.image ? 'No capture' : ''].filter(Boolean).join(' · ')

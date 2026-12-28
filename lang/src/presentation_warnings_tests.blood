@@ -4,6 +4,36 @@ priv fn compile_review(source: str) -> CompiledProject fails { Problem } {
     compile_modules([parse_module("Library.stebe", source)?])?
 }
 
+test "a shared row checks the title of the action offered in each reachable branch" {
+    let source = r#"module Planner;
+copy Words { remove = "Remove"; add = "Add"; }
+struct SessionAction: View {
+    let scheduled: Bool
+    let onTap: () -> Void
+    var body: some View {
+        if scheduled {
+            Button(Words.remove, action: onTap)
+        } else {
+            Button(Words.add, action: onTap)
+        }
+    }
+}
+flow Schedule(store: CalendarStore) {
+    state list;
+    action remove from list title: Words.remove { stay; }
+    action choose from list title: Words.add { stay; }
+    view list {
+        SessionAction(scheduled: true, onTap: remove)
+        SessionAction(scheduled: false, onTap: choose)
+    }
+}"#
+    let _ = compile_review(source)?
+    let wrong = source.replace("scheduled: true", "scheduled: false")
+    assert compile_error([("Planner.stebe", wrong)]).contains("E_ACTION_TITLE")
+    let ambiguous = source.replace("scheduled: true", "scheduled: store.scheduled")
+    assert compile_error([("Planner.stebe", ambiguous)]).contains("E_ACTION_TITLE")
+}
+
 test "a custom button style can show disabled state without duplicating its parent's rule" {
     let source = r#"module Shelf;
 copy Words { add = "Add"; }

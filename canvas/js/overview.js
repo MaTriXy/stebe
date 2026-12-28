@@ -29,7 +29,7 @@ function routes(screen) {
   const outgoing = screen.outgoing
   const to = ({target,edge}) => link(target, label(edge) === target.title ? target.title : label(edge)+' → '+target.title)
   add('Destinations', outgoing.filter(l => !l.edge.unavailableInSample).map(to))
-  add('Unavailable in this sample', outgoing.filter(l => l.edge.unavailableInSample).map(to))
+  add('Unavailable at start', outgoing.filter(l => l.edge.unavailableInSample).map(to))
   add('From', screen.incoming.map(({source}) => link(source,source.path)))
   if (!groups.length) return ''
   return choice('routes','Routes','Routes','<option value="" disabled selected>Routes</option>'+groups.join(''))
