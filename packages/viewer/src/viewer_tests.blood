@@ -1,0 +1,529 @@
+/// Unit and integration tests for `stebe.viewer`: compiler-derived graph, semantic diff,
+/// inline copy write-back and locks, copy catalog hot patch, spatial comments, and HTTP routing.
+namespace stebe.viewer
+
+fn sample_source() -> str {
+    std.text.join([
+        "module FieldTasks;",
+        "/// Design system for FieldTasks.",
+        "export designsystem FieldTaskDesign {",
+        "    color accent #B23A1F #FF9A80;",
+        "    color ink #1A1A1A #F5F5F5;",
+        "    type rowTitle body;",
+        "    space m 16;",
+        "    hitTarget tap 44;",
+        "    motion settle spring(response: 0.28, damping: 0.85) reduced: dissolve(120ms);",
+        "    icon plus \"plus\";",
+        "}",
+        "/// Reusable row title style.",
+        "export viewstyle TaskRowTitleStyle {",
+        "    type: rowTitle;",
+        "    color: ink;",
+        "}",
+        "/// Copy deck for FieldTasks.",
+        "export copydeck FieldTaskCopy {",
+        "    // keep this comment verbatim",
+        "    tasksTitle = \"Field Tasks\";",
+        "    newTaskAction = \"New Task\";",
+        "    retryAction = \"Try Again\";",
+        "}",
+        "/// Closed load failure enum.",
+        "export failure LoadTasksFailure {",
+        "    case offline;",
+        "    case timeout;",
+        "}",
+        "/// Observable task datastore.",
+        "export datastore FieldTaskStore {",
+        "    query tasks: [FieldTask];",
+        "    request refresh() fails LoadTasksFailure;",
+        "}",
+        "/// Pure task list view.",
+        "export struct FieldTaskListView: View {",
+        "    let tasks: [FieldTask]",
+        "    emits {",
+        "        CreateTask;",
+        "        RefreshTasks;",
+        "    }",
+        "    var body: some View {",
+        "        List {",
+        "            Button(FieldTaskCopy.newTaskAction, emit: CreateTask)",
+        "                .foregroundStyle(FieldTaskDesign.accent)",
+        "            Button(FieldTaskCopy.retryAction, emit: RefreshTasks)",
+        "        }",
+        "        .navigationTitle(FieldTaskCopy.tasksTitle)",
+        "        .padding(FieldTaskDesign.m)",
+        "    }",
+        "}",
+        "/// Error recovery view.",
+        "export struct FieldTaskErrorView: View {",
+        "    emits {",
+        "        ReturnToList;",
+        "    }",
+        "    var body: some View {",
+        "        Button(FieldTaskCopy.retryAction, emit: ReturnToList)",
+        "    }",
+        "}",
+        "/// Root screenflow with explicit initial state.",
+        "export screenflow FieldTasksRootFlow() needs { FieldTaskStore } {",
+        "    initial state ready;",
+        "    state offlineError;",
+        "    at ready {",
+        "        show FieldTaskListView() {",
+        "            CreateTask -> stay;",
+        "            RefreshTasks -> call FieldTaskStore.refresh() {",
+        "                Ok -> stay;",
+        "                Err(.offline) -> become offlineError;",
+        "                Err(.timeout) -> become offlineError;",
+        "            };",
+        "        }",
+        "    }",
+        "    at offlineError {",
+        "        show FieldTaskErrorView() {",
+        "            ReturnToList -> become ready;",
+        "        }",
+        "    }",
+        "}",
+        "/// Declarative product guarantee.",
+        "export guarantee FieldTasksContracts {",
+        "    at FieldTasksRootFlow.ready offers FieldTaskListView.CreateTask direct;",
+        "}",
+        "/// Application composition root.",
+        "export application FieldTasksApplication {",
+        "    root: FieldTasksRootFlow();",
+        "    appworld preview {",
+        "        FieldTaskStore: InMemoryFieldTaskStore;",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+}
+
+fn compile_source(path: str, source: str) -> stebe.core.CompileOutput {
+    stebe.core.compile_program([stebe.core.SourceFileInput { path: path.clone(), source: source.clone() }])
+}
+
+fn response_body_text(move res: http.Response) -> str {
+    match res.body {
+        http.Body.Text(text) => text,
+        http.Body.Bytes(bytes) => std.bytes.to_str(bytes.view_of()) ?? "",
+        _ => "",
+    }
+}
+
+fn write_project_source(path: str, source: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/project")?
+    std.sys.write_text(path, source)?
+    ()
+}
+
+test "compiler-derived graph contains screens, states, transitions, copy, tokens, styles, worlds, guarantees, witnesses, and controls" {
+    let source = sample_source()
+    let compiled = compile_source("/project/FieldTasks.stebe", source)
+    assert !compiled.diagnostics.has_errors()
+    let graph = derive_application_screen_graph(compiled.program)
+    assert graph.schema_version == 1u64
+    assert graph.app_identifier == "FieldTasksApplication"
+    assert graph.entry_screen_site_id == "FieldTaskListView"
+    assert graph.screens.len() == 2u64
+    assert graph.stacked_states.len() == 2u64
+    assert graph.transitions.len() == 3u64
+    assert graph.copy_keys.len() == 3u64
+    assert graph.design_tokens.len() == 7u64
+    assert graph.view_styles.len() == 1u64
+    assert graph.app_worlds.len() == 1u64
+    assert graph.guarantees.len() == 1u64
+    assert graph.witnesses.len() == 2u64
+    assert !graph.offered_controls.is_empty()
+
+    let list_screen_idx = if graph.screens[0].screen_site_id == "FieldTaskListView" { 0u64 } else { 1u64 }
+    let list_screen = graph.screens[list_screen_idx]
+    assert list_screen.display_title == "FieldTaskListView"
+    assert list_screen.used_copy_symbols.contains("FieldTaskCopy.tasksTitle")
+    assert list_screen.used_design_tokens.contains("FieldTaskDesign.accent")
+
+    let encoded = std.json.encode(graph)
+    assert encoded.contains("\"screenSites\"") == false
+    assert encoded.contains("\"screens\":[")
+    assert encoded.contains("\"stackedStates\":[")
+    assert encoded.contains("\"transitions\":[")
+    assert encoded.contains("\"copyKeys\":[")
+    assert encoded.contains("\"designTokens\":[")
+    assert encoded.contains("\"viewStyles\":[")
+    assert encoded.contains("\"appWorlds\":[")
+    assert encoded.contains("\"guarantees\":[")
+    assert encoded.contains("\"witnesses\":[")
+    assert encoded.contains("\"offeredControls\":[")
+    assert encoded.contains("\"FieldTaskCopy.tasksTitle\"")
+    assert encoded.contains("\"FieldTaskDesign.accent\"")
+    assert encoded.contains("\"transitionKind\":\"call\"")
+}
+
+test "compiler-derived semantic diff reports changed copy, tokens, controls, transitions, and screens" {
+    let before_source = sample_source()
+    let after_source = before_source
+        .replace("tasksTitle = \"Field Tasks\";", "tasksTitle = \"Tasks\";")
+        .replace("    hitTarget tap 44;", "    hitTarget tap 44;\n    space large 24;")
+        .replace("        CreateTask;", "        CreateTask;\n        CancelTask;")
+        .replace("            CreateTask -> stay;", "            CreateTask -> become offlineError;\n            CancelTask -> stay;")
+    let before = compile_source("/project/FieldTasks.stebe", before_source)
+    let after = compile_source("/project/FieldTasks.stebe", after_source)
+    assert !before.diagnostics.has_errors()
+    assert !after.diagnostics.has_errors()
+
+    let same = compare_programs(before.program, before.program)
+    assert !same.changed
+    assert same.changed_copy_keys.is_empty()
+
+    let diff = compare_programs(before.program, after.program)
+    assert diff.changed
+    assert diff.before_digest != diff.after_digest
+    assert diff.changed_copy_keys.len() == 1u64
+    assert diff.changed_copy_keys[0].key == "FieldTaskCopy.tasksTitle"
+    assert diff.added_design_tokens.len() == 1u64
+    assert diff.added_design_tokens[0] == "FieldTaskDesign.large"
+    assert diff.added_controls.len() == 1u64
+    assert diff.added_controls[0] == "FieldTasks.FieldTaskListView.CancelTask"
+    assert diff.changed_transitions.len() == 1u64
+    assert diff.changed_transitions[0].key == "FieldTasksRootFlow.ready.CreateTask.0"
+    assert diff.changed_transitions[0].before.contains("stay")
+    assert diff.changed_transitions[0].after.contains("become")
+
+    let screen_before = compile_source("/project/FieldTasks.stebe", sample_source())
+    let screen_after_source = sample_source().replace("show FieldTaskListView()", "show FieldTaskErrorView()")
+    let screen_after = compile_source("/project/FieldTasks.stebe", screen_after_source)
+    let screen_diff = compare_programs(screen_before.program, screen_after.program)
+    assert !screen_diff.added_screens.is_empty() || !screen_diff.removed_screens.is_empty()
+    assert screen_diff.removed_screens.contains("FieldTaskListView")
+}
+
+test "inline copy write-back rewrites one literal through SourceSpan and preserves surrounding bytes" {
+    let source = sample_source()
+    let compiled = compile_source("/project/FieldTasks.stebe", source)
+    let locks: Vec<CopyLockRecord> = []
+    let plan = plan_copy_edit(compiled.program, source, "FieldTaskCopy.tasksTitle", "My Updated Tasks", locks)
+    assert plan.status == CopyEditStatus.Edited
+    let rewritten = plan.rewritten_source ?? ""
+    assert rewritten.contains("    // keep this comment verbatim\n")
+    assert rewritten.contains("tasksTitle = \"My Updated Tasks\";")
+    assert rewritten.contains("newTaskAction = \"New Task\";")
+    assert rewritten.contains("retryAction = \"Try Again\";")
+    let recompiled = compile_source("/project/FieldTasks.stebe", rewritten)
+    assert !recompiled.diagnostics.has_errors()
+    let graph = derive_application_screen_graph(recompiled.program)
+    let found = false
+    for copy in graph.copy_keys {
+        if copy.key == "tasksTitle" && copy.template == "My Updated Tasks" {
+            found = true
+        }
+    }
+    assert found
+
+    let bad = plan_copy_edit(compiled.program, source, "malformed", "x", [])
+    assert bad.status == CopyEditStatus.InvalidKey
+    let missing = plan_copy_edit(compiled.program, source, "FieldTaskCopy.missing", "x", [])
+    assert missing.status == CopyEditStatus.NotFound
+}
+
+test "copy edit with lock writes source and manifest then rejects overwrite with E_LOCKED_COPY" {
+    provide { std.sys.MemFs } {
+        let source = sample_source()
+        write_project_source("/project/FieldTasks.stebe", source)?
+        let compiled = compile_source("/project/FieldTasks.stebe", source)
+        let outcome = apply_copy_edit(compiled.program, "/project", "FieldTaskCopy.tasksTitle", "My Tasks", true, 1700000000000i64)?
+        assert outcome.status == CopyEditStatus.Edited
+        let updated_source = std.sys.Fs.read_text("/project/FieldTasks.stebe")?
+        assert updated_source.contains("tasksTitle = \"My Tasks\";")
+        assert std.sys.Fs.exists("/project/stebe.copy.locks.json")?
+        let locks_text = std.sys.Fs.read_text("/project/stebe.copy.locks.json")?
+        assert locks_text.contains("\"copyKey\":\"FieldTaskCopy.tasksTitle\"")
+        assert locks_text.contains("\"text\":\"My Tasks\"")
+        assert locks_text.contains("\"lockedAtUnixMs\":1700000000000")
+
+        let locks = load_copy_locks("/project")?
+        assert locks.len() == 1u64
+        let recompiled = compile_source("/project/FieldTasks.stebe", updated_source)
+        let listed = list_project_copy(recompiled.program, "/project")?
+        let entry_opt: Option<CopyEntryInfo> = .None
+        for candidate in listed {
+            if candidate.copy_key == "FieldTaskCopy.tasksTitle" {
+                entry_opt = .Some(candidate.clone())
+            }
+        }
+        let .Some(entry) = entry_opt else { assert false; return }
+        assert entry.text == "My Tasks"
+        assert entry.locked
+
+        let rejected = apply_copy_edit(recompiled.program, "/project", "FieldTaskCopy.tasksTitle", "Agent Overwrite", true, 1700000001000i64)?
+        assert rejected.status == CopyEditStatus.LockedViolation
+        let .Some(diagnostic) = rejected.diagnostic else { assert false; return }
+        assert diagnostic.code == stebe.core.DiagnosticCode.LockedCopyModified
+        assert stebe.core.diagnostic_meta(diagnostic.code).id == "E_LOCKED_COPY"
+        assert diagnostic.message.contains("FieldTaskCopy.tasksTitle")
+        assert std.sys.Fs.read_text("/project/FieldTasks.stebe")? == updated_source
+        assert load_copy_locks("/project")?.len() == 1u64
+
+        let unlocked = remove_copy_lock("/project", "FieldTaskCopy.tasksTitle")?
+        assert unlocked
+        assert load_copy_locks("/project")?.is_empty()
+        let allowed = apply_copy_edit(recompiled.program, "/project", "FieldTaskCopy.tasksTitle", "Agent Edit", false, 1700000002000i64)?
+        assert allowed.status == CopyEditStatus.Edited
+        assert std.sys.Fs.read_text("/project/FieldTasks.stebe")?.contains("tasksTitle = \"Agent Edit\";")
+    }
+}
+
+test "copy catalog renders and hot-patches one template preserving sibling order" {
+    provide { std.sys.MemFs } {
+        let source = sample_source()
+        let compiled = compile_source("/project/FieldTasks.stebe", source)
+        let rendered = render_copy_catalog_json(compiled.program)
+        assert rendered.contains("\"schema_version\":1")
+        assert rendered.contains("\"FieldTaskCopy\":{\"tasksTitle\":\"Field Tasks\",\"newTaskAction\":\"New Task\",\"retryAction\":\"Try Again\"}")
+
+        let patched = patch_copy_catalog_text(rendered, CopyCatalogTarget {
+            deck: "FieldTaskCopy",
+            key: "tasksTitle",
+            template: "Catalog Title",
+        })
+        assert patched.status == CopyCatalogPatchStatus.Patched
+        assert patched.changed && !patched.created_deck && !patched.created_key
+        assert patched.previous is .Some("Field Tasks")
+        let patched_json = patched.catalog_json ?? ""
+        assert patched_json.contains("\"tasksTitle\":\"Catalog Title\"")
+        assert patched_json.contains("\"newTaskAction\":\"New Task\"")
+        assert patched_json.find("\"tasksTitle\"")? < patched_json.find("\"newTaskAction\"")?
+
+        let unchanged = patch_copy_catalog_text(patched_json, CopyCatalogTarget {
+            deck: "FieldTaskCopy",
+            key: "tasksTitle",
+            template: "Catalog Title",
+        })
+        assert unchanged.status == CopyCatalogPatchStatus.Unchanged
+        assert !unchanged.changed
+
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.write_text("/project/copy_catalog.json", rendered)?
+        let disk_patch = apply_copy_catalog_patch("/project/copy_catalog.json", CopyCatalogTarget {
+            deck: "FieldTaskCopy",
+            key: "newTaskAction",
+            template: "Add Task",
+        })?
+        assert disk_patch.status == CopyCatalogPatchStatus.Patched
+        assert disk_patch.bytes_written > 0u64
+        assert std.sys.Fs.read_text("/project/copy_catalog.json")?.contains("\"newTaskAction\":\"Add Task\"")
+
+        let invalid = patch_copy_catalog_text("not-json", CopyCatalogTarget {
+            deck: "A",
+            key: "b",
+            template: "c",
+        })
+        assert invalid.status == CopyCatalogPatchStatus.InvalidJson
+    }
+}
+
+test "spatial comments round-trip through JSONL with compiler IDs and lineage metadata" {
+    provide { std.sys.MemFs } {
+        let created = add_comment("/project", CreateCommentRequest {
+            screen_site_id: "FieldTaskListView",
+            state_id: "FieldTasksRootFlow.ready",
+            node_id: "n42",
+            x_pt: 120.5,
+            y_pt: 88.25,
+            body: "Align this action row with the title baseline.",
+            author: "josh",
+            component_name: "FieldTaskListView",
+            control_id: "c7",
+            copy_key: "FieldTaskCopy.newTaskAction",
+            source_file: "/project/FieldTasks.stebe",
+            source_line: 42u64,
+            build_id: "build-abc",
+            commit_sha: "deadbeef",
+            agent_turn: "turn-9",
+        }, 1700000100000i64)?
+        assert created.status == CommentStoreStatus.Created
+        let .Some(comment) = created.comment else { assert false; return }
+        assert comment.id == "c-1700000100000-1"
+        assert comment.screen_id == "FieldTaskListView"
+        assert comment.state_id == "FieldTasksRootFlow.ready"
+        assert comment.node_id == "n42"
+        assert comment.status == CommentStatus.Open
+        assert comment.commit_sha == "deadbeef"
+        assert comment.agent_turn == "turn-9"
+        assert comments_file_path("/project").ends_with("comments.jsonl")
+        let jsonl = std.sys.Fs.read_text("/project/.stebe-review/comments.jsonl")?
+        assert jsonl.lines().len() == 1u64
+        assert jsonl.contains("\"screenSiteId\":\"FieldTaskListView\"")
+        assert jsonl.contains("\"nodeId\":\"n42\"")
+        assert jsonl.contains("\"status\":\"open\"")
+        assert jsonl.contains("\"commitSha\":\"deadbeef\"")
+
+        let loaded = load_comments("/project")?
+        assert loaded.len() == 1u64
+        assert loaded[0].body == "Align this action row with the title baseline."
+
+        let resolved = resolve_comment("/project", ResolveCommentRequest {
+            id: comment.id.clone(),
+            resolved: true,
+            resolution_note: "Fixed in next turn.",
+        }, 1700000200000i64)?
+        assert resolved.status == CommentStoreStatus.Resolved
+        let .Some(updated) = resolved.comment else { assert false; return }
+        assert updated.status == CommentStatus.Resolved
+        assert updated.resolved_at_unix_ms == 1700000200000i64
+        assert updated.resolution_note == "Fixed in next turn."
+        assert load_comments("/project")?[0].status == CommentStatus.Resolved
+
+        let second = add_comment("/project", CreateCommentRequest {
+            screen_id: "FieldTaskErrorView",
+            body: "Check the retry affordance.",
+        }, 1700000300000i64)?
+        assert second.status == CommentStoreStatus.Created
+        assert read_spatial_comments("/project")?.len() == 2u64
+
+        let invalid = add_comment("/project", CreateCommentRequest {
+            screen_site_id: "",
+            body: "missing anchor",
+        }, 1700000400000i64)?
+        assert invalid.status == CommentStoreStatus.Invalid
+
+        let deleted = delete_comment("/project", comment.id)?
+        assert deleted.status == CommentStoreStatus.Deleted
+        assert deleted.deleted
+        assert read_spatial_comments("/project")?.len() == 1u64
+        let missing = delete_comment("/project", "unknown")?
+        assert missing.status == CommentStoreStatus.NotFound
+        assert !missing.deleted
+    }
+}
+
+test "HTTP server routes graph, copy edit, locks, comments, health, and static canvas assets" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, SpatialCanvasServer("/project", "/canvas") } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.write_text("/project/FieldTasks.stebe", sample_source())?
+        std.sys.Fs.make_dir_all("/canvas")?
+        std.sys.write_text("/canvas/index.html", "<html><body>Stebe canvas</body></html>")?
+        std.sys.write_text("/canvas/robots.txt", "User-agent: *\n")?
+        let seeded = compile_source("/project/FieldTasks.stebe", sample_source())
+        std.sys.write_text("/project/copy_catalog.json", render_copy_catalog_json(seeded.program))?
+
+        let health = http.call(http.Method.Get, "/api/health")
+        assert health.status == 200u16
+        let health_text = response_body_text(health)
+        assert health_text.contains("\"healthy\":true")
+        assert health_text.contains("\"service\":\"stebe.viewer\"")
+
+        let graph_res = http.call(http.Method.Get, "/api/graph")
+        assert graph_res.status == 200u16
+        let graph_text = response_body_text(graph_res)
+        assert graph_text.contains("\"screens\":[")
+        assert graph_text.contains("\"copyKeys\":[")
+        assert graph_text.contains("\"designTokens\":[")
+        assert graph_text.contains("\"FieldTaskListView\"")
+
+        let canvas_res = http.call(http.Method.Get, "/")
+        assert canvas_res.status == 200u16
+        assert response_body_text(canvas_res).contains("Stebe canvas")
+        let robots_res = http.call(http.Method.Get, "/robots.txt")
+        assert robots_res.status == 200u16
+        assert response_body_text(robots_res).contains("User-agent")
+        let missing_res = http.call(http.Method.Get, "/does-not-exist.js")
+        assert missing_res.status == 404u16
+
+        let empty_comments = http.call(http.Method.Get, "/api/comments")
+        assert empty_comments.status == 200u16
+        assert response_body_text(empty_comments) == "[]"
+
+        let create_res = http.call(
+            http.Method.Post,
+            "/api/comments",
+            "",
+            "{\"screenSiteId\":\"FieldTaskListView\",\"stateId\":\"FieldTasksRootFlow.ready\",\"nodeId\":\"n1\",\"xPt\":10.0,\"yPt\":20.0,\"body\":\"Move this button\",\"commitSha\":\"abc123\",\"agentTurn\":\"turn-1\"}",
+        )
+        assert create_res.status == 201u16
+        let created_text = response_body_text(create_res)
+        assert created_text.contains("\"screenSiteId\":\"FieldTaskListView\"")
+        assert created_text.contains("\"status\":\"open\"")
+        let created_comment = std.json.decode<SpatialComment>(created_text) ?? SpatialComment { id: "", screen_id: "", body: "" }
+        let created_id = created_comment.id.clone()
+
+        let bad_json = http.call(http.Method.Post, "/api/comments", "", "{not-json")
+        assert bad_json.status == 422u16
+
+        let comments_res = http.call(http.Method.Get, "/api/comments")
+        assert comments_res.status == 200u16
+        assert response_body_text(comments_res).contains("Move this button")
+
+        let resolve_res = http.call(
+            http.Method.Post,
+            "/api/comments/resolve",
+            "",
+            "{\"id\":\"${created_id}\",\"resolved\":true,\"resolutionNote\":\"done\"}",
+        )
+        assert resolve_res.status == 200u16
+        assert response_body_text(resolve_res).contains("\"status\":\"resolved\"")
+
+        let copy_res = http.call(http.Method.Get, "/api/copy")
+        assert copy_res.status == 200u16
+        let copy_text = response_body_text(copy_res)
+        assert copy_text.contains("\"copyKey\":\"FieldTaskCopy.tasksTitle\"")
+        assert copy_text.contains("\"locked\":false")
+
+        let edit_res = http.call(
+            http.Method.Post,
+            "/api/copy-edit",
+            "",
+            "{\"copyKey\":\"FieldTaskCopy.tasksTitle\",\"text\":\"Canvas Tasks\",\"lock\":true}",
+        )
+        assert edit_res.status == 200u16
+        let edit_text = response_body_text(edit_res)
+        assert edit_text.contains("\"ok\":true")
+        assert edit_text.contains("\"text\":\"Canvas Tasks\"")
+        assert edit_text.contains("\"locked\":true")
+        assert edit_text.contains("\"semanticChanged\":true")
+        assert std.sys.Fs.read_text("/project/FieldTasks.stebe")?.contains("tasksTitle = \"Canvas Tasks\";")
+        assert std.sys.Fs.read_text("/project/copy_catalog.json")?.contains("\"tasksTitle\":\"Canvas Tasks\"")
+
+        let locks_res = http.call(http.Method.Get, "/api/copy-locks")
+        assert locks_res.status == 200u16
+        assert response_body_text(locks_res).contains("\"copyKey\":\"FieldTaskCopy.tasksTitle\"")
+
+        let locked_edit = http.call(
+            http.Method.Post,
+            "/api/copy-edit",
+            "",
+            "{\"copyKey\":\"FieldTaskCopy.tasksTitle\",\"text\":\"Blocked\",\"lock\":true}",
+        )
+        assert locked_edit.status == 409u16
+        let locked_text = response_body_text(locked_edit)
+        assert locked_text.contains("\"ok\":false")
+        assert locked_text.contains("\"lockedViolation\":true")
+        assert locked_text.contains("\"diagnosticCode\":\"E_LOCKED_COPY\"")
+        assert !std.sys.Fs.read_text("/project/FieldTasks.stebe")?.contains("Blocked")
+
+        let unlock_res = http.call(
+            http.Method.Post,
+            "/api/copy/unlock",
+            "",
+            "{\"copyKey\":\"FieldTaskCopy.tasksTitle\"}",
+        )
+        assert unlock_res.status == 200u16
+        assert response_body_text(unlock_res).contains("\"unlocked\":true")
+        let unlocked_edit = http.call(
+            http.Method.Post,
+            "/api/copy",
+            "",
+            "{\"copyKey\":\"FieldTaskCopy.tasksTitle\",\"text\":\"Unlocked Tasks\",\"lock\":false}",
+        )
+        assert unlocked_edit.status == 200u16
+        assert response_body_text(unlocked_edit).contains("\"text\":\"Unlocked Tasks\"")
+
+        let delete_res = http.call(
+            http.Method.Post,
+            "/api/comments/delete",
+            "",
+            "{\"id\":\"${created_id}\"}",
+        )
+        assert delete_res.status == 200u16
+        assert response_body_text(delete_res).contains("\"deleted\":true")
+        assert response_body_text(http.call(http.Method.Get, "/api/comments")) == "[]"
+    }
+}

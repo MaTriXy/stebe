@@ -1,0 +1,315 @@
+/// Compiler-anchored spatial review comments persisted as JSONL (`comments.jsonl`).
+/// Every pin carries compiler semantic IDs plus optional commit SHA and agent-turn lineage.
+namespace stebe.viewer
+
+/// Closed lifecycle state for one spatial comment pin.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum CommentStatus {
+    @std.Json(rename: "open")
+    Open
+    @std.Json(rename: "resolved")
+    Resolved
+}
+
+/// One spatial comment anchored to compiler semantic IDs and canvas screen coordinates.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SpatialComment {
+    pub id: str,
+    @std.Json(rename: "screenSiteId")
+    pub screen_id: str,
+    pub state_id: str = "",
+    pub node_id: str = "",
+    pub x_pt: f64 = 0.0,
+    pub y_pt: f64 = 0.0,
+    pub body: str,
+    pub author: str = "human",
+    pub status: CommentStatus = CommentStatus.Open,
+    pub component_name: str = "",
+    pub control_id: str = "",
+    pub copy_key: str = "",
+    pub source_file: str = "",
+    pub source_line: u64 = 0u64,
+    pub build_id: str = "",
+    pub created_at_unix_ms: i64 = 0i64,
+    pub resolved_at_unix_ms: i64 = 0i64,
+    pub resolution_note: str = "",
+    pub commit_sha: str = "",
+    pub agent_turn: str = "",
+}
+
+/// Request body for creating one spatial comment (`POST /api/comments`).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CreateCommentRequest {
+    @std.Json(rename: "screenSiteId")
+    pub screen_site_id: str = "",
+    pub screen_id: str = "",
+    pub state_id: str = "",
+    pub node_id: str = "",
+    pub x_pt: f64 = 0.0,
+    pub y_pt: f64 = 0.0,
+    pub body: str = "",
+    pub author: str = "human",
+    pub component_name: str = "",
+    pub control_id: str = "",
+    pub copy_key: str = "",
+    pub source_file: str = "",
+    pub source_line: u64 = 0u64,
+    pub build_id: str = "",
+    pub commit_sha: str = "",
+    pub agent_turn: str = "",
+}
+
+/// Request body for resolving or reopening one comment (`POST /api/comments/resolve`).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResolveCommentRequest {
+    pub id: str,
+    pub resolved: bool = true,
+    pub resolution_note: str = "",
+}
+
+/// Request body for deleting one comment (`POST /api/comments/delete`).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DeleteCommentRequest {
+    pub id: str,
+}
+
+/// Closed outcome classification for comment mutations.
+@derive(Copy, Eq, Show)
+pub enum CommentStoreStatus {
+    Created
+    Resolved
+    Deleted
+    NotFound
+    Invalid,
+}
+
+/// Result of one comment append, resolve, or delete operation.
+pub struct CommentMutationOutcome {
+    pub status: CommentStoreStatus,
+    pub comment: Option<SpatialComment>,
+    pub deleted: bool,
+    pub message: str,
+}
+
+/// Directory holding review state outside `.stebe` source modules.
+pub fn review_state_dir(project_dir: str) -> str {
+    std.path.join(project_dir, ".stebe-review")
+}
+
+/// Path to the JSONL comment store (`<project>/.stebe-review/comments.jsonl`).
+pub fn comments_file_path(project_dir: str) -> str {
+    std.path.join(review_state_dir(project_dir), "comments.jsonl")
+}
+
+/// Read every spatial comment from `comments.jsonl` in file order.
+pub fn read_spatial_comments(project_dir: str) -> Vec<SpatialComment> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = comments_file_path(project_dir)
+    if !std.sys.Fs.exists(path)? {
+        return Vec.new<SpatialComment>()
+    }
+    let text = std.sys.Fs.read_text(path)?
+    let comments: Vec<SpatialComment> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let decoded: Option<SpatialComment> = try {
+            .Some(std.json.decode<SpatialComment>(trimmed)?)
+        } catch {
+            std.json.Bad { at: _ } => .None,
+        }
+        let .Some(comment) = decoded else {
+            fail std.Malformed { at: 0u64 }
+        }
+        comments.push(comment)
+    }
+    comments
+}
+
+fn encode_comments_jsonl(comments: Vec<SpatialComment>) -> str {
+    let out = std.bytes.Bytes.new()
+    for comment in comments {
+        out.push_str(std.json.encode(comment))
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+/// Write all comments as newline-delimited JSONL records.
+pub fn write_spatial_comments(project_dir: str, comments: Vec<SpatialComment>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = review_state_dir(project_dir)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(comments_file_path(project_dir), encode_comments_jsonl(comments))?
+}
+
+/// Append one compiler-anchored spatial comment and persist `comments.jsonl`.
+pub fn append_spatial_comment(
+    project_dir: str,
+    request: CreateCommentRequest,
+    now_ms: i64,
+) -> CommentMutationOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let resolved_screen_id = if !request.screen_site_id.trim().is_empty() {
+        request.screen_site_id.trim().clone()
+    } else {
+        request.screen_id.trim().clone()
+    }
+    let body = request.body.trim()
+    if resolved_screen_id.is_empty() || body.is_empty() {
+        return CommentMutationOutcome {
+            status: CommentStoreStatus.Invalid,
+            comment: .None,
+            deleted: false,
+            message: "comment requires a compiler screenSiteId/screenId and a non-empty body",
+        }
+    }
+    let comments = read_spatial_comments(project_dir)?
+    let candidate = comments.len() + 1u64
+    let id = "c-${now_ms}-${candidate}"
+    let searching = true
+    while searching {
+        let collision = false
+        for existing in comments {
+            if existing.id == id {
+                collision = true
+            }
+        }
+        if collision {
+            candidate = candidate + 1u64
+            id = "c-${now_ms}-${candidate}"
+        } else {
+            searching = false
+        }
+    }
+    let author = if request.author.trim().is_empty() { "human" } else { request.author.trim().clone() }
+    let comment = SpatialComment {
+        id: id,
+        screen_id: resolved_screen_id,
+        state_id: request.state_id.trim().clone(),
+        node_id: request.node_id.trim().clone(),
+        x_pt: request.x_pt,
+        y_pt: request.y_pt,
+        body: body.clone(),
+        author: author,
+        status: CommentStatus.Open,
+        component_name: request.component_name.clone(),
+        control_id: request.control_id.clone(),
+        copy_key: request.copy_key.clone(),
+        source_file: request.source_file.clone(),
+        source_line: request.source_line,
+        build_id: request.build_id.clone(),
+        created_at_unix_ms: now_ms,
+        resolved_at_unix_ms: 0i64,
+        resolution_note: "",
+        commit_sha: request.commit_sha.trim().clone(),
+        agent_turn: request.agent_turn.trim().clone(),
+    }
+    comments.push(comment.clone())
+    write_spatial_comments(project_dir, comments)?
+    CommentMutationOutcome {
+        status: CommentStoreStatus.Created,
+        comment: .Some(comment),
+        deleted: false,
+        message: "",
+    }
+}
+
+/// Resolve or reopen one spatial comment by ID.
+pub fn resolve_spatial_comment(
+    project_dir: str,
+    request: ResolveCommentRequest,
+    now_ms: i64,
+) -> CommentMutationOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let comments = read_spatial_comments(project_dir)?
+    let found: Option<SpatialComment> = .None
+    for i in 0..comments.len() {
+        if comments[i].id == request.id {
+            comments[i].status = if request.resolved { CommentStatus.Resolved } else { CommentStatus.Open }
+            comments[i].resolved_at_unix_ms = if request.resolved { now_ms } else { 0i64 }
+            comments[i].resolution_note = request.resolution_note.trim().clone()
+            found = .Some(comments[i].clone())
+            break
+        }
+    }
+    let .Some(updated) = found else {
+        return CommentMutationOutcome {
+            status: CommentStoreStatus.NotFound,
+            comment: .None,
+            deleted: false,
+            message: "unknown comment `${request.id}`",
+        }
+    }
+    write_spatial_comments(project_dir, comments)?
+    CommentMutationOutcome {
+        status: CommentStoreStatus.Resolved,
+        comment: .Some(updated),
+        deleted: false,
+        message: "",
+    }
+}
+
+/// Delete one spatial comment by ID; returns whether it existed.
+pub fn delete_spatial_comment(
+    project_dir: str,
+    id: str,
+) -> CommentMutationOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let comments = read_spatial_comments(project_dir)?
+    let next: Vec<SpatialComment> = []
+    let removed = false
+    for comment in comments {
+        if comment.id == id {
+            removed = true
+        } else {
+            next.push(comment.clone())
+        }
+    }
+    if removed {
+        write_spatial_comments(project_dir, next)?
+    }
+    CommentMutationOutcome {
+        status: if removed { CommentStoreStatus.Deleted } else { CommentStoreStatus.NotFound },
+        comment: .None,
+        deleted: removed,
+        message: if removed { "" } else { "unknown comment `${id}`" },
+    }
+}
+
+/// Canvas-compatible alias for reading comments.
+pub fn load_comments(project_dir: str) -> Vec<SpatialComment> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let comments = read_spatial_comments(project_dir)?
+    comments
+}
+
+/// Canvas-compatible alias for appending a comment.
+pub fn add_comment(
+    project_dir: str,
+    request: CreateCommentRequest,
+    now_ms: i64,
+) -> CommentMutationOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let outcome = append_spatial_comment(project_dir, request, now_ms)?
+    outcome
+}
+
+/// Canvas-compatible alias for resolving a comment.
+pub fn resolve_comment(
+    project_dir: str,
+    request: ResolveCommentRequest,
+    now_ms: i64,
+) -> CommentMutationOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let outcome = resolve_spatial_comment(project_dir, request, now_ms)?
+    outcome
+}
+
+/// Canvas-compatible alias for deleting a comment.
+pub fn delete_comment(
+    project_dir: str,
+    id: str,
+) -> CommentMutationOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let outcome = delete_spatial_comment(project_dir, id)?
+    outcome
+}

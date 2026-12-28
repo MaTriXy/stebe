@@ -1,0 +1,1097 @@
+/// Compiler-derived whole-application screen graph and semantic before/after diff.
+/// Consumes only `stebe.core.Program` HIR and `stebe.verify.derive_reachable_witnesses`.
+namespace stebe.viewer
+
+/// Source location projected from compiler spans for viewer navigation.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CompilerSourceLocation {
+    pub file: str
+    pub line: u64
+    pub column: u64
+}
+
+/// Closed transition classification derived from TORSM effects.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum TransitionKindRecord {
+    Stay
+    Become
+    Push
+    Pop
+    ResetToRoot
+    Return
+    PresentSheet
+    PresentAlert
+    PresentDialog
+    PresentPopover
+    PresentFullScreenCover
+    Call
+    Notify
+    DiscardDraft
+}
+
+/// Closed presentation style classification projected from HIR presentations.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum TokenAxisRecord {
+    Color
+    Surface
+    TypeStyle
+    Space
+    Radius
+    Stroke
+    HitTarget
+    Motion
+    Icon
+}
+
+/// Closed guarantee obligation classification.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum GuaranteeKindRecord {
+    Offers
+    Shows
+    Preserves
+    Enters
+}
+
+/// Closed guarantee access mode classification.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum AccessModeRecord {
+    Direct
+    Menu
+    Swipe
+    Shortcut
+}
+
+/// Compiler-derived stacked screen state for one screenflow state.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StackedStateRecord {
+    pub screen_site_id: str,
+    pub flow_name: str,
+    pub state_name: str,
+    pub state_id: str,
+    pub display_title: str,
+    pub is_initial: bool,
+    pub is_terminal: bool,
+    pub rendered_view: Option<str>,
+    pub world_name: str,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived screen site grouping one rendered view and its stacked states.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ScreenRecord {
+    pub screen_site_id: str,
+    pub screen_id: str,
+    pub display_title: str,
+    pub flow_name: str,
+    pub state_ids: Vec<str>,
+    pub view_name: Option<str>,
+    pub world_name: str,
+    pub is_covered: bool,
+    pub used_copy_symbols: Vec<str>,
+    pub used_design_tokens: Vec<str>,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived TORSM transition edge between screen sites.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TransitionRecord {
+    pub edge_id: str,
+    pub source_flow: str,
+    pub source_state_id: str,
+    pub source_screen_site_id: str,
+    pub trigger_event: str,
+    pub is_user_controlled: bool,
+    pub transition_kind: TransitionKindRecord,
+    pub target_flow: Option<str>,
+    pub target_state_id: Option<str>,
+    pub target_screen_site_id: Option<str>,
+    pub store_name: Option<str>,
+    pub operation_name: Option<str>,
+    pub handled_failures: Vec<str>,
+    pub has_wildcard_err: bool,
+    pub has_cancel_arm: bool,
+    pub draft_name: Option<str>,
+    pub return_value: Option<str>,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived copy key record with its deck, template, and parameter names.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CopyKeyRecord {
+    pub copy_key: str,
+    pub deck: str,
+    pub key: str,
+    pub template: str,
+    pub plural_one: Option<str>,
+    pub plural_other: Option<str>,
+    pub params: Vec<str>,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived design-system token record.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DesignTokenRecord {
+    pub token_key: str,
+    pub design_system: str,
+    pub name: str,
+    pub axis: TokenAxisRecord,
+    pub value: str,
+    pub dark_value: Option<str>,
+    pub reduced_motion: Option<str>,
+    pub numeric_value: Option<i64>,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived reusable visual style record.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ViewStyleRecord {
+    pub view_style_key: str,
+    pub name: str,
+    pub module: str,
+    pub type_token: Option<str>,
+    pub color_token: Option<str>,
+    pub fill_token: Option<str>,
+    pub radius_token: Option<str>,
+    pub min_hit_token: Option<str>,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived provider binding inside an appworld.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderBindingRecord {
+    pub interface_name: str,
+    pub provider_name: str,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived deterministic appworld record.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AppWorldRecord {
+    pub world_key: str,
+    pub application: str,
+    pub world_name: str,
+    pub parent_world: Option<str>,
+    pub seed_name: Option<str>,
+    pub providers: Vec<ProviderBindingRecord>,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived guarantee clause record.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GuaranteeClauseRecord {
+    pub kind: GuaranteeKindRecord,
+    pub scope_flow: str,
+    pub scope_state: Option<str>,
+    pub subject: str,
+    pub access_mode: AccessModeRecord,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived declarative product guarantee record.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GuaranteeRecord {
+    pub guarantee_key: str,
+    pub name: str,
+    pub module: str,
+    pub clauses: Vec<GuaranteeClauseRecord>,
+    pub source: CompilerSourceLocation,
+}
+
+/// Compiler-derived reachable witness mapping one state to its concrete appworld.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WitnessRecord {
+    pub flow_name: str,
+    pub state_name: str,
+    pub view_name: Option<str>,
+    pub world_name: str,
+    pub is_covered: bool,
+}
+
+/// Compiler-derived offered control/event projection for one view.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct OfferedControlRecord {
+    pub control_key: str,
+    pub module: str,
+    pub view_name: str,
+    pub event_name: str,
+    pub control_names: Vec<str>,
+    pub source: CompilerSourceLocation,
+}
+
+/// Whole-application compiler-derived graph served at `/api/graph`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ApplicationScreenGraph {
+    pub schema_version: u64,
+    pub app_identifier: str,
+    pub build_id: str,
+    pub semantic_digest: str,
+    pub entry_screen_site_id: str,
+    pub screens: Vec<ScreenRecord>,
+    pub stacked_states: Vec<StackedStateRecord>,
+    pub transitions: Vec<TransitionRecord>,
+    pub copy_keys: Vec<CopyKeyRecord>,
+    pub design_tokens: Vec<DesignTokenRecord>,
+    pub view_styles: Vec<ViewStyleRecord>,
+    pub app_worlds: Vec<AppWorldRecord>,
+    pub guarantees: Vec<GuaranteeRecord>,
+    pub witnesses: Vec<WitnessRecord>,
+    pub offered_controls: Vec<OfferedControlRecord>,
+}
+
+/// One changed semantic entry with canonical before and after signatures.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SemanticChangeRecord {
+    pub key: str,
+    pub before: str,
+    pub after: str,
+}
+
+/// Compiler-derived semantic before/after diff across screens, transitions, controls, copy, and tokens.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SemanticDiffReport {
+    pub changed: bool,
+    pub before_digest: str,
+    pub after_digest: str,
+    pub added_screens: Vec<str>,
+    pub removed_screens: Vec<str>,
+    pub changed_screens: Vec<SemanticChangeRecord>,
+    pub added_transitions: Vec<str>,
+    pub removed_transitions: Vec<str>,
+    pub changed_transitions: Vec<SemanticChangeRecord>,
+    pub added_controls: Vec<str>,
+    pub removed_controls: Vec<str>,
+    pub changed_controls: Vec<SemanticChangeRecord>,
+    pub added_copy_keys: Vec<str>,
+    pub removed_copy_keys: Vec<str>,
+    pub changed_copy_keys: Vec<SemanticChangeRecord>,
+    pub added_design_tokens: Vec<str>,
+    pub removed_design_tokens: Vec<str>,
+    pub changed_design_tokens: Vec<SemanticChangeRecord>,
+}
+
+/// Internal view usage projection collected in one HIR walk.
+struct ViewUsageRecord {
+    copy_symbols: Vec<str>,
+    token_names: Vec<str>,
+}
+
+/// Internal state lookup row used to resolve transition destinations.
+struct StateLookupRecord {
+    flow_name: str,
+    state_name: str,
+    view_name: Option<str>,
+    is_initial: bool,
+    is_terminal: bool,
+    span: stebe.core.SpanId,
+}
+
+/// Resolve a compiler span into a file/line/column location.
+pub fn locate_source(program: stebe.core.Program, span_id: stebe.core.SpanId) -> CompilerSourceLocation {
+    let span = program.spans.get(span_id)
+    let fidx = span.file.raw.to_u64()
+    let file = if fidx < program.file_paths.len() { program.file_paths[fidx].clone() } else { "<unknown>" }
+    let lc = if fidx < program.line_indices.len() {
+        program.line_indices[fidx].line_col(span.start)
+    } else {
+        stebe.core.LineCol { line: 1u32, column: 1u32 }
+    }
+    CompilerSourceLocation {
+        file: file,
+        line: lc.line.to_u64(),
+        column: lc.column.to_u64(),
+    }
+}
+
+fn append_value_reference(value: stebe.core.ViewValueExpr, mut out: Vec<str>) {
+    match value {
+        stebe.core.ViewValueExpr.Ident { name, .. } => { out.push(name.clone()) },
+        stebe.core.ViewValueExpr.MemberPath { segments, .. } => {
+            out.push(std.text.join(segments, "."))
+        },
+        stebe.core.ViewValueExpr.DotShorthand { name, .. } => { out.push(name.clone()) },
+        stebe.core.ViewValueExpr.BindingPath { segments, .. } => {
+            out.push(std.text.join(segments, "."))
+        },
+        stebe.core.ViewValueExpr.Call { callee, args, .. } => {
+            out.push(std.text.join(callee, "."))
+            for arg in args {
+                append_value_reference(arg.value, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn append_node_reference(node: stebe.core.ViewExpr, mut out: Vec<str>) {
+    match node {
+        stebe.core.ViewExpr.Control { name, args, modifiers, .. } => {
+            out.push(name.clone())
+            for arg in args {
+                append_value_reference(arg.value, mut out)
+            }
+            for modifier in modifiers {
+                for arg in modifier.args {
+                    append_value_reference(arg.value, mut out)
+                }
+            }
+        },
+        stebe.core.ViewExpr.If { condition, .. } => {
+            append_value_reference(condition, mut out)
+        },
+        stebe.core.ViewExpr.Switch { subject, .. } => {
+            append_value_reference(subject, mut out)
+        },
+        stebe.core.ViewExpr.ForEach { collection, id_keypath, .. } => {
+            append_value_reference(collection, mut out)
+            if id_keypath is .Some(kp) {
+                append_value_reference(kp, mut out)
+            }
+        },
+        stebe.core.ViewExpr.Hole { .. } => {},
+    }
+}
+
+fn collect_view_references(view: stebe.core.ViewDecl) -> Vec<str> {
+    let refs: Vec<str> = []
+    for node in view.body {
+        stebe.core.walk_view_expr(node, |n| { append_node_reference(n, mut refs) })
+    }
+    refs
+}
+
+fn push_unique(mut items: Vec<str>, value: str) {
+    if !items.contains(value) {
+        items.push(value.clone())
+    }
+}
+
+fn token_axis_record(category: stebe.core.TokenCategory) -> TokenAxisRecord {
+    match category {
+        stebe.core.TokenCategory.Color => TokenAxisRecord.Color,
+        stebe.core.TokenCategory.Surface => TokenAxisRecord.Surface,
+        stebe.core.TokenCategory.TypeStyle => TokenAxisRecord.TypeStyle,
+        stebe.core.TokenCategory.Space => TokenAxisRecord.Space,
+        stebe.core.TokenCategory.Radius => TokenAxisRecord.Radius,
+        stebe.core.TokenCategory.Stroke => TokenAxisRecord.Stroke,
+        stebe.core.TokenCategory.HitTarget => TokenAxisRecord.HitTarget,
+        stebe.core.TokenCategory.Motion => TokenAxisRecord.Motion,
+        stebe.core.TokenCategory.Icon => TokenAxisRecord.Icon,
+    }
+}
+
+fn token_axis_label(axis: TokenAxisRecord) -> str {
+    match axis {
+        TokenAxisRecord.Color => "color",
+        TokenAxisRecord.Surface => "surface",
+        TokenAxisRecord.TypeStyle => "type",
+        TokenAxisRecord.Space => "space",
+        TokenAxisRecord.Radius => "radius",
+        TokenAxisRecord.Stroke => "stroke",
+        TokenAxisRecord.HitTarget => "hitTarget",
+        TokenAxisRecord.Motion => "motion",
+        TokenAxisRecord.Icon => "icon",
+    }
+}
+
+fn guarantee_kind_record(kind: stebe.core.GuaranteeKind) -> GuaranteeKindRecord {
+    match kind {
+        stebe.core.GuaranteeKind.Offers => GuaranteeKindRecord.Offers,
+        stebe.core.GuaranteeKind.Shows => GuaranteeKindRecord.Shows,
+        stebe.core.GuaranteeKind.Preserves => GuaranteeKindRecord.Preserves,
+        stebe.core.GuaranteeKind.Enters => GuaranteeKindRecord.Enters,
+    }
+}
+
+fn guarantee_kind_label(kind: GuaranteeKindRecord) -> str {
+    match kind {
+        GuaranteeKindRecord.Offers => "offers",
+        GuaranteeKindRecord.Shows => "shows",
+        GuaranteeKindRecord.Preserves => "preserves",
+        GuaranteeKindRecord.Enters => "enters",
+    }
+}
+
+fn access_mode_record(mode: stebe.core.AccessMode) -> AccessModeRecord {
+    match mode {
+        stebe.core.AccessMode.Direct => AccessModeRecord.Direct,
+        stebe.core.AccessMode.Menu => AccessModeRecord.Menu,
+        stebe.core.AccessMode.Swipe => AccessModeRecord.Swipe,
+        stebe.core.AccessMode.Shortcut => AccessModeRecord.Shortcut,
+    }
+}
+
+fn access_mode_label(mode: AccessModeRecord) -> str {
+    match mode {
+        AccessModeRecord.Direct => "direct",
+        AccessModeRecord.Menu => "menu",
+        AccessModeRecord.Swipe => "swipe",
+        AccessModeRecord.Shortcut => "shortcut",
+    }
+}
+
+fn presentation_kind_record(style: stebe.core.PresentationStyle) -> TransitionKindRecord {
+    match style {
+        stebe.core.PresentationStyle.Sheet => TransitionKindRecord.PresentSheet,
+        stebe.core.PresentationStyle.Alert => TransitionKindRecord.PresentAlert,
+        stebe.core.PresentationStyle.Dialog => TransitionKindRecord.PresentDialog,
+        stebe.core.PresentationStyle.Popover => TransitionKindRecord.PresentPopover,
+        stebe.core.PresentationStyle.FullScreenCover => TransitionKindRecord.PresentFullScreenCover,
+    }
+}
+
+fn transition_kind_label(kind: TransitionKindRecord) -> str {
+    match kind {
+        TransitionKindRecord.Stay => "stay",
+        TransitionKindRecord.Become => "become",
+        TransitionKindRecord.Push => "push",
+        TransitionKindRecord.Pop => "pop",
+        TransitionKindRecord.ResetToRoot => "resetToRoot",
+        TransitionKindRecord.Return => "return",
+        TransitionKindRecord.PresentSheet => "presentSheet",
+        TransitionKindRecord.PresentAlert => "presentAlert",
+        TransitionKindRecord.PresentDialog => "presentDialog",
+        TransitionKindRecord.PresentPopover => "presentPopover",
+        TransitionKindRecord.PresentFullScreenCover => "presentFullScreenCover",
+        TransitionKindRecord.Call => "call",
+        TransitionKindRecord.Notify => "notify",
+        TransitionKindRecord.DiscardDraft => "discardDraft",
+    }
+}
+
+fn collect_offered_controls(program: stebe.core.Program) -> Vec<OfferedControlRecord> {
+    let records: Vec<OfferedControlRecord> = []
+    for m in program.modules {
+        for v in m.views {
+            let declared_events: Vec<str> = []
+            for ev in v.emits {
+                push_unique(mut declared_events, ev.name)
+            }
+            let body_events: Vec<str> = []
+            let control_names_by_event = Map.new<str, Vec<str>>()
+            for node in v.body {
+                stebe.core.walk_view_expr(node, |n| {
+                    match n {
+                        stebe.core.ViewExpr.Control { name, emits_event, .. } => {
+                            if emits_event is .Some(ev) {
+                                push_unique(mut body_events, ev.clone())
+                                let existing = control_names_by_event.lookup(ev.clone()) ?? Vec.new<str>()
+                                push_unique(mut existing, name)
+                                control_names_by_event.insert(ev.clone(), existing)
+                            }
+                        },
+                        _ => {},
+                    }
+                })
+            }
+            let all_events: Vec<str> = []
+            for ev in declared_events {
+                push_unique(mut all_events, ev)
+            }
+            for ev in body_events {
+                push_unique(mut all_events, ev)
+            }
+            all_events.sort()
+            let source = locate_source(program, v.span)
+            for ev in all_events {
+                let names = control_names_by_event.lookup(ev.clone()) ?? Vec.new<str>()
+                names.sort()
+                records.push(OfferedControlRecord {
+                    control_key: "${m.name}.${v.name}.${ev}",
+                    module: m.name.clone(),
+                    view_name: v.name.clone(),
+                    event_name: ev.clone(),
+                    control_names: names,
+                    source: source.clone(),
+                })
+            }
+        }
+    }
+    records
+}
+
+/// Derive the whole-application screen graph directly from compiler HIR and reachable witnesses.
+pub fn derive_application_screen_graph(program: stebe.core.Program) -> ApplicationScreenGraph {
+    let copy_key_set = Set.new<str>()
+    let token_key_set = Set.new<str>()
+
+    for m in program.modules {
+        for cd in m.copy_decks {
+            for entry in cd.entries {
+                copy_key_set.insert("${cd.name}.${entry.key}")
+            }
+        }
+        for ds in m.design_systems {
+            for entry in ds.entries {
+                token_key_set.insert("${ds.name}.${entry.name}")
+            }
+        }
+    }
+
+    let view_usage_map = Map.new<str, ViewUsageRecord>()
+    for m in program.modules {
+        for v in m.views {
+            let refs = collect_view_references(v)
+            let usage = ViewUsageRecord {
+                copy_symbols: [],
+                token_names: [],
+            }
+            for r in refs {
+                if copy_key_set.contains(r.clone()) {
+                    push_unique(mut usage.copy_symbols, r)
+                }
+                if token_key_set.contains(r.clone()) {
+                    push_unique(mut usage.token_names, r)
+                }
+            }
+            usage.copy_symbols.sort()
+            usage.token_names.sort()
+            view_usage_map.insert(v.name.clone(), usage)
+        }
+    }
+
+    let state_lookup = Map.new<str, StateLookupRecord>()
+    let flow_initial_state = Map.new<str, str>()
+    for m in program.modules {
+        for sf in m.screenflows {
+            for st in sf.states {
+                let state_id = "${sf.name}.${st.name}"
+                let record = StateLookupRecord {
+                    flow_name: sf.name.clone(),
+                    state_name: st.name.clone(),
+                    view_name: st.rendered_view.clone(),
+                    is_initial: st.is_initial,
+                    is_terminal: st.is_terminal,
+                    span: st.span,
+                }
+                state_lookup.insert(state_id.clone(), record)
+                if st.is_initial {
+                    flow_initial_state.insert(sf.name.clone(), st.name.clone())
+                }
+            }
+        }
+    }
+
+    let witnesses = stebe.verify.derive_reachable_witnesses(program)
+    let stacked_states: Vec<StackedStateRecord> = []
+    let screens: Vec<ScreenRecord> = []
+    let screen_index = Map.new<str, u64>()
+    let state_screen_map = Map.new<str, str>()
+
+    for witness in witnesses {
+        let state_id = "${witness.flow_name}.${witness.state_name}"
+        let screen_site_id = if witness.view_name is .Some(vn) { vn.clone() } else { state_id.clone() }
+        state_screen_map.insert(state_id.clone(), screen_site_id.clone())
+        let lookup_opt = state_lookup.lookup(state_id.clone())
+        let is_initial = if lookup_opt is .Some(row) { row.is_initial } else { false }
+        let is_terminal = if lookup_opt is .Some(row) { row.is_terminal } else { false }
+        let rendered_view = witness.view_name.clone()
+        let state_source = if lookup_opt is .Some(row) {
+            locate_source(program, row.span)
+        } else {
+            CompilerSourceLocation { file: "", line: 0u64, column: 0u64 }
+        }
+
+        // Screen site grouping is keyed by the rendered view (or flow.state when no view exists).
+        let existing_idx_opt = screen_index.lookup(screen_site_id.clone())
+        if existing_idx_opt is .Some(idx) {
+            if witness.is_covered {
+                screens[idx].is_covered = true
+            }
+            if !screens[idx].state_ids.contains(state_id.clone()) {
+                screens[idx].state_ids.push(state_id.clone())
+            }
+        } else {
+            let usage_opt: Option<ViewUsageRecord> = if witness.view_name is .Some(vn) { view_usage_map.lookup(vn.clone()) } else { Option.None }
+            let copy_symbols = if usage_opt is .Some(usage) { usage.copy_symbols.clone() } else { Vec.new<str>() }
+            let token_names = if usage_opt is .Some(usage) { usage.token_names.clone() } else { Vec.new<str>() }
+            let display_title = if witness.view_name is .Some(vn) { vn.clone() } else { state_id.clone() }
+            let state_ids_vec: Vec<str> = []
+            state_ids_vec.push(state_id.clone())
+            screen_index.insert(screen_site_id.clone(), screens.len())
+            screens.push(ScreenRecord {
+                screen_site_id: screen_site_id.clone(),
+                screen_id: state_id.clone(),
+                display_title: display_title,
+                flow_name: witness.flow_name.clone(),
+                state_ids: state_ids_vec,
+                view_name: witness.view_name.clone(),
+                world_name: witness.world_name.clone(),
+                is_covered: witness.is_covered,
+                used_copy_symbols: copy_symbols,
+                used_design_tokens: token_names,
+                source: CompilerSourceLocation { file: "", line: 0u64, column: 0u64 },
+            })
+        }
+
+        // Stacked state record is always derived from the same reachable witness.
+        stacked_states.push(StackedStateRecord {
+            screen_site_id: screen_site_id.clone(),
+            flow_name: witness.flow_name.clone(),
+            state_name: witness.state_name.clone(),
+            state_id: state_id.clone(),
+            display_title: witness.state_name.clone(),
+            is_initial: is_initial,
+            is_terminal: is_terminal,
+            rendered_view: rendered_view,
+            world_name: witness.world_name.clone(),
+            source: state_source.clone(),
+        })
+    }
+
+    // Populate spans/locations directly from HIR now that screen grouping is built.
+    for m in program.modules {
+        for v in m.views {
+            if screen_index.lookup(v.name.clone()) is .Some(idx) {
+                screens[idx].source = locate_source(program, v.span)
+            }
+        }
+    }
+
+    let flow_initial_screen = Map.new<str, str>()
+    for flow_name in flow_initial_state.keys_view() {
+        let initial_state = flow_initial_state.get_str(flow_name.clone()) ?? ""
+        let state_id = "${flow_name}.${initial_state}"
+        let screen_id = state_screen_map.lookup(state_id.clone()) ?? state_id
+        flow_initial_screen.insert(flow_name.clone(), screen_id)
+    }
+
+    let transitions: Vec<TransitionRecord> = []
+    for m in program.modules {
+        for sf in m.screenflows {
+            for st in sf.states {
+                let source_state_id = "${sf.name}.${st.name}"
+                let source_screen_site_id = state_screen_map.lookup(source_state_id.clone()) ?? st.name.clone()
+                let ti: u64 = 0u64
+                for tr in st.transitions {
+                    let edge_id = "${source_state_id}.${tr.trigger_event}.${ti}"
+                    ti = ti + 1u64
+                    let kind = TransitionKindRecord.Stay
+                    let target_flow: Option<str> = .None
+                    let target_state_id: Option<str> = .None
+                    let target_screen_site_id: Option<str> = .None
+                    let store_name: Option<str> = .None
+                    let operation_name: Option<str> = .None
+                    let handled_failures: Vec<str> = []
+                    let has_wildcard_err = false
+                    let has_cancel_arm = false
+                    let draft_name: Option<str> = .None
+                    let return_value: Option<str> = .None
+
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Stay => { kind = TransitionKindRecord.Stay },
+                        stebe.core.TransitionEffect.Become { target_state } => {
+                            kind = TransitionKindRecord.Become
+                            let target_id = "${sf.name}.${target_state}"
+                            target_flow = .Some(sf.name.clone())
+                            target_state_id = .Some(target_id.clone())
+                            target_screen_site_id = state_screen_map.lookup(target_id.clone())
+                        },
+                        stebe.core.TransitionEffect.Push { child_flow } => {
+                            kind = TransitionKindRecord.Push
+                            target_flow = .Some(child_flow.clone())
+                            let init_state = flow_initial_state.lookup(child_flow.clone()) ?? ""
+                            if !init_state.is_empty() {
+                                target_state_id = .Some(init_state.clone())
+                            }
+                            target_screen_site_id = flow_initial_screen.lookup(child_flow.clone())
+                        },
+                        stebe.core.TransitionEffect.Pop => { kind = TransitionKindRecord.Pop },
+                        stebe.core.TransitionEffect.ResetToRoot => { kind = TransitionKindRecord.ResetToRoot },
+                        stebe.core.TransitionEffect.Return { value } => {
+                            kind = TransitionKindRecord.Return
+                            return_value = value.clone()
+                        },
+                        stebe.core.TransitionEffect.Present { style, child_flow, has_cancel_arm: cancel } => {
+                            kind = presentation_kind_record(style)
+                            target_flow = .Some(child_flow.clone())
+                            let init_state = flow_initial_state.lookup(child_flow.clone()) ?? ""
+                            if !init_state.is_empty() {
+                                target_state_id = .Some(init_state.clone())
+                            }
+                            target_screen_site_id = flow_initial_screen.lookup(child_flow.clone())
+                            has_cancel_arm = cancel
+                        },
+                        stebe.core.TransitionEffect.Call { store_name: sn, operation_name: on, ok_target, handled_failures: failures, has_wildcard_err: wildcard } => {
+                            kind = TransitionKindRecord.Call
+                            store_name = .Some(sn.clone())
+                            operation_name = .Some(on.clone())
+                            let target_id = "${sf.name}.${ok_target}"
+                            target_flow = .Some(sf.name.clone())
+                            target_state_id = .Some(target_id.clone())
+                            target_screen_site_id = state_screen_map.lookup(target_id.clone())
+                            for f in failures {
+                                handled_failures.push(f.clone())
+                            }
+                            has_wildcard_err = wildcard
+                        },
+                        stebe.core.TransitionEffect.Notify { child_flow } => {
+                            kind = TransitionKindRecord.Notify
+                            target_flow = .Some(child_flow.clone())
+                            let init_state = flow_initial_state.lookup(child_flow.clone()) ?? ""
+                            if !init_state.is_empty() {
+                                target_state_id = .Some(init_state.clone())
+                            }
+                            target_screen_site_id = flow_initial_screen.lookup(child_flow.clone())
+                        },
+                        stebe.core.TransitionEffect.DiscardDraft { draft_name: dn, next_state } => {
+                            kind = TransitionKindRecord.DiscardDraft
+                            draft_name = .Some(dn.clone())
+                            if next_state is .Some(ns) {
+                                let target_id = "${sf.name}.${ns}"
+                                target_flow = .Some(sf.name.clone())
+                                target_state_id = .Some(target_id.clone())
+                                target_screen_site_id = state_screen_map.lookup(target_id.clone())
+                            }
+                        },
+                    }
+
+                    transitions.push(TransitionRecord {
+                        edge_id: edge_id,
+                        source_flow: sf.name.clone(),
+                        source_state_id: source_state_id.clone(),
+                        source_screen_site_id: source_screen_site_id.clone(),
+                        trigger_event: tr.trigger_event.clone(),
+                        is_user_controlled: tr.is_user_controlled,
+                        transition_kind: kind,
+                        target_flow: target_flow,
+                        target_state_id: target_state_id,
+                        target_screen_site_id: target_screen_site_id,
+                        store_name: store_name,
+                        operation_name: operation_name,
+                        handled_failures: handled_failures,
+                        has_wildcard_err: has_wildcard_err,
+                        has_cancel_arm: has_cancel_arm,
+                        draft_name: draft_name,
+                        return_value: return_value,
+                        source: locate_source(program, tr.span),
+                    })
+                }
+            }
+        }
+    }
+
+    let copy_keys: Vec<CopyKeyRecord> = []
+    let design_tokens: Vec<DesignTokenRecord> = []
+    let view_styles: Vec<ViewStyleRecord> = []
+    let app_worlds: Vec<AppWorldRecord> = []
+    let guarantees: Vec<GuaranteeRecord> = []
+
+    for m in program.modules {
+        for cd in m.copy_decks {
+            for entry in cd.entries {
+                let params: Vec<str> = []
+                for p in entry.params {
+                    push_unique(mut params, p.name)
+                }
+                copy_keys.push(CopyKeyRecord {
+                    copy_key: "${cd.name}.${entry.key}",
+                    deck: cd.name.clone(),
+                    key: entry.key.clone(),
+                    template: entry.template.clone(),
+                    plural_one: entry.plural_one.clone(),
+                    plural_other: entry.plural_other.clone(),
+                    params: params,
+                    source: locate_source(program, entry.span),
+                })
+            }
+        }
+        for ds in m.design_systems {
+            for entry in ds.entries {
+                design_tokens.push(DesignTokenRecord {
+                    token_key: "${ds.name}.${entry.name}",
+                    design_system: ds.name.clone(),
+                    name: entry.name.clone(),
+                    axis: token_axis_record(entry.category),
+                    value: entry.primary_value.clone(),
+                    dark_value: entry.dark_value.clone(),
+                    reduced_motion: entry.reduced_motion.clone(),
+                    numeric_value: entry.numeric_value,
+                    source: locate_source(program, entry.span),
+                })
+            }
+        }
+        for vs in m.view_styles {
+            view_styles.push(ViewStyleRecord {
+                view_style_key: "${m.name}.${vs.name}",
+                name: vs.name.clone(),
+                module: m.name.clone(),
+                type_token: vs.type_token.clone(),
+                color_token: vs.color_token.clone(),
+                fill_token: vs.fill_token.clone(),
+                radius_token: vs.radius_token.clone(),
+                min_hit_token: vs.min_hit_token.clone(),
+                source: locate_source(program, vs.span),
+            })
+        }
+        for g in m.guarantees {
+            let clauses: Vec<GuaranteeClauseRecord> = []
+            for clause in g.clauses {
+                clauses.push(GuaranteeClauseRecord {
+                    kind: guarantee_kind_record(clause.kind),
+                    scope_flow: clause.scope_flow.clone(),
+                    scope_state: clause.scope_state.clone(),
+                    subject: clause.subject.clone(),
+                    access_mode: access_mode_record(clause.access_mode),
+                    source: locate_source(program, clause.span),
+                })
+            }
+            guarantees.push(GuaranteeRecord {
+                guarantee_key: "${m.name}.${g.name}",
+                name: g.name.clone(),
+                module: m.name.clone(),
+                clauses: clauses,
+                source: locate_source(program, g.span),
+            })
+        }
+        for app in m.applications {
+            for world in app.worlds {
+                let providers: Vec<ProviderBindingRecord> = []
+                for binding in world.providers {
+                    providers.push(ProviderBindingRecord {
+                        interface_name: binding.interface_name.clone(),
+                        provider_name: binding.provider_name.clone(),
+                        source: locate_source(program, binding.span),
+                    })
+                }
+                app_worlds.push(AppWorldRecord {
+                    world_key: "${app.name}.${world.name}",
+                    application: app.name.clone(),
+                    world_name: world.name.clone(),
+                    parent_world: world.parent_world.clone(),
+                    seed_name: world.seed_name.clone(),
+                    providers: providers,
+                    source: locate_source(program, world.span),
+                })
+            }
+        }
+    }
+
+    let witness_records: Vec<WitnessRecord> = []
+    for w in stebe.verify.derive_reachable_witnesses(program) {
+        witness_records.push(WitnessRecord {
+            flow_name: w.flow_name.clone(),
+            state_name: w.state_name.clone(),
+            view_name: w.view_name.clone(),
+            world_name: w.world_name.clone(),
+            is_covered: w.is_covered,
+        })
+    }
+
+    let offered_controls = collect_offered_controls(program)
+
+    // Entry screen site comes from the first application root flow's initial state.
+    let app_identifier = if !program.modules.is_empty() { program.modules[0].name.clone() } else { "stebe.application" }
+    let entry_screen_site_id = ""
+    for m in program.modules {
+        for app in m.applications {
+            app_identifier = app.name.clone()
+            if flow_initial_screen.lookup(app.root_flow.clone()) is .Some(site) {
+                entry_screen_site_id = site.clone()
+            }
+        }
+    }
+    if entry_screen_site_id.is_empty() {
+        if flow_initial_screen.len() > 0u64 {
+            for k in flow_initial_screen.keys_view() {
+                entry_screen_site_id = flow_initial_screen.get_str(k.clone()) ?? ""
+                break
+            }
+        } else if !screens.is_empty() {
+            entry_screen_site_id = screens[0].screen_site_id.clone()
+        }
+    }
+
+    ApplicationScreenGraph {
+        schema_version: 1u64,
+        app_identifier: app_identifier,
+        build_id: program.semantic_digest.to_hex(),
+        semantic_digest: program.semantic_digest.to_hex(),
+        entry_screen_site_id: entry_screen_site_id,
+        screens: screens,
+        stacked_states: stacked_states,
+        transitions: transitions,
+        copy_keys: copy_keys,
+        design_tokens: design_tokens,
+        view_styles: view_styles,
+        app_worlds: app_worlds,
+        guarantees: guarantees,
+        witnesses: witness_records,
+        offered_controls: offered_controls,
+    }
+}
+
+fn screen_signature(screen: ScreenRecord) -> str {
+    let state_ids = std.text.join(screen.state_ids, ",")
+    let copies = std.text.join(screen.used_copy_symbols, ",")
+    let tokens = std.text.join(screen.used_design_tokens, ",")
+    let view = screen.view_name ?? ""
+    "${screen.display_title}|${screen.flow_name}|${state_ids}|${view}|${screen.world_name}|${screen.is_covered}|${copies}|${tokens}"
+}
+
+fn transition_signature(t: TransitionRecord) -> str {
+    let failures = std.text.join(t.handled_failures, ",")
+    let kind = transition_kind_label(t.transition_kind)
+    let target_flow = t.target_flow ?? ""
+    let target_state = t.target_state_id ?? ""
+    let target_screen = t.target_screen_site_id ?? ""
+    let store = t.store_name ?? ""
+    let operation = t.operation_name ?? ""
+    let draft = t.draft_name ?? ""
+    let ret = t.return_value ?? ""
+    "${t.source_flow}|${t.source_state_id}|${t.source_screen_site_id}|${t.trigger_event}|${t.is_user_controlled}|${kind}|${target_flow}|${target_state}|${target_screen}|${store}|${operation}|${failures}|${t.has_wildcard_err}|${t.has_cancel_arm}|${draft}|${ret}"
+}
+
+fn control_signature(c: OfferedControlRecord) -> str {
+    let names = std.text.join(c.control_names, ",")
+    "${c.module}|${c.view_name}|${c.event_name}|${names}"
+}
+
+fn copy_signature(c: CopyKeyRecord) -> str {
+    let params = std.text.join(c.params, ",")
+    let one = c.plural_one ?? ""
+    let other = c.plural_other ?? ""
+    "${c.deck}|${c.key}|${c.template}|${one}|${other}|${params}"
+}
+
+fn token_signature(t: DesignTokenRecord) -> str {
+    let axis = token_axis_label(t.axis)
+    let dark = t.dark_value ?? ""
+    let reduced = t.reduced_motion ?? ""
+    let numeric = if t.numeric_value is .Some(n) { std.text.show(n) } else { "" }
+    "${t.design_system}|${t.name}|${axis}|${t.value}|${dark}|${reduced}|${numeric}"
+}
+
+fn screen_signature_map(graph: ApplicationScreenGraph) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for s in graph.screens {
+        out.insert(s.screen_site_id.clone(), screen_signature(s))
+    }
+    out
+}
+
+fn transition_signature_map(graph: ApplicationScreenGraph) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for t in graph.transitions {
+        out.insert(t.edge_id.clone(), transition_signature(t))
+    }
+    out
+}
+
+fn control_signature_map(graph: ApplicationScreenGraph) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for c in graph.offered_controls {
+        out.insert(c.control_key.clone(), control_signature(c))
+    }
+    out
+}
+
+fn copy_signature_map(graph: ApplicationScreenGraph) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for c in graph.copy_keys {
+        out.insert(c.copy_key.clone(), copy_signature(c))
+    }
+    out
+}
+
+fn token_signature_map(graph: ApplicationScreenGraph) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for t in graph.design_tokens {
+        out.insert(t.token_key.clone(), token_signature(t))
+    }
+    out
+}
+
+struct DiffSlices {
+    added: Vec<str>,
+    removed: Vec<str>,
+    changed: Vec<SemanticChangeRecord>,
+}
+
+fn diff_signature_maps(before: Map<str, str>, after: Map<str, str>) -> DiffSlices {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let changed: Vec<SemanticChangeRecord> = []
+    for key in after.keys_view() {
+        if !before.contains(key.clone()) {
+            added.push(key.clone())
+        }
+    }
+    for key in before.keys_view() {
+        if !after.contains(key.clone()) {
+            removed.push(key.clone())
+        } else {
+            let before_value = before.get_str(key.clone()) ?? ""
+            let after_value = after.get_str(key.clone()) ?? ""
+            if before_value != after_value {
+                changed.push(SemanticChangeRecord {
+                    key: key.clone(),
+                    before: before_value,
+                    after: after_value,
+                })
+            }
+        }
+    }
+    added.sort()
+    removed.sort()
+    DiffSlices { added: added, removed: removed, changed: changed }
+}
+
+/// Compare two compiled programs by compiler-derived screens, transitions, controls, copy, and tokens.
+pub fn compare_programs(before: stebe.core.Program, after: stebe.core.Program) -> SemanticDiffReport {
+    let before_graph = derive_application_screen_graph(before)
+    let after_graph = derive_application_screen_graph(after)
+
+    let screens_diff = diff_signature_maps(screen_signature_map(before_graph), screen_signature_map(after_graph))
+    let transitions_diff = diff_signature_maps(transition_signature_map(before_graph), transition_signature_map(after_graph))
+    let controls_diff = diff_signature_maps(control_signature_map(before_graph), control_signature_map(after_graph))
+    let copy_diff = diff_signature_maps(copy_signature_map(before_graph), copy_signature_map(after_graph))
+    let token_diff = diff_signature_maps(token_signature_map(before_graph), token_signature_map(after_graph))
+
+    let changed = before_graph.semantic_digest != after_graph.semantic_digest
+        || !screens_diff.added.is_empty() || !screens_diff.removed.is_empty() || !screens_diff.changed.is_empty()
+        || !transitions_diff.added.is_empty() || !transitions_diff.removed.is_empty() || !transitions_diff.changed.is_empty()
+        || !controls_diff.added.is_empty() || !controls_diff.removed.is_empty() || !controls_diff.changed.is_empty()
+        || !copy_diff.added.is_empty() || !copy_diff.removed.is_empty() || !copy_diff.changed.is_empty()
+        || !token_diff.added.is_empty() || !token_diff.removed.is_empty() || !token_diff.changed.is_empty()
+
+    SemanticDiffReport {
+        changed: changed,
+        before_digest: before_graph.semantic_digest.clone(),
+        after_digest: after_graph.semantic_digest.clone(),
+        added_screens: screens_diff.added,
+        removed_screens: screens_diff.removed,
+        changed_screens: screens_diff.changed,
+        added_transitions: transitions_diff.added,
+        removed_transitions: transitions_diff.removed,
+        changed_transitions: transitions_diff.changed,
+        added_controls: controls_diff.added,
+        removed_controls: controls_diff.removed,
+        changed_controls: controls_diff.changed,
+        added_copy_keys: copy_diff.added,
+        removed_copy_keys: copy_diff.removed,
+        changed_copy_keys: copy_diff.changed,
+        added_design_tokens: token_diff.added,
+        removed_design_tokens: token_diff.removed,
+        changed_design_tokens: token_diff.changed,
+    }
+}

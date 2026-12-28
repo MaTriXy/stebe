@@ -1,0 +1,676 @@
+/// Inline copy write-back through compiler `SourceSpan`s, git-tracked copy lock enforcement,
+/// and pure Blood Tier 0 `copy_catalog.json` hot-patch regeneration.
+namespace stebe.viewer
+
+/// Closed outcome classification for one inline copy edit request.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum CopyEditStatus {
+    Edited
+    Unchanged
+    LockedViolation
+    NotFound
+    InvalidKey
+    InvalidSource
+}
+
+/// One copy key projected for the canvas Copy drawer and inline lens.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CopyEntryInfo {
+    pub copy_key: str,
+    pub text: str,
+    pub file: str,
+    pub line: u64,
+    pub locked: bool,
+}
+
+/// Git-tracked copy lock manifest entry stored in `stebe.copy.locks.json`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CopyLockRecord {
+    pub copy_key: str,
+    pub text: str,
+    pub file: str = "",
+    pub locked_at_unix_ms: i64 = 0i64,
+}
+
+/// Request body for `/api/copy-edit` and `/api/copy`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EditCopyRequest {
+    pub copy_key: str,
+    pub text: str,
+    pub lock: bool = true,
+}
+
+/// Request body for `/api/copy/unlock`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UnlockCopyRequest {
+    pub copy_key: str,
+}
+
+/// Structured result of planning or applying an inline copy edit.
+pub struct CopyEditOutcome {
+    pub status: CopyEditStatus,
+    pub entry: Option<CopyEntryInfo>,
+    pub diagnostic: Option<stebe.core.Diagnostic>,
+    pub rewritten_source: Option<str>,
+    pub file_path: Option<str>,
+}
+
+/// Closed outcome classification for Tier 0 copy-catalog hot patching.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum CopyCatalogPatchStatus {
+    Patched
+    Unchanged
+    InvalidJson
+}
+
+/// Target deck/key/template triple for one Tier 0 copy-catalog patch.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CopyCatalogTarget {
+    pub deck: str,
+    pub key: str,
+    pub template: str,
+}
+
+/// Result of patching one template in `copy_catalog.json`.
+pub struct CopyCatalogPatchOutcome {
+    pub status: CopyCatalogPatchStatus,
+    pub changed: bool,
+    pub created_deck: bool,
+    pub created_key: bool,
+    pub previous: Option<str>,
+    pub deck: str,
+    pub key: str,
+    pub template: str,
+    pub catalog_json: Option<str>,
+    pub bytes_written: u64,
+}
+
+/// Parsed `copy_catalog.json` document with ordered decks and keys.
+@derive(std.Json)
+struct CopyCatalogDocument {
+    priv schema_version: u64,
+    priv decks: Map<str, Map<str, str>>,
+}
+
+/// Internal lookup of one copydeck entry and its exact source file/line.
+struct CopyEntryLookup {
+    copy_key: str,
+    deck_name: str,
+    entry_key: str,
+    template: str,
+    span: stebe.core.SourceSpan,
+    file_path: str,
+    line: u64,
+    column: u64,
+}
+
+/// Path to the git-tracked copy lock manifest in a project directory.
+pub fn copy_locks_path(project_dir: str) -> str {
+    std.path.join(project_dir, "stebe.copy.locks.json")
+}
+
+/// Load the git-tracked copy lock manifest (missing or empty manifest is no locks).
+pub fn load_copy_locks(project_dir: str) -> Vec<CopyLockRecord> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = copy_locks_path(project_dir)
+    if !std.sys.Fs.exists(path)? {
+        return Vec.new<CopyLockRecord>()
+    }
+    let text = std.sys.Fs.read_text(path)?
+    if text.trim().is_empty() {
+        return Vec.new<CopyLockRecord>()
+    }
+    let decoded = try {
+        std.json.decode<Vec<CopyLockRecord>>(text)?
+    } catch {
+        std.json.Bad { at: _ } => fail std.Malformed { at: 0u64 },
+    }
+    decoded
+}
+
+/// Persist the copy lock manifest as deterministic JSON.
+pub fn save_copy_locks(project_dir: str, locks: Vec<CopyLockRecord>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(project_dir)?
+    let encoded = std.json.encode(locks)
+    std.sys.write_text(copy_locks_path(project_dir), "${encoded}\n")?
+}
+
+/// Insert or replace one copy lock record.
+pub fn set_copy_lock(project_dir: str, record: CopyLockRecord) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let locks = load_copy_locks(project_dir)?
+    let updated = for i in 0..locks.len() {
+        if locks[i].copy_key == record.copy_key {
+            locks[i] = record.clone()
+            break true
+        }
+    } else { false }
+    if !updated {
+        locks.push(record.clone())
+    }
+    save_copy_locks(project_dir, locks)?
+}
+
+/// Remove one copy lock by key; returns whether a lock existed.
+pub fn remove_copy_lock(project_dir: str, copy_key: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let locks = load_copy_locks(project_dir)?
+    let next: Vec<CopyLockRecord> = []
+    let removed = false
+    for lock in locks {
+        if lock.copy_key == copy_key {
+            removed = true
+        } else {
+            next.push(lock.clone())
+        }
+    }
+    if removed {
+        save_copy_locks(project_dir, next)?
+    }
+    removed
+}
+
+fn lookup_copy_entry(program: stebe.core.Program, copy_key: str) -> Option<CopyEntryLookup> {
+    let parts = copy_key.split(".")
+    if parts.len() != 2u64 || parts[0].is_empty() || parts[1].is_empty() {
+        return .None
+    }
+    let deck_name = parts[0]
+    let entry_key = parts[1]
+    for m in program.modules {
+        for cd in m.copy_decks {
+            if cd.name != deck_name { continue }
+            for entry in cd.entries {
+                if entry.key == entry_key {
+                    let span = program.spans.get(entry.span)
+                    let fidx = span.file.raw.to_u64()
+                    let file_path = if fidx < program.file_paths.len() { program.file_paths[fidx].clone() } else { "" }
+                    let lc = if fidx < program.line_indices.len() {
+                        program.line_indices[fidx].line_col(span.start)
+                    } else {
+                        stebe.core.LineCol { line: 1u32, column: 1u32 }
+                    }
+                    return .Some(CopyEntryLookup {
+                        copy_key: copy_key.clone(),
+                        deck_name: cd.name.clone(),
+                        entry_key: entry.key.clone(),
+                        template: entry.template.clone(),
+                        span: span,
+                        file_path: file_path,
+                        line: lc.line.to_u64(),
+                        column: lc.column.to_u64(),
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn copy_entry_info(lookup: CopyEntryLookup, text: str, locked: bool) -> CopyEntryInfo {
+    CopyEntryInfo {
+        copy_key: lookup.copy_key.clone(),
+        text: text.clone(),
+        file: lookup.file_path.clone(),
+        line: lookup.line,
+        locked: locked,
+    }
+}
+
+fn is_locked_key(locks: Vec<CopyLockRecord>, copy_key: str) -> Option<CopyLockRecord> {
+    for lock in locks {
+        if lock.copy_key == copy_key {
+            return .Some(lock.clone())
+        }
+    }
+    .None
+}
+
+/// Escape one text value into a Stebe string literal body.
+pub fn escape_stebe_string(raw: str) -> str {
+    raw.replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+}
+
+fn find_byte_index(bytes: [u8], needle: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn rewrite_entry_span(entry_bytes: [u8], escaped: str) -> Option<str> {
+    let eq_opt = find_byte_index(entry_bytes, 61u8)
+    let .Some(eq) = eq_opt else { return .None }
+    let out = std.bytes.Bytes.with_capacity(entry_bytes.len() + escaped.len() * 2u64)
+    out.push_bytes(entry_bytes[0..eq + 1u64])
+    let i = eq + 1u64
+    let found = false
+    while i < entry_bytes.len() {
+        let b = entry_bytes[i]
+        if b == 34u8 {
+            let j = i + 1u64
+            while j < entry_bytes.len() {
+                let c = entry_bytes[j]
+                if c == 92u8 {
+                    j = j + 2u64
+                    continue
+                }
+                if c == 34u8 {
+                    break
+                }
+                j = j + 1u64
+            }
+            if j >= entry_bytes.len() {
+                return .None
+            }
+            out.push_byte(34u8)
+            out.push_str(escaped)
+            out.push_byte(34u8)
+            found = true
+            i = j + 1u64
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    if !found {
+        return .None
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Rewrite the string literal(s) of one copydeck entry using its parser `SourceSpan`,
+/// preserving every surrounding byte verbatim.
+pub fn rewrite_copy_entry_text(
+    source: str,
+    entry_span: stebe.core.SourceSpan,
+    new_text: str,
+) -> Option<str> {
+    let start = entry_span.start.to_u64()
+    let end = entry_span.end.to_u64()
+    if start > end || end > source.len() {
+        return .None
+    }
+    let bytes: [u8] = source
+    let entry_bytes = bytes[start..end]
+    let escaped = escape_stebe_string(new_text)
+    let rewritten_entry = rewrite_entry_span(entry_bytes, escaped)
+    let .Some(rewritten) = rewritten_entry else { return .None }
+    let out = std.bytes.Bytes.with_capacity(source.len() + rewritten.len())
+    out.push_bytes(bytes[0..start])
+    out.push_str(rewritten)
+    out.push_bytes(bytes[end..bytes.len()])
+    .Some(out.to_str() ?? "")
+}
+
+fn locked_violation_diagnostic(
+    lookup: CopyEntryLookup,
+    lock: CopyLockRecord,
+    new_text: str,
+) -> stebe.core.Diagnostic {
+    let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.LockedCopyModified)
+    stebe.core.Diagnostic {
+        code: stebe.core.DiagnosticCode.LockedCopyModified,
+        span: lookup.span,
+        message: "Copy key `${lookup.copy_key}` is locked as \"${lock.text}\" and cannot be overwritten with \"${new_text}\".",
+        fix: meta.default_fix,
+    }
+}
+
+/// Pure inline copy edit plan: checks locks and rewrites source bytes without touching disk.
+pub fn plan_copy_edit(
+    program: stebe.core.Program,
+    source_text: str,
+    copy_key: str,
+    new_text: str,
+    locks: Vec<CopyLockRecord>,
+) -> CopyEditOutcome {
+    let parts = copy_key.split(".")
+    if parts.len() != 2u64 || parts[0].is_empty() || parts[1].is_empty() {
+        return CopyEditOutcome {
+            status: CopyEditStatus.InvalidKey,
+            entry: .None,
+            diagnostic: .None,
+            rewritten_source: .None,
+            file_path: .None,
+        }
+    }
+    let lookup_opt = lookup_copy_entry(program, copy_key)
+    let .Some(lookup) = lookup_opt else {
+        return CopyEditOutcome {
+            status: CopyEditStatus.NotFound,
+            entry: .None,
+            diagnostic: .None,
+            rewritten_source: .None,
+            file_path: .None,
+        }
+    }
+    let lock_opt = is_locked_key(locks, copy_key)
+    if lock_opt is .Some(lock) {
+        if lock.text == new_text {
+            return CopyEditOutcome {
+                status: CopyEditStatus.Unchanged,
+                entry: .Some(copy_entry_info(lookup, new_text, true)),
+                diagnostic: .None,
+                rewritten_source: .None,
+                file_path: .Some(lookup.file_path.clone()),
+            }
+        }
+        let diagnostic = locked_violation_diagnostic(lookup, lock, new_text)
+        return CopyEditOutcome {
+            status: CopyEditStatus.LockedViolation,
+            entry: .None,
+            diagnostic: .Some(diagnostic),
+            rewritten_source: .None,
+            file_path: .Some(lookup.file_path.clone()),
+        }
+    }
+    if lookup.template == new_text {
+        return CopyEditOutcome {
+            status: CopyEditStatus.Unchanged,
+            entry: .Some(copy_entry_info(lookup, new_text, false)),
+            diagnostic: .None,
+            rewritten_source: .None,
+            file_path: .Some(lookup.file_path.clone()),
+        }
+    }
+    let rewritten = rewrite_copy_entry_text(source_text, lookup.span, new_text)
+    if rewritten is .None {
+        return CopyEditOutcome {
+            status: CopyEditStatus.InvalidSource,
+            entry: .None,
+            diagnostic: .None,
+            rewritten_source: .None,
+            file_path: .Some(lookup.file_path.clone()),
+        }
+    }
+    CopyEditOutcome {
+        status: CopyEditStatus.Edited,
+        entry: .Some(copy_entry_info(lookup, new_text, false)),
+        diagnostic: .None,
+        rewritten_source: rewritten,
+        file_path: .Some(lookup.file_path),
+    }
+}
+
+/// List copy keys for a compiled program with lock state from the project manifest.
+pub fn list_project_copy(
+    program: stebe.core.Program,
+    project_dir: str,
+) -> Vec<CopyEntryInfo> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let locks = load_copy_locks(project_dir)?
+    let entries: Vec<CopyEntryInfo> = []
+    for m in program.modules {
+        for cd in m.copy_decks {
+            for entry in cd.entries {
+                let copy_key = "${cd.name}.${entry.key}"
+                let span = program.spans.get(entry.span)
+                let fidx = span.file.raw.to_u64()
+                let file = if fidx < program.file_paths.len() { program.file_paths[fidx].clone() } else { "" }
+                let lc = if fidx < program.line_indices.len() {
+                    program.line_indices[fidx].line_col(span.start)
+                } else {
+                    stebe.core.LineCol { line: 1u32, column: 1u32 }
+                }
+                let locked = is_locked_key(locks, copy_key).is_some()
+                entries.push(CopyEntryInfo {
+                    copy_key: copy_key,
+                    text: entry.template.clone(),
+                    file: file,
+                    line: lc.line.to_u64(),
+                    locked: locked,
+                })
+            }
+        }
+    }
+    entries
+}
+
+/// Apply one inline copy edit to disk, enforcing locks and updating `stebe.copy.locks.json`.
+pub fn apply_copy_edit(
+    program: stebe.core.Program,
+    project_dir: str,
+    copy_key: str,
+    new_text: str,
+    lock: bool,
+    now_ms: i64,
+) -> CopyEditOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let lookup_opt = lookup_copy_entry(program, copy_key)
+    let .Some(lookup) = lookup_opt else {
+        let parts = copy_key.split(".")
+        let status = if parts.len() != 2u64 || parts[0].is_empty() || parts[1].is_empty() {
+            CopyEditStatus.InvalidKey
+        } else {
+            CopyEditStatus.NotFound
+        }
+        return CopyEditOutcome {
+            status: status,
+            entry: .None,
+            diagnostic: .None,
+            rewritten_source: .None,
+            file_path: .None,
+        }
+    }
+    let locks = load_copy_locks(project_dir)?
+    let source_text = std.sys.Fs.read_text(lookup.file_path)?
+    let plan = plan_copy_edit(program, source_text, copy_key, new_text, locks)
+    if plan.status == CopyEditStatus.Edited {
+        let rewritten = plan.rewritten_source ?? ""
+        std.sys.write_text(lookup.file_path, rewritten)?
+        if lock {
+            set_copy_lock(project_dir, CopyLockRecord {
+                copy_key: copy_key.clone(),
+                text: new_text.clone(),
+                file: lookup.file_path.clone(),
+                locked_at_unix_ms: now_ms,
+            })?
+        } else {
+            let _ = remove_copy_lock(project_dir, copy_key)?
+        }
+        let updated = CopyEditOutcome {
+            status: CopyEditStatus.Edited,
+            entry: .Some(copy_entry_info(lookup, new_text, lock)),
+            diagnostic: .None,
+            rewritten_source: .None,
+            file_path: plan.file_path,
+        }
+        return updated
+    }
+    if plan.status == CopyEditStatus.Unchanged {
+        let entry_opt = plan.entry
+        let adjusted: Option<CopyEntryInfo> = .None
+        if entry_opt is .Some(entry) {
+            adjusted = .Some(CopyEntryInfo {
+                copy_key: entry.copy_key.clone(),
+                text: entry.text.clone(),
+                file: entry.file.clone(),
+                line: entry.line,
+                locked: lock,
+            })
+        }
+        return CopyEditOutcome {
+            status: CopyEditStatus.Unchanged,
+            entry: adjusted,
+            diagnostic: plan.diagnostic,
+            rewritten_source: .None,
+            file_path: plan.file_path,
+        }
+    }
+    plan
+}
+
+/// Render the canonical Tier 0 `copy_catalog.json` from a compiled program.
+pub fn render_copy_catalog_json(program: stebe.core.Program) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":1,\"decks\":{")
+    let first_deck = true
+    for m in program.modules {
+        for cd in m.copy_decks {
+            if !first_deck { out.push_byte(44u8) }
+            first_deck = false
+            out.push_byte(34u8)
+            out.push_str(cd.name)
+            out.push_str("\":{")
+            let first_entry = true
+            for entry in cd.entries {
+                if !first_entry { out.push_byte(44u8) }
+                first_entry = false
+                out.push_byte(34u8)
+                out.push_str(entry.key)
+                out.push_str("\":")
+                out.push_str(std.json.encode(entry.template))
+            }
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str("}}\n")
+    out.to_str() ?? "{}\n"
+}
+
+/// Pure Tier 0 copy-catalog hot patch preserving deck and key order.
+pub fn patch_copy_catalog_text(
+    catalog_text: str,
+    target: CopyCatalogTarget,
+) -> CopyCatalogPatchOutcome {
+    let deck = target.deck
+    let key = target.key
+    let template = target.template
+    let document_opt: Option<CopyCatalogDocument> = try {
+        .Some(std.json.decode<CopyCatalogDocument>(catalog_text)?)
+    } catch {
+        std.json.Bad { at: _ } => .None,
+    }
+    let .Some(document) = document_opt else {
+        return CopyCatalogPatchOutcome {
+            status: CopyCatalogPatchStatus.InvalidJson,
+            changed: false,
+            created_deck: false,
+            created_key: false,
+            previous: .None,
+            deck: deck.clone(),
+            key: key.clone(),
+            template: template.clone(),
+            catalog_json: .None,
+            bytes_written: 0u64,
+        }
+    }
+    let existing_deck = document.decks.lookup(deck.clone())
+    let created_deck = existing_deck is .None
+    let previous_entries = existing_deck ?? Map.new<str, str>()
+    let previous_value = previous_entries.lookup(key.clone())
+    let created_key = previous_value is .None
+    let changed = if previous_value is .Some(old_value) { old_value != template } else { true }
+
+    let updated_entries = Map.new<str, str>()
+    let key_seen = false
+    for existing_key in previous_entries.keys_view() {
+        if existing_key == key {
+            updated_entries.insert(key.clone(), template.clone())
+            key_seen = true
+        } else {
+            let existing_value = previous_entries.get_str(existing_key.clone()) ?? ""
+            updated_entries.insert(existing_key.clone(), existing_value)
+        }
+    }
+    if !key_seen {
+        updated_entries.insert(key.clone(), template.clone())
+    }
+
+    let updated_decks = Map.new<str, Map<str, str>>()
+    let pending_entries: Option<Map<str, str>> = .Some(updated_entries)
+    for existing_deck_name in document.decks.keys_view() {
+        if existing_deck_name == deck {
+            if pending_entries is .Some(entries) {
+                updated_decks.insert(deck.clone(), entries.clone())
+                pending_entries = .None
+            }
+        } else {
+            let entries = document.decks.get_str(existing_deck_name.clone()) ?? Map.new<str, str>()
+            updated_decks.insert(existing_deck_name.clone(), entries)
+        }
+    }
+    if pending_entries is .Some(entries) {
+        updated_decks.insert(deck.clone(), entries.clone())
+    }
+
+    let updated_document = CopyCatalogDocument {
+        schema_version: document.schema_version,
+        decks: updated_decks,
+    }
+    let encoded = std.json.encode(updated_document)
+    CopyCatalogPatchOutcome {
+        status: if changed { CopyCatalogPatchStatus.Patched } else { CopyCatalogPatchStatus.Unchanged },
+        changed: changed,
+        created_deck: created_deck,
+        created_key: created_key,
+        previous: previous_value,
+        deck: deck.clone(),
+        key: key.clone(),
+        template: template.clone(),
+        catalog_json: .Some("${encoded}\n"),
+        bytes_written: 0u64,
+    }
+}
+
+/// Patch one template in `copy_catalog.json` on disk without invoking Swift compilation.
+pub fn apply_copy_catalog_patch(
+    catalog_path: str,
+    target: CopyCatalogTarget,
+) -> CopyCatalogPatchOutcome needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = if std.sys.Fs.exists(catalog_path)? {
+        let read_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(catalog_path)?)
+        } catch {
+            std.Malformed { at: _ } => .None,
+            _ => ?,
+        }
+        let .Some(text) = read_opt else {
+            return CopyCatalogPatchOutcome {
+                status: CopyCatalogPatchStatus.InvalidJson,
+                changed: false,
+                created_deck: false,
+                created_key: false,
+                previous: .None,
+                deck: target.deck.clone(),
+                key: target.key.clone(),
+                template: target.template.clone(),
+                catalog_json: .None,
+                bytes_written: 0u64,
+            }
+        }
+        text
+    } else {
+        "{\"schema_version\":1,\"decks\":{}}\n"
+    }
+    let outcome = patch_copy_catalog_text(existing, target)
+    if outcome.status == CopyCatalogPatchStatus.Patched {
+        let text = outcome.catalog_json ?? ""
+        std.sys.write_text(catalog_path, text)?
+        let written = text.len()
+        return CopyCatalogPatchOutcome {
+            status: outcome.status,
+            changed: outcome.changed,
+            created_deck: outcome.created_deck,
+            created_key: outcome.created_key,
+            previous: outcome.previous,
+            deck: outcome.deck,
+            key: outcome.key,
+            template: outcome.template,
+            catalog_json: .None,
+            bytes_written: written,
+        }
+    }
+    outcome
+}

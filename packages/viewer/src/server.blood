@@ -1,0 +1,494 @@
+/// Live HTTP server for the Stebe spatial canvas: serves `canvas/` static assets plus
+/// compiler-derived JSON APIs for graph, comments, inline copy editing, copy locks, and health.
+namespace stebe.viewer
+
+/// Health response payload for `/api/health`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HealthReport {
+    pub healthy: bool,
+    pub service: str,
+    pub schema_version: u64,
+    pub project_dir: str,
+}
+
+/// Generic JSON error response body.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ErrorBody {
+    priv error: str,
+}
+
+/// Result payload for `POST /api/copy/unlock`.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct CopyUnlockResponse {
+    priv unlocked: bool,
+}
+
+/// Result payload for `POST /api/comments/delete`.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+struct CommentDeleteResponse {
+    priv deleted: bool,
+}
+
+/// Structured JSON result for `/api/copy-edit` and `/api/copy`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CopyEditReport {
+    pub ok: bool,
+    pub locked_violation: bool,
+    pub semantic_changed: bool,
+    @std.Json(omit_empty)
+    pub entry: Option<CopyEntryInfo>,
+    @std.Json(omit_empty)
+    pub diagnostic_code: Option<str>,
+    @std.Json(omit_empty)
+    pub message: Option<str>,
+    @std.Json(omit_empty)
+    pub fix: Option<str>,
+}
+
+/// Load all `.stebe` source files sorted by filename from a project directory.
+pub fn load_project_sources(dir: str) -> Vec<stebe.core.SourceFileInput> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<stebe.core.SourceFileInput> = []
+    if !std.sys.Fs.exists(dir)? {
+        return files
+    }
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".stebe") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let full = std.path.join(dir, name)
+        let text = std.sys.Fs.read_text(full)?
+        files.push(stebe.core.SourceFileInput { path: full, source: text })
+    }
+    files
+}
+
+fn json_error(status: u16, message: str) -> http.Response {
+    http.Response.json(status, ErrorBody { error: message.clone() })
+        .with_header("Cache-Control", "no-store")
+}
+
+fn json_ok<T: std.Json>(status: u16, value: T) -> http.Response {
+    http.Response.json(status, value)
+        .with_header("Cache-Control", "no-store")
+}
+
+fn now_unix_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+fn compile_viewer_program(project_dir: str) -> Option<stebe.core.Program> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let sources = load_project_sources(project_dir)?
+    if sources.is_empty() {
+        return .None
+    }
+    let out = stebe.core.compile_program(sources)
+    .Some(out.program)
+}
+
+fn copy_edit_report_from_outcome(move outcome: CopyEditOutcome) -> CopyEditReport {
+    match outcome.status {
+        CopyEditStatus.Edited => CopyEditReport {
+            ok: true,
+            locked_violation: false,
+            semantic_changed: false,
+            entry: outcome.entry,
+            diagnostic_code: .None,
+            message: .None,
+            fix: .None,
+        },
+        CopyEditStatus.Unchanged => CopyEditReport {
+            ok: true,
+            locked_violation: false,
+            semantic_changed: false,
+            entry: outcome.entry,
+            diagnostic_code: .None,
+            message: .None,
+            fix: .None,
+        },
+        CopyEditStatus.LockedViolation => {
+            let code = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.LockedCopyModified).id.clone()
+            let message = ""
+            let fix = ""
+            if outcome.diagnostic is .Some(d) {
+                message = d.message.clone()
+                fix = d.fix.clone()
+            }
+            CopyEditReport {
+                ok: false,
+                locked_violation: true,
+                semantic_changed: false,
+                entry: .None,
+                diagnostic_code: .Some(code),
+                message: .Some(message),
+                fix: .Some(fix),
+            }
+        },
+        CopyEditStatus.NotFound => CopyEditReport {
+            ok: false,
+            locked_violation: false,
+            semantic_changed: false,
+            entry: .None,
+            diagnostic_code: .None,
+            message: .Some("unknown copy key"),
+            fix: .None,
+        },
+        CopyEditStatus.InvalidKey => CopyEditReport {
+            ok: false,
+            locked_violation: false,
+            semantic_changed: false,
+            entry: .None,
+            diagnostic_code: .None,
+            message: .Some("expected `CopyDeck.key`"),
+            fix: .None,
+        },
+        CopyEditStatus.InvalidSource => CopyEditReport {
+            ok: false,
+            locked_violation: false,
+            semantic_changed: false,
+            entry: .None,
+            diagnostic_code: .None,
+            message: .Some("could not locate the copy literal in its parser span"),
+            fix: .None,
+        },
+    }
+}
+
+fn copy_edit_status_code(status: CopyEditStatus) -> u16 {
+    match status {
+        CopyEditStatus.Edited => 200u16,
+        CopyEditStatus.Unchanged => 200u16,
+        CopyEditStatus.LockedViolation => 409u16,
+        CopyEditStatus.NotFound => 404u16,
+        CopyEditStatus.InvalidKey => 400u16,
+        CopyEditStatus.InvalidSource => 400u16,
+    }
+}
+
+fn decode_json_body<T: std.Json>(req: http.Request) -> Result<T, http.Response> {
+    let body_text = try {
+        std.bytes.to_str(req.body_bytes())?
+    } catch {
+        std.Malformed { at: _ } => return .Err(json_error(400u16, "request body is not valid UTF-8")),
+    }
+    let decoded = try {
+        std.json.decode<T>(body_text)?
+    } catch {
+        std.json.Bad { at: _ } => return .Err(json_error(422u16, "request body is not valid JSON")),
+    }
+    .Ok(decoded)
+}
+
+fn handle_health(project_dir: str) -> http.Response {
+    json_ok(200u16, HealthReport {
+        healthy: true,
+        service: "stebe.viewer",
+        schema_version: 1u64,
+        project_dir: project_dir.clone(),
+    })
+}
+
+fn handle_graph(project_dir: str) -> http.Response needs { std.sys.Fs } {
+    let program_opt = try {
+        compile_viewer_program(project_dir)?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "project source is not valid UTF-8"),
+    }
+    let .Some(program) = program_opt else {
+        return json_error(404u16, "no .stebe files found in project directory")
+    }
+    let graph = derive_application_screen_graph(program)
+    json_ok(200u16, graph)
+}
+
+fn handle_comments_get(project_dir: str) -> http.Response needs { std.sys.Fs } {
+    let comments = try {
+        load_comments(project_dir)?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "comments.jsonl contains invalid JSON"),
+    }
+    json_ok(200u16, comments)
+}
+
+fn handle_comments_post(req: http.Request, project_dir: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let decoded = decode_json_body<CreateCommentRequest>(req)
+    let payload = match decoded {
+        .Ok(value) => value,
+        .Err(answer) => return answer,
+    }
+    let outcome = try {
+        add_comment(project_dir, payload, now_unix_ms())?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "comments.jsonl contains invalid JSON"),
+    }
+    if outcome.status == CommentStoreStatus.Created {
+        if outcome.comment is .Some(comment) {
+            return json_ok(201u16, comment)
+        }
+        return json_error(500u16, "comment was created without a record")
+    }
+    if outcome.status == CommentStoreStatus.Invalid {
+        return json_error(400u16, outcome.message)
+    }
+    json_error(500u16, "unexpected comment mutation status")
+}
+
+fn handle_comments_resolve(req: http.Request, project_dir: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let decoded = decode_json_body<ResolveCommentRequest>(req)
+    let payload = match decoded {
+        .Ok(value) => value,
+        .Err(answer) => return answer,
+    }
+    let outcome = try {
+        resolve_comment(project_dir, payload, now_unix_ms())?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "comments.jsonl contains invalid JSON"),
+    }
+    if outcome.status == CommentStoreStatus.Resolved {
+        if outcome.comment is .Some(comment) {
+            return json_ok(200u16, comment)
+        }
+        return json_error(500u16, "comment was resolved without a record")
+    }
+    json_error(404u16, outcome.message)
+}
+
+fn handle_comments_delete(req: http.Request, project_dir: str) -> http.Response needs { std.sys.Fs } {
+    let decoded = decode_json_body<DeleteCommentRequest>(req)
+    let payload = match decoded {
+        .Ok(value) => value,
+        .Err(answer) => return answer,
+    }
+    let outcome = try {
+        delete_comment(project_dir, payload.id)?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "comments.jsonl contains invalid JSON"),
+    }
+    json_ok(200u16, CommentDeleteResponse { deleted: outcome.deleted })
+}
+
+fn handle_copy_list(project_dir: str) -> http.Response needs { std.sys.Fs } {
+    let program_opt = try {
+        compile_viewer_program(project_dir)?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "project source is not valid UTF-8"),
+    }
+    let .Some(program) = program_opt else {
+        return json_error(404u16, "no .stebe files found in project directory")
+    }
+    let entries = try {
+        list_project_copy(program, project_dir)?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "copy lock manifest is not valid UTF-8"),
+    }
+    json_ok(200u16, entries)
+}
+
+fn handle_copy_locks(project_dir: str) -> http.Response needs { std.sys.Fs } {
+    let locks = try {
+        load_copy_locks(project_dir)?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "copy lock manifest is not valid UTF-8"),
+    }
+    json_ok(200u16, locks)
+}
+
+fn handle_copy_unlock(req: http.Request, project_dir: str) -> http.Response needs { std.sys.Fs } {
+    let decoded = decode_json_body<UnlockCopyRequest>(req)
+    let payload = match decoded {
+        .Ok(value) => value,
+        .Err(answer) => return answer,
+    }
+    let unlocked = try {
+        remove_copy_lock(project_dir, payload.copy_key)?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "copy lock manifest is not valid UTF-8"),
+    }
+    json_ok(200u16, CopyUnlockResponse { unlocked: unlocked })
+}
+
+fn handle_copy_edit(req: http.Request, project_dir: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let decoded = decode_json_body<EditCopyRequest>(req)
+    let payload = match decoded {
+        .Ok(value) => value,
+        .Err(answer) => return answer,
+    }
+    let program_opt = try {
+        compile_viewer_program(project_dir)?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "project source is not valid UTF-8"),
+    }
+    let .Some(program) = program_opt else {
+        return json_error(404u16, "no .stebe files found in project directory")
+    }
+    let outcome = try {
+        apply_copy_edit(program, project_dir, payload.copy_key, payload.text, payload.lock, now_unix_ms())?
+    } catch {
+        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { at: _ } => return json_error(500u16, "project source is not valid UTF-8"),
+    }
+    let status = copy_edit_status_code(outcome.status)
+    let report = copy_edit_report_from_outcome(move outcome)
+    if status == 200u16 {
+        let after_opt = try {
+            compile_viewer_program(project_dir)?
+        } catch {
+            std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+            std.Malformed { at: _ } => return json_error(500u16, "project source is not valid UTF-8"),
+        }
+        if after_opt is .Some(after_program) {
+            let diff = compare_programs(program, after_program)
+            report.semantic_changed = diff.changed
+            let catalog_path = std.path.join(project_dir, "copy_catalog.json")
+            let catalog_exists = try {
+                std.sys.Fs.exists(catalog_path)?
+            } catch {
+                std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+            }
+            if catalog_exists {
+                let snapshot = render_copy_catalog_json(after_program)
+                try {
+                    std.sys.write_text(catalog_path, snapshot)?
+                } catch {
+                    std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+                }
+            }
+        }
+    }
+    json_ok(status, report)
+}
+
+fn handle_static_asset(req: http.Request, canvas_dir: str) -> http.Response needs { std.sys.Fs } {
+    let path = try {
+        std.bytes.to_str(req.path())?
+    } catch {
+        std.Malformed { at: _ } => "/",
+    }
+    http.serve_file(
+        std.path.OsPath.from_str(canvas_dir),
+        path,
+        req,
+        http.FileOptions {
+            index: .Some("index.html"),
+            cache_control: .Some("no-store"),
+        },
+    )
+}
+
+/// Dispatch one routed HTTP request against the viewer APIs or canvas static tree.
+pub fn handle_viewer_request(
+    mut req: http.Request,
+    project_dir: str,
+    canvas_dir: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if http.unmatched_response(req) is .Some(answer) {
+        return answer
+    }
+    match req.route_id() {
+        10u32 => handle_health(project_dir),
+        11u32 => handle_graph(project_dir),
+        12u32 => handle_comments_get(project_dir),
+        13u32 => handle_comments_post(req, project_dir),
+        14u32 => handle_comments_resolve(req, project_dir),
+        15u32 => handle_comments_delete(req, project_dir),
+        16u32 => handle_copy_list(project_dir),
+        17u32 => handle_copy_edit(req, project_dir),
+        18u32 => handle_copy_unlock(req, project_dir),
+        19u32 => handle_copy_locks(project_dir),
+        20u32 => handle_copy_edit(req, project_dir),
+        _ => handle_static_asset(req, canvas_dir),
+    }
+}
+
+/// HTTP App layer serving the Stebe spatial canvas and live review APIs.
+pub layer SpatialCanvasServer(project_dir: str, canvas_dir: str): http.App needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/api/health", 10u32)?
+        b.add(http.Method.Get, "/api/graph", 11u32)?
+        b.add(http.Method.Get, "/api/comments", 12u32)?
+        b.add(http.Method.Post, "/api/comments", 13u32)?
+        b.add(http.Method.Post, "/api/comments/resolve", 14u32)?
+        b.add(http.Method.Post, "/api/comments/delete", 15u32)?
+        b.add(http.Method.Get, "/api/copy", 16u32)?
+        b.add(http.Method.Post, "/api/copy", 17u32)?
+        b.add(http.Method.Post, "/api/copy/unlock", 18u32)?
+        b.add(http.Method.Get, "/api/copy-locks", 19u32)?
+        b.add(http.Method.Post, "/api/copy-edit", 20u32)?
+        b.add(http.Method.Get, "/*file", 21u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_viewer_request(mut req, project_dir, canvas_dir)
+    }
+}
+
+/// Entry point: `stebe.viewer [PROJECT_DIR] [--port 8080] [--canvas canvas]`.
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let project_dir = "."
+        let canvas_dir = "canvas"
+        let port = 8080u64
+        let i = 0u64
+        while i < args.len() {
+            if args[i] == "--port" && i + 1u64 < args.len() {
+                port = std.num.parse_u64(args[i + 1u64]) ?? 8080u64
+                i = i + 2u64
+                continue
+            }
+            if args[i] == "--canvas" && i + 1u64 < args.len() {
+                canvas_dir = args[i + 1u64].clone()
+                i = i + 2u64
+                continue
+            }
+            if args[i] == "--project" && i + 1u64 < args.len() {
+                project_dir = args[i + 1u64].clone()
+                i = i + 2u64
+                continue
+            }
+            if !args[i].starts_with("--") {
+                project_dir = args[i].clone()
+            }
+            i = i + 1u64
+        }
+        if !args.is_empty() && args[0] == "patch-catalog" && args.len() >= 5u64 {
+            let outcome = apply_copy_catalog_patch(args[1].clone(), CopyCatalogTarget {
+                deck: args[2].clone(),
+                key: args[3].clone(),
+                template: args[4].clone(),
+            })?
+            std.sys.Stdio.write_out(std.json.encode(outcome.status))?
+            std.sys.Stdio.write_out("\n")?
+            return 0u8
+        }
+        let bounded_port: u16 = if port > 0u64 && port <= 65535u64 { port.to_u16() } else { 8080u16 }
+        std.sys.Stdio.eprintln("Stebe spatial canvas listening on http://0.0.0.0:${bounded_port} (project ${project_dir}, canvas ${canvas_dir})")
+        provide { SpatialCanvasServer(project_dir.clone(), canvas_dir.clone()) } {
+            http.serve_with(
+                bounded_port,
+                http.ServeOptions { addr: http.ANY_ADDR },
+                |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+            )?
+        }
+    }
+    0u8
+}
