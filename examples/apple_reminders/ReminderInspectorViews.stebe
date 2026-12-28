@@ -1,0 +1,109 @@
+module ReminderInspectorViews;
+
+import ReminderDesign;
+import ReminderStrings;
+import ReminderDomain;
+
+/// Reminder inspector sheet with flag, priority, due date, and delete confirmation trigger.
+export struct ReminderInspectorView: View {
+    let reminder: ReminderItem
+    let hasDueDate: Bool
+    emits {
+        ToggleFlag;
+        CyclePriority;
+        SetDueDate;
+        RequestDelete;
+        CloseInspector;
+    }
+    var body: some View {
+        Form {
+            Section(ReminderCopy.inspectorTitle) {
+                Text(reminder.title)
+                .viewstyle(ReminderRowTitleStyle)
+                if reminder.isFlagged {
+                    Label(ReminderCopy.flagToggle, systemImage: ReminderDesign.iconFlag)
+                    .foregroundStyle(ReminderDesign.flaggedInk)
+                }
+                switch reminder.priority {
+                    case .none:
+                    Text(ReminderCopy.priorityNone)
+                    .viewstyle(ReminderRowMetaStyle)
+                    case .low:
+                    Text(ReminderCopy.priorityLow)
+                    .viewstyle(ReminderRowMetaStyle)
+                    case .medium:
+                    Text(ReminderCopy.priorityMedium)
+                    .viewstyle(ReminderRowMetaStyle)
+                    case .high:
+                    Text(ReminderCopy.priorityHigh)
+                    .viewstyle(ReminderRowMetaStyle)
+                }
+                if hasDueDate {
+                    Text(ReminderCopy.dueDatePicker)
+                    .viewstyle(ReminderRowMetaStyle)
+                } else {
+                    Text(ReminderCopy.dueDateUnset)
+                    .viewstyle(ReminderRowMetaStyle)
+                }
+            }
+            Section(ReminderCopy.priorityPicker) {
+                Button(ReminderCopy.flagAction, emit: ToggleFlag)
+                Button(ReminderCopy.cyclePriorityAction, emit: CyclePriority)
+                Button(ReminderCopy.setDueDateAction, emit: SetDueDate)
+                Button(ReminderCopy.deleteReminderAction, emit: RequestDelete)
+                .foregroundStyle(ReminderDesign.danger)
+            }
+        }
+        .navigationTitle(ReminderCopy.inspectorTitle)
+        .toolbar {
+            Button(ReminderCopy.closeAction, emit: CloseInspector)
+        }
+    }
+}
+
+/// Delete confirmation alert with direct destructive and cancel actions.
+export struct ReminderDeleteConfirmView: View {
+    emits {
+        ConfirmDelete;
+        CancelDelete;
+    }
+    var body: some View {
+        VStack(spacing: ReminderDesign.m) {
+            Image(systemName: ReminderDesign.iconTrash)
+            .foregroundStyle(ReminderDesign.danger)
+            Text(ReminderCopy.deleteConfirmTitle)
+            .viewstyle(ReminderRowTitleStyle)
+            Text(ReminderCopy.deleteConfirmMessage)
+            .viewstyle(ReminderRowMetaStyle)
+            Button(ReminderCopy.confirmDeleteAction, emit: ConfirmDelete)
+            .foregroundStyle(ReminderDesign.danger)
+            .padding(ReminderDesign.m)
+            Button(ReminderCopy.cancelAction, emit: CancelDelete)
+            .padding(ReminderDesign.s)
+        }
+        .padding(ReminderDesign.l)
+    }
+}
+
+/// Offline delete recovery view with retry and cancel paths under hostile sync failures.
+export struct ReminderDeleteOfflineView: View {
+    emits {
+        RetryDelete;
+        CancelDelete;
+    }
+    var body: some View {
+        VStack(spacing: ReminderDesign.m) {
+            Image(systemName: ReminderDesign.iconWarning)
+            .foregroundStyle(ReminderDesign.warningInk)
+            Text(ReminderCopy.deleteOfflineTitle)
+            .viewstyle(ReminderRowTitleStyle)
+            Text(ReminderCopy.deleteOfflineHint)
+            .viewstyle(ReminderRowMetaStyle)
+            Button(ReminderCopy.retryAction, emit: RetryDelete)
+            .padding(ReminderDesign.m)
+            Button(ReminderCopy.cancelAction, emit: CancelDelete)
+            .padding(ReminderDesign.s)
+        }
+        .padding(ReminderDesign.l)
+    }
+}

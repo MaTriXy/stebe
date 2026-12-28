@@ -1,0 +1,60 @@
+module ReminderComposerViews;
+
+import ReminderDesign;
+import ReminderStrings;
+import ReminderDomain;
+
+/// New-reminder composer sheet with explicit InputPurpose fields and flag toggle.
+export struct ReminderComposerView: View {
+    @Binding var draftTitle: String
+    @Binding var draftNotes: String
+    @Binding var draftFlagged: Bool
+    @Binding var draftDueDate: Date
+    let lists: [ReminderList]
+    emits {
+        SaveReminder;
+        CancelComposer;
+    }
+    var body: some View {
+        Form {
+            Section(ReminderCopy.composerTitle) {
+                TextField(ReminderCopy.reminderTitlePrompt, text: $draftTitle, purpose: .freeText)
+                TextField(ReminderCopy.reminderNotesPrompt, text: $draftNotes, purpose: .freeText)
+                Toggle(ReminderCopy.flagToggle, isOn: $draftFlagged)
+                DatePicker(ReminderCopy.dueDatePicker, selection: $draftDueDate, displayedComponents: .date)
+            }
+            Section(ReminderCopy.listPicker) {
+                ForEach(lists, id: \.id) { list in
+                    Text(list.name)
+                    .viewstyle(ReminderRowTitleStyle)
+                }
+            }
+        }
+        .navigationTitle(ReminderCopy.composerTitle)
+        .toolbar {
+            Button(ReminderCopy.cancelAction, emit: CancelComposer)
+            Button(ReminderCopy.saveReminderAction, emit: SaveReminder)
+        }
+    }
+}
+
+/// Add-list sheet with explicit InputPurpose text entry and cancel/save controls.
+export struct ReminderAddListView: View {
+    @Binding var listName: String
+    emits {
+        SaveList;
+        CancelAddList;
+    }
+    var body: some View {
+        Form {
+            Section(ReminderCopy.addListTitle) {
+                TextField(ReminderCopy.listNamePrompt, text: $listName, purpose: .freeText)
+            }
+        }
+        .navigationTitle(ReminderCopy.addListTitle)
+        .toolbar {
+            Button(ReminderCopy.cancelAction, emit: CancelAddList)
+            Button(ReminderCopy.saveListAction, emit: SaveList)
+        }
+    }
+}

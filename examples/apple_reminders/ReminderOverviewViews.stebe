@@ -1,0 +1,256 @@
+module ReminderOverviewViews;
+
+import ReminderDesign;
+import ReminderStrings;
+import ReminderDomain;
+
+/// Smart-list overview grid with custom lists, offline banner, and primary creation actions.
+export struct ReminderSmartListsView: View {
+    let smartLists: [ReminderSmartList]
+    let lists: [ReminderList]
+    let openCount: Int
+    let isOffline: Bool
+    emits {
+        OpenToday;
+        OpenScheduled;
+        OpenAll;
+        OpenFlagged;
+        OpenList from lists;
+        CreateReminder;
+        AddList;
+        RefreshReminders;
+    }
+    var body: some View {
+        ScrollView {
+            VStack(spacing: ReminderDesign.l) {
+                if isOffline {
+                    HStack(spacing: ReminderDesign.s) {
+                        Image(systemName: ReminderDesign.iconOffline)
+                        .foregroundStyle(ReminderDesign.warningInk)
+                        Text(ReminderCopy.offlineBadge)
+                        .viewstyle(ReminderRowMetaStyle)
+                    }
+                    .padding(ReminderDesign.s)
+                    .background(ReminderDesign.card)
+                    .cornerRadius(ReminderDesign.cardRadius)
+                }
+                VStack(alignment: .leading, spacing: ReminderDesign.s) {
+                    Text(ReminderCopy.smartListsTitle)
+                    .viewstyle(ReminderRowTitleStyle)
+                    Grid(horizontalSpacing: ReminderDesign.s, verticalSpacing: ReminderDesign.s) {
+                        GridRow {
+                            Button(ReminderCopy.smartToday, emit: OpenToday) {
+                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                                    Label(ReminderCopy.smartToday, systemImage: ReminderDesign.iconCalendar)
+                                    .viewstyle(ReminderRowTitleStyle)
+                                    Text(ReminderCopy.openCount(openCount))
+                                    .viewstyle(ReminderRowMetaStyle)
+                                }
+                                .padding(ReminderDesign.m)
+                            }
+                            .background(ReminderDesign.card)
+                            .cornerRadius(ReminderDesign.cardRadius)
+                            Button(ReminderCopy.smartScheduled, emit: OpenScheduled) {
+                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                                    Label(ReminderCopy.smartScheduled, systemImage: ReminderDesign.iconClock)
+                                    .viewstyle(ReminderRowTitleStyle)
+                                    Text(ReminderCopy.openCount(openCount))
+                                    .viewstyle(ReminderRowMetaStyle)
+                                }
+                                .padding(ReminderDesign.m)
+                            }
+                            .background(ReminderDesign.card)
+                            .cornerRadius(ReminderDesign.cardRadius)
+                        }
+                        GridRow {
+                            Button(ReminderCopy.smartAll, emit: OpenAll) {
+                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                                    Label(ReminderCopy.smartAll, systemImage: ReminderDesign.iconList)
+                                    .viewstyle(ReminderRowTitleStyle)
+                                    Text(ReminderCopy.openCount(openCount))
+                                    .viewstyle(ReminderRowMetaStyle)
+                                }
+                                .padding(ReminderDesign.m)
+                            }
+                            .background(ReminderDesign.card)
+                            .cornerRadius(ReminderDesign.cardRadius)
+                            Button(ReminderCopy.smartFlagged, emit: OpenFlagged) {
+                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                                    Label(ReminderCopy.smartFlagged, systemImage: ReminderDesign.iconFlag)
+                                    .viewstyle(ReminderRowTitleStyle)
+                                    Text(ReminderCopy.openCount(openCount))
+                                    .viewstyle(ReminderRowMetaStyle)
+                                }
+                                .padding(ReminderDesign.m)
+                            }
+                            .background(ReminderDesign.card)
+                            .cornerRadius(ReminderDesign.cardRadius)
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: ReminderDesign.s) {
+                    HStack {
+                        Text(ReminderCopy.customListsTitle)
+                        .viewstyle(ReminderRowTitleStyle)
+                        Spacer()
+                        Text(ReminderCopy.listCount(lists.count))
+                        .viewstyle(ReminderRowMetaStyle)
+                    }
+                    ForEach(lists, id: \.id) { list in
+                        Button(ReminderCopy.openListHint, emit: OpenList) {
+                            HStack(spacing: ReminderDesign.s) {
+                                Image(systemName: ReminderDesign.iconList)
+                                .foregroundStyle(ReminderDesign.accent)
+                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                                    Text(list.name)
+                                    .viewstyle(ReminderRowTitleStyle)
+                                    Text(ReminderCopy.openCount(openCount))
+                                    .viewstyle(ReminderRowMetaStyle)
+                                }
+                            }
+                            .padding(ReminderDesign.s)
+                        }
+                        .background(ReminderDesign.card)
+                        .cornerRadius(ReminderDesign.cardRadius)
+                    }
+                }
+                VStack(spacing: ReminderDesign.s) {
+                    Button(ReminderCopy.newReminderAction, emit: CreateReminder)
+                    .padding(ReminderDesign.m)
+                    .frame(maxWidth: .infinity)
+                    .background(ReminderDesign.accent)
+                    .foregroundStyle(ReminderDesign.onAccent)
+                    .cornerRadius(ReminderDesign.cardRadius)
+                    Button(ReminderCopy.newListAction, emit: AddList)
+                    .padding(ReminderDesign.m)
+                    .frame(maxWidth: .infinity)
+                    .background(ReminderDesign.card)
+                    .cornerRadius(ReminderDesign.cardRadius)
+                    Button(ReminderCopy.refreshAction, emit: RefreshReminders)
+                    .padding(ReminderDesign.s)
+                }
+            }
+            .padding(ReminderDesign.l)
+        }
+        .navigationTitle(ReminderCopy.appTitle)
+    }
+}
+
+/// Custom list detail view with empty state, reminder rows, and completed section.
+export struct ReminderListDetailView: View {
+    let list: ReminderList
+    let reminders: [ReminderItem]
+    let completedReminders: [ReminderItem]
+    let isEmpty: Bool
+    let hasCompleted: Bool
+    emits {
+        BackToOverview;
+        CreateReminder;
+        OpenInspector from reminders;
+        ToggleComplete;
+        ShowCompleted;
+        RefreshReminders;
+    }
+    var body: some View {
+        List {
+            Section(ReminderCopy.smartAll) {
+                if isEmpty {
+                    ContentUnavailableView(ReminderCopy.emptyAllTitle, systemImage: ReminderDesign.iconInbox, description: Text(ReminderCopy.emptyAllHint))
+                } else {
+                    ForEach(reminders, id: \.id) { reminder in
+                        VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                            Button(ReminderCopy.openInspectorAction, emit: OpenInspector) {
+                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                                    Text(reminder.title)
+                                    .viewstyle(ReminderRowTitleStyle)
+                                    if reminder.isFlagged {
+                                        Label(ReminderCopy.flagToggle, systemImage: ReminderDesign.iconFlag)
+                                        .foregroundStyle(ReminderDesign.flaggedInk)
+                                    }
+                                }
+                            }
+                            .padding(ReminderDesign.s)
+                            Button(ReminderCopy.markCompleteAction, emit: ToggleComplete)
+                            .padding(ReminderDesign.xs)
+                        }
+                    }
+                }
+            }
+            if hasCompleted {
+                Section(ReminderCopy.completedTitle) {
+                    ForEach(completedReminders, id: \.id) { done in
+                        Button(ReminderCopy.openInspectorAction, emit: OpenInspector) {
+                            Text(done.title)
+                            .viewstyle(ReminderCompletedTitleStyle)
+                            .strikethrough(true)
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(list.name)
+        .toolbar {
+            Button(ReminderCopy.backToOverview, emit: BackToOverview)
+            Button(ReminderCopy.newReminderAction, emit: CreateReminder)
+            Button(ReminderCopy.refreshAction, emit: RefreshReminders)
+            Button(ReminderCopy.showCompletedAction, emit: ShowCompleted)
+        }
+    }
+}
+
+/// Completed reminders view with an explicit empty state and back navigation.
+export struct ReminderCompletedView: View {
+    let list: ReminderList
+    let completedReminders: [ReminderItem]
+    let isEmpty: Bool
+    emits {
+        BackToList;
+        OpenInspector from completedReminders;
+        RefreshReminders;
+    }
+    var body: some View {
+        List {
+            if isEmpty {
+                ContentUnavailableView(ReminderCopy.emptyCompletedTitle, systemImage: ReminderDesign.iconCheck, description: Text(ReminderCopy.emptyCompletedHint))
+            } else {
+                ForEach(completedReminders, id: \.id) { done in
+                    Button(ReminderCopy.openInspectorAction, emit: OpenInspector) {
+                        Label(done.title, systemImage: ReminderDesign.iconCheck)
+                        .viewstyle(ReminderCompletedTitleStyle)
+                    }
+                }
+            }
+        }
+        .navigationTitle(ReminderCopy.completedTitle)
+        .toolbar {
+            Button(ReminderCopy.backToList, emit: BackToList)
+            Button(ReminderCopy.refreshAction, emit: RefreshReminders)
+        }
+    }
+}
+
+/// Load failure recovery view with direct retry and dismiss actions.
+export struct ReminderLoadErrorView: View {
+    emits {
+        RetryRefresh;
+        DismissError;
+    }
+    var body: some View {
+        VStack(spacing: ReminderDesign.m) {
+            Image(systemName: ReminderDesign.iconWarning)
+            .foregroundStyle(ReminderDesign.danger)
+            Text(ReminderCopy.loadErrorTitle)
+            .viewstyle(ReminderRowTitleStyle)
+            Text(ReminderCopy.loadErrorHint)
+            .viewstyle(ReminderRowMetaStyle)
+            Button(ReminderCopy.retryAction, emit: RetryRefresh)
+            .padding(ReminderDesign.m)
+            .background(ReminderDesign.card)
+            .cornerRadius(ReminderDesign.cardRadius)
+            Button(ReminderCopy.dismissErrorAction, emit: DismissError)
+            .padding(ReminderDesign.s)
+        }
+        .padding(ReminderDesign.l)
+    }
+}

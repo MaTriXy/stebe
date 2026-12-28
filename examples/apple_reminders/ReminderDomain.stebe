@@ -1,0 +1,49 @@
+module ReminderDomain;
+
+import proto "reminders.proto";
+
+/// Deterministic validated sample catalog used by preview and offline worlds.
+export sampledata defaultReminders: RemindersCatalog from "default_reminders.textproto";
+
+/// External clock capability for deterministic due dates and timestamps.
+export capability ReminderClock {
+    query nowIso: String;
+}
+
+/// External persistence capability implemented by the pure-Swift adapter.
+export capability ReminderPersistence {
+    query loadCatalog() -> RemindersCatalog;
+    command saveCatalog(catalog: RemindersCatalog) fails { storageFull, syncConflict };
+}
+
+/// Closed failure enum for reminder mutations that may conflict with sync.
+export failure ReminderMutationFailure {
+    case storageFull;
+    case syncConflict;
+    case notFound;
+    case offline;
+}
+
+/// Observable reminders datastore with queries, affine draft commits, and narrow failure sets.
+export datastore RemindersStore needs { ReminderClock, ReminderPersistence } {
+    query smartLists: [ReminderSmartList];
+    query lists: [ReminderList];
+    query reminders(listId: String) -> [ReminderItem];
+    query completedReminders(listId: String) -> [ReminderItem];
+    query flaggedReminders: [ReminderItem];
+    query todayReminders: [ReminderItem];
+    query scheduledReminders: [ReminderItem];
+    query openReminderCount: Int;
+    command beginNewReminder(listId: String) -> Draft<ReminderItem>;
+    command beginNewList() -> Draft<ReminderList>;
+    command createReminder(commit draft: Draft<ReminderItem>) fails { storageFull, syncConflict };
+    command saveReminder(commit draft: Draft<ReminderItem>) fails ReminderMutationFailure;
+    command deleteReminder(id: String) fails ReminderMutationFailure;
+    command toggleComplete(id: String) fails { storageFull, syncConflict };
+    command toggleFlag(id: String) fails { storageFull, syncConflict };
+    command cyclePriority(id: String) fails { storageFull, syncConflict };
+    command setDueDate(id: String, isoDate: String) fails { storageFull, syncConflict };
+    command createList(commit draft: Draft<ReminderList>) fails { storageFull, syncConflict };
+    request refresh() fails { offline, storageFull, syncConflict };
+    request sync() fails ReminderMutationFailure;
+}
