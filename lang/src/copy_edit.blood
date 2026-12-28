@@ -1,0 +1,220 @@
+namespace stebe
+
+// Inline copy write-back to `.stebe` copy blocks and compile-time enforcement of
+// human-locked copy keys (`E_LOCKED_COPY`) so coding agents cannot silently clobber
+// human-edited wording.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CopyEntryInfo {
+    copy_key: str,
+    text: str,
+    file: str,
+    line: u64,
+    locked: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EditCopyRequest {
+    copy_key: str,
+    text: str,
+    lock: bool = true,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UnlockCopyRequest {
+    copy_key: str,
+}
+
+priv fn escape_stebe_string(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 92 { out.push("\\\\") }
+        else if b == 34 { out.push("\\\"") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else {
+            let end = i + 1
+            // Only emit UTF-8 lead bytes as full characters; continuation bytes handled below.
+            if b >= 128 && b < 192 { continue }
+            while end < raw.len() && raw.byte(end) >= 128 && raw.byte(end) < 192 { end += 1 }
+            out.push(raw[i..end])
+        }
+    }
+    move out
+}
+
+priv fn unescape_stebe_string(raw: str) -> str {
+    let out = ""
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92 && i + 1 < n {
+            let nx = raw.byte(i + 1)
+            if nx == 110 { out.push("\n"); i += 2; continue }
+            if nx == 114 { out.push("\r"); i += 2; continue }
+            if nx == 116 { out.push("\t"); i += 2; continue }
+            if nx == 34 { out.push("\""); i += 2; continue }
+            if nx == 92 { out.push("\\"); i += 2; continue }
+        }
+        let end = i + 1
+        while end < n && raw.byte(end) >= 128 && raw.byte(end) < 192 { end += 1 }
+        out.push(raw[i..end])
+        i = end
+    }
+    move out
+}
+
+pub fn list_project_copy(source: str) -> Vec<CopyEntryInfo>
+    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed }
+{
+    let modules = parse_project(source)?
+    let locks = load_copy_locks(source)?
+    let locked_keys = Set.new<str>()
+    for lk in locks { let _ = locked_keys.insert(lk.copy_key.clone()) }
+    let out = Vec.new<CopyEntryInfo>()
+    for m in modules {
+        for cp in m.copies {
+            for e in cp.entries {
+                let key = "${cp.name.text}.${e.key.text}"
+                out.push(CopyEntryInfo {
+                    copy_key: key.clone(),
+                    text: unescape_stebe_string(e.text.text),
+                    file: m.file_path.clone(),
+                    line: e.key.span.line,
+                    locked: locked_keys.contains(key),
+                })
+            }
+        }
+    }
+    move out
+}
+
+// Rewrites the exact string literal on the parsed line of a copy entry while
+// preserving comments and surrounding formatting, then validates the updated file.
+priv fn rewrite_copy_literal_at_line(src: str, target_line: u64, key_name: str, new_value: str) -> Option<str> {
+    let line_num = 1u64
+    let i = 0u64
+    let n = src.len()
+    while i < n && line_num < target_line {
+        if src.byte(i) == 10 { line_num += 1 }
+        i += 1
+    }
+    if line_num != target_line { return .None }
+    let line_end = i
+    while line_end < n && src.byte(line_end) != 10 { line_end += 1 }
+    let line = src[i..line_end]
+    // Find `key_name`, then `=`, then the quoted string literal.
+    let .Ok(kpos) = try line.find(key_name) else { return .None }
+    let after_key = kpos + key_name.len()
+    let eq = after_key
+    while eq < line.len() && line.byte(eq) != 61 { eq += 1 }
+    if eq >= line.len() { return .None }
+    let qstart = eq + 1
+    while qstart < line.len() && line.byte(qstart) != 34 { qstart += 1 }
+    if qstart >= line.len() { return .None }
+    let qend = qstart + 1
+    while qend < line.len() {
+        let c = line.byte(qend)
+        if c == 92 { qend += 2; continue }
+        if c == 34 { break }
+        qend += 1
+    }
+    if qend >= line.len() { return .None }
+    let escaped = escape_stebe_string(new_value)
+    let out = ""
+    out.push(src[0..i + qstart + 1])
+    out.push(escaped)
+    out.push(src[i + qend..n])
+    .Some(move out)
+}
+
+pub fn update_project_copy(source: str, req: EditCopyRequest, now_ms: i64) -> CopyEntryInfo
+    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError, std.Malformed }
+{
+    let parts = req.copy_key.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        fail ProblemList { items: [err(span_of("copy", 1, 1), "E_COPY_EDIT", "expected CopyDeck.key, got '${req.copy_key}'")] }
+    }
+    let deck = parts[0]
+    let key = parts[1]
+    let modules = parse_project(source)?
+    for m in modules {
+        for cp in m.copies {
+            if cp.name.text != deck { continue }
+            for e in cp.entries {
+                if e.key.text != key { continue }
+                let full_path = std.path.join(source, m.file_path)
+                let raw = std.sys.Fs.read_text(full_path)?
+                let .Some(rewritten) = rewrite_copy_literal_at_line(raw, e.key.span.line, key, req.text) else {
+                    fail ProblemList { items: [err(e.key.span, "E_COPY_EDIT", "could not locate string literal for '${req.copy_key}' on line ${e.key.span.line}")] }
+                }
+                // Parse the rewritten module before writing to guarantee valid syntax.
+                let _ = try { parse_module(m.file_path, rewritten)? } catch {
+                    Problem { at, code, message, fix } => fail ProblemList { items: [Problem { at, code, message, fix }] }
+                }
+                std.sys.write_text(full_path, rewritten)?
+                if req.lock {
+                    set_copy_lock(source, CopyLockRecord {
+                        copy_key: req.copy_key.clone(),
+                        text: req.text.clone(),
+                        file: m.file_path.clone(),
+                        locked_at_unix_ms: now_ms,
+                    })?
+                } else {
+                    let _ = remove_copy_lock(source, req.copy_key)?
+                }
+                return CopyEntryInfo {
+                    copy_key: req.copy_key.clone(),
+                    text: req.text.clone(),
+                    file: m.file_path.clone(),
+                    line: e.key.span.line,
+                    locked: req.lock,
+                }
+            }
+        }
+    }
+    fail ProblemList { items: [err(span_of("copy", 1, 1), "E_COPY_NOT_FOUND", "unknown copy key '${req.copy_key}'")] }
+}
+
+pub fn check_locked_copy_entries(source: str, modules: Vec<StebeModule>)
+    needs { std.sys.Fs } fails { ProblemList, std.sys.IoError }
+{
+    let locks = load_copy_locks(source)?
+    if locks.is_empty() { return }
+    let actual = Map.new<str, (str, SourceSpan)>()
+    for m in modules {
+        for cp in m.copies {
+            for e in cp.entries {
+                actual.insert("${cp.name.text}.${e.key.text}", (unescape_stebe_string(e.text.text), e.text.span.clone()))
+            }
+        }
+    }
+    let errors = Vec.new<Problem>()
+    for lk in locks {
+        if actual.lookup(lk.copy_key) is .Some(entry) {
+            if entry.0 != lk.text {
+                errors.push(err_fix(
+                    entry.1,
+                    "E_LOCKED_COPY",
+                    "copy key '${lk.copy_key}' is locked by the user as \"${lk.text}\" (found \"${entry.0}\")",
+                    "restore \"${lk.text}\" or ask the user to edit or unlock '${lk.copy_key}' on the Stebe canvas",
+                ))
+            }
+        } else {
+            let file = if lk.file.is_empty() { copy_locks_file_path(source) } else { lk.file.clone() }
+            errors.push(err_fix(
+                span_of(file, 1, 1),
+                "E_LOCKED_COPY",
+                "human-locked copy key '${lk.copy_key}' (\"${lk.text}\") was removed",
+                "restore '${lk.copy_key}' or ask the user to unlock it on the Stebe canvas",
+            ))
+        }
+    }
+    if !errors.is_empty() { fail ProblemList { items: move errors } }
+}

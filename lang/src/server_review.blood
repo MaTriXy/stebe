@@ -1,0 +1,109 @@
+namespace stebe
+
+// HTTP endpoints for spatial comments and inline copy editing on `stebe serve`.
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone())
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn json_error(status: u16, message: str) -> http.Response {
+    json_response(status, "{\"error\":${std.json.encode(message)}}")
+}
+
+priv fn publish_review_event(event: str, payload: str) needs { http.SseHub } {
+    let _ = http.SseHub.publish("build", http.SseFrame { event: event.clone(), data: payload.clone() })
+}
+
+priv fn handle_review_route(
+    route_id: u64,
+    mut req: http.Request,
+    source: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub } {
+    let now_ms = std.sys.Clock.wall().ns / 1000000
+    if route_id == 10 {
+        return try {
+            json_response(200, std.json.encode(load_comments(source)?))
+        } catch {
+            std.sys.IoError { path, kind } => json_error(500, "$path: $kind")
+        }
+    }
+    if route_id == 11 {
+        let .Ok(payload) = try std.json.decode_bytes<CreateCommentRequest>(req.body_bytes()) else {
+            return json_error(400, "invalid comment payload")
+        }
+        return try {
+            let created = add_comment(source, payload, now_ms)?
+            let all = load_comments(source)?
+            publish_review_event("comments_updated", std.json.encode(all))
+            json_response(201, std.json.encode(created))
+        } catch {
+            ProblemList { items } => json_error(400, format_problem_list(items))
+            std.sys.IoError { path, kind } => json_error(500, "$path: $kind")
+        }
+    }
+    if route_id == 12 {
+        let .Ok(payload) = try std.json.decode_bytes<ResolveCommentRequest>(req.body_bytes()) else {
+            return json_error(400, "invalid resolve payload")
+        }
+        return try {
+            let updated = resolve_comment(source, payload, now_ms)?
+            let all = load_comments(source)?
+            publish_review_event("comments_updated", std.json.encode(all))
+            json_response(200, std.json.encode(updated))
+        } catch {
+            ProblemList { items } => json_error(404, format_problem_list(items))
+            std.sys.IoError { path, kind } => json_error(500, "$path: $kind")
+        }
+    }
+    if route_id == 13 {
+        let .Ok(payload) = try std.json.decode_bytes<DeleteCommentRequest>(req.body_bytes()) else {
+            return json_error(400, "invalid delete payload")
+        }
+        return try {
+            let removed = delete_comment(source, payload.id)?
+            let all = load_comments(source)?
+            publish_review_event("comments_updated", std.json.encode(all))
+            json_response(200, "{\"deleted\":$removed}")
+        } catch {
+            std.sys.IoError { path, kind } => json_error(500, "$path: $kind")
+        }
+    }
+    if route_id == 14 {
+        return try {
+            json_response(200, std.json.encode(list_project_copy(source)?))
+        } catch {
+            ProblemList { items } => json_error(400, format_problem_list(items))
+            std.sys.IoError { path, kind } => json_error(500, "$path: $kind")
+            std.Malformed { .. } => json_error(500, "invalid UTF-8 in source files")
+        }
+    }
+    if route_id == 15 {
+        let .Ok(payload) = try std.json.decode_bytes<EditCopyRequest>(req.body_bytes()) else {
+            return json_error(400, "invalid copy edit payload")
+        }
+        return try {
+            let updated = update_project_copy(source, payload, now_ms)?
+            publish_review_event("copy_updated", std.json.encode(updated))
+            json_response(200, std.json.encode(updated))
+        } catch {
+            ProblemList { items } => json_error(400, format_problem_list(items))
+            std.sys.IoError { path, kind } => json_error(500, "$path: $kind")
+            std.Malformed { .. } => json_error(500, "invalid UTF-8 in source files")
+        }
+    }
+    if route_id == 16 {
+        let .Ok(payload) = try std.json.decode_bytes<UnlockCopyRequest>(req.body_bytes()) else {
+            return json_error(400, "invalid unlock payload")
+        }
+        return try {
+            let unlocked = remove_copy_lock(source, payload.copy_key)?
+            publish_review_event("copy_updated", "{\"copyKey\":${std.json.encode(payload.copy_key)},\"locked\":false}")
+            json_response(200, "{\"unlocked\":$unlocked}")
+        } catch {
+            std.sys.IoError { path, kind } => json_error(500, "$path: $kind")
+        }
+    }
+    http.Response.status(404)
+}

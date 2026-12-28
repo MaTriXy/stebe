@@ -37,7 +37,7 @@ priv fn serve_project(source: str, output: str, cli: Arguments) -> u8
     provide {
         http.SseHub.Memory(http.SseHubConfig {}),
         http.WorkerLane.None, http.PipeLane.None, http.Ticker.None,
-        PreviewStatus(current), PreviewRoutes(canvas, output, profiles)
+        PreviewStatus(current), PreviewRoutes(source, canvas, output, profiles)
     } {
         let (server, handle) = http.BoundServer.bind(move config)?
         defer handle.release()
@@ -100,15 +100,25 @@ priv fn preview_profiles(output: str, current: BuildStatus, extra: str) -> Optio
     })
 }
 
-priv layer PreviewRoutes(canvas: str, output: str, profiles: Option<PreviewProfiles>): http.Exchange
-    needs { std.sys.Fs, http.SseHub, LivePreview } {
+priv layer PreviewRoutes(source: str, canvas: str, output: str, profiles: Option<PreviewProfiles>): http.Exchange
+    needs { std.sys.Fs, std.sys.Clock, http.SseHub, LivePreview } {
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
         routes.add_stream(.Get, "/api/events", 1)?
+        routes.add(.Get, "/api/comments", 10)?
+        routes.add(.Post, "/api/comments", 11)?
+        routes.add(.Post, "/api/comments/resolve", 12)?
+        routes.add(.Post, "/api/comments/delete", 13)?
+        routes.add(.Get, "/api/copy", 14)?
+        routes.add(.Post, "/api/copy", 15)?
+        routes.add(.Post, "/api/copy/unlock", 16)?
         routes.add(.Get, "/*file", 2)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.match_status == 405 { return .Reply(http.Response.wrong_method("GET, HEAD")) }
+        if meta.match_status == 405 { return .Reply(http.Response.wrong_method("GET, HEAD, POST")) }
+        if meta.route_id >= 10 && meta.route_id <= 16 {
+            return .Reply(handle_review_route(meta.route_id.to_u64(), mut req, source))
+        }
         if meta.route_id == 1 && req.method() is .Get {
             if !http.SseHub.subscribe(meta.conn_id, "build") { return .Reply(http.Response.status(503)) }
             let data = std.json.encode(LivePreview.current())

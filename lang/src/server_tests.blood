@@ -3,7 +3,7 @@ namespace stebe
 test "live preview serves the viewer and current captures without exposing the build directory" {
     let build = BuildStatus { status: "ok", build_id: "first", source_tree_hash: "src", updated_at_unix_ms: 1 }
     provide {
-        std.sys.MemFs, http.SseHub.None, PreviewStatus(build), PreviewRoutes("/canvas", "/out", .None)
+        std.sys.MemFs, std.sys.Clock.Test, http.SseHub.None, PreviewStatus(build), PreviewRoutes("/src", "/canvas", "/out", .None)
     } {
         std.sys.Fs.make_dir_all("/canvas")?
         std.sys.Fs.make_dir_all("/out/renders")?
@@ -57,7 +57,7 @@ test "live preview switches device captures only while both profiles match" {
             std.sys.write_text("$dir/renders/list.png", build.build_id)?
         }
         let pair = preview_profiles("/desktop", main, "/mini")?
-        provide { PreviewRoutes("/canvas", "/desktop", pair) } {
+        provide { std.sys.Clock.Test, PreviewRoutes("/src", "/canvas", "/desktop", pair) } {
             let server = http.TestServer.new()?
             assert server.get("/apps.json").body_text()?.contains("mini.default")
             assert server.get("/artifacts/renders/list.png?b=desktop").body_text()? == "desktop"
@@ -78,7 +78,7 @@ test "live preview switches device captures only while both profiles match" {
 test "live preview switches between successful and failed layouts without mixing builds" {
     let good = BuildStatus { status: "ok", build_id: "first", source_tree_hash: "src", updated_at_unix_ms: 1 }
     provide {
-        std.sys.MemFs, http.SseHub.None, PreviewStatus(good), PreviewRoutes("/canvas", "/out", .None)
+        std.sys.MemFs, std.sys.Clock.Test, http.SseHub.None, PreviewStatus(good), PreviewRoutes("/src", "/canvas", "/out", .None)
     } {
         std.sys.Fs.make_dir_all("/out/renders")?
         std.sys.write_text("/out/build_status.json", std.json.encode(good))?
@@ -130,5 +130,48 @@ test "live preview switches between successful and failed layouts without mixing
         assert !std.sys.Fs.exists("$dir/application_screen_graph.pb")?
         assert matching_preview("/out", "src", false).is_none()
         assert std.sys.Fs.read_text("$dir/layout_audit.json")? == "missing frame"
+    }
+}
+
+test "live preview handles spatial comments and inline copy editing endpoints" {
+    let build = BuildStatus { status: "ok", build_id: "b1", source_tree_hash: "src", updated_at_unix_ms: 1 }
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, http.SseHub.None, PreviewStatus(build), PreviewRoutes("/app", "/canvas", "/out", .None)
+    } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.Fs.make_dir_all("/canvas")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/app/Words.stebe", "module Words;\nexport copy Copy {\n    cta = \"Start\";\n}\n")?
+        let server = http.TestServer.new()?
+
+        assert server.get("/api/comments").body_text()? == "[]"
+        let posted = server.call(http.TestReq.post("/api/comments").json(CreateCommentRequest {
+            screen_site_id: "HomeFlow.home", x_pt: 44.0, y_pt: 120.0,
+            body: "Tighten spacing", component_name: "HeroCard",
+        }))
+        assert posted.status == 201u16
+        let comment = std.json.decode<CanvasComment>(posted.body_text()?)?
+        assert comment.status == "open" && comment.component_name == "HeroCard"
+
+        let resolved = server.call(http.TestReq.post("/api/comments/resolve").json(ResolveCommentRequest {
+            id: comment.id.clone(), resolved: true, resolution_note: "Done",
+        }))
+        assert resolved.status == 200u16
+        assert server.get("/api/comments").body_text()?.contains("\"resolved\"")
+
+        let del = server.call(http.TestReq.post("/api/comments/delete").json(DeleteCommentRequest { id: comment.id }))
+        assert del.status == 200u16 && server.get("/api/comments").body_text()? == "[]"
+
+        assert server.get("/api/copy").body_text()?.contains("\"Start\"")
+        let edited = server.call(http.TestReq.post("/api/copy").json(EditCopyRequest {
+            copy_key: "Copy.cta", text: "Begin", lock: true,
+        }))
+        assert edited.status == 200u16
+        assert std.sys.Fs.read_text("/app/Words.stebe")?.contains("cta = \"Begin\";")
+        assert server.get("/api/copy").body_text()?.contains("\"locked\":true")
+
+        let unlocked = server.call(http.TestReq.post("/api/copy/unlock").json(UnlockCopyRequest { copy_key: "Copy.cta" }))
+        assert unlocked.status == 200u16
+        assert server.get("/api/copy").body_text()?.contains("\"locked\":false")
     }
 }

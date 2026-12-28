@@ -1,0 +1,75 @@
+namespace stebe
+
+test "review store: pins, lists, resolves, and deletes spatial comments" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        assert load_comments("/app")?.is_empty()
+
+        let created = add_comment("/app", CreateCommentRequest {
+            screen_site_id: "ShortlistFlow.home",
+            state_id: "preview",
+            x_pt: 180.5,
+            y_pt: 240.0,
+            body: "Make this button easier to tap",
+            component_name: "ShortlistCard",
+            control_id: "ShortlistFlow.home.Button.planSaved.1",
+            copy_key: "Words.addToPlan",
+            source_file: "Shortlist.stebe",
+            source_line: 42,
+            build_id: "b-123",
+        }, 1000)?
+        assert created.status == "open"
+        assert created.component_name == "ShortlistCard"
+        assert load_comments("/app")?.len() == 1
+
+        let resolved = resolve_comment("/app", ResolveCommentRequest {
+            id: created.id.clone(),
+            resolved: true,
+            resolution_note: "Expanded button minHeight to 44pt",
+        }, 2000)?
+        assert resolved.status == "resolved"
+        assert resolved.resolution_note == "Expanded button minHeight to 44pt"
+
+        assert delete_comment("/app", created.id)?
+        assert load_comments("/app")?.is_empty()
+    }
+}
+
+test "copy edit: rewrites copy entry in place, locks it, and rejects silent agent overwrites" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        let copy_src = "module AppCopy;\nexport copy Words {\n    save = \"Done\";\n    cancel = \"Cancel\";\n}\n"
+        std.sys.write_text("/app/AppCopy.stebe", copy_src)?
+
+        let edited = update_project_copy("/app", EditCopyRequest {
+            copy_key: "Words.save",
+            text: "Save \"now\"",
+            lock: true,
+        }, 1000)?
+        assert edited.locked && edited.text == "Save \"now\""
+        let on_disk = std.sys.Fs.read_text("/app/AppCopy.stebe")?
+        assert on_disk.contains("save = \"Save \\\"now\\\"\";")
+        assert on_disk.contains("cancel = \"Cancel\";")
+
+        // Locked value matches -> passes compile check cleanly.
+        let ok_mods = parse_project("/app")?
+        check_locked_copy_entries("/app", ok_mods)?
+
+        // Silent agent overwrite -> rejected with E_LOCKED_COPY.
+        std.sys.write_text("/app/AppCopy.stebe", copy_src)?
+        let bad_mods = parse_project("/app")?
+        let err_msg = try {
+            check_locked_copy_entries("/app", bad_mods)?
+            ""
+        } catch {
+            ProblemList { items } => format_problem_list(items)
+            _ => ?
+        }
+        assert err_msg.contains("E_LOCKED_COPY")
+        assert err_msg.contains("Words.save")
+
+        // Unlocking allows edits again.
+        assert remove_copy_lock("/app", "Words.save")?
+        check_locked_copy_entries("/app", bad_mods)?
+    }
+}

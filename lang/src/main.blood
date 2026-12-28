@@ -18,7 +18,7 @@ fn parse_project(dir: str) -> Vec<StebeModule> needs { std.sys.Fs } fails { Prob
     let entries = std.sys.Fs.list(dir)?
     let stebe_files = Vec.new<str>()
     for e in entries {
-        if e.name.ends_with(".stebe") {
+        if e.kind == .File && e.name.ends_with(".stebe") && !e.name.starts_with(".") {
             stebe_files.push(e.name.clone())
         }
     }
@@ -50,6 +50,7 @@ pub fn load_project(dir: str, out_dir: str) -> CompiledProject
     fails { ProblemList, std.sys.IoError, std.Malformed }
 {
     let modules = parse_project(dir)?
+    check_locked_copy_entries(dir, modules)?
     std.sys.Fs.make_dir_all(std.path.join(out_dir, "swift"))?
     bind_contracts(mut modules, dir, out_dir)?
     infer_swift_store_members(mut modules, dir)?
