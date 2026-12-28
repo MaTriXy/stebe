@@ -18,8 +18,8 @@ export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
         }
     }
     at ready {
-        show SyncUpsListView() {
-            OpenSyncUp -> push SyncUpsDetailFlow();
+        show SyncUpsListView(syncUps: SyncUpsStore.syncUps) {
+            OpenSyncUp(syncUpId) -> push SyncUpsDetailFlow(syncUpId: syncUpId);
             AddSyncUp -> present sheet SyncUpEditorFlow() {
                 cancel -> stay;
             };
@@ -52,7 +52,7 @@ export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
     state speechDenied;
     state speechRestricted;
     at detail {
-        show SyncUpsDetailView() {
+        show SyncUpsDetailView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), meetings: SyncUpsStore.meetings(syncUpId: syncUpId)) {
             StartMeeting -> call SyncUpsStore.requestSpeechPermission() {
                 Ok -> become readyToRecord;
                 Err(.denied) -> become speechDenied;
@@ -61,11 +61,11 @@ export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
             EditSyncUp -> present sheet SyncUpEditorFlow() {
                 cancel -> stay;
             };
-            DeleteSyncUp -> present alert SyncUpsDeleteAlertFlow() {
+            DeleteSyncUp -> present alert SyncUpsDeleteAlertFlow(syncUpId: syncUpId) {
                 cancel -> stay;
             };
-            OpenMeeting -> push SyncUpsTranscriptFlow();
-            DeleteMeeting -> present alert SyncUpsDeleteMeetingAlertFlow() {
+            OpenMeeting(meetingId) -> push SyncUpsTranscriptFlow(meetingId: meetingId);
+            DeleteMeeting(meetingId) -> present alert SyncUpsDeleteMeetingAlertFlow(meetingId: meetingId) {
                 cancel -> stay;
             };
         }
@@ -100,7 +100,7 @@ export screenflow SyncUpEditorFlow() needs { SyncUpsStore } {
     initial state editing;
     state saveFailed;
     at editing {
-        show SyncUpEditorView() {
+        show SyncUpEditorView(draftTitle: $draft.title, draftDurationMinutes: $draft.durationMinutes, draftAttendees: draft.attendees, draftThemeTitle: draft.theme.rawValue) {
             SaveSyncUp -> call SyncUpsStore.saveSyncUp(draft) {
                 Ok -> return;
                 Err(.storageFull) -> become saveFailed;
@@ -167,7 +167,7 @@ export screenflow SyncUpsRecordingFlow() needs { SyncUpsStore, MeetingClock } {
 export screenflow SyncUpsTranscriptFlow(meetingId: String) needs { SyncUpsStore } {
     initial state transcript;
     at transcript {
-        show SyncUpsTranscriptView() {
+        show SyncUpsTranscriptView(meeting: SyncUpsStore.meeting(meetingId: meetingId)) {
             ReturnToList -> return;
         }
     }

@@ -40,6 +40,9 @@ pub enum ExprIr {
     NilLit
     KeyPath { segments: Vec<str> }
     Call { callee: Vec<str>, args: Vec<ArgIr> }
+    Unary { op: stebe.core.UnaryOp, operands: Vec<ExprIr> }
+    Binary { op: stebe.core.BinaryOp, operands: Vec<ExprIr> }
+    ArrayLit { elements: Vec<ExprIr> }
     Hole { kind: stebe.core.TypedHoleKind, payload: str }
 }
 
@@ -78,31 +81,42 @@ pub enum NodeIr {
     }
 }
 
+pub struct EmittedEventIr {
+    pub name: str
+    pub payload_type: Option<str> = .None
+}
+
 pub struct ViewStructIr {
     pub name: str
     pub conformance: stebe.core.ViewConformance
     pub doc: Option<str>
     pub properties: Vec<PropertyIr>
-    pub emits: Vec<str>
+    pub emits: Vec<EmittedEventIr>
     pub body: Vec<NodeIr>
 }
 
 @derive(Eq, Show)
+pub struct CallErrArmIr {
+    pub case_name: str
+    pub target: str
+}
+
 pub enum MachineEffectIr {
     Stay
     Become { target: str }
-    Push { child_flow: str }
+    Push { child_flow: str, args: Vec<ArgIr> }
     Pop
     ResetToRoot
     Return
-    Present { style: stebe.core.PresentationStyle, child_flow: str }
-    Call { store_name: str, operation_name: str, ok_target: str }
+    Present { style: stebe.core.PresentationStyle, child_flow: str, args: Vec<ArgIr> }
+    Call { store_name: str, operation_name: str, args: Vec<ArgIr>, ok_target: str, err_arms: Vec<CallErrArmIr> }
     Notify { child_flow: str }
     DiscardDraft { draft_name: str, next_state: Option<str> }
 }
 
 pub struct MachineTransitionIr {
     pub event: str
+    pub payload_binding: Option<str> = .None
     pub is_user_controlled: bool
     pub effect: MachineEffectIr
 }
@@ -111,6 +125,7 @@ pub struct MachineStateIr {
     pub name: str
     pub is_initial: bool
     pub rendered_view: Option<str> = .None
+    pub rendered_view_args: Vec<ArgIr> = []
     pub transitions: Vec<MachineTransitionIr> = []
 }
 
@@ -122,6 +137,7 @@ pub struct MachineLocalIr {
 
 pub struct MachineIr {
     pub name: str
+    pub params: Vec<ParamIr> = []
     pub states: Vec<MachineStateIr>
     pub locals: Vec<MachineLocalIr> = []
     pub needs_interfaces: Vec<str> = []
@@ -188,7 +204,12 @@ pub struct InterfaceIr {
 pub struct ViewSignatureIr {
     pub name: str
     pub inputs: Vec<PropertyIr> = []
-    pub emits: Vec<str> = []
+    pub emits: Vec<EmittedEventIr> = []
+}
+
+pub struct FlowParamSignatureIr {
+    pub name: str
+    pub params: Vec<ParamIr> = []
 }
 
 pub struct FileIr {
@@ -209,4 +230,6 @@ pub struct FileIr {
     pub known_copy_decks: Vec<str> = []
     pub token_owners: Vec<(str, str)> = []
     pub machine_needs: Vec<(str, Vec<str>)> = []
+    pub all_interfaces: Vec<InterfaceIr> = []
+    pub all_flow_params: Vec<FlowParamSignatureIr> = []
 }

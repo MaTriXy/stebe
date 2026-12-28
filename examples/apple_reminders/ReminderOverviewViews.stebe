@@ -15,7 +15,7 @@ export struct ReminderSmartListsView: View {
         OpenScheduled;
         OpenAll;
         OpenFlagged;
-        OpenList from lists;
+        OpenList(String) from lists;
         CreateReminder;
         AddList;
         RefreshReminders;
@@ -97,7 +97,7 @@ export struct ReminderSmartListsView: View {
                         .viewstyle(ReminderRowMetaStyle)
                     }
                     ForEach(lists, id: \.id) { list in
-                        Button(ReminderCopy.openListHint, emit: OpenList) {
+                        Button(ReminderCopy.openListHint, emit: OpenList(list.id)) {
                             HStack(spacing: ReminderDesign.s) {
                                 Image(systemName: ReminderDesign.list)
                                 .foregroundStyle(ReminderDesign.accent)
@@ -146,8 +146,8 @@ export struct ReminderListDetailView: View {
     emits {
         BackToOverview;
         CreateReminder;
-        OpenInspector from reminders;
-        ToggleComplete;
+        OpenInspector(String) from reminders;
+        ToggleComplete(String) from reminders;
         ShowCompleted;
         RefreshReminders;
     }
@@ -159,7 +159,7 @@ export struct ReminderListDetailView: View {
                 } else {
                     ForEach(reminders, id: \.id) { reminder in
                         VStack(alignment: .leading, spacing: ReminderDesign.xs) {
-                            Button(ReminderCopy.openInspectorAction, emit: OpenInspector) {
+                            Button(ReminderCopy.openInspectorAction, emit: OpenInspector(reminder.id)) {
                                 VStack(alignment: .leading, spacing: ReminderDesign.xs) {
                                     Text(reminder.title)
                                     .viewstyle(ReminderRowTitleStyle)
@@ -170,7 +170,7 @@ export struct ReminderListDetailView: View {
                                 }
                             }
                             .padding(ReminderDesign.s)
-                            Button(ReminderCopy.markCompleteAction, emit: ToggleComplete)
+                            Button(ReminderCopy.markCompleteAction, emit: ToggleComplete(reminder.id))
                             .padding(ReminderDesign.xs)
                         }
                     }
@@ -179,7 +179,7 @@ export struct ReminderListDetailView: View {
             if hasCompleted {
                 Section(ReminderCopy.completedTitle) {
                     ForEach(completedReminders, id: \.id) { done in
-                        Button(ReminderCopy.openInspectorAction, emit: OpenInspector) {
+                        Button(ReminderCopy.openInspectorAction, emit: OpenInspector(done.id)) {
                             Text(done.title)
                             .viewstyle(ReminderCompletedTitleStyle)
                             .strikethrough(true)
@@ -188,7 +188,7 @@ export struct ReminderListDetailView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.automatic)
         .navigationTitle(list.name)
         .toolbar {
             Button(ReminderCopy.backToOverview, emit: BackToOverview)
@@ -206,7 +206,7 @@ export struct ReminderCompletedView: View {
     let isEmpty: Bool
     emits {
         BackToList;
-        OpenInspector from completedReminders;
+        OpenInspector(String) from completedReminders;
         RefreshReminders;
     }
     var body: some View {
@@ -215,7 +215,7 @@ export struct ReminderCompletedView: View {
                 ContentUnavailableView(ReminderCopy.emptyCompletedTitle, systemImage: ReminderDesign.check, description: Text(ReminderCopy.emptyCompletedHint))
             } else {
                 ForEach(completedReminders, id: \.id) { done in
-                    Button(ReminderCopy.openInspectorAction, emit: OpenInspector) {
+                    Button(ReminderCopy.openInspectorAction, emit: OpenInspector(done.id)) {
                         Label(done.title, systemImage: ReminderDesign.check)
                         .viewstyle(ReminderCompletedTitleStyle)
                     }

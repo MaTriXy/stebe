@@ -28,14 +28,15 @@ export failure ReminderMutationFailure {
 export datastore RemindersStore needs { ReminderClock, ReminderPersistence } {
     query smartLists: [ReminderSmartList];
     query lists: [ReminderList];
+    query reminderList(listId: String) -> ReminderList;
+    query reminder(id: String) -> ReminderItem;
+    query hasDueDate(id: String) -> Bool;
     query reminders(listId: String) -> [ReminderItem];
     query completedReminders(listId: String) -> [ReminderItem];
     query flaggedReminders: [ReminderItem];
     query todayReminders: [ReminderItem];
     query scheduledReminders: [ReminderItem];
     query openReminderCount: Int;
-    command beginNewReminder(listId: String) -> Draft<ReminderItem>;
-    command beginNewList() -> Draft<ReminderList>;
     command createReminder(commit draft: Draft<ReminderItem>) fails { storageFull, syncConflict };
     command saveReminder(commit draft: Draft<ReminderItem>) fails ReminderMutationFailure;
     command deleteReminder(id: String) fails ReminderMutationFailure;

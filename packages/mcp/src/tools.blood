@@ -248,6 +248,15 @@ fn append_value_refs(value: stebe.core.ViewValueExpr, mut out: Vec<str>) {
                 append_value_refs(arg.value, mut out)
             }
         },
+        stebe.core.ViewValueExpr.Unary { operands, .. } => {
+            for op in operands { append_value_refs(op, mut out) }
+        },
+        stebe.core.ViewValueExpr.Binary { operands, .. } => {
+            for op in operands { append_value_refs(op, mut out) }
+        },
+        stebe.core.ViewValueExpr.ArrayLit { elements, .. } => {
+            for el in elements { append_value_refs(el, mut out) }
+        },
         _ => {},
     }
 }
@@ -348,7 +357,7 @@ fn view_uses_ref(info: ViewSymbolInfo, target: str) -> bool {
 
 fn transition_effects_flow(effect: stebe.core.TransitionEffect, flows: Set<str>) -> bool {
     match effect {
-        stebe.core.TransitionEffect.Push { child_flow } => flows.contains(child_flow),
+        stebe.core.TransitionEffect.Push { child_flow, .. } => flows.contains(child_flow),
         stebe.core.TransitionEffect.Present { child_flow, .. } => flows.contains(child_flow),
         stebe.core.TransitionEffect.Notify { child_flow } => flows.contains(child_flow),
         _ => false,
@@ -357,7 +366,7 @@ fn transition_effects_flow(effect: stebe.core.TransitionEffect, flows: Set<str>)
 
 fn transition_matches_symbol(effect: stebe.core.TransitionEffect, symbol: str) -> bool {
     match effect {
-        stebe.core.TransitionEffect.Push { child_flow } => ref_matches(child_flow, symbol),
+        stebe.core.TransitionEffect.Push { child_flow, .. } => ref_matches(child_flow, symbol),
         stebe.core.TransitionEffect.Present { child_flow, .. } => ref_matches(child_flow, symbol),
         stebe.core.TransitionEffect.Notify { child_flow } => ref_matches(child_flow, symbol),
         stebe.core.TransitionEffect.Become { target_state } => ref_matches(target_state, symbol),

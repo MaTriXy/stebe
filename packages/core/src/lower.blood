@@ -49,13 +49,46 @@ pub fn compile_program(files: [SourceFileInput]) -> CompileOutput {
     CompileOutput { program: program, diagnostics: sink, trees: trees }
 }
 
+/// Copy lock record checked directly inside `stebe.core` during `stebe check` and `stebe build`.
+pub struct CopyLockSpec {
+    pub copy_key: str
+    pub text: str
+}
+
+/// Check locked human copy keys against compiled copy decks, emitting `E_LOCKED_COPY` on drift.
+pub fn check_copy_locks(program: Program, locks: [CopyLockSpec], mut sink: DiagnosticSink) {
+    if locks.is_empty() { return }
+    let lock_map = Map.new<str, str>()
+    for lk in locks {
+        lock_map.insert(lk.copy_key.clone(), lk.text.clone())
+    }
+    for m in program.modules {
+        for cd in m.copy_decks {
+            for e in cd.entries {
+                let full_key = "${cd.name}.${e.key}"
+                if lock_map.lookup(full_key.clone()) is .Some(locked_text) {
+                    if e.template != locked_text {
+                        sink.push(
+                            DiagnosticCode.LockedCopyModified,
+                            program.spans.get(e.span),
+                            "Locked human copy `${full_key}` was modified from \"${locked_text}\" to \"${e.template}\". Unlock it explicitly before editing.",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Compile Stebe modules and validate in-memory `.proto` + `.textproto` contracts in the same pure pass.
 pub fn compile_program_with_contracts(
     files: [SourceFileInput],
     contracts: [ProtoContractInput],
 ) -> CompileOutput {
     let out = compile_program(files)
-    let contract_sink = validate_proto_contracts(contracts)
+    let (schemas, fixtures, contract_sink) = parse_and_validate_proto_contracts(contracts)
+    out.program.proto_schemas = schemas
+    out.program.sample_fixtures = fixtures
     for item in contract_sink.items {
         out.diagnostics.items.push(item.clone())
     }
@@ -137,21 +170,48 @@ priv struct TokenNameKey {
     name: str
 }
 
+priv struct SymbolAccess {
+    owner_module: str
+    is_exported: bool
+}
+
 priv struct SymbolTables {
+    current_module: str
     copy_decks: Map<str, Set<str>>
     design_tokens: Map<str, Set<str>>
     view_styles: Set<str>
+    access: Map<str, SymbolAccess>
+}
+
+fn check_symbol_visibility(
+    sym_name: str,
+    current_module: str,
+    access: Map<str, SymbolAccess>,
+    span: SourceSpan,
+    mut sink: DiagnosticSink,
+) {
+    if access.lookup(sym_name) is .Some(info) {
+        if info.owner_module != current_module && !info.is_exported {
+            sink.push(
+                DiagnosticCode.PrivateSymbol,
+                span,
+                "Symbol `${sym_name}` is private to module `${info.owner_module}`; mark it `export` to reference it from `${current_module}`.",
+            )
+        }
+    }
 }
 
 fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: DiagnosticSink) {
-    // Build cross-module symbol tables for failures, views, stores, screenflows, copy decks, design tokens, and styles
+    // Build cross-module symbol tables with ownership and export visibility
     let failures = Map.new<str, FailureDecl>()
     let views = Map.new<str, ViewDecl>()
     let stores = Map.new<str, DataStoreDecl>()
     let flows = Map.new<str, ScreenflowDecl>()
     let copy_decks = Map.new<str, Set<str>>()
     let design_tokens = Map.new<str, Set<str>>()
+    let design_systems = Map.new<str, DesignSystemDecl>()
     let view_styles = Set.new<str>()
+    let access = Map.new<str, SymbolAccess>()
 
     for m in modules {
         let local_syms = Set.new<str>()
@@ -163,6 +223,7 @@ fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: Diagnosti
                 }
             }
             copy_decks.insert(cd.name.clone(), keys)
+            access.insert(cd.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: cd.is_exported })
         }
         for ds in m.design_systems {
             let names = Set.new<str>()
@@ -170,33 +231,40 @@ fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: Diagnosti
                 let _ = names.insert(te.name.clone())
             }
             design_tokens.insert(ds.name.clone(), names)
+            design_systems.insert(ds.name.clone(), ds.clone())
+            access.insert(ds.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: ds.is_exported })
         }
         for vs in m.view_styles {
             let _ = view_styles.insert(vs.name.clone())
+            access.insert(vs.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: vs.is_exported })
         }
         for f in m.failures {
             if !local_syms.insert(f.name.clone()) {
                 sink.push(DiagnosticCode.DuplicateSymbol, spans.get(f.span), "Duplicate failure `${f.name}` in module `${m.name}`.")
             }
             failures.insert(f.name.clone(), f.clone())
+            access.insert(f.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: f.is_exported })
         }
         for v in m.views {
             if !local_syms.insert(v.name.clone()) {
                 sink.push(DiagnosticCode.DuplicateSymbol, spans.get(v.span), "Duplicate view `${v.name}` in module `${m.name}`.")
             }
             views.insert(v.name.clone(), v.clone())
+            access.insert(v.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: v.is_exported })
         }
         for ds in m.data_stores {
             if !local_syms.insert(ds.name.clone()) {
                 sink.push(DiagnosticCode.DuplicateSymbol, spans.get(ds.span), "Duplicate datastore `${ds.name}` in module `${m.name}`.")
             }
             stores.insert(ds.name.clone(), ds.clone())
+            access.insert(ds.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: ds.is_exported })
         }
         for sf in m.screenflows {
             if !local_syms.insert(sf.name.clone()) {
                 sink.push(DiagnosticCode.DuplicateSymbol, spans.get(sf.span), "Duplicate screenflow `${sf.name}` in module `${m.name}`.")
             }
             flows.insert(sf.name.clone(), sf.clone())
+            access.insert(sf.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: sf.is_exported })
         }
     }
 
@@ -245,16 +313,21 @@ fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: Diagnosti
         for ds in m.design_systems {
             check_designsystem(ds, spans, mut sink)
         }
+        for vs in m.view_styles {
+            check_viewstyle_contrast(vs, design_systems, spans, mut sink)
+        }
         let syms = SymbolTables {
+            current_module: m.name.clone(),
             copy_decks: copy_decks.clone(),
             design_tokens: design_tokens.clone(),
             view_styles: view_styles.clone(),
+            access: access.clone(),
         }
         for v in m.views {
             check_view_purity(v, syms, spans, mut sink)
         }
         for sf in m.screenflows {
-            check_screenflow_soundness(sf, views, stores, failures, flows, spans, mut sink)
+            check_screenflow_soundness(sf, m.name, access, views, stores, failures, flows, spans, mut sink)
         }
         for app in m.applications {
             check_application_soundness(app, flows, stores, spans, mut sink)
@@ -262,8 +335,75 @@ fn check_all_modules(modules: [ModuleHir], spans: SpanTable, mut sink: Diagnosti
     }
 }
 
+fn find_token_entry(design_systems: Map<str, DesignSystemDecl>, token_name: str) -> Option<DesignTokenEntry> {
+    for ds_name in design_systems.keys_view() {
+        if design_systems.lookup(ds_name) is .Some(ds) {
+            for e in ds.entries {
+                if e.name == token_name { return .Some(e.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+fn check_viewstyle_contrast(
+    vs: ViewStyleDecl,
+    design_systems: Map<str, DesignSystemDecl>,
+    spans: SpanTable,
+    mut sink: DiagnosticSink,
+) {
+    if vs.color_token is .Some(fg_name) {
+        if vs.fill_token is .Some(bg_name) {
+            if find_token_entry(design_systems, fg_name) is .Some(fg) {
+                if find_token_entry(design_systems, bg_name) is .Some(bg) {
+                    if fg.primary_value.starts_with("#") && bg.primary_value.starts_with("#") {
+                        if wcag_contrast_ratio_x100(fg.primary_value, bg.primary_value) is .Some(rl) {
+                            if rl < 300u64 {
+                                sink.push(
+                                    DiagnosticCode.ContrastBelowWcag,
+                                    spans.get(vs.span),
+                                    "Light `viewstyle ${vs.name}` pairs `${fg_name}` (${fg.primary_value}) on `${bg_name}` (${bg.primary_value}) with contrast below 3.0:1.",
+                                )
+                            }
+                        }
+                    }
+                    if fg.dark_value is .Some(fg_d) {
+                        if bg.dark_value is .Some(bg_d) {
+                            if wcag_contrast_ratio_x100(fg_d, bg_d) is .Some(rd) {
+                                if rd < 300u64 {
+                                    sink.push(
+                                        DiagnosticCode.ContrastBelowWcag,
+                                        spans.get(vs.span),
+                                        "Dark `viewstyle ${vs.name}` pairs `${fg_name}` (${fg_d}) on `${bg_name}` (${bg_d}) with contrast below 3.0:1.",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: DiagnosticSink) {
     let seen = Set.new<TokenNameKey>()
+    // Locate primary declared surface for real light/dark contrast checking (fallback to #FFFFFF / #000000)
+    let surface_light = "#FFFFFF"
+    let surface_dark = "#000000"
+    let found_surface = false
+    for e in ds.entries {
+        if e.category == TokenCategory.Surface && !found_surface {
+            if e.primary_value.starts_with("#") {
+                surface_light = e.primary_value.clone()
+                if e.dark_value is .Some(dv) {
+                    surface_dark = dv.clone()
+                }
+                found_surface = true
+            }
+        }
+    }
+
     for e in ds.entries {
         if !seen.insert(TokenNameKey { category: e.category, name: e.name.clone() }) {
             sink.push(DiagnosticCode.DuplicateSymbol, spans.get(e.span), "Duplicate token `${e.name}` in `designsystem`.")
@@ -290,16 +430,15 @@ fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: Diagnost
         }
         if e.category == TokenCategory.Color {
             if e.primary_value.starts_with("#") {
-                // Check contrast against pure white/black extreme if pair is explicit light+dark on accent
                 if e.dark_value is .Some(dark_hex) {
-                    let ratio_light = wcag_contrast_ratio_x100(e.primary_value, "#FFFFFF")
-                    let ratio_dark = wcag_contrast_ratio_x100(dark_hex, "#000000")
+                    let ratio_light = wcag_contrast_ratio_x100(e.primary_value, surface_light)
+                    let ratio_dark = wcag_contrast_ratio_x100(dark_hex, surface_dark)
                     if ratio_light is .Some(rl) {
                         if rl < 300u64 {
                             sink.push(
                                 DiagnosticCode.ContrastBelowWcag,
                                 spans.get(e.span),
-                                "Light colour `${e.name}` (${e.primary_value}) has contrast below 3.0:1 against white.",
+                                "Light colour `${e.name}` (${e.primary_value}) has contrast below 3.0:1 against surface ${surface_light}.",
                             )
                         }
                     }
@@ -308,7 +447,7 @@ fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: Diagnost
                             sink.push(
                                 DiagnosticCode.ContrastBelowWcag,
                                 spans.get(e.span),
-                                "Dark colour `${e.name}` (${dark_hex}) has contrast below 3.0:1 against black.",
+                                "Dark colour `${e.name}` (${dark_hex}) has contrast below 3.0:1 against surface ${surface_dark}.",
                             )
                         }
                     }
@@ -347,6 +486,7 @@ fn check_value_refs(val: ViewValueExpr, syms: SymbolTables, spans: SpanTable, mu
             if segments.len() == 2u64 {
                 let owner = segments[0]
                 let member = segments[1]
+                check_symbol_visibility(owner, syms.current_module, syms.access, spans.get(span), mut sink)
                 let cd_opt = syms.copy_decks.lookup(owner)
                 if cd_opt is .Some(keys) {
                     if !keys.contains(member) {
@@ -373,6 +513,7 @@ fn check_value_refs(val: ViewValueExpr, syms: SymbolTables, spans: SpanTable, mu
             if callee.len() == 2u64 {
                 let owner = callee[0]
                 let member = callee[1]
+                check_symbol_visibility(owner, syms.current_module, syms.access, spans.get(span), mut sink)
                 let cd_opt = syms.copy_decks.lookup(owner)
                 if cd_opt is .Some(keys) {
                     if !keys.contains(member) {
@@ -387,6 +528,15 @@ fn check_value_refs(val: ViewValueExpr, syms: SymbolTables, spans: SpanTable, mu
             for a in args {
                 check_value_refs(a.value, syms, spans, mut sink)
             }
+        },
+        ViewValueExpr.Unary { operands, .. } => {
+            for op in operands { check_value_refs(op, syms, spans, mut sink) }
+        },
+        ViewValueExpr.Binary { operands, .. } => {
+            for op in operands { check_value_refs(op, syms, spans, mut sink) }
+        },
+        ViewValueExpr.ArrayLit { elements, .. } => {
+            for el in elements { check_value_refs(el, syms, spans, mut sink) }
         },
         _ => {},
     }
@@ -521,6 +671,7 @@ fn check_view_expr_node(node: ViewExpr, is_drawing: bool, syms: SymbolTables, sp
                     check_value_refs(ma.value, syms, spans, mut sink)
                     if m.name == "viewstyle" {
                         if ma.value is ViewValueExpr.Ident { name: style_name, span: vspan } {
+                            check_symbol_visibility(style_name, syms.current_module, syms.access, spans.get(vspan), mut sink)
                             if !syms.view_styles.contains(style_name) {
                                 sink.push(
                                     DiagnosticCode.UnresolvedSymbol,
@@ -585,12 +736,23 @@ fn check_value_holes_only(val: ViewValueExpr, spans: SpanTable, mut sink: Diagno
                 check_value_holes_only(a.value, spans, mut sink)
             }
         },
+        ViewValueExpr.Unary { operands, .. } => {
+            for op in operands { check_value_holes_only(op, spans, mut sink) }
+        },
+        ViewValueExpr.Binary { operands, .. } => {
+            for op in operands { check_value_holes_only(op, spans, mut sink) }
+        },
+        ViewValueExpr.ArrayLit { elements, .. } => {
+            for el in elements { check_value_holes_only(el, spans, mut sink) }
+        },
         _ => {},
     }
 }
 
 fn check_screenflow_soundness(
     sf: ScreenflowDecl,
+    current_module: str,
+    access: Map<str, SymbolAccess>,
     views: Map<str, ViewDecl>,
     stores: Map<str, DataStoreDecl>,
     failures: Map<str, FailureDecl>,
@@ -621,8 +783,9 @@ fn check_screenflow_soundness(
     }
 
     for st in sf.states {
-        // Check all emitted view events are handled
+        // Check all emitted view events are handled + visibility of referenced view
         if st.rendered_view is .Some(vname) {
+            check_symbol_visibility(vname, current_module, access, spans.get(st.span), mut sink)
             let vopt = views.lookup(vname)
             if vopt is .Some(vdecl) {
                 for ev in vdecl.emits {
@@ -644,7 +807,7 @@ fn check_screenflow_soundness(
             }
         }
 
-        // Check transition targets, failure exhaustiveness, and draft discharge
+        // Check transition targets, failure exhaustiveness, visibility, and real affine Draft<T> discharge
         for tr in st.transitions {
             match tr.effect {
                 TransitionEffect.Become { target_state } => {
@@ -656,7 +819,8 @@ fn check_screenflow_soundness(
                         )
                     }
                 },
-                TransitionEffect.Push { child_flow } => {
+                TransitionEffect.Push { child_flow, .. } => {
+                    check_symbol_visibility(child_flow, current_module, access, spans.get(tr.span), mut sink)
                     if !flows.contains(child_flow) {
                         sink.push(
                             DiagnosticCode.UnknownStateTarget,
@@ -665,22 +829,38 @@ fn check_screenflow_soundness(
                         )
                     }
                 },
-                TransitionEffect.Return { .. } => {
-                    if has_draft && tr.trigger_event == "Discard" {
+                TransitionEffect.Present { child_flow, .. } => {
+                    check_symbol_visibility(child_flow, current_module, access, spans.get(tr.span), mut sink)
+                    if !flows.contains(child_flow) {
                         sink.push(
-                            DiagnosticCode.DraftNotDischarged,
+                            DiagnosticCode.UnknownStateTarget,
                             spans.get(tr.span),
-                            "`screenflow ${sf.name}` returns without explicitly discharging its owned `Draft<T>`.",
+                            "Present in `${sf.name}.${st.name}` targets unknown screenflow `${child_flow}`.",
                         )
                     }
                 },
-                TransitionEffect.Call { store_name, operation_name, handled_failures, has_wildcard_err, .. } => {
+                TransitionEffect.Return { .. } => {
+                    // Affine Draft<T> check: ANY bare `return` in a draft-owning screenflow without `discard draft` or commit `call` is forbidden.
+                    if has_draft {
+                        sink.push(
+                            DiagnosticCode.DraftNotDischarged,
+                            spans.get(tr.span),
+                            "`screenflow ${sf.name}` returns on `${tr.trigger_event}` without committing or explicitly discarding its owned `Draft<T>`.",
+                        )
+                    }
+                },
+                TransitionEffect.Call { store_name, operation_name, err_arms, has_wildcard_err, .. } => {
+                    check_symbol_visibility(store_name, current_module, access, spans.get(tr.span), mut sink)
                     if has_wildcard_err {
                         sink.push(
                             DiagnosticCode.UnhandledFailure,
                             spans.get(tr.span),
                             "Wildcard `Err(_)` is forbidden in `call ${store_name}.${operation_name}`; handle every failure case explicitly.",
                         )
+                    }
+                    let handled_failures: Vec<str> = []
+                    for arm in err_arms {
+                        handled_failures.push(arm.case_name.clone())
                     }
                     let sopt = stores.lookup(store_name)
                     if sopt is .Some(sdecl) {
@@ -699,7 +879,6 @@ fn check_screenflow_soundness(
                                             }
                                         }
                                     } else {
-                                        // Inline narrowable failure set member (e.g. `fails { offline, timeout }`)
                                         if !handled_failures.contains(ftype) {
                                             sink.push(
                                                 DiagnosticCode.UnhandledFailure,
@@ -714,6 +893,39 @@ fn check_screenflow_soundness(
                     }
                 },
                 _ => {},
+            }
+        }
+    }
+}
+
+fn collect_transitive_required_ifaces(
+    flow_name: str,
+    flows: Map<str, ScreenflowDecl>,
+    stores: Map<str, DataStoreDecl>,
+    mut visited_flows: Set<str>,
+    mut out: Vec<str>,
+) {
+    if !visited_flows.insert(flow_name.clone()) { return }
+    if flows.lookup(flow_name) is .Some(sf) {
+        for req in sf.needs_interfaces {
+            if !out.contains(req) { out.push(req.clone()) }
+            if stores.lookup(req) is .Some(sdecl) {
+                for cap in sdecl.needs_caps {
+                    if !out.contains(cap) { out.push(cap.clone()) }
+                }
+            }
+        }
+        for st in sf.states {
+            for tr in st.transitions {
+                match tr.effect {
+                    TransitionEffect.Push { child_flow, .. } => {
+                        collect_transitive_required_ifaces(child_flow, flows, stores, mut visited_flows, mut out)
+                    },
+                    TransitionEffect.Present { child_flow, .. } => {
+                        collect_transitive_required_ifaces(child_flow, flows, stores, mut visited_flows, mut out)
+                    },
+                    _ => {},
+                }
             }
         }
     }
@@ -748,14 +960,11 @@ fn check_application_soundness(
         )
     }
 
-    // Verify every world supplies all required datastores (resolving single-level inheritance)
+    // Transitively collect all required datastores & capabilities across root_flow, child flows, and datastore needs
     let required_ifaces: Vec<str> = []
-    let rf_opt = flows.lookup(app.root_flow)
-    if rf_opt is .Some(rf) {
-        for req in rf.needs_interfaces {
-            required_ifaces.push(req.clone())
-        }
-    }
+    let visited = Set.new<str>()
+    collect_transitive_required_ifaces(app.root_flow, flows, stores, mut visited, mut required_ifaces)
+
     for w in app.worlds {
         let provided = Set.new<str>()
         if w.parent_world is .Some(parent_name) {
@@ -830,9 +1039,155 @@ pub fn compute_module_interface_digest(m: ModuleHir) -> ContentDigest {
     b.finish()
 }
 
-/// Body + value 256-bit digest (token values, copy wording, view trees, transitions; span-free).
+fn hash_value_expr(val: ViewValueExpr, mut b: DigestBuilder) {
+    match val {
+        ViewValueExpr.Ident { name, .. } => { b.push_u64(1u64); b.push_str(name) },
+        ViewValueExpr.MemberPath { segments, .. } => {
+            b.push_u64(2u64)
+            b.push_u64(segments.len())
+            for s in segments { b.push_str(s) }
+        },
+        ViewValueExpr.DotShorthand { name, .. } => { b.push_u64(3u64); b.push_str(name) },
+        ViewValueExpr.BindingPath { segments, .. } => {
+            b.push_u64(4u64)
+            b.push_u64(segments.len())
+            for s in segments { b.push_str(s) }
+        },
+        ViewValueExpr.StringLit { value, has_interpolation, .. } => {
+            b.push_u64(5u64); b.push_str(value); b.push_bool(has_interpolation)
+        },
+        ViewValueExpr.IntLit { raw, .. } => { b.push_u64(6u64); b.push_str(raw) },
+        ViewValueExpr.FloatLit { raw, .. } => { b.push_u64(7u64); b.push_str(raw) },
+        ViewValueExpr.HexColor { raw, .. } => { b.push_u64(8u64); b.push_str(raw) },
+        ViewValueExpr.BoolLit { value, .. } => { b.push_u64(9u64); b.push_bool(value) },
+        ViewValueExpr.NilLit { .. } => { b.push_u64(10u64) },
+        ViewValueExpr.KeyPath { segments, .. } => {
+            b.push_u64(11u64)
+            b.push_u64(segments.len())
+            for s in segments { b.push_str(s) }
+        },
+        ViewValueExpr.Call { callee, args, .. } => {
+            b.push_u64(12u64)
+            b.push_u64(callee.len())
+            for s in callee { b.push_str(s) }
+            hash_call_args(args, mut b)
+        },
+        ViewValueExpr.Unary { op, operands, .. } => {
+            b.push_u64(13u64)
+            b.push_str(if op == UnaryOp.Not { "!" } else { "-" })
+            b.push_u64(operands.len())
+            for x in operands { hash_value_expr(x, mut b) }
+        },
+        ViewValueExpr.Binary { op, operands, .. } => {
+            b.push_u64(14u64)
+            b.push_str("${op}")
+            b.push_u64(operands.len())
+            for x in operands { hash_value_expr(x, mut b) }
+        },
+        ViewValueExpr.ArrayLit { elements, .. } => {
+            b.push_u64(15u64)
+            b.push_u64(elements.len())
+            for el in elements { hash_value_expr(el, mut b) }
+        },
+        ViewValueExpr.Hole { hole } => {
+            b.push_u64(16u64); b.push_str("${hole.kind}"); b.push_str(hole.payload)
+        },
+        ViewValueExpr.Unknown { .. } => { b.push_u64(17u64) },
+    }
+}
+
+fn hash_call_args(args: [ViewCallArg], mut b: DigestBuilder) {
+    b.push_u64(args.len())
+    for a in args {
+        b.push_str(a.label ?? "")
+        hash_value_expr(a.value, mut b)
+    }
+}
+
+fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
+    b.push_u64(nodes.len())
+    for node in nodes {
+        match node {
+            ViewExpr.Control { name, args, emits_event, children, modifiers, .. } => {
+                b.push_u64(1u64)
+                b.push_str(name)
+                b.push_str(emits_event ?? "")
+                hash_call_args(args, mut b)
+                b.push_u64(modifiers.len())
+                for m in modifiers {
+                    b.push_str(m.name)
+                    hash_call_args(m.args, mut b)
+                    hash_view_nodes(m.children, mut b)
+                }
+                hash_view_nodes(children, mut b)
+            },
+            ViewExpr.If { condition, then_branch, else_branch, .. } => {
+                b.push_u64(2u64)
+                hash_value_expr(condition, mut b)
+                hash_view_nodes(then_branch, mut b)
+                hash_view_nodes(else_branch, mut b)
+            },
+            ViewExpr.Switch { subject, cases, .. } => {
+                b.push_u64(3u64)
+                hash_value_expr(subject, mut b)
+                b.push_u64(cases.len())
+                for c in cases {
+                    b.push_str(c.pattern)
+                    hash_view_nodes(c.body, mut b)
+                }
+            },
+            ViewExpr.ForEach { collection, id_keypath, item_name, body, .. } => {
+                b.push_u64(4u64)
+                hash_value_expr(collection, mut b)
+                if id_keypath is .Some(kp) { hash_value_expr(kp, mut b) }
+                b.push_str(item_name)
+                hash_view_nodes(body, mut b)
+            },
+            ViewExpr.Hole { hole, .. } => {
+                b.push_u64(5u64); b.push_str("${hole.kind}"); b.push_str(hole.payload)
+            },
+        }
+    }
+}
+
+fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
+    match eff {
+        TransitionEffect.Stay => b.push_u64(1u64),
+        TransitionEffect.Become { target_state } => { b.push_u64(2u64); b.push_str(target_state) },
+        TransitionEffect.Push { child_flow, args } => { b.push_u64(3u64); b.push_str(child_flow); hash_call_args(args, mut b) },
+        TransitionEffect.Pop => b.push_u64(4u64),
+        TransitionEffect.ResetToRoot => b.push_u64(5u64),
+        TransitionEffect.Return { value } => { b.push_u64(6u64); b.push_str(value ?? "") },
+        TransitionEffect.Present { style, child_flow, args, has_cancel_arm } => {
+            b.push_u64(7u64)
+            b.push_str("${style}")
+            b.push_str(child_flow)
+            b.push_bool(has_cancel_arm)
+            hash_call_args(args, mut b)
+        },
+        TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
+            b.push_u64(8u64)
+            b.push_str(store_name)
+            b.push_str(operation_name)
+            hash_call_args(args, mut b)
+            b.push_str(ok_target)
+            b.push_bool(has_wildcard_err)
+            b.push_u64(err_arms.len())
+            for arm in err_arms {
+                b.push_str(arm.case_name)
+                b.push_str(arm.target)
+            }
+        },
+        TransitionEffect.Notify { child_flow } => { b.push_u64(9u64); b.push_str(child_flow) },
+        TransitionEffect.DiscardDraft { draft_name, next_state } => {
+            b.push_u64(10u64); b.push_str(draft_name); b.push_str(next_state ?? "")
+        },
+    }
+}
+
+/// Body + value 256-bit digest (every semantic HIR node: tokens, copy, full view trees, and transition effects; span-free).
 pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
-    let b = DigestBuilder.for_domain("stebe.module.body.v1")
+    let b = DigestBuilder.for_domain("stebe.module.body.v2")
     b.push_str(m.name)
     for ds in m.design_systems {
         for e in ds.entries {
@@ -851,22 +1206,21 @@ pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
         }
     }
     for v in m.views {
-        let sum = summarize_view_body(v.body)
         b.push_str(v.name)
-        b.push_u64(sum.control_count)
-        b.push_u64(sum.modifier_count)
-        b.push_u64(sum.holes.len())
-        for ev in sum.emitted_events { b.push_str(ev) }
+        hash_view_nodes(v.body, mut b)
     }
     for sf in m.screenflows {
         b.push_str(sf.name)
         for st in sf.states {
             b.push_str(st.name)
             b.push_str(st.rendered_view ?? "")
+            hash_call_args(st.rendered_view_args, mut b)
             b.push_u64(st.transitions.len())
             for tr in st.transitions {
                 b.push_str(tr.trigger_event)
+                b.push_str(tr.payload_binding ?? "")
                 b.push_bool(tr.is_user_controlled)
+                hash_transition_effect(tr.effect, mut b)
             }
         }
     }

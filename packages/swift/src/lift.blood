@@ -75,7 +75,12 @@ pub fn lift_swift_ir_to_stebe(file: FileIr) -> LiftResult {
             out.push_str("    emits {\n")
             for ev in v.emits {
                 out.push_str("        ")
-                out.push_str(ev)
+                out.push_str(ev.name)
+                if ev.payload_type is .Some(pt) {
+                    out.push_byte(40u8)
+                    out.push_str(pt)
+                    out.push_byte(41u8)
+                }
                 out.push_str(";\n")
             }
             out.push_str("    }\n")
@@ -178,6 +183,46 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
                 ai = ai + 1u64
             }
             out.push_byte(41u8)
+        },
+        ExprIr.Unary { op, operands } => {
+            out.push_str(if op == stebe.core.UnaryOp.Not { "!" } else { "-" })
+            if operands.len() > 0u64 {
+                lift_expr_to_stebe(operands[0], false, false, mut out, mut holes)
+            }
+        },
+        ExprIr.Binary { op, operands } => {
+            if operands.len() >= 2u64 {
+                lift_expr_to_stebe(operands[0], false, false, mut out, mut holes)
+                let sym = match op {
+                    stebe.core.BinaryOp.Eq => " == ",
+                    stebe.core.BinaryOp.NotEq => " != ",
+                    stebe.core.BinaryOp.Lt => " < ",
+                    stebe.core.BinaryOp.LtEq => " <= ",
+                    stebe.core.BinaryOp.Gt => " > ",
+                    stebe.core.BinaryOp.GtEq => " >= ",
+                    stebe.core.BinaryOp.And => " && ",
+                    stebe.core.BinaryOp.Or => " || ",
+                    stebe.core.BinaryOp.ClosedRange => "...",
+                    stebe.core.BinaryOp.HalfOpenRange => "..<",
+                    stebe.core.BinaryOp.Add => " + ",
+                    stebe.core.BinaryOp.Sub => " - ",
+                    stebe.core.BinaryOp.Mul => " * ",
+                    stebe.core.BinaryOp.Div => " / ",
+                    stebe.core.BinaryOp.Mod => " % ",
+                }
+                out.push_str(sym)
+                lift_expr_to_stebe(operands[1], false, false, mut out, mut holes)
+            }
+        },
+        ExprIr.ArrayLit { elements } => {
+            out.push_byte(91u8)
+            let ei: u64 = 0u64
+            while ei < elements.len() {
+                if ei > 0u64 { out.push_str(", ") }
+                lift_expr_to_stebe(elements[ei], false, false, mut out, mut holes)
+                ei = ei + 1u64
+            }
+            out.push_byte(93u8)
         },
         ExprIr.Hole { kind, payload } => {
             holes = holes + 1u64

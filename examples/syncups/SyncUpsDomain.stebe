@@ -37,8 +37,8 @@ export failure SettingsFailure {
 
 /// External persistence capability for the sync-up catalogue.
 export capability Persistence {
-    query loadSyncUps() -> [SyncUp] fails SyncUpLoadFailure;
-    command saveSyncUps(syncUps: [SyncUp]) fails SyncUpWriteFailure;
+    request loadCatalog() -> SyncUpsData fails SyncUpLoadFailure;
+    command saveCatalog(data: SyncUpsData) fails SyncUpWriteFailure;
 }
 
 /// External deterministic clock capability driving meeting timers.
@@ -54,7 +54,9 @@ export capability SpeechRecognizer {
 /// Observable sync-up datastore with closed failures and inline narrowable failure sets.
 export datastore SyncUpsStore needs { Persistence, MeetingClock, SpeechRecognizer } {
     query syncUps: [SyncUp];
+    query syncUp(syncUpId: String) -> SyncUp;
     query meetings(syncUpId: String) -> [Meeting];
+    query meeting(meetingId: String) -> Meeting;
     request load() fails SyncUpLoadFailure;
     request refresh() fails { offline, timeout };
     request requestSpeechPermission() fails { denied, restricted };

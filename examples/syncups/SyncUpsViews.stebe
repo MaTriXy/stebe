@@ -31,9 +31,9 @@ export struct SyncUpsLoadErrorView: View {
 export struct SyncUpsListView: View {
     let syncUps: [SyncUp]
     emits {
-        OpenSyncUp from syncUps;
+        OpenSyncUp(String) from syncUps;
         AddSyncUp;
-        EditSyncUp from syncUps;
+        EditSyncUp(String) from syncUps;
         RefreshSyncUps;
     }
     var body: some View {
@@ -49,7 +49,7 @@ export struct SyncUpsListView: View {
                 Section(SyncUpCopy.openCount(count: syncUps.count)) {
                     ForEach(syncUps, id: \.id) { syncUp in
                         HStack(spacing: SyncUpDesign.s) {
-                            Button(SyncUpCopy.openLabel, emit: OpenSyncUp) {
+                            Button(SyncUpCopy.openLabel, emit: OpenSyncUp(syncUp.id)) {
                                 VStack(alignment: .leading, spacing: SyncUpDesign.xs) {
                                     Text(syncUp.title)
                                     .viewstyle(SyncUpRowTitleStyle)
@@ -58,10 +58,10 @@ export struct SyncUpsListView: View {
                                 }
                             }
                             Spacer()
-                            Button(SyncUpCopy.editAction, emit: EditSyncUp)
+                            Button(SyncUpCopy.editAction, emit: EditSyncUp(syncUp.id))
                         }
                         .swipeActions {
-                            Button(SyncUpCopy.editAction, emit: EditSyncUp)
+                            Button(SyncUpCopy.editAction, emit: EditSyncUp(syncUp.id))
                         }
                     }
                 }
@@ -83,8 +83,8 @@ export struct SyncUpsDetailView: View {
         StartMeeting;
         EditSyncUp;
         DeleteSyncUp;
-        OpenMeeting from meetings;
-        DeleteMeeting from meetings;
+        OpenMeeting(String) from meetings;
+        DeleteMeeting(String) from meetings;
     }
     var body: some View {
         List {
@@ -95,19 +95,19 @@ export struct SyncUpsDetailView: View {
             Section(SyncUpCopy.meetingCount(count: meetings.count)) {
                 ForEach(meetings, id: \.id) { meeting in
                     HStack(spacing: SyncUpDesign.s) {
-                        Button(SyncUpCopy.transcriptTitle, emit: OpenMeeting) {
+                        Button(SyncUpCopy.transcriptTitle, emit: OpenMeeting(meeting.id)) {
                             VStack(alignment: .leading, spacing: SyncUpDesign.xs) {
-                                Text(meeting.dateISO8601)
+                                Text(meeting.dateIso8601)
                                 .viewstyle(SyncUpRowTitleStyle)
                                 Text(SyncUpCopy.attendeeProgress(count: meeting.attendees.count))
                                 .viewstyle(SyncUpRowMetaStyle)
                             }
                         }
                         Spacer()
-                        Button(SyncUpCopy.deleteAction, emit: DeleteMeeting)
+                        Button(SyncUpCopy.deleteAction, emit: DeleteMeeting(meeting.id))
                     }
                     .swipeActions {
-                        Button(SyncUpCopy.deleteAction, emit: DeleteMeeting)
+                        Button(SyncUpCopy.deleteAction, emit: DeleteMeeting(meeting.id))
                     }
                 }
             }
@@ -158,8 +158,8 @@ export struct SyncUpEditorView: View {
     }
 }
 
-/// Custom pure-SwiftUI arc shape drawing elapsed meeting progress.
-export struct MeetingArcShape: Shape {
+/// Custom pure-SwiftUI arc view drawing elapsed meeting progress.
+export struct MeetingArcShape: View {
     let completed: Double
     let total: Double
     var body: some View {
@@ -215,7 +215,7 @@ export struct SyncUpsTranscriptView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: SyncUpDesign.m) {
-                Text(meeting.dateISO8601)
+                Text(meeting.dateIso8601)
                 .viewstyle(SyncUpRowTitleStyle)
                 Text(SyncUpCopy.attendeeProgress(count: meeting.attendees.count))
                 .viewstyle(SyncUpRowMetaStyle)

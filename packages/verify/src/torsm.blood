@@ -45,7 +45,64 @@ pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, 
         }
     }
 
+    // Inter-flow navigation push cycle detection across all screenflows (A -> push B -> push A)
+    check_interflow_navigation_cycles(program, mut sink)
+
     (verified, sink)
+}
+
+fn check_interflow_navigation_cycles(program: stebe.core.Program, mut sink: stebe.core.DiagnosticSink) {
+    let adj = Map.new<str, Vec<(str, stebe.core.SpanId)>>()
+    let flow_names: Vec<str> = []
+    for m in program.modules {
+        for sf in m.screenflows {
+            flow_names.push(sf.name.clone())
+            let edges: Vec<(str, stebe.core.SpanId)> = []
+            for st in sf.states {
+                for tr in st.transitions {
+                    if tr.effect is stebe.core.TransitionEffect.Push { child_flow, .. } {
+                        if child_flow != sf.name {
+                            edges.push((child_flow.clone(), tr.span))
+                        }
+                    }
+                }
+            }
+            adj.insert(sf.name.clone(), edges)
+        }
+    }
+    let color = Map.new<str, u8>()
+    for fname in flow_names {
+        let cur = color.lookup(fname) ?? 0u8
+        if cur == 0u8 {
+            dfs_flow_cycle(fname, adj, mut color, program.spans, mut sink)
+        }
+    }
+}
+
+fn dfs_flow_cycle(
+    u: str,
+    adj: Map<str, Vec<(str, stebe.core.SpanId)>>,
+    mut color: Map<str, u8>,
+    spans: stebe.core.SpanTable,
+    mut sink: stebe.core.DiagnosticSink,
+) {
+    color.insert(u.clone(), 1u8)
+    if adj.lookup(u) is .Some(edges) {
+        for edge in edges {
+            let (v, sp) = edge
+            let vc = color.lookup(v) ?? 0u8
+            if vc == 1u8 {
+                sink.push(
+                    stebe.core.DiagnosticCode.NavigationCycle,
+                    spans.get(sp),
+                    "Inter-flow navigation cycle detected: `screenflow ${u}` pushes `${v}` which cycles back.",
+                )
+            } else if vc == 0u8 {
+                dfs_flow_cycle(v, adj, mut color, spans, mut sink)
+            }
+        }
+    }
+    color.insert(u.clone(), 2u8)
 }
 
 /// Verify one TORSM screenflow: reachability, single modal slot, nav cycles, and ATL user-forced recovery.
@@ -86,6 +143,7 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
         let u = queue[qpos]
         qpos = qpos + 1u64
         let st = sf.states[u]
+        let enter_presents: u64 = 0u64
         for tr in st.transitions {
             edge_count = edge_count + 1u64
             match tr.effect {
@@ -98,7 +156,7 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
                         }
                     }
                 },
-                stebe.core.TransitionEffect.Call { ok_target, err_targets, .. } => {
+                stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
                     let next_opt = state_idx.lookup(ok_target)
                     if next_opt is .Some(v) {
                         if !reachable[v] {
@@ -106,8 +164,8 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
                             queue.push(v)
                         }
                     }
-                    for etgt in err_targets {
-                        let e_opt = state_idx.lookup(etgt)
+                    for arm in err_arms {
+                        let e_opt = state_idx.lookup(arm.target)
                         if e_opt is .Some(ev) {
                             if !reachable[ev] {
                                 reachable[ev] = true
@@ -116,7 +174,19 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
                         }
                     }
                 },
-                stebe.core.TransitionEffect.Present { style, child_flow, has_cancel_arm } => {
+                stebe.core.TransitionEffect.Present { style, child_flow, has_cancel_arm, .. } => {
+                    if !tr.is_user_controlled {
+                        enter_presents = enter_presents + 1u64
+                        if enter_presents > 1u64 {
+                            let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.ModalCollision)
+                            violations.push(stebe.core.Diagnostic {
+                                code: stebe.core.DiagnosticCode.ModalCollision,
+                                span: spans.get(tr.span),
+                                message: "State `${sf.name}.${st.name}` presents multiple concurrent modals (`${child_flow}`).",
+                                fix: meta.default_fix,
+                            })
+                        }
+                    }
                     // Alert / dialog modal without a cancel arm is a modal trap under hostile server
                     if (style == stebe.core.PresentationStyle.Alert || style == stebe.core.PresentationStyle.Dialog) && !has_cancel_arm {
                         let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.ModalTrap)
@@ -128,7 +198,7 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
                         })
                     }
                 },
-                stebe.core.TransitionEffect.Push { child_flow } => {
+                stebe.core.TransitionEffect.Push { child_flow, .. } => {
                     if child_flow == sf.name {
                         let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.NavigationCycle)
                         violations.push(stebe.core.Diagnostic {
@@ -155,8 +225,8 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
     }
 
     // 2. ATL turn-based User-vs-Environment attractor:
-    // Winning set W = interactive states where user has at least one direct user-controlled transition
-    // that stays/returns/becomes a live state without depending on a hostile server succeeding.
+    // Winning set W = interactive safe states where user can exit or take real progress without
+    // relying on a hostile server succeeding. Pure `Stay` NEVER counts as recovery!
     let winning = Vec.filled<bool>(n, false)
     let j: u64 = 0u64
     while j < n {
@@ -164,16 +234,15 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
         if st.is_initial || st.is_terminal {
             winning[j] = true
         } else {
-            // A state is directly live/safe if it has a user-controlled non-server-dependent action
             for tr in st.transitions {
                 if tr.is_user_controlled {
                     match tr.effect {
-                        stebe.core.TransitionEffect.Stay => { winning[j] = true },
                         stebe.core.TransitionEffect.Return { .. } => { winning[j] = true },
                         stebe.core.TransitionEffect.Pop => { winning[j] = true },
                         stebe.core.TransitionEffect.ResetToRoot => { winning[j] = true },
-                        stebe.core.TransitionEffect.Push { .. } => { winning[j] = true },
-                        stebe.core.TransitionEffect.DiscardDraft { .. } => { winning[j] = true },
+                        stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
+                            if next_state.is_none() { winning[j] = true }
+                        },
                         stebe.core.TransitionEffect.Present { has_cancel_arm, .. } => {
                             if has_cancel_arm { winning[j] = true }
                         },
@@ -205,24 +274,33 @@ pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTa
                                     }
                                 }
                             },
-                            stebe.core.TransitionEffect.Call { ok_target, err_targets, .. } => {
-                                // ATL universal-env check: a user Call wins iff BOTH Ok AND every Err arm
-                                // land in a winning/terminal/exit outcome (never trapping on hostile failure!).
-                                let ok_wins = if ok_target == "return" || ok_target == "pop" || ok_target == "reset" || ok_target == "push" {
+                            stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
+                                if next_state is .Some(ns) {
+                                    if state_idx.lookup(ns) is .Some(v) {
+                                        if winning[v] {
+                                            winning[u] = true
+                                            changed = true
+                                        }
+                                    }
+                                }
+                            },
+                            stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                                let ok_wins = if ok_target == "return" || ok_target == "pop" || ok_target == "reset" {
                                     true
-                                } else if ok_target == "stay" {
+                                } else if ok_target == "stay" || ok_target == "push" {
                                     false
                                 } else {
                                     let t_opt = state_idx.lookup(ok_target)
                                     if t_opt is .Some(v) { winning[v] } else { false }
                                 }
-                                let all_err_win = if err_targets.is_empty() {
+                                let all_err_win = if err_arms.is_empty() {
                                     false
                                 } else {
-                                    for etgt in err_targets {
-                                        let e_win = if etgt == "return" || etgt == "pop" || etgt == "reset" || etgt == "push" {
+                                    for arm in err_arms {
+                                        let etgt = arm.target
+                                        let e_win = if etgt == "return" || etgt == "pop" || etgt == "reset" {
                                             true
-                                        } else if etgt == "stay" {
+                                        } else if etgt == "stay" || etgt == "push" {
                                             false
                                         } else {
                                             let e_opt = state_idx.lookup(etgt)
@@ -348,29 +426,122 @@ pub fn derive_explorer_choices(program: stebe.core.Program) -> Vec<DerivedExplor
     out
 }
 
-/// Derive concrete whole-app visibility witnesses mapping every reachable state to an appworld.
+/// Derive concrete whole-app visibility witnesses using real BFS reachability and honest world mapping.
+/// Error-only states require a failure-injecting appworld (not falsely stamped covered in `preview`).
 pub fn derive_reachable_witnesses(program: stebe.core.Program) -> Vec<ReachableWitness> {
     let out: Vec<ReachableWitness> = []
-    let default_world = "preview"
+    let preview_world: Option<str> = .None
+    let failure_world: Option<str> = .None
     for m in program.modules {
         for app in m.applications {
             for w in app.worlds {
                 if w.name == "preview" {
-                    default_world = "preview"
+                    preview_world = .Some(w.name.clone())
+                } else if w.parent_world is .Some(pw) {
+                    if pw == "preview" && failure_world.is_none() {
+                        failure_world = .Some(w.name.clone())
+                    }
                 }
             }
         }
     }
+
     for m in program.modules {
         for sf in m.screenflows {
-            for st in sf.states {
+            let n = sf.states.len()
+            if n == 0u64 { continue }
+            let state_idx = Map.new<str, u64>()
+            let init_idx: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                state_idx.insert(sf.states[i].name.clone(), i)
+                if sf.states[i].is_initial { init_idx = i }
+                i = i + 1u64
+            }
+            let reach_happy = Vec.filled<bool>(n, false)
+            let reach_any = Vec.filled<bool>(n, false)
+            let q_happy: Vec<u64> = [init_idx]
+            reach_happy[init_idx] = true
+            let qh: u64 = 0u64
+            while qh < q_happy.len() {
+                let u = q_happy[qh]
+                qh = qh + 1u64
+                for tr in sf.states[u].transitions {
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Become { target_state } => {
+                            if state_idx.lookup(target_state) is .Some(v) {
+                                if !reach_happy[v] { reach_happy[v] = true; q_happy.push(v) }
+                            }
+                        },
+                        stebe.core.TransitionEffect.Call { ok_target, .. } => {
+                            if state_idx.lookup(ok_target) is .Some(v) {
+                                if !reach_happy[v] { reach_happy[v] = true; q_happy.push(v) }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if sf.states[u].after_target is .Some(atgt) {
+                    if state_idx.lookup(atgt) is .Some(v) {
+                        if !reach_happy[v] { reach_happy[v] = true; q_happy.push(v) }
+                    }
+                }
+            }
+
+            let q_all: Vec<u64> = [init_idx]
+            reach_any[init_idx] = true
+            let qa: u64 = 0u64
+            while qa < q_all.len() {
+                let u = q_all[qa]
+                qa = qa + 1u64
+                for tr in sf.states[u].transitions {
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Become { target_state } => {
+                            if state_idx.lookup(target_state) is .Some(v) {
+                                if !reach_any[v] { reach_any[v] = true; q_all.push(v) }
+                            }
+                        },
+                        stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            if state_idx.lookup(ok_target) is .Some(v) {
+                                if !reach_any[v] { reach_any[v] = true; q_all.push(v) }
+                            }
+                            for arm in err_arms {
+                                if state_idx.lookup(arm.target) is .Some(ev) {
+                                    if !reach_any[ev] { reach_any[ev] = true; q_all.push(ev) }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if sf.states[u].after_target is .Some(atgt) {
+                    if state_idx.lookup(atgt) is .Some(v) {
+                        if !reach_any[v] { reach_any[v] = true; q_all.push(v) }
+                    }
+                }
+            }
+
+            let idx: u64 = 0u64
+            while idx < n {
+                let st = sf.states[idx]
+                let is_happy = reach_happy[idx]
+                let is_reach = reach_any[idx]
+                let world = if is_happy {
+                    (preview_world ?? "").clone()
+                } else if is_reach {
+                    (failure_world ?? "").clone()
+                } else {
+                    ""
+                }
+                let covered = is_reach && st.rendered_view.is_some() && !world.is_empty()
                 out.push(ReachableWitness {
                     flow_name: sf.name.clone(),
                     state_name: st.name.clone(),
                     view_name: st.rendered_view.clone(),
-                    world_name: default_world.clone(),
-                    is_covered: st.rendered_view.is_some(),
+                    world_name: world,
+                    is_covered: covered,
                 })
+                idx = idx + 1u64
             }
         }
     }

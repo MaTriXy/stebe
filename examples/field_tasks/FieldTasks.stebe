@@ -1,5 +1,10 @@
 module FieldTasks;
 
+import proto "field_tasks.proto";
+
+/// Validated preview seed catalog for FieldTasks.
+export sampledata defaultTasks: FieldTaskCatalog from "default_tasks.textproto";
+
 /// Design system for the FieldTasks reference application.
 export designsystem FieldTaskDesign {
     color accent #B23A1F #FF9A80;
@@ -60,8 +65,8 @@ export datastore FieldTaskStore needs { FieldTaskClock } {
     command saveTask(commit draft: Draft<FieldTask>) fails SaveTaskFailure;
 }
 
-/// Pure custom SwiftUI Shape demonstrating free geometric math inside drawing contexts.
-export struct CompletionRingShape: Shape {
+/// Pure custom SwiftUI progress ring view.
+export struct CompletionRingShape: View {
     let progress: Double
     var body: some View {
         Circle()
@@ -136,7 +141,7 @@ export screenflow FieldTaskEditorFlow() needs { FieldTaskStore } {
     local draft: Draft<FieldTask>;
     initial state editing;
     at editing {
-        show FieldTaskEditorView() {
+        show FieldTaskEditorView(draftTitle: $draft.title) {
             SaveTask -> call FieldTaskStore.saveTask(draft) {
                 Ok -> return;
                 Err(.offline) -> stay;
@@ -153,7 +158,7 @@ export screenflow FieldTasksRootFlow() needs { FieldTaskStore } {
     initial state ready;
     state offlineError;
     at ready {
-        show FieldTaskListView() {
+        show FieldTaskListView(tasks: FieldTaskStore.tasks) {
             OpenTask -> stay;
             CreateTask -> present sheet FieldTaskEditorFlow() {
                 cancel -> stay;
@@ -188,9 +193,12 @@ export application FieldTasksApplication {
     root: FieldTasksRootFlow();
     appworld live {
         FieldTaskStore: LiveFieldTaskStore;
+        FieldTaskClock: SystemFieldTaskClock;
     }
     appworld preview {
+        seed: defaultTasks;
         FieldTaskStore: InMemoryFieldTaskStore;
+        FieldTaskClock: FixedFieldTaskClock;
     }
     appworld offline : preview {
         FieldTaskStore: OfflineFieldTaskStore;

@@ -3,48 +3,50 @@ import Foundation
 import Speech
 #endif
 
-/// Deterministic in-memory persistence seeded with validated fixture data.
-public actor InMemoryPersistence: PersistenceCapability {
+/// Deterministic in-memory persistence seeded from StebeSampleData.defaultSyncUps.
+@MainActor
+public final class InMemoryPersistence: Persistence {
     private var data: SyncUpsData
 
-    public init(seed: SyncUpsData = SyncUpsData()) {
+    public init(seed: SyncUpsData = StebeSampleData.defaultSyncUps) {
         self.data = seed
     }
 
-    public func loadSyncUps() async -> Result<SyncUpsData, SyncUpLoadFailure> {
-        .success(data)
+    public func loadCatalog() async throws(SyncUpLoadFailure) -> SyncUpsData {
+        data
     }
 
-    public func saveSyncUps(_ data: SyncUpsData) async -> Result<Void, SyncUpWriteFailure> {
+    public func saveCatalog(data: SyncUpsData) async throws(SyncUpWriteFailure) {
         self.data = data
-        return .success(())
     }
 }
 
-/// Deterministic failing persistence used by the failingPersistence appworld.
-public actor FailingPersistence: PersistenceCapability {
+/// Deterministic failing persistence used by the `failingPersistence` appworld.
+@MainActor
+public final class FailingPersistence: Persistence {
     private let loadFailure: SyncUpLoadFailure
     private let saveFailure: SyncUpWriteFailure
 
     public init(
-        loadFailure: SyncUpLoadFailure = .corruptFile,
-        saveFailure: SyncUpWriteFailure = .writeFailed
+        loadFailure: SyncUpLoadFailure = .unreadable,
+        saveFailure: SyncUpWriteFailure = .storageFull
     ) {
         self.loadFailure = loadFailure
         self.saveFailure = saveFailure
     }
 
-    public func loadSyncUps() async -> Result<SyncUpsData, SyncUpLoadFailure> {
-        .failure(loadFailure)
+    public func loadCatalog() async throws(SyncUpLoadFailure) -> SyncUpsData {
+        throw loadFailure
     }
 
-    public func saveSyncUps(_ data: SyncUpsData) async -> Result<Void, SyncUpWriteFailure> {
-        .failure(saveFailure)
+    public func saveCatalog(data: SyncUpsData) async throws(SyncUpWriteFailure) {
+        throw saveFailure
     }
 }
 
-/// Atomic JSON file persistence under Application Support.
-public actor FilePersistence: PersistenceCapability {
+/// Atomic JSON file persistence under Application Support (or an injected URL for tests).
+@MainActor
+public final class FilePersistence: Persistence {
     private let fileURL: URL
 
     public init(fileURL: URL = FilePersistence.defaultFileURL()) {
@@ -57,211 +59,138 @@ public actor FilePersistence: PersistenceCapability {
         return base.appendingPathComponent("SyncUps/syncups.json", isDirectory: false)
     }
 
-    public func loadSyncUps() async -> Result<SyncUpsData, SyncUpLoadFailure> {
+    public func loadCatalog() async throws(SyncUpLoadFailure) -> SyncUpsData {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return .success(SyncUpsData())
+            return SyncUpsData()
         }
         let raw: Data
         do {
             raw = try Data(contentsOf: fileURL)
         } catch {
-            return .failure(.unreadable)
+            throw .unreadable
         }
         do {
-            let decoded = try JSONDecoder().decode(SyncUpsData.self, from: raw)
-            return .success(decoded)
+            return try JSONDecoder().decode(SyncUpsData.self, from: raw)
         } catch {
-            return .failure(.corruptFile)
+            throw .corruptFile
         }
     }
 
-    public func saveSyncUps(_ data: SyncUpsData) async -> Result<Void, SyncUpWriteFailure> {
+    public func saveCatalog(data: SyncUpsData) async throws(SyncUpWriteFailure) {
         do {
             let directory = fileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let encoded = try JSONEncoder().encode(data)
             try encoded.write(to: fileURL, options: [.atomic])
-            return .success(())
         } catch {
             let nsError = error as NSError
-            if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOSPC) {
-                return .failure(.storageFull)
+            if (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOSPC))
+                || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError) {
+                throw .storageFull
             }
-            if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError {
-                return .failure(.storageFull)
-            }
-            return .failure(.writeFailed)
+            throw .writeFailed
         }
     }
 }
 
-/// Wall-clock MeetingClock capability backed by the system clock.
-public struct SystemMeetingClock: MeetingClockCapability {
+@MainActor
+public final class SystemMeetingClock: MeetingClock {
     public init() {}
-
-    public func nowEpochSeconds() -> Int {
-        Int(Date().timeIntervalSince1970)
-    }
+    public var nowEpochSeconds: Int { Int(Date().timeIntervalSince1970) }
 }
 
-/// Deterministic fixed clock for preview and test worlds.
-public struct FixedMeetingClock: MeetingClockCapability {
-    private let seconds: Int
-
-    public init(seconds: Int = 1_797_840_000) {
-        self.seconds = seconds
-    }
-
-    public func nowEpochSeconds() -> Int {
-        seconds
-    }
+@MainActor
+public final class FixedMeetingClock: MeetingClock {
+    public let nowEpochSeconds: Int
+    public init(seconds: Int = 1_797_840_000) { self.nowEpochSeconds = seconds }
 }
 
-/// Deterministic scripted speech permission adapter for preview worlds.
-public struct ScriptedSpeechRecognizer: SpeechRecognizerCapability {
-    private let result: Result<SpeechAuthStatus, SpeechPermission>
-
+@MainActor
+public final class ScriptedSpeechRecognizer: SpeechRecognizer {
+    private let mode: Result<SpeechAuthStatus, SpeechPermission>
     public init(result: Result<SpeechAuthStatus, SpeechPermission> = .success(.authorized)) {
-        self.result = result
+        self.mode = result
     }
-
-    public func permission() async -> Result<SpeechAuthStatus, SpeechPermission> {
-        result
+    public func permission() async throws(SpeechPermission) -> SpeechAuthStatus {
+        try mode.get()
     }
 }
 
-/// Live speech authorization adapter using the Speech framework.
-public struct LiveSpeechRecognizer: SpeechRecognizerCapability {
+@MainActor
+public final class LiveSpeechRecognizer: SpeechRecognizer {
     public init() {}
-
-    public func permission() async -> Result<SpeechAuthStatus, SpeechPermission> {
+    public func permission() async throws(SpeechPermission) -> SpeechAuthStatus {
         #if canImport(Speech)
         let status = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { authorization in
-                continuation.resume(returning: authorization)
-            }
+            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
         }
         switch status {
-        case .authorized:
-            return .success(.authorized)
-        case .denied:
-            return .failure(.denied)
-        case .restricted:
-            return .failure(.restricted)
-        case .notDetermined:
-            return .success(.notDetermined)
-        @unknown default:
-            return .failure(.denied)
+        case .authorized: return .authorized
+        case .notDetermined: return .notDetermined
+        case .denied: throw .denied
+        case .restricted: throw .restricted
+        @unknown default: throw .denied
         }
         #else
-        return .failure(.restricted)
+        throw .restricted
         #endif
     }
 }
 
-/// Preview datastore seeded from the validated .textproto fixture.
-public actor InMemorySyncUpsStore: SyncUpsStoreProtocol {
+/// Preview datastore wired directly to `StebeSampleData.defaultSyncUps`.
+@MainActor
+public final class InMemorySyncUpsStore: SyncUpsStore {
     private let backing: LiveSyncUpsStore
 
-    public init(seed: SyncUpsData = SyncUpsData()) {
+    public init(seed: SyncUpsData = StebeSampleData.defaultSyncUps) {
         self.backing = LiveSyncUpsStore(
             persistence: InMemoryPersistence(seed: seed),
             clock: FixedMeetingClock(),
             speech: ScriptedSpeechRecognizer(),
-            initialData: seed
+            initialData: SyncUpsData()
         )
     }
 
-    public func syncUps() async -> [SyncUp] {
-        await backing.syncUps()
-    }
-
-    public func meetings(syncUpId: String) async -> [Meeting] {
-        await backing.meetings(syncUpId: syncUpId)
-    }
-
-    public func load() async -> Result<Void, SyncUpLoadFailure> {
-        await backing.load()
-    }
-
-    public func refresh() async -> Result<Void, RefreshFailure> {
-        await backing.refresh()
-    }
-
-    public func requestSpeechPermission() async -> Result<SpeechAuthStatus, SpeechPermissionRequestFailure> {
-        await backing.requestSpeechPermission()
-    }
-
-    public func openSettings() async -> Result<Void, SettingsFailure> {
-        await backing.openSettings()
-    }
-
-    public func saveSyncUp(_ draft: Draft<SyncUp>) async -> Result<SyncUp, SyncUpWriteFailure> {
-        await backing.saveSyncUp(draft)
-    }
-
-    public func deleteSyncUp(syncUpId: String) async -> Result<Void, DeleteSyncUpFailure> {
-        await backing.deleteSyncUp(syncUpId: syncUpId)
-    }
-
-    public func appendMeeting(_ draft: Draft<Meeting>) async -> Result<Meeting, MeetingWriteFailure> {
-        await backing.appendMeeting(draft)
-    }
-
-    public func deleteMeeting(meetingId: String) async -> Result<Void, DeleteMeetingFailure> {
-        await backing.deleteMeeting(meetingId: meetingId)
-    }
+    public var syncUps: [SyncUp] { backing.syncUps }
+    public func syncUp(syncUpId: String) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
+    public func meetings(syncUpId: String) -> [Meeting] { backing.meetings(syncUpId: syncUpId) }
+    public func meeting(meetingId: String) -> Meeting { backing.meeting(meetingId: meetingId) }
+    public func load() async throws(SyncUpLoadFailure) { try await backing.load() }
+    public func refresh() async throws(SyncUpsStoreRefreshFailure) { try await backing.refresh() }
+    public func requestSpeechPermission() async throws(SyncUpsStoreRequestSpeechPermissionFailure) { try await backing.requestSpeechPermission() }
+    public func openSettings() async throws(SettingsFailure) { try await backing.openSettings() }
+    public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) { try await backing.saveSyncUp(draft: draft) }
+    public func deleteSyncUp(syncUpId: String) async throws(SyncUpsStoreDeleteSyncUpFailure) { try await backing.deleteSyncUp(syncUpId: syncUpId) }
+    public func appendMeeting(draft: Draft<Meeting>) async throws(MeetingWriteFailure) { try await backing.appendMeeting(draft: draft) }
+    public func deleteMeeting(meetingId: String) async throws(SyncUpsStoreDeleteMeetingFailure) { try await backing.deleteMeeting(meetingId: meetingId) }
 }
 
-/// Failing-persistence datastore for deterministic write/load error worlds.
-public actor FailingSyncUpsStore: SyncUpsStoreProtocol {
+/// Failing-persistence datastore for deterministic failure-recovery testing.
+@MainActor
+public final class FailingSyncUpsStore: SyncUpsStore {
     private let backing: LiveSyncUpsStore
 
-    public init() {
+    public init(
+        loadFailure: SyncUpLoadFailure = .unreadable,
+        saveFailure: SyncUpWriteFailure = .storageFull
+    ) {
         self.backing = LiveSyncUpsStore(
-            persistence: FailingPersistence(),
+            persistence: FailingPersistence(loadFailure: loadFailure, saveFailure: saveFailure),
             clock: FixedMeetingClock(),
-            speech: ScriptedSpeechRecognizer()
+            speech: ScriptedSpeechRecognizer(result: .failure(.denied))
         )
     }
 
-    public func syncUps() async -> [SyncUp] {
-        await backing.syncUps()
-    }
-
-    public func meetings(syncUpId: String) async -> [Meeting] {
-        await backing.meetings(syncUpId: syncUpId)
-    }
-
-    public func load() async -> Result<Void, SyncUpLoadFailure> {
-        await backing.load()
-    }
-
-    public func refresh() async -> Result<Void, RefreshFailure> {
-        await backing.refresh()
-    }
-
-    public func requestSpeechPermission() async -> Result<SpeechAuthStatus, SpeechPermissionRequestFailure> {
-        await backing.requestSpeechPermission()
-    }
-
-    public func openSettings() async -> Result<Void, SettingsFailure> {
-        await backing.openSettings()
-    }
-
-    public func saveSyncUp(_ draft: Draft<SyncUp>) async -> Result<SyncUp, SyncUpWriteFailure> {
-        await backing.saveSyncUp(draft)
-    }
-
-    public func deleteSyncUp(syncUpId: String) async -> Result<Void, DeleteSyncUpFailure> {
-        await backing.deleteSyncUp(syncUpId: syncUpId)
-    }
-
-    public func appendMeeting(_ draft: Draft<Meeting>) async -> Result<Meeting, MeetingWriteFailure> {
-        await backing.appendMeeting(draft)
-    }
-
-    public func deleteMeeting(meetingId: String) async -> Result<Void, DeleteMeetingFailure> {
-        await backing.deleteMeeting(meetingId: meetingId)
-    }
+    public var syncUps: [SyncUp] { backing.syncUps }
+    public func syncUp(syncUpId: String) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
+    public func meetings(syncUpId: String) -> [Meeting] { backing.meetings(syncUpId: syncUpId) }
+    public func meeting(meetingId: String) -> Meeting { backing.meeting(meetingId: meetingId) }
+    public func load() async throws(SyncUpLoadFailure) { try await backing.load() }
+    public func refresh() async throws(SyncUpsStoreRefreshFailure) { try await backing.refresh() }
+    public func requestSpeechPermission() async throws(SyncUpsStoreRequestSpeechPermissionFailure) { try await backing.requestSpeechPermission() }
+    public func openSettings() async throws(SettingsFailure) { try await backing.openSettings() }
+    public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) { try await backing.saveSyncUp(draft: draft) }
+    public func deleteSyncUp(syncUpId: String) async throws(SyncUpsStoreDeleteSyncUpFailure) { try await backing.deleteSyncUp(syncUpId: syncUpId) }
+    public func appendMeeting(draft: Draft<Meeting>) async throws(MeetingWriteFailure) { try await backing.appendMeeting(draft: draft) }
+    public func deleteMeeting(meetingId: String) async throws(SyncUpsStoreDeleteMeetingFailure) { try await backing.deleteMeeting(meetingId: meetingId) }
 }

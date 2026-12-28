@@ -338,6 +338,15 @@ fn append_value_reference(value: stebe.core.ViewValueExpr, mut out: Vec<str>) {
                 append_value_reference(arg.value, mut out)
             }
         },
+        stebe.core.ViewValueExpr.Unary { operands, .. } => {
+            for op in operands { append_value_reference(op, mut out) }
+        },
+        stebe.core.ViewValueExpr.Binary { operands, .. } => {
+            for op in operands { append_value_reference(op, mut out) }
+        },
+        stebe.core.ViewValueExpr.ArrayLit { elements, .. } => {
+            for el in elements { append_value_reference(el, mut out) }
+        },
         _ => {},
     }
 }
@@ -706,7 +715,7 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                             target_state_id = .Some(target_id.clone())
                             target_screen_site_id = state_screen_map.lookup(target_id.clone())
                         },
-                        stebe.core.TransitionEffect.Push { child_flow } => {
+                        stebe.core.TransitionEffect.Push { child_flow, .. } => {
                             kind = TransitionKindRecord.Push
                             target_flow = .Some(child_flow.clone())
                             let init_state = flow_initial_state.lookup(child_flow.clone()) ?? ""
@@ -721,7 +730,7 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                             kind = TransitionKindRecord.Return
                             return_value = value.clone()
                         },
-                        stebe.core.TransitionEffect.Present { style, child_flow, has_cancel_arm: cancel } => {
+                        stebe.core.TransitionEffect.Present { style, child_flow, has_cancel_arm: cancel, .. } => {
                             kind = presentation_kind_record(style)
                             target_flow = .Some(child_flow.clone())
                             let init_state = flow_initial_state.lookup(child_flow.clone()) ?? ""
@@ -731,7 +740,7 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                             target_screen_site_id = flow_initial_screen.lookup(child_flow.clone())
                             has_cancel_arm = cancel
                         },
-                        stebe.core.TransitionEffect.Call { store_name: sn, operation_name: on, ok_target, handled_failures: failures, has_wildcard_err: wildcard } => {
+                        stebe.core.TransitionEffect.Call { store_name: sn, operation_name: on, ok_target, err_arms, has_wildcard_err: wildcard, .. } => {
                             kind = TransitionKindRecord.Call
                             store_name = .Some(sn.clone())
                             operation_name = .Some(on.clone())
@@ -739,8 +748,8 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                             target_flow = .Some(sf.name.clone())
                             target_state_id = .Some(target_id.clone())
                             target_screen_site_id = state_screen_map.lookup(target_id.clone())
-                            for f in failures {
-                                handled_failures.push(f.clone())
+                            for arm in err_arms {
+                                handled_failures.push(arm.case_name.clone())
                             }
                             has_wildcard_err = wildcard
                         },

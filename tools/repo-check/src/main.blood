@@ -44,14 +44,19 @@ fn check_blood_file(path: str, content: str, mut violations: Vec<RepoViolation>)
                     })
                 }
             }
-            // 3. Ban prefix-guessed providers and hidden run_<req> conventions
+            // 3. Ban prefix-guessed providers, hidden run_<req> conventions, and stub/heuristic shortcuts
             if !is_test {
                 if trimmed.contains("starts_with(\"Preview") || trimmed.contains("starts_with(\"Mock")
-                    || trimmed.contains("run_$${") {
+                    || trimmed.contains("run_$${")
+                    || trimmed.contains("STEBE_HOST_PROVIDERS")
+                    || trimmed.contains("completeRequest(ticket: ticket, succeeded: true)")
+                    || trimmed.contains("infer_prop_type")
+                    || trimmed.contains("Path(rect)")
+                    || trimmed.contains("trigger_event == \"Discard\"") {
                     violations.push(RepoViolation {
                         path: path.clone(),
                         line: ln,
-                        detail: "Magic string prefix/convention forbidden by AGENTS.md zero-stringly law.",
+                        detail: "Forbidden stub, stringly heuristic, or magic convention detected by repo-check.",
                     })
                 }
             }

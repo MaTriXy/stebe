@@ -30,6 +30,7 @@ pub enum TokenKind {
     Comma
     Dot
     DotDotDot
+    DotDotLt
     Arrow
     At
     Dollar
@@ -431,6 +432,11 @@ pub fn lex_source(file: FileId, source: str, mut sink: DiagnosticSink) -> Vec<To
         if b == 46u8 && i + 2u64 < len && bytes[i + 1u64] == 46u8 && bytes[i + 2u64] == 46u8 {
             i = i + 3u64
             tokens.push(Token { kind: TokenKind.DotDotDot, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+        if b == 46u8 && i + 2u64 < len && bytes[i + 1u64] == 46u8 && bytes[i + 2u64] == 60u8 {
+            i = i + 3u64
+            tokens.push(Token { kind: TokenKind.DotDotLt, start: start.to_u32(), end: i.to_u32() })
             continue
         }
         if b == 61u8 && i + 1u64 < len && bytes[i + 1u64] == 61u8 {

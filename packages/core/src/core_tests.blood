@@ -300,6 +300,75 @@ test "digest hot leaf stays within deterministic step budget" {
     assert d.to_hex().len() == 64u64
 }
 
+test "Draft<T> rejects bare return on arbitrary event names, private symbols, and locked copy" {
+    let bad_draft = std.text.join([
+        "module DraftLeak;",
+        "export copydeck C { cancel = \"Cancel\"; }",
+        "export struct EditView: View { emits { CancelEdit; } var body: some View { Button(C.cancel, emit: CancelEdit) } }",
+        "export screenflow EditFlow() {",
+        "    local draft: Draft<Item>;",
+        "    initial state editing;",
+        "    at editing { show EditView() { CancelEdit -> return; } }",
+        "}",
+        "",
+    ], "\n")
+    let out_draft = compile_program([SourceFileInput { path: "DraftLeak.stebe", source: bad_draft }])
+    assert out_draft.diagnostics.contains_code(DiagnosticCode.DraftNotDischarged)
+
+    let priv_mod = std.text.join([
+        "module SecretMod;",
+        "copydeck SecretCopy { label = \"Hidden\"; }",
+        "",
+    ], "\n")
+    let caller_mod = std.text.join([
+        "module CallerMod;",
+        "import SecretMod;",
+        "export struct CallerView: View { var body: some View { Text(SecretCopy.label) } }",
+        "",
+    ], "\n")
+    let out_priv = compile_program([
+        SourceFileInput { path: "SecretMod.stebe", source: priv_mod },
+        SourceFileInput { path: "CallerMod.stebe", source: caller_mod },
+    ])
+    assert out_priv.diagnostics.contains_code(DiagnosticCode.PrivateSymbol)
+
+    let valid = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: sample_valid_source() }])
+    check_copy_locks(
+        valid.program,
+        [CopyLockSpec { copy_key: "FieldTaskCopy.tasksTitle", text: "Human Locked Title" }],
+        mut valid.diagnostics,
+    )
+    assert valid.diagnostics.contains_code(DiagnosticCode.LockedCopyModified)
+}
+
+test "semantic body digest changes on copy ref swap and transition target swap, and parses binary/array view exprs" {
+    let a = sample_valid_source()
+    let b = a.replace("Button(FieldTaskCopy.newTask, emit: NewTask)", "Button(FieldTaskCopy.retry, emit: NewTask)")
+    let c = a.replace("Ok -> stay;", "Ok -> become failed;")
+    let out_a = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: a }])
+    let out_b = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: b }])
+    let out_c = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: c }])
+    assert out_a.program.semantic_digest != out_b.program.semantic_digest
+    assert out_a.program.semantic_digest != out_c.program.semantic_digest
+
+    let expr_src = std.text.join([
+        "module ExprDemo;",
+        "export copydeck ECopy { ok = \"Ok\"; }",
+        "export struct ExprView: View {",
+        "    let count: Int",
+        "    let limit: Int",
+        "    var body: some View {",
+        "        if count > 0 && count <= limit {",
+        "            Text(ECopy.ok)",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out_expr = compile_program([SourceFileInput { path: "ExprDemo.stebe", source: expr_src }])
+    assert !out_expr.diagnostics.has_errors()
+}
+
 /// Benchmark pure compilation of the canonical FieldTasks module.
 pub fn bench_compile_field_tasks(mut b: std.perf.Bencher) -> u64 {
     let src = sample_valid_source()

@@ -298,11 +298,28 @@ fn Parser.parse_typed_hole(mut p: Parser, mut spans: SpanTable, mut sink: Diagno
     }
 }
 
-fn Parser.parse_view_value_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
     let tok = p.peek()
     if tok.kind == TokenKind.Question {
         let hole = p.parse_typed_hole(mut spans, mut sink)
         return ViewValueExpr.Hole { hole: hole }
+    }
+    if tok.kind == TokenKind.LParen {
+        let _ = p.bump()
+        let inner = p.parse_view_value_expr(mut spans, mut sink)
+        let _ = p.eat(TokenKind.RParen)
+        return inner
+    }
+    if tok.kind == TokenKind.LBracket {
+        let lb = p.bump()
+        let elems: Vec<ViewValueExpr> = []
+        while p.peek().kind != TokenKind.RBracket && p.peek().kind != TokenKind.Eof {
+            elems.push(p.parse_view_value_expr(mut spans, mut sink))
+            if !p.eat(TokenKind.Comma) { break }
+        }
+        let end_b = p.peek().end
+        let _ = p.eat(TokenKind.RBracket)
+        return ViewValueExpr.ArrayLit { elements: elems, span: p.span_of(lb.start, end_b, mut spans) }
     }
     if tok.kind == TokenKind.StringLit {
         let t = p.bump()
@@ -367,10 +384,6 @@ fn Parser.parse_view_value_expr(mut p: Parser, mut spans: SpanTable, mut sink: D
         let (name, nt) = p.expect_ident_like(mut sink)
         return ViewValueExpr.DotShorthand { name: name, span: p.span_of(d.start, nt.end, mut spans) }
     }
-    if tok.kind == TokenKind.Bang || tok.kind == TokenKind.Minus {
-        let _ = p.bump()
-        return p.parse_view_value_expr(mut spans, mut sink)
-    }
 
     // Identifier / member path / call
     if tok.kind == TokenKind.Ident || tok.kind.is_legacy() {
@@ -397,18 +410,6 @@ fn Parser.parse_view_value_expr(mut p: Parser, mut spans: SpanTable, mut sink: D
                 span: p.span_of(first.start, p.peek().start, mut spans),
             }
         }
-        // Check string concatenation (`a + b`)
-        if p.peek().kind == TokenKind.Plus {
-            let _ = p.bump()
-            let rhs = p.parse_view_value_expr(mut spans, mut sink)
-            if rhs is ViewValueExpr.StringLit { .. } {
-                return ViewValueExpr.StringLit {
-                    value: "+",
-                    has_interpolation: true,
-                    span: p.span_of(first.start, p.peek().start, mut spans),
-                }
-            }
-        }
         if segs.len() == 1u64 {
             return ViewValueExpr.Ident { name: segs[0].clone(), span: p.span_of(first.start, end_b, mut spans) }
         }
@@ -416,7 +417,112 @@ fn Parser.parse_view_value_expr(mut p: Parser, mut spans: SpanTable, mut sink: D
     }
 
     let skipped = p.bump()
+    sink.push(
+        DiagnosticCode.ParseError,
+        SourceSpan { file: p.file, start: skipped.start, end: skipped.end },
+        "Unexpected token `${token_text(p.source, skipped)}` in expression.",
+    )
     ViewValueExpr.Unknown { span: p.span_of(skipped.start, skipped.end, mut spans) }
+}
+
+fn Parser.parse_view_unary_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+    let tok = p.peek()
+    if tok.kind == TokenKind.Bang || tok.kind == TokenKind.Minus {
+        let op_tok = p.bump()
+        let op = if op_tok.kind == TokenKind.Bang { UnaryOp.Not } else { UnaryOp.Neg }
+        let inner = p.parse_view_unary_expr(mut spans, mut sink)
+        return ViewValueExpr.Unary {
+            op: op,
+            operands: [inner],
+            span: p.span_of(op_tok.start, p.peek().start, mut spans),
+        }
+    }
+    p.parse_view_primary_expr(mut spans, mut sink)
+}
+
+fn Parser.parse_view_mul_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+    let start_pos = p.peek().start
+    let lhs = p.parse_view_unary_expr(mut spans, mut sink)
+    while p.peek().kind == TokenKind.Star || p.peek().kind == TokenKind.Slash || p.peek().kind == TokenKind.Percent {
+        let op_tok = p.bump()
+        let op = if op_tok.kind == TokenKind.Star { BinaryOp.Mul }
+            else if op_tok.kind == TokenKind.Slash { BinaryOp.Div }
+            else { BinaryOp.Mod }
+        let rhs = p.parse_view_unary_expr(mut spans, mut sink)
+        lhs = ViewValueExpr.Binary { op: op, operands: [lhs, rhs], span: p.span_of(start_pos, p.peek().start, mut spans) }
+    }
+    lhs
+}
+
+fn Parser.parse_view_add_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+    let start_pos = p.peek().start
+    let lhs = p.parse_view_mul_expr(mut spans, mut sink)
+    while p.peek().kind == TokenKind.Plus || p.peek().kind == TokenKind.Minus {
+        let op_tok = p.bump()
+        let rhs = p.parse_view_mul_expr(mut spans, mut sink)
+        if op_tok.kind == TokenKind.Plus {
+            if rhs is ViewValueExpr.StringLit { .. } {
+                return ViewValueExpr.StringLit {
+                    value: "+",
+                    has_interpolation: true,
+                    span: p.span_of(start_pos, p.peek().start, mut spans),
+                }
+            }
+        }
+        let op = if op_tok.kind == TokenKind.Plus { BinaryOp.Add } else { BinaryOp.Sub }
+        lhs = ViewValueExpr.Binary { op: op, operands: [lhs, rhs], span: p.span_of(start_pos, p.peek().start, mut spans) }
+    }
+    lhs
+}
+
+fn Parser.parse_view_range_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+    let start_pos = p.peek().start
+    let lhs = p.parse_view_add_expr(mut spans, mut sink)
+    if p.peek().kind == TokenKind.DotDotDot || p.peek().kind == TokenKind.DotDotLt {
+        let op_tok = p.bump()
+        let op = if op_tok.kind == TokenKind.DotDotDot { BinaryOp.ClosedRange } else { BinaryOp.HalfOpenRange }
+        let rhs = p.parse_view_add_expr(mut spans, mut sink)
+        return ViewValueExpr.Binary { op: op, operands: [lhs, rhs], span: p.span_of(start_pos, p.peek().start, mut spans) }
+    }
+    lhs
+}
+
+fn Parser.parse_view_cmp_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+    let start_pos = p.peek().start
+    let lhs = p.parse_view_range_expr(mut spans, mut sink)
+    let k = p.peek().kind
+    if k == TokenKind.EqEq || k == TokenKind.BangEq || k == TokenKind.Lt || k == TokenKind.LtEq || k == TokenKind.Gt || k == TokenKind.GtEq {
+        let op_tok = p.bump()
+        let op = if op_tok.kind == TokenKind.EqEq { BinaryOp.Eq }
+            else if op_tok.kind == TokenKind.BangEq { BinaryOp.NotEq }
+            else if op_tok.kind == TokenKind.Lt { BinaryOp.Lt }
+            else if op_tok.kind == TokenKind.LtEq { BinaryOp.LtEq }
+            else if op_tok.kind == TokenKind.Gt { BinaryOp.Gt }
+            else { BinaryOp.GtEq }
+        let rhs = p.parse_view_range_expr(mut spans, mut sink)
+        return ViewValueExpr.Binary { op: op, operands: [lhs, rhs], span: p.span_of(start_pos, p.peek().start, mut spans) }
+    }
+    lhs
+}
+
+fn Parser.parse_view_and_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+    let start_pos = p.peek().start
+    let lhs = p.parse_view_cmp_expr(mut spans, mut sink)
+    while p.eat(TokenKind.AmpAmp) {
+        let rhs = p.parse_view_cmp_expr(mut spans, mut sink)
+        lhs = ViewValueExpr.Binary { op: BinaryOp.And, operands: [lhs, rhs], span: p.span_of(start_pos, p.peek().start, mut spans) }
+    }
+    lhs
+}
+
+fn Parser.parse_view_value_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+    let start_pos = p.peek().start
+    let lhs = p.parse_view_and_expr(mut spans, mut sink)
+    while p.eat(TokenKind.PipePipe) {
+        let rhs = p.parse_view_and_expr(mut spans, mut sink)
+        lhs = ViewValueExpr.Binary { op: BinaryOp.Or, operands: [lhs, rhs], span: p.span_of(start_pos, p.peek().start, mut spans) }
+    }
+    lhs
 }
 
 fn Parser.parse_call_args(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> Vec<ViewCallArg> {
@@ -612,6 +718,9 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
                 match a.value {
                     ViewValueExpr.Ident { name: ev_name, .. } => { emits_event = .Some(ev_name.clone()) },
                     ViewValueExpr.DotShorthand { name: ev_name, .. } => { emits_event = .Some(ev_name.clone()) },
+                    ViewValueExpr.Call { callee, .. } => {
+                        if !callee.is_empty() { emits_event = .Some(callee[0].clone()) }
+                    },
                     _ => {},
                 }
             }
@@ -985,11 +1094,12 @@ fn Parser.parse_view_struct(mut p: Parser, is_exported: bool, doc: Option<str>, 
                         let (ev, ev_tok) = p.expect_ident_like(mut sink)
                         let from_coll: Option<str> = .None
                         let payload: Option<str> = .None
+                        if p.peek().kind == TokenKind.LParen {
+                            payload = .Some(p.skip_balanced_parens())
+                        }
                         if p.eat(TokenKind.KwFrom) {
                             let (c, _) = p.expect_ident_like(mut sink)
                             from_coll = .Some(c)
-                        } else if p.peek().kind == TokenKind.LParen {
-                            payload = .Some(p.skip_balanced_parens())
                         }
                         let _ = p.eat(TokenKind.Semicolon)
                         emits.push(EmittedEventDecl {
@@ -1066,8 +1176,12 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
     if tok.kind == TokenKind.KwPush {
         let _ = p.bump()
         let (child, _) = p.expect_ident_like(mut sink)
-        let _ = p.skip_balanced_parens()
-        return TransitionEffect.Push { child_flow: child }
+        let args = if p.peek().kind == TokenKind.LParen {
+            p.parse_call_args(mut spans, mut sink)
+        } else {
+            []
+        }
+        return TransitionEffect.Push { child_flow: child, args: args }
     }
     if tok.kind == TokenKind.KwPop {
         let _ = p.bump()
@@ -1116,7 +1230,11 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
             let (seg, _) = p.expect_ident_like(mut sink)
             child = "${child}.${seg}"
         }
-        let _ = p.skip_balanced_parens()
+        let args = if p.peek().kind == TokenKind.LParen {
+            p.parse_call_args(mut spans, mut sink)
+        } else {
+            []
+        }
         let has_cancel = false
         if p.eat(TokenKind.LBrace) {
             let depth: u32 = 1u32
@@ -1128,7 +1246,7 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
                 else if bt.kind == TokenKind.RBrace { depth = depth - 1u32 }
             }
         }
-        return TransitionEffect.Present { style: style, child_flow: child, has_cancel_arm: has_cancel }
+        return TransitionEffect.Present { style: style, child_flow: child, args: args, has_cancel_arm: has_cancel }
     }
     if tok.kind == TokenKind.KwCall {
         let _ = p.bump()
@@ -1138,10 +1256,13 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
             let (o, _) = p.expect_ident_like(mut sink)
             op = o
         }
-        let _ = p.skip_balanced_parens()
+        let call_args = if p.peek().kind == TokenKind.LParen {
+            p.parse_call_args(mut spans, mut sink)
+        } else {
+            []
+        }
         let ok_target = ""
-        let err_targets: Vec<str> = []
-        let handled: Vec<str> = []
+        let err_arms: Vec<CallErrArm> = []
         let has_wild = false
         if p.eat(TokenKind.LBrace) {
             while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
@@ -1162,39 +1283,44 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
                     let _ = p.eat(TokenKind.Semicolon)
                 } else if p.eat(TokenKind.KwErr) {
                     let pat = p.skip_balanced_parens()
+                    let cname = ""
                     if pat == "_" {
                         has_wild = true
                     } else if pat.starts_with(".") {
-                        let case_name = pat[1..pat.len()].clone()
-                        let comma = try case_name.find(",")
+                        let raw_c = pat[1..pat.len()].clone()
+                        let comma = try raw_c.find(",")
                         if comma is .Ok(ci) {
-                            handled.push(case_name[0..ci].trim())
+                            cname = raw_c[0..ci].trim()
                         } else {
-                            handled.push(case_name.trim())
+                            cname = raw_c.trim()
                         }
                     } else if pat.len() > 0u64 {
-                        handled.push(pat)
+                        cname = pat.trim()
                     }
                     let _ = p.eat(TokenKind.Arrow)
                     let err_eff = p.parse_transition_effect(mut spans, mut sink)
-                    match err_eff {
-                        TransitionEffect.Become { target_state } => { err_targets.push(target_state) },
-                        TransitionEffect.Stay => { err_targets.push("stay") },
-                        TransitionEffect.Return { .. } => { err_targets.push("return") },
-                        TransitionEffect.Pop => { err_targets.push("pop") },
-                        TransitionEffect.ResetToRoot => { err_targets.push("reset") },
+                    let etgt = match err_eff {
+                        TransitionEffect.Become { target_state } => target_state,
+                        TransitionEffect.Stay => "stay",
+                        TransitionEffect.Return { .. } => "return",
+                        TransitionEffect.Pop => "pop",
+                        TransitionEffect.ResetToRoot => "reset",
                         TransitionEffect.DiscardDraft { next_state, .. } => {
-                            if next_state is .Some(ns) {
-                                err_targets.push(ns)
-                            } else {
-                                err_targets.push("return")
-                            }
+                            if next_state is .Some(ns) { ns } else { "return" }
                         },
-                        _ => {},
+                        _ => "stay",
+                    }
+                    if !cname.is_empty() {
+                        err_arms.push(CallErrArm { case_name: cname, target: etgt })
                     }
                     let _ = p.eat(TokenKind.Semicolon)
                 } else {
-                    let _ = p.bump()
+                    let bad = p.bump()
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        SourceSpan { file: p.file, start: bad.start, end: bad.end },
+                        "Unexpected token `${token_text(p.source, bad)}` inside `call` handler block.",
+                    )
                 }
             }
             let _ = p.eat(TokenKind.RBrace)
@@ -1202,9 +1328,9 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
         return TransitionEffect.Call {
             store_name: sname,
             operation_name: op,
+            args: call_args,
             ok_target: ok_target,
-            err_targets: err_targets,
-            handled_failures: handled,
+            err_arms: err_arms,
             has_wildcard_err: has_wild,
         }
     }
@@ -1294,6 +1420,7 @@ fn Parser.parse_screenflow(mut p: Parser, is_exported: bool, doc: Option<str>, m
                 let (sname, _) = p.expect_ident_like(mut sink)
                 let _ = p.skip_balanced_parens()
                 let rview: Option<str> = .None
+                let rview_args: Vec<ViewCallArg> = []
                 let trans: Vec<FlowTransitionDecl> = []
                 let after_ms: Option<u64> = .None
                 let after_tgt: Option<str> = .None
@@ -1303,12 +1430,18 @@ fn Parser.parse_screenflow(mut p: Parser, is_exported: bool, doc: Option<str>, m
                         if p.eat(TokenKind.KwShow) {
                             let (vname, _) = p.expect_ident_like(mut sink)
                             rview = .Some(vname)
-                            let _ = p.skip_balanced_parens()
+                            if p.peek().kind == TokenKind.LParen {
+                                rview_args = p.parse_call_args(mut spans, mut sink)
+                            }
                             if p.eat(TokenKind.LBrace) {
                                 while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
                                     if p.eat(TokenKind.Semicolon) { continue }
                                     let (ev, ev_tok) = p.expect_ident_like(mut sink)
-                                    let _ = p.skip_balanced_parens()
+                                    let pbind: Option<str> = .None
+                                    if p.peek().kind == TokenKind.LParen {
+                                        let raw_bind = p.skip_balanced_parens().trim()
+                                        if !raw_bind.is_empty() { pbind = .Some(raw_bind) }
+                                    }
                                     // Optional `| OtherEvent`
                                     while p.eat(TokenKind.Pipe) {
                                         let _ = p.expect_ident_like(mut sink)
@@ -1318,6 +1451,7 @@ fn Parser.parse_screenflow(mut p: Parser, is_exported: bool, doc: Option<str>, m
                                     let _ = p.eat(TokenKind.Semicolon)
                                     trans.push(FlowTransitionDecl {
                                         trigger_event: ev,
+                                        payload_binding: pbind,
                                         is_user_controlled: true,
                                         effect: eff,
                                         span: p.span_of(ev_tok.start, p.peek().start, mut spans),
@@ -1336,7 +1470,12 @@ fn Parser.parse_screenflow(mut p: Parser, is_exported: bool, doc: Option<str>, m
                             }
                             let _ = p.eat(TokenKind.Semicolon)
                         } else {
-                            let _ = p.bump()
+                            let bad = p.bump()
+                            sink.push(
+                                DiagnosticCode.ParseError,
+                                SourceSpan { file: p.file, start: bad.start, end: bad.end },
+                                "Unexpected token `${token_text(p.source, bad)}` inside `at ${sname}` block.",
+                            )
                         }
                     }
                     let _ = p.eat(TokenKind.RBrace)
@@ -1348,6 +1487,7 @@ fn Parser.parse_screenflow(mut p: Parser, is_exported: bool, doc: Option<str>, m
                     if states[idx].name == sname {
                         let st = states[idx].clone()
                         st.rendered_view = rview.clone()
+                        st.rendered_view_args = rview_args.clone()
                         for tr in trans { st.transitions.push(tr.clone()) }
                         st.after_ms = after_ms
                         st.after_target = after_tgt.clone()
@@ -1365,6 +1505,7 @@ fn Parser.parse_screenflow(mut p: Parser, is_exported: bool, doc: Option<str>, m
                         is_terminal: false,
                         payload_type: .None,
                         rendered_view: rview,
+                        rendered_view_args: rview_args,
                         transitions: trans,
                         after_ms: after_ms,
                         after_target: after_tgt,

@@ -614,10 +614,6 @@ fn ProtoParser.parse_message(mut p: ProtoParser, mut sink: DiagnosticSink, file:
             is_primary_id: field_name == "id",
             id_target: parsed.id_target,
         }
-        if field.id_target is .None && field_name.ends_with("_id") {
-            let stem = field_name[0..field_name.len() - 3u64].clone()
-            field.id_target = .Some(stem)
-        }
         if p.peek().kind == ProtoTokenKind.LBracket {
             p.parse_field_options(mut field)
         }
@@ -1294,6 +1290,13 @@ pub fn validate_proto_sample(
     sink
 }
 
+/// Parsed & validated `.textproto` sample fixture retained in Program HIR for zero-drift codegen.
+pub struct ProtoSampleFixture {
+    pub sample_name: str
+    pub message_name: str
+    pub fields: Vec<ProtoSampleField>
+}
+
 /// Input bundle for pure contract validation alongside Stebe modules.
 pub struct ProtoContractInput {
     pub proto_path: str
@@ -1301,10 +1304,16 @@ pub struct ProtoContractInput {
     pub sample_path: str
     pub sample_source: str
     pub message_name: str
+    pub sample_name: str = ""
 }
 
-/// Validate a batch of schema/sample pairs pure in memory (no IO).
-pub fn validate_proto_contracts(inputs: [ProtoContractInput]) -> DiagnosticSink {
+/// Parse and validate a batch of schema/sample pairs pure in memory, retaining parsed schemas and fixtures.
+pub fn parse_and_validate_proto_contracts(
+    inputs: [ProtoContractInput],
+) -> (Vec<ProtoSchema>, Vec<ProtoSampleFixture>, DiagnosticSink) {
+    let schemas: Vec<ProtoSchema> = []
+    let fixtures: Vec<ProtoSampleFixture> = []
+    let seen_protos = Set.new<str>()
     let sink = DiagnosticSink.new()
     let i: u64 = 0u64
     while i < inputs.len() {
@@ -1315,10 +1324,31 @@ pub fn validate_proto_contracts(inputs: [ProtoContractInput]) -> DiagnosticSink 
         if local.has_errors() {
             for item in local.items { sink.items.push(item.clone()) }
         } else {
-            let summary = validate_textproto_sample(schema, input.message_name, input.sample_source, mut sink, file)
-            let _ = summary
+            if seen_protos.insert(input.proto_path.clone()) {
+                schemas.push(schema.clone())
+            }
+            if !input.sample_source.is_empty() && !input.message_name.is_empty() {
+                let summary = validate_textproto_sample(schema, input.message_name, input.sample_source, mut sink, file)
+                let _ = summary
+                let tokens = proto_tokenize(input.sample_source)
+                let p = ProtoParser.new(move tokens)
+                let dummy = DiagnosticSink.new()
+                let parsed_fields = p.parse_sample_record(mut dummy, file)
+                let sname = if input.sample_name.is_empty() { input.message_name.clone() } else { input.sample_name.clone() }
+                fixtures.push(ProtoSampleFixture {
+                    sample_name: sname,
+                    message_name: input.message_name.clone(),
+                    fields: parsed_fields,
+                })
+            }
         }
         i = i + 1u64
     }
+    (schemas, fixtures, sink)
+}
+
+/// Validate a batch of schema/sample pairs pure in memory (no IO).
+pub fn validate_proto_contracts(inputs: [ProtoContractInput]) -> DiagnosticSink {
+    let (_, _, sink) = parse_and_validate_proto_contracts(inputs)
     sink
 }

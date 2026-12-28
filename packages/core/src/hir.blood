@@ -196,6 +196,33 @@ pub struct ViewCallArg {
     pub span: SpanId
 }
 
+/// Closed unary operators in view expressions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum UnaryOp {
+    Not
+    Neg
+}
+
+/// Closed binary operators in view expressions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BinaryOp {
+    Eq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    And
+    Or
+    ClosedRange
+    HalfOpenRange
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+}
+
 /// Closed expression AST for view arguments (zero raw unparsed expression strings).
 pub enum ViewValueExpr {
     Ident { name: str, span: SpanId }
@@ -210,6 +237,9 @@ pub enum ViewValueExpr {
     NilLit { span: SpanId }
     KeyPath { segments: Vec<str>, span: SpanId }
     Call { callee: Vec<str>, args: Vec<ViewCallArg>, span: SpanId }
+    Unary { op: UnaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
+    Binary { op: BinaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
+    ArrayLit { elements: Vec<ViewValueExpr>, span: SpanId }
     Hole { hole: TypedHole }
     Unknown { span: SpanId }
 }
@@ -287,27 +317,35 @@ pub struct FlowStateDecl {
     pub is_terminal: bool
     pub payload_type: Option<str>
     pub rendered_view: Option<str>
+    pub rendered_view_args: Vec<ViewCallArg> = []
     pub transitions: Vec<FlowTransitionDecl>
     pub after_ms: Option<u64>
     pub after_target: Option<str>
     pub span: SpanId
 }
 
+/// One typed error handling arm on a `call Store.op(...)` transition.
+@derive(Eq, Show)
+pub struct CallErrArm {
+    pub case_name: str
+    pub target: str
+}
+
 /// Closed set of TORSM transition targets/effects.
 pub enum TransitionEffect {
     Stay
     Become { target_state: str }
-    Push { child_flow: str }
+    Push { child_flow: str, args: Vec<ViewCallArg> }
     Pop
     ResetToRoot
     Return { value: Option<str> }
-    Present { style: PresentationStyle, child_flow: str, has_cancel_arm: bool }
+    Present { style: PresentationStyle, child_flow: str, args: Vec<ViewCallArg>, has_cancel_arm: bool }
     Call {
         store_name: str
         operation_name: str
+        args: Vec<ViewCallArg>
         ok_target: str
-        err_targets: Vec<str>
-        handled_failures: Vec<str>
+        err_arms: Vec<CallErrArm>
         has_wildcard_err: bool
     }
     Notify { child_flow: str }
@@ -316,6 +354,7 @@ pub enum TransitionEffect {
 
 pub struct FlowTransitionDecl {
     pub trigger_event: str
+    pub payload_binding: Option<str> = .None
     pub is_user_controlled: bool
     pub effect: TransitionEffect
     pub span: SpanId
@@ -425,6 +464,8 @@ pub struct ModuleHir {
 /// Single immutable resolved Stebe program shared by verify, swift emit/lift, rules, and driver.
 pub struct Program {
     pub modules: Vec<ModuleHir>
+    pub proto_schemas: Vec<ProtoSchema> = []
+    pub sample_fixtures: Vec<ProtoSampleFixture> = []
     pub spans: SpanTable
     pub file_paths: Vec<str>
     pub line_indices: Vec<LineIndex>

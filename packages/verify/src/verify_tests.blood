@@ -226,3 +226,73 @@ test "guarantee checker catches missing offered control and passes when present"
         v.release()
     }
 }
+
+test "ATL rejects pure Stay dead-end state and inter-flow push cycles, and witnesses map error worlds honestly" {
+    let stay_trap = std.text.join([
+        "module StayTrap;",
+        "export copydeck C { go = \"Go\"; noop = \"Noop\"; }",
+        "export struct AView: View { emits { Go; } var body: some View { Button(C.go, emit: Go) } }",
+        "export struct BView: View { emits { Noop; } var body: some View { Button(C.noop, emit: Noop) } }",
+        "export screenflow StayTrapFlow() {",
+        "    initial state start;",
+        "    state deadEnd;",
+        "    at start { show AView() { Go -> become deadEnd; } }",
+        "    at deadEnd { show BView() { Noop -> stay; } }",
+        "}",
+        "",
+    ], "\n")
+    let c_stay = stebe.core.compile_program([stebe.core.SourceFileInput { path: "StayTrap.stebe", source: stay_trap }])
+    let (v_stay, s_stay) = verify_program(c_stay.program)
+    assert s_stay.contains_code(stebe.core.DiagnosticCode.DeadlockState)
+    for v in move v_stay { v.release() }
+
+    let cycle_src = std.text.join([
+        "module CycleDemo;",
+        "export copydeck C { go = \"Go\"; }",
+        "export struct V: View { emits { Go; } var body: some View { Button(C.go, emit: Go) } }",
+        "export screenflow FlowA() { initial state a; at a { show V() { Go -> push FlowB(); } } }",
+        "export screenflow FlowB() { initial state b; at b { show V() { Go -> push FlowA(); } } }",
+        "",
+    ], "\n")
+    let c_cyc = stebe.core.compile_program([stebe.core.SourceFileInput { path: "CycleDemo.stebe", source: cycle_src }])
+    let (v_cyc, s_cyc) = verify_program(c_cyc.program)
+    assert s_cyc.contains_code(stebe.core.DiagnosticCode.NavigationCycle)
+    for v in move v_cyc { v.release() }
+
+    // Witness check: unreachable state is never covered, error-only state maps to failure world (not preview)
+    let witness_src = std.text.join([
+        "module WitnessDemo;",
+        "export datastore WStore { request load() fails { offline }; }",
+        "export copydeck C { go = \"Go\"; back = \"Back\"; }",
+        "export struct V1: View { emits { Go; } var body: some View { Button(C.go, emit: Go) } }",
+        "export struct V2: View { emits { Back; } var body: some View { Button(C.back, emit: Back) } }",
+        "export screenflow WFlow() needs { WStore } {",
+        "    initial state ready;",
+        "    state offlineErr;",
+        "    state orphanState;",
+        "    at ready { show V1() { Go -> call WStore.load() { Ok -> stay; Err(.offline) -> become offlineErr; }; } }",
+        "    at offlineErr { show V2() { Back -> become ready; } }",
+        "    at orphanState { show V2() { Back -> become ready; } }",
+        "}",
+        "export application WApp {",
+        "    root: WFlow();",
+        "    appworld live { WStore: LiveWStore; }",
+        "    appworld preview { WStore: PreviewWStore; }",
+        "    appworld offline : preview { WStore: OfflineWStore; }",
+        "}",
+        "",
+    ], "\n")
+    let c_wit = stebe.core.compile_program([stebe.core.SourceFileInput { path: "WitnessDemo.stebe", source: witness_src }])
+    let wits = derive_reachable_witnesses(c_wit.program)
+    let saw_ready_preview = false
+    let saw_err_offline = false
+    let saw_orphan_uncovered = false
+    for w in wits {
+        if w.state_name == "ready" && w.world_name == "preview" && w.is_covered { saw_ready_preview = true }
+        if w.state_name == "offlineErr" && w.world_name == "offline" && w.is_covered { saw_err_offline = true }
+        if w.state_name == "orphanState" && !w.is_covered { saw_orphan_uncovered = true }
+    }
+    assert saw_ready_preview
+    assert saw_err_offline
+    assert saw_orphan_uncovered
+}

@@ -1,552 +1,367 @@
 import Foundation
 import Observation
 
-// Pure-Foundation domain model and adapter surface matching reminders.proto and ReminderDomain.stebe.
-
-public enum ReminderPriority: String, Codable, CaseIterable, Sendable {
-    case none = "REMINDER_PRIORITY_NONE"
-    case low = "REMINDER_PRIORITY_LOW"
-    case medium = "REMINDER_PRIORITY_MEDIUM"
-    case high = "REMINDER_PRIORITY_HIGH"
-
-    public var next: ReminderPriority {
-        switch self {
-        case .none: return .low
-        case .low: return .medium
-        case .medium: return .high
-        case .high: return .none
-        }
-    }
-}
-
-public enum ReminderListColor: String, Codable, CaseIterable, Sendable {
-    case unspecified = "REMINDER_LIST_COLOR_UNSPECIFIED"
-    case blue = "REMINDER_LIST_COLOR_BLUE"
-    case orange = "REMINDER_LIST_COLOR_ORANGE"
-    case green = "REMINDER_LIST_COLOR_GREEN"
-    case purple = "REMINDER_LIST_COLOR_PURPLE"
-}
-
-public enum SmartListKind: String, Codable, CaseIterable, Identifiable, Sendable {
-    case today = "SMART_LIST_KIND_TODAY"
-    case scheduled = "SMART_LIST_KIND_SCHEDULED"
-    case all = "SMART_LIST_KIND_ALL"
-    case flagged = "SMART_LIST_KIND_FLAGGED"
-
-    public var id: String { rawValue }
-}
-
-public struct ReminderSmartList: Identifiable, Codable, Equatable, Sendable {
-    public let id: String
-    public let kind: SmartListKind
-
-    public init(kind: SmartListKind) {
-        self.id = kind.rawValue
-        self.kind = kind
-    }
-}
-
-public struct ReminderList: Identifiable, Codable, Equatable, Sendable {
-    public let id: String
-    public var name: String
-    public var color: ReminderListColor
-
-    public init(id: String, name: String, color: ReminderListColor) {
-        self.id = id
-        self.name = name
-        self.color = color
-    }
-}
-
-public struct ReminderItem: Identifiable, Codable, Equatable, Sendable {
-    public let id: String
-    public var listID: String
-    public var title: String
-    public var notes: String
-    public var isCompleted: Bool
-    public var isFlagged: Bool
-    public var priority: ReminderPriority
-    public var dueDateISO8601: String?
-    public var createdAtISO8601: String
-
-    public init(
-        id: String,
-        listID: String,
-        title: String,
-        notes: String,
-        isCompleted: Bool,
-        isFlagged: Bool,
-        priority: ReminderPriority,
-        dueDateISO8601: String?,
-        createdAtISO8601: String
-    ) {
-        self.id = id
-        self.listID = listID
-        self.title = title
-        self.notes = notes
-        self.isCompleted = isCompleted
-        self.isFlagged = isFlagged
-        self.priority = priority
-        self.dueDateISO8601 = dueDateISO8601
-        self.createdAtISO8601 = createdAtISO8601
-    }
-}
-
-public struct RemindersCatalog: Codable, Equatable, Sendable {
-    public var lists: [ReminderList]
-    public var items: [ReminderItem]
-
-    public init(lists: [ReminderList], items: [ReminderItem]) {
-        self.lists = lists
-        self.items = items
-    }
-
-    public static let previewSeed = RemindersCatalog(
-        lists: [
-            ReminderList(id: "list-today", name: "Today", color: .blue),
-            ReminderList(id: "list-work", name: "Work", color: .orange),
-            ReminderList(id: "list-home", name: "Home", color: .green),
-        ],
-        items: [
-            ReminderItem(
-                id: "item-review-compiler",
-                listID: "list-today",
-                title: "Review Stebe compiler output",
-                notes: "Check emitted SwiftUI, copy catalog, and app signatures",
-                isCompleted: false,
-                isFlagged: true,
-                priority: .high,
-                dueDateISO8601: "2026-12-28T09:00:00Z",
-                createdAtISO8601: "2026-12-27T18:00:00Z"
-            ),
-            ReminderItem(
-                id: "item-ship-reminders",
-                listID: "list-work",
-                title: "Validate Apple Reminders parity",
-                notes: "Confirm smart lists, composer, inspector, and offline recovery",
-                isCompleted: false,
-                isFlagged: true,
-                priority: .high,
-                dueDateISO8601: "2026-12-29T10:30:00Z",
-                createdAtISO8601: "2026-12-27T19:15:00Z"
-            ),
-            ReminderItem(
-                id: "item-sync-store",
-                listID: "list-work",
-                title: "Sync pure-Swift store adapter",
-                notes: "Typecheck the adapter and verify failure sets",
-                isCompleted: true,
-                isFlagged: false,
-                priority: .medium,
-                dueDateISO8601: "2026-12-27T16:00:00Z",
-                createdAtISO8601: "2026-12-26T11:00:00Z"
-            ),
-            ReminderItem(
-                id: "item-water-plants",
-                listID: "list-home",
-                title: "Water the plants",
-                notes: "Living room and balcony",
-                isCompleted: false,
-                isFlagged: false,
-                priority: .low,
-                dueDateISO8601: "2026-12-28T18:00:00Z",
-                createdAtISO8601: "2026-12-26T09:00:00Z"
-            ),
-            ReminderItem(
-                id: "item-book-dentist",
-                listID: "list-home",
-                title: "Book dentist appointment",
-                notes: "Check availability next week",
-                isCompleted: false,
-                isFlagged: false,
-                priority: .none,
-                dueDateISO8601: "2027-01-04T09:00:00Z",
-                createdAtISO8601: "2026-12-25T14:20:00Z"
-            ),
-        ]
-    )
-}
-
-public struct Draft<Value: Equatable & Sendable>: Equatable, Sendable {
-    public private(set) var value: Value
-    public let isNew: Bool
-
-    public init(value: Value, isNew: Bool = true) {
-        self.value = value
-        self.isNew = isNew
-    }
-
-    public func commit() -> Value {
-        value
-    }
-}
-
-public enum ReminderMutationFailure: Error, Equatable, Sendable {
-    case storageFull
-    case syncConflict
-    case notFound
-    case offline
-}
-
-public protocol ReminderClock: Sendable {
-    func nowISO8601() -> String
-}
-
-public struct SystemReminderClock: ReminderClock {
+/// Pure-Swift Apple Reminders datastore & adapters conforming directly to the Stebe-emitted
+/// `RemindersStore`, `ReminderClock`, `ReminderPersistence` protocols and `.proto`-emitted
+/// `ReminderList`, `ReminderItem`, `RemindersCatalog`, `ReminderSmartList`, and `Draft<T>`.
+@MainActor
+public final class SystemReminderClock: ReminderClock {
     public init() {}
-
-    public func nowISO8601() -> String {
+    public var nowIso: String {
         ISO8601DateFormatter().string(from: Date())
     }
 }
 
-public struct FixedReminderClock: ReminderClock {
-    public let fixedISO8601: String
-
-    public init(fixedISO8601: String = "2026-12-28T09:00:00Z") {
-        self.fixedISO8601 = fixedISO8601
-    }
-
-    public func nowISO8601() -> String {
-        fixedISO8601
-    }
-}
-
-public protocol ReminderPersistence: Sendable {
-    func loadCatalog() throws -> RemindersCatalog?
-    func saveCatalog(_ catalog: RemindersCatalog) throws
-}
-
-public final class InMemoryReminderPersistence: ReminderPersistence, @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: RemindersCatalog?
-
-    public init(initial: RemindersCatalog? = nil) {
-        self.stored = initial
-    }
-
-    public func loadCatalog() throws -> RemindersCatalog? {
-        lock.lock()
-        defer { lock.unlock() }
-        return stored
-    }
-
-    public func saveCatalog(_ catalog: RemindersCatalog) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        stored = catalog
-    }
-}
-
-public final class FileReminderPersistence: ReminderPersistence, @unchecked Sendable {
-    public let fileURL: URL
-
-    public init(fileURL: URL? = nil) {
-        if let fileURL {
-            self.fileURL = fileURL
-        } else {
-            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? URL(fileURLWithPath: NSTemporaryDirectory())
-            self.fileURL = base
-                .appendingPathComponent("StebeAppleReminders", isDirectory: true)
-                .appendingPathComponent("reminders.json", isDirectory: false)
-        }
-    }
-
-    public func loadCatalog() throws -> RemindersCatalog? {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return nil
-        }
-        let data = try Data(contentsOf: fileURL)
-        return try JSONDecoder().decode(RemindersCatalog.self, from: data)
-    }
-
-    public func saveCatalog(_ catalog: RemindersCatalog) throws {
-        let data = try JSONEncoder().encode(catalog)
-        let directory = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try data.write(to: fileURL, options: .atomic)
+@MainActor
+public final class FixedReminderClock: ReminderClock {
+    public let nowIso: String
+    public init(nowIso: String = "2026-12-28T12:00:00Z") {
+        self.nowIso = nowIso
     }
 }
 
 @MainActor
-public protocol RemindersStoreProtocol: AnyObject {
-    var catalog: RemindersCatalog { get set }
-    var clock: ReminderClock { get }
-    func persist() throws(ReminderMutationFailure)
-    func reloadFromPersistence() throws(ReminderMutationFailure)
-    func performSync() throws(ReminderMutationFailure)
+public final class InMemoryReminderPersistence: ReminderPersistence {
+    private var catalog: RemindersCatalog
+    public var forcedSaveFailure: ReminderPersistenceSaveCatalogFailure?
+
+    public init(
+        catalog: RemindersCatalog = StebeSampleData.defaultReminders,
+        forcedSaveFailure: ReminderPersistenceSaveCatalogFailure? = nil
+    ) {
+        self.catalog = catalog
+        self.forcedSaveFailure = forcedSaveFailure
+    }
+
+    public var loadCatalog: RemindersCatalog { catalog }
+
+    public func saveCatalog(catalog: RemindersCatalog) async throws(ReminderPersistenceSaveCatalogFailure) {
+        if let err = forcedSaveFailure { throw err }
+        self.catalog = catalog
+    }
 }
 
 @MainActor
-public extension RemindersStoreProtocol {
-    func smartLists() -> [ReminderSmartList] {
-        SmartListKind.allCases.map { ReminderSmartList(kind: $0) }
+public final class FileReminderPersistence: ReminderPersistence {
+    private let fileURL: URL
+
+    public init(fileURL: URL = FileReminderPersistence.defaultURL()) {
+        self.fileURL = fileURL
     }
 
-    func lists() -> [ReminderList] {
-        catalog.lists
+    public static func defaultURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base.appendingPathComponent("StebeReminders/catalog.json")
     }
 
-    func reminders(listID: String) -> [ReminderItem] {
-        catalog.items.filter { $0.listID == listID && !$0.isCompleted }
+    public var loadCatalog: RemindersCatalog {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode(RemindersCatalog.self, from: data) else {
+            return StebeSampleData.defaultReminders
+        }
+        return decoded
     }
 
-    func completedReminders(listID: String) -> [ReminderItem] {
-        catalog.items.filter { $0.listID == listID && $0.isCompleted }
+    public func saveCatalog(catalog: RemindersCatalog) async throws(ReminderPersistenceSaveCatalogFailure) {
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encoded = try JSONEncoder().encode(catalog)
+            try encoded.write(to: fileURL, options: [.atomic])
+        } catch {
+            throw .storageFull
+        }
+    }
+}
+
+@MainActor
+@Observable
+public final class LiveRemindersStore: RemindersStore {
+    private let clock: any ReminderClock
+    private let persistence: any ReminderPersistence
+    private var catalog: RemindersCatalog
+    public var isOffline: Bool
+
+    public convenience init() {
+        self.init(clock: SystemReminderClock(), persistence: FileReminderPersistence(), isOffline: false)
     }
 
-    func flaggedReminders() -> [ReminderItem] {
+    public init(
+        clock: any ReminderClock,
+        persistence: any ReminderPersistence,
+        isOffline: Bool = false
+    ) {
+        self.clock = clock
+        self.persistence = persistence
+        self.catalog = RemindersCatalog()
+        self.isOffline = isOffline
+    }
+
+    public var smartLists: [ReminderSmartList] {
+        [
+            ReminderSmartList(id: "today", kind: .today),
+            ReminderSmartList(id: "scheduled", kind: .scheduled),
+            ReminderSmartList(id: "all", kind: .all),
+            ReminderSmartList(id: "flagged", kind: .flagged),
+        ]
+    }
+
+    public var lists: [ReminderList] { catalog.lists }
+
+    public func reminderList(listId: String) -> ReminderList {
+        catalog.lists.first(where: { $0.id == listId }) ?? ReminderList()
+    }
+
+    public func reminder(id: String) -> ReminderItem {
+        catalog.items.first(where: { $0.id == id }) ?? ReminderItem()
+    }
+
+    public func hasDueDate(id: String) -> Bool {
+        !reminder(id: id).dueDateIso8601.isEmpty
+    }
+
+    public func reminders(listId: String) -> [ReminderItem] {
+        catalog.items.filter { $0.listId == listId && !$0.isCompleted }
+    }
+
+    public func completedReminders(listId: String) -> [ReminderItem] {
+        catalog.items.filter { $0.listId == listId && $0.isCompleted }
+    }
+
+    public var flaggedReminders: [ReminderItem] {
         catalog.items.filter { $0.isFlagged && !$0.isCompleted }
     }
 
-    func todayReminders() -> [ReminderItem] {
-        let today = String(clock.nowISO8601().prefix(10))
-        return catalog.items.filter { !$0.isCompleted && ($0.dueDateISO8601?.hasPrefix(today) ?? false) }
+    public var todayReminders: [ReminderItem] {
+        let dayPrefix = String(clock.nowIso.prefix(10))
+        return catalog.items.filter { !$0.isCompleted && $0.dueDateIso8601.hasPrefix(dayPrefix) }
     }
 
-    func scheduledReminders() -> [ReminderItem] {
-        let now = clock.nowISO8601()
-        return catalog.items.filter {
-            guard !$0.isCompleted, let due = $0.dueDateISO8601 else { return false }
-            return due > now
-        }
+    public var scheduledReminders: [ReminderItem] {
+        catalog.items.filter { !$0.isCompleted && !$0.dueDateIso8601.isEmpty }
     }
 
-    func openReminderCount() -> Int {
+    public var openReminderCount: Int {
         catalog.items.filter { !$0.isCompleted }.count
     }
 
-    func beginNewReminder(listID: String) -> Draft<ReminderItem> {
-        let item = ReminderItem(
-            id: UUID().uuidString,
-            listID: listID,
-            title: "",
-            notes: "",
-            isCompleted: false,
-            isFlagged: false,
-            priority: .none,
-            dueDateISO8601: nil,
-            createdAtISO8601: clock.nowISO8601()
-        )
-        return Draft(value: item, isNew: true)
-    }
-
-    func beginNewList() -> Draft<ReminderList> {
-        Draft(value: ReminderList(id: UUID().uuidString, name: "", color: .blue), isNew: true)
-    }
-
-    func createReminder(commit draft: Draft<ReminderItem>) throws(ReminderMutationFailure) {
-        let item = draft.commit()
-        try mutateCatalog { catalog in
-            catalog.items.append(item)
-        }
-    }
-
-    func saveReminder(commit draft: Draft<ReminderItem>) throws(ReminderMutationFailure) {
-        let item = draft.commit()
-        guard let index = catalog.items.firstIndex(where: { $0.id == item.id }) else {
-            throw .notFound
-        }
-        try mutateCatalog { catalog in
-            catalog.items[index] = item
-        }
-    }
-
-    func deleteReminder(id: String) throws(ReminderMutationFailure) {
-        guard catalog.items.contains(where: { $0.id == id }) else {
-            throw .notFound
-        }
-        try mutateCatalog { catalog in
-            catalog.items.removeAll { $0.id == id }
-        }
-    }
-
-    func toggleComplete(id: String) throws(ReminderMutationFailure) {
-        guard let index = catalog.items.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-        try mutateCatalog { catalog in
-            catalog.items[index].isCompleted.toggle()
-        }
-    }
-
-    func toggleFlag(id: String) throws(ReminderMutationFailure) {
-        guard let index = catalog.items.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-        try mutateCatalog { catalog in
-            catalog.items[index].isFlagged.toggle()
-        }
-    }
-
-    func cyclePriority(id: String) throws(ReminderMutationFailure) {
-        guard let index = catalog.items.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-        try mutateCatalog { catalog in
-            catalog.items[index].priority = catalog.items[index].priority.next
-        }
-    }
-
-    func setDueDate(id: String, isoDate: String) throws(ReminderMutationFailure) {
-        guard let index = catalog.items.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-        try mutateCatalog { catalog in
-            catalog.items[index].dueDateISO8601 = isoDate
-        }
-    }
-
-    func createList(commit draft: Draft<ReminderList>) throws(ReminderMutationFailure) {
-        let list = draft.commit()
-        try mutateCatalog { catalog in
-            catalog.lists.append(list)
-        }
-    }
-
-    func refresh() throws(ReminderMutationFailure) {
-        try reloadFromPersistence()
-    }
-
-    func sync() throws(ReminderMutationFailure) {
-        try performSync()
-    }
-
-    private func mutateCatalog(_ body: (inout RemindersCatalog) -> Void) throws(ReminderMutationFailure) {
-        let previous = catalog
+    public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) {
+        var item = draft.value
+        let trimmed = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw .syncConflict }
+        item.title = trimmed
+        if item.id.isEmpty { item.id = "item-\(UUID().uuidString.prefix(8))" }
+        if item.listId.isEmpty { item.listId = catalog.lists.first?.id ?? "list-today" }
+        if item.createdAtIso8601.isEmpty { item.createdAtIso8601 = clock.nowIso }
         var next = catalog
-        body(&next)
+        next.items.append(item)
+        do {
+            try await persistence.saveCatalog(catalog: next)
+        } catch {
+            switch error {
+            case .storageFull: throw .storageFull
+            case .syncConflict: throw .syncConflict
+            }
+        }
         catalog = next
-        do {
-            try persist()
-        } catch {
-            catalog = previous
-            throw error
+    }
+
+    public func saveReminder(draft: Draft<ReminderItem>) async throws(ReminderMutationFailure) {
+        if isOffline { throw .offline }
+        let proposed = draft.value
+        guard let idx = catalog.items.firstIndex(where: { $0.id == proposed.id }) else {
+            throw .notFound
         }
+        var next = catalog
+        next.items[idx] = proposed
+        do {
+            try await persistence.saveCatalog(catalog: next)
+        } catch {
+            switch error {
+            case .storageFull: throw .storageFull
+            case .syncConflict: throw .syncConflict
+            }
+        }
+        catalog = next
+    }
+
+    public func deleteReminder(id: String) async throws(ReminderMutationFailure) {
+        if isOffline { throw .offline }
+        guard catalog.items.contains(where: { $0.id == id }) else { throw .notFound }
+        var next = catalog
+        next.items.removeAll { $0.id == id }
+        do {
+            try await persistence.saveCatalog(catalog: next)
+        } catch {
+            switch error {
+            case .storageFull: throw .storageFull
+            case .syncConflict: throw .syncConflict
+            }
+        }
+        catalog = next
+    }
+
+    public func toggleComplete(id: String) async throws(RemindersStoreToggleCompleteFailure) {
+        guard let idx = catalog.items.firstIndex(where: { $0.id == id }) else { throw .syncConflict }
+        var next = catalog
+        next.items[idx].isCompleted.toggle()
+        do {
+            try await persistence.saveCatalog(catalog: next)
+        } catch {
+            switch error {
+            case .storageFull: throw .storageFull
+            case .syncConflict: throw .syncConflict
+            }
+        }
+        catalog = next
+    }
+
+    public func toggleFlag(id: String) async throws(RemindersStoreToggleFlagFailure) {
+        guard let idx = catalog.items.firstIndex(where: { $0.id == id }) else { throw .syncConflict }
+        var next = catalog
+        next.items[idx].isFlagged.toggle()
+        do {
+            try await persistence.saveCatalog(catalog: next)
+        } catch {
+            switch error {
+            case .storageFull: throw .storageFull
+            case .syncConflict: throw .syncConflict
+            }
+        }
+        catalog = next
+    }
+
+    public func cyclePriority(id: String) async throws(RemindersStoreCyclePriorityFailure) {
+        guard let idx = catalog.items.firstIndex(where: { $0.id == id }) else { throw .syncConflict }
+        var next = catalog
+        switch next.items[idx].priority {
+        case .none: next.items[idx].priority = .low
+        case .low: next.items[idx].priority = .medium
+        case .medium: next.items[idx].priority = .high
+        case .high: next.items[idx].priority = .none
+        }
+        do {
+            try await persistence.saveCatalog(catalog: next)
+        } catch {
+            switch error {
+            case .storageFull: throw .storageFull
+            case .syncConflict: throw .syncConflict
+            }
+        }
+        catalog = next
+    }
+
+    public func setDueDate(id: String, isoDate: String) async throws(RemindersStoreSetDueDateFailure) {
+        guard let idx = catalog.items.firstIndex(where: { $0.id == id }) else { throw .syncConflict }
+        var next = catalog
+        next.items[idx].dueDateIso8601 = isoDate
+        do {
+            try await persistence.saveCatalog(catalog: next)
+        } catch {
+            switch error {
+            case .storageFull: throw .storageFull
+            case .syncConflict: throw .syncConflict
+            }
+        }
+        catalog = next
+    }
+
+    public func createList(draft: Draft<ReminderList>) async throws(RemindersStoreCreateListFailure) {
+        var list = draft.value
+        let trimmed = list.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw .syncConflict }
+        list.name = trimmed
+        if list.id.isEmpty { list.id = "list-\(UUID().uuidString.prefix(8))" }
+        var next = catalog
+        next.lists.append(list)
+        do {
+            try await persistence.saveCatalog(catalog: next)
+        } catch {
+            switch error {
+            case .storageFull: throw .storageFull
+            case .syncConflict: throw .syncConflict
+            }
+        }
+        catalog = next
+    }
+
+    public func refresh() async throws(RemindersStoreRefreshFailure) {
+        if isOffline { throw .offline }
+        catalog = persistence.loadCatalog
+    }
+
+    public func sync() async throws(ReminderMutationFailure) {
+        if isOffline { throw .offline }
+        catalog = persistence.loadCatalog
     }
 }
 
 @MainActor
-@Observable
-public final class InMemoryRemindersStore: RemindersStoreProtocol {
-    public var catalog: RemindersCatalog
-    public let clock: ReminderClock
-    private let persistence: ReminderPersistence?
+public final class InMemoryRemindersStore: RemindersStore {
+    private let backing: LiveRemindersStore
 
-    public init(
-        catalog: RemindersCatalog = .previewSeed,
-        clock: ReminderClock = FixedReminderClock(),
-        persistence: ReminderPersistence? = nil
-    ) {
-        self.catalog = catalog
-        self.clock = clock
-        self.persistence = persistence
+    public init(catalog: RemindersCatalog = StebeSampleData.defaultReminders) {
+        self.backing = LiveRemindersStore(
+            clock: FixedReminderClock(),
+            persistence: InMemoryReminderPersistence(catalog: catalog),
+            isOffline: false
+        )
     }
 
-    public func persist() throws(ReminderMutationFailure) {
-        guard let persistence else { return }
-        do {
-            try persistence.saveCatalog(catalog)
-        } catch {
-            throw .storageFull
-        }
-    }
-
-    public func reloadFromPersistence() throws(ReminderMutationFailure) {
-        guard let persistence else { return }
-        do {
-            if let loaded = try persistence.loadCatalog() {
-                catalog = loaded
-            }
-        } catch {
-            throw .storageFull
-        }
-    }
-
-    public func performSync() throws(ReminderMutationFailure) {
-        try persist()
-    }
+    public var smartLists: [ReminderSmartList] { backing.smartLists }
+    public var lists: [ReminderList] { backing.lists }
+    public func reminderList(listId: String) -> ReminderList { backing.reminderList(listId: listId) }
+    public func reminder(id: String) -> ReminderItem { backing.reminder(id: id) }
+    public func hasDueDate(id: String) -> Bool { backing.hasDueDate(id: id) }
+    public func reminders(listId: String) -> [ReminderItem] { backing.reminders(listId: listId) }
+    public func completedReminders(listId: String) -> [ReminderItem] { backing.completedReminders(listId: listId) }
+    public var flaggedReminders: [ReminderItem] { backing.flaggedReminders }
+    public var todayReminders: [ReminderItem] { backing.todayReminders }
+    public var scheduledReminders: [ReminderItem] { backing.scheduledReminders }
+    public var openReminderCount: Int { backing.openReminderCount }
+    public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) { try await backing.createReminder(draft: draft) }
+    public func saveReminder(draft: Draft<ReminderItem>) async throws(ReminderMutationFailure) { try await backing.saveReminder(draft: draft) }
+    public func deleteReminder(id: String) async throws(ReminderMutationFailure) { try await backing.deleteReminder(id: id) }
+    public func toggleComplete(id: String) async throws(RemindersStoreToggleCompleteFailure) { try await backing.toggleComplete(id: id) }
+    public func toggleFlag(id: String) async throws(RemindersStoreToggleFlagFailure) { try await backing.toggleFlag(id: id) }
+    public func cyclePriority(id: String) async throws(RemindersStoreCyclePriorityFailure) { try await backing.cyclePriority(id: id) }
+    public func setDueDate(id: String, isoDate: String) async throws(RemindersStoreSetDueDateFailure) { try await backing.setDueDate(id: id, isoDate: isoDate) }
+    public func createList(draft: Draft<ReminderList>) async throws(RemindersStoreCreateListFailure) { try await backing.createList(draft: draft) }
+    public func refresh() async throws(RemindersStoreRefreshFailure) { try await backing.refresh() }
+    public func sync() async throws(ReminderMutationFailure) { try await backing.sync() }
 }
 
 @MainActor
-@Observable
-public final class LiveRemindersStore: RemindersStoreProtocol {
-    public var catalog: RemindersCatalog
-    public let clock: ReminderClock
-    private let persistence: ReminderPersistence
+public final class OfflineRemindersStore: RemindersStore {
+    private let backing: LiveRemindersStore
 
-    public init(
-        persistence: ReminderPersistence = FileReminderPersistence(),
-        clock: ReminderClock = SystemReminderClock(),
-        fallback: RemindersCatalog = .previewSeed
-    ) {
-        self.persistence = persistence
-        self.clock = clock
-        self.catalog = (try? persistence.loadCatalog()) ?? fallback
+    public init() {
+        self.backing = LiveRemindersStore(
+            clock: FixedReminderClock(),
+            persistence: InMemoryReminderPersistence(catalog: StebeSampleData.defaultReminders),
+            isOffline: true
+        )
     }
 
-    public func persist() throws(ReminderMutationFailure) {
-        do {
-            try persistence.saveCatalog(catalog)
-        } catch {
-            throw .storageFull
-        }
-    }
-
-    public func reloadFromPersistence() throws(ReminderMutationFailure) {
-        do {
-            if let loaded = try persistence.loadCatalog() {
-                catalog = loaded
-            }
-        } catch {
-            throw .offline
-        }
-    }
-
-    public func performSync() throws(ReminderMutationFailure) {
-        do {
-            try persistence.saveCatalog(catalog)
-            if let loaded = try persistence.loadCatalog() {
-                catalog = loaded
-            }
-        } catch {
-            throw .offline
-        }
-    }
-}
-
-@MainActor
-@Observable
-public final class OfflineRemindersStore: RemindersStoreProtocol {
-    public var catalog: RemindersCatalog
-    public let clock: ReminderClock
-    private let persistence: ReminderPersistence?
-
-    public init(
-        catalog: RemindersCatalog = .previewSeed,
-        clock: ReminderClock = FixedReminderClock(),
-        persistence: ReminderPersistence? = InMemoryReminderPersistence(initial: .previewSeed)
-    ) {
-        self.catalog = catalog
-        self.clock = clock
-        self.persistence = persistence
-    }
-
-    public func persist() throws(ReminderMutationFailure) {
-        guard let persistence else { return }
-        do {
-            try persistence.saveCatalog(catalog)
-        } catch {
-            throw .storageFull
-        }
-    }
-
-    public func reloadFromPersistence() throws(ReminderMutationFailure) {
-        throw .offline
-    }
-
-    public func performSync() throws(ReminderMutationFailure) {
-        throw .offline
-    }
+    public var smartLists: [ReminderSmartList] { backing.smartLists }
+    public var lists: [ReminderList] { backing.lists }
+    public func reminderList(listId: String) -> ReminderList { backing.reminderList(listId: listId) }
+    public func reminder(id: String) -> ReminderItem { backing.reminder(id: id) }
+    public func hasDueDate(id: String) -> Bool { backing.hasDueDate(id: id) }
+    public func reminders(listId: String) -> [ReminderItem] { backing.reminders(listId: listId) }
+    public func completedReminders(listId: String) -> [ReminderItem] { backing.completedReminders(listId: listId) }
+    public var flaggedReminders: [ReminderItem] { backing.flaggedReminders }
+    public var todayReminders: [ReminderItem] { backing.todayReminders }
+    public var scheduledReminders: [ReminderItem] { backing.scheduledReminders }
+    public var openReminderCount: Int { backing.openReminderCount }
+    public func createReminder(draft: Draft<ReminderItem>) async throws(RemindersStoreCreateReminderFailure) { try await backing.createReminder(draft: draft) }
+    public func saveReminder(draft: Draft<ReminderItem>) async throws(ReminderMutationFailure) { try await backing.saveReminder(draft: draft) }
+    public func deleteReminder(id: String) async throws(ReminderMutationFailure) { try await backing.deleteReminder(id: id) }
+    public func toggleComplete(id: String) async throws(RemindersStoreToggleCompleteFailure) { try await backing.toggleComplete(id: id) }
+    public func toggleFlag(id: String) async throws(RemindersStoreToggleFlagFailure) { try await backing.toggleFlag(id: id) }
+    public func cyclePriority(id: String) async throws(RemindersStoreCyclePriorityFailure) { try await backing.cyclePriority(id: id) }
+    public func setDueDate(id: String, isoDate: String) async throws(RemindersStoreSetDueDateFailure) { try await backing.setDueDate(id: id, isoDate: isoDate) }
+    public func createList(draft: Draft<ReminderList>) async throws(RemindersStoreCreateListFailure) { try await backing.createList(draft: draft) }
+    public func refresh() async throws(RemindersStoreRefreshFailure) { try await backing.refresh() }
+    public func sync() async throws(ReminderMutationFailure) { try await backing.sync() }
 }

@@ -114,11 +114,14 @@ test "clean verified Stebe emits idiomatic SwiftUI with compiler semantic anchor
     // Forward emission consumes linear VerifiedScreenflow proofs
     let emitted = emit_verified_program(compiled.program, move verified)
     assert emitted.blocked_by_holes == 0u64
-    assert emitted.files.len() == 1u64
-    let swift_out = emitted.files[0].contents
+    assert emitted.files.len() == 2u64
+    let swift_out = emitted_file_contents(emitted.files, "RoundTripDemo.swift")
+    let runtime_out = emitted_file_contents(emitted.files, "StebeRuntime.swift")
     assert swift_out.contains("public struct WelcomeCardView: View")
     assert swift_out.contains(".stebeSemanticAnchor(\"WelcomeCardView.VStack#")
     assert swift_out.contains("public struct WelcomeRootFlowMachine")
+    assert swift_out.contains("public final class WelcomeRootFlowRuntime")
+    assert runtime_out.contains("public struct Draft<Value: Equatable & Sendable>")
     assert emitted.copy_catalog_json.contains("\"greeting\":\"Welcome\"")
 
     // Quotient-lens PutGet: lift the lowered FileIr back to Stebe with zero holes!
@@ -216,15 +219,34 @@ test "emitted Swift contains real design tokens, viewstyles, Observable copy, pr
         "}",
         "",
     ], "\n")
-    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "EmitterDemo.stebe", source: src }])
+    let proto_src = std.text.join([
+        "syntax = \"proto3\";",
+        "package demo.v1;",
+        "message DemoItem { string id = 1; string title = 2; }",
+        "message DemoCatalog { repeated DemoItem items = 1; }",
+        "",
+    ], "\n")
+    let sample_src = "items { id: \"i1\" title: \"Ship core\" }\n"
+    let compiled = stebe.core.compile_program_with_contracts(
+        [stebe.core.SourceFileInput { path: "EmitterDemo.stebe", source: src }],
+        [stebe.core.ProtoContractInput {
+            proto_path: "demo.proto",
+            proto_source: proto_src,
+            sample_path: "demo.textproto",
+            sample_source: sample_src,
+            message_name: "DemoCatalog",
+            sample_name: "defaultDemo",
+        }],
+    )
     assert !compiled.diagnostics.has_errors()
     let (verified, vsink) = stebe.verify.verify_program(compiled.program)
     assert !vsink.has_errors()
     let emitted = emit_verified_program(compiled.program, move verified)
     assert emitted.blocked_by_holes == 0u64
-    assert emitted.files.len() == 3u64
     let module_src = emitted_file_contents(emitted.files, "EmitterDemo.swift")
-    let models_src = emitted_file_contents(emitted.files, "StebeModels.swift")
+    let runtime_src = emitted_file_contents(emitted.files, "StebeRuntime.swift")
+    let proto_models_src = emitted_file_contents(emitted.files, "ProtoModels.swift")
+    let sample_data_src = emitted_file_contents(emitted.files, "StebeSampleData.swift")
     let app_src = emitted_file_contents(emitted.files, "Application.swift")
     assert module_src.contains("public enum DemoDesign")
     assert module_src.contains("Color(uiColor: UIColor")
@@ -233,7 +255,7 @@ test "emitted Swift contains real design tokens, viewstyles, Observable copy, pr
     assert module_src.contains("public static let titleStyle: Font = .title2")
     assert module_src.contains("public static let tap: CGFloat = 44")
     assert module_src.contains("public struct DemoRowStyle: ViewModifier")
-    assert module_src.contains("func viewstyle<Style: ViewModifier>")
+    assert runtime_src.contains("func viewstyle<Style: ViewModifier>")
     assert module_src.contains("@Observable")
     assert module_src.contains("public final class DemoCopy")
     assert module_src.contains("applyCatalog")
@@ -245,17 +267,21 @@ test "emitted Swift contains real design tokens, viewstyles, Observable copy, pr
     assert module_src.contains("public protocol DemoClock: AnyObject, Sendable")
     assert module_src.contains("public struct DemoRootFlowMachine: Sendable, Equatable")
     assert module_src.contains("public private(set) var activeTicket: UInt64 = 0")
-    assert module_src.contains("beginRequest")
-    assert module_src.contains("completeRequest")
+    assert module_src.contains("try await demoStore.refresh()")
+    assert module_src.contains("case .offline:")
+    assert module_src.contains("case .timeout:")
+    assert !module_src.contains("completeRequest(ticket: ticket, succeeded: true)")
     assert module_src.contains("extension DemoRootFlowHost: View")
     assert module_src.contains("onEmit: { event in")
     assert module_src.contains(".stebeSemanticAnchor(")
-    assert models_src.contains("public struct DemoItem: Identifiable, Sendable, Equatable")
-    assert models_src.contains("public struct Draft<Value: Sendable>")
+    assert proto_models_src.contains("public struct DemoItem: Identifiable, Codable, Equatable, Hashable, Sendable")
+    assert sample_data_src.contains("public static let defaultDemo: DemoCatalog")
+    assert sample_data_src.contains("title: \"Ship core\"")
+    assert runtime_src.contains("public struct Draft<Value: Equatable & Sendable>")
     assert app_src.contains("@main")
     assert app_src.contains("DemoRootFlowHost(demoStore:")
     assert app_src.contains("LiveDemoStore()")
-    assert app_src.contains("public final class LiveDemoClock: DemoClock")
+    assert !app_src.contains("STEBE_HOST_PROVIDERS")
 }
 
 
