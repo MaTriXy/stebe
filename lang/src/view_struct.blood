@@ -17,20 +17,21 @@ pub struct ComponentDecl {
     body: ViewNode,
 }
 
-fn Parser.layout_environment_key(mut p: Parser) -> Token fails { Problem } {
+fn Parser.layout_environment_key(mut p: Parser, button_style: bool) -> Token fails { Problem } {
     p.expect("(")?
     p.expect("\\")?
     p.expect(".")?
     let key = p.expect_ident()?
-    if !(key.text is "displayScale" | "accessibilityReduceMotion" | "dynamicTypeSize") {
+    if !(key.text is "displayScale" | "accessibilityReduceMotion" | "dynamicTypeSize") &&
+        !(button_style && key.text == "isEnabled") {
         fail err(key.span, "E_VIEW_STORAGE", "undeclared environment dependency '${key.text}'")
     }
     p.expect(")")?
     move key
 }
 
-fn Parser.layout_environment_input(mut p: Parser, mut seen: Set<str>) -> (str, Token) fails { Problem } {
-    let key = p.layout_environment_key()?
+fn Parser.layout_environment_input(mut p: Parser, mut seen: Set<str>, button_style: bool) -> (str, Token) fails { Problem } {
+    let key = p.layout_environment_key(button_style)?
     let _ = p.eat("private")
     p.expect("var")?
     let field = p.expect_ident()?
@@ -65,7 +66,7 @@ fn Parser.parse_view_struct(mut p: Parser, exported: bool) -> ComponentDecl fail
                 continue
             }
             if attr.text == "Environment" {
-                environment.push(p.layout_environment_input(mut seen)?)
+                environment.push(p.layout_environment_input(mut seen, style)?)
                 continue
             }
             if attr.text != "Binding" {

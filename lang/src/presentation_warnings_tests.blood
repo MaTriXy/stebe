@@ -4,6 +4,32 @@ priv fn compile_review(source: str) -> CompiledProject fails { Problem } {
     compile_modules([parse_module("Library.stebe", source)?])?
 }
 
+test "a custom button style can show disabled state without duplicating its parent's rule" {
+    let source = r#"module Shelf;
+copy Words { add = "Add"; }
+struct AddStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(enabled ? 1 : 0.4)
+    }
+}
+struct AddBook: View {
+    let title: String
+    let add: () -> Void
+    var body: some View {
+        Button(Words.add, action: add).buttonStyle(AddStyle()).disabled(title.isEmpty)
+    }
+}"#
+    let compiled = compile_review(source)?
+    assert compiled.warnings.is_empty()
+    let swift = emit_module_swift(compiled.modules[0], compiled, "base")
+    assert swift.contains("@Environment(\\.isEnabled) private var enabled")
+    let unchanged = source.replace("enabled ? 1 : 0.4", "configuration.isPressed ? 0.7 : 1")
+    assert compile_review(unchanged)?.warnings[0].code == "W_DISABLED_STYLE"
+    assert compile_review(unchanged.replace(".disabled(title.isEmpty)", ""))?.warnings.is_empty()
+    assert compile_review(unchanged.replace("AddStyle()", ".plain"))?.warnings.is_empty()
+}
+
 test "selection styling checks the colours used, including surfaces supplied by a caller" {
     let source = r#"module Shelf;
 tokens {

@@ -13,6 +13,7 @@ pub struct DisplayBinding {
 }
 
 pub struct ViewBindings {
+    disabled_styles: Set<str> = Set.new<str>(),
     color_pairs: Vec<ViewColorPair> = [],
     paint: PaintDefaults = PaintDefaults {},
     layouts: u64 = 0,
@@ -20,6 +21,12 @@ pub struct ViewBindings {
     display: Vec<DisplayBinding> = [],
     problems: Vec<Problem> = [],
     labels: Vec<BoundTitle> = [],
+}
+
+fn ViewBindings.merge_variant(mut bindings: ViewBindings, move other: ViewBindings) {
+    for name in other.disabled_styles.items_view() { let _ = bindings.disabled_styles.insert(name.clone()) }
+    bindings.problems.append_move(move other.problems)
+    bindings.color_pairs.append_move(move other.color_pairs)
 }
 
 priv struct DisplayContext {

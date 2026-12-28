@@ -81,8 +81,7 @@ pub fn view_bindings(modules: Vec<StebeModule>) -> ViewBindings {
         for v in m.variants {
             if !variants.insert(v.name.text.clone()) { continue }
             let other = collect_bindings(modules, v.name.text)
-            out.problems.append_move(move other.problems)
-            out.color_pairs.append_move(move other.color_pairs)
+            out.merge_variant(move other)
         }
     }
     move out
@@ -146,6 +145,7 @@ priv fn walk_field_node(
         display: ctx.display.clone(),
     }
     record_view_colors(node, cur_ctx.guard_expr, mut cur_ctx.display, mut out)
+    record_disabled_style(node, cur_ctx.disabled_expr, mut out.disabled_styles)
     check_row_payloads(node, cur_ctx, mut out.problems)
     if !cur_ctx.titles.is_empty() { check_action_titles(node, cur_ctx, comps, mut out.problems) }
     record_display(node, comps, mut cur_ctx, mut out.display)
