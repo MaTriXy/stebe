@@ -47,6 +47,7 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
     let icon_names = Set.new<str>()
     let copy_keys = Map.new<str, Set<str>>()
     let roles = Map.new<str, ResolvedRole>()
+    let role_signatures = Map.new<str, str>()
 
     for m in modules {
         for cp in m.copies {
@@ -181,7 +182,21 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
                 }
                 min_hit = v
             }
+            let border_name = if r.border_token is .Some(bt) { bt.text.clone() } else { "" }
+            let radius_name = if r.radius_token is .Some(rt) { rt.text.clone() } else { "" }
+            let pad_h_name = if r.pad_h_token is .Some(ph) { ph.text.clone() } else { "" }
+            let pad_v_name = if r.pad_v_token is .Some(pv) { pv.text.clone() } else { "" }
+            let role_sig = "${r.type_token.text}|$color_name|$fill_name|$border_name|$radius_name|$pad_h_name|$pad_v_name|$min_hit|${r.shape_kind}|${r.button_style}|${r.align_kind}|${r.full_width}|${r.uppercase}|${r.tabular}|${r.strikethrough}|${r.overflow.summary()}"
             let qname = "${m.name.text}.${r.name.text}"
+            if role_signatures.lookup(role_sig) is .Some(first) {
+                fail err_fix(
+                    r.name.span,
+                    "E_DUP_ROLE_STYLE",
+                    "role '${r.name.text}' duplicates '$first' with identical visual properties",
+                    "reuse '$first' instead of duplicating the same role under another name",
+                )
+            }
+            role_signatures.insert(move role_sig, qname.clone())
             roles.insert(qname.clone(), ResolvedRole {
                 qualified_name: qname, short_name: r.name.text.clone(), type_token: r.type_token.text.clone(),
                 type_rank: rk, point_size: pt, color_token: move color_name,

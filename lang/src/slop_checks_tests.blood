@@ -38,6 +38,29 @@ export tokens {
     assert proj.modules.len() == 1
 }
 
+test "design system: rejects duplicate role styles with identical visual properties" {
+    let dup_roles = r#"module Roles;
+import DesignSystem;
+export role rowTitle {
+    type: body;
+    color: ink;
+    align: leading;
+}
+export role cardTitleCopy {
+    type: body;
+    color: ink;
+    align: leading;
+}
+"#
+    let msg = compile_error([
+        ("DesignSystem.stebe", base_design_module()),
+        ("Roles.stebe", dup_roles),
+    ])
+    assert msg.contains("E_DUP_ROLE_STYLE")
+    assert msg.contains("cardTitleCopy")
+    assert msg.contains("rowTitle")
+}
+
 test "swift boundary: rejects middle-dot and bullet UI prose concatenation in stores" {
     let joined_src = r#"import Foundation
 final class PlanQueries {

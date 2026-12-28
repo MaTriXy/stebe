@@ -207,6 +207,6 @@ stebe serve lang/examples/apple_reminders --listen 0.0.0.0:7890
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+MIT. See [LICENSE](LICENSE).
 
 Questions or feedback: [@jjpcodes](https://x.com/jjpcodes).

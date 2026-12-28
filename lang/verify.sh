@@ -155,7 +155,7 @@ if [ "$REWIRE_CHECK_RC" -eq 0 ]; then
 fi
 grep -q "E_UNWIRED_ACTION" "$WORK/rewired_check.txt"
 sed -i '' 's/action openEditSyncUp(syncUp: SyncUp) from list, detail/action openEditSyncUp(syncUp: SyncUp) from list/' "$WORK/rewired_syncups/SyncUpsFlow.stebe"
-sed -i '' '/capture detailScreen;/{n;s/tap openEditSyncUp;/tap requestDelete;/;}' "$WORK/rewired_syncups/SyncUpsApp.stebe"
+sed -i '' 's/tap openEditSyncUp;/tap requestDelete;/g' "$WORK/rewired_syncups/SyncUpsApp.stebe"
 sed -i '' 's/tap onSave;/dismiss;/g' "$WORK/rewired_syncups/SyncUpsApp.stebe"
 sed -i '' '/journey editSecondSyncUpCancelAndSave/,/}/d' "$WORK/rewired_syncups/SyncUpsApp.stebe"
 set +e
@@ -540,10 +540,11 @@ mkdir -p "$WORK/mut_comp_edit_ok"
 cp -R "$ROOT/examples/syncups"/. "$WORK/mut_comp_edit_ok/"
 cat >> "$WORK/mut_comp_edit_ok/SyncUpDetailScreen.stebe" <<'EOF'
 
-export component DetailEditAction(syncUp: SyncUp, onEdit: effect(SyncUp)) requires {
-    slot editTrigger;
-} {
-    slot editTrigger {
+export struct DetailEditAction: View {
+    let syncUp: SyncUp
+    let onEdit: (SyncUp) -> Void
+
+    var body: some View {
         Button(SyncCopy.editLabel, action: onEdit(syncUp));
     }
 }
@@ -566,10 +567,11 @@ mkdir -p "$WORK/mut_comp_disabled_branch"
 cp -R "$ROOT/examples/syncups"/. "$WORK/mut_comp_disabled_branch/"
 cat >> "$WORK/mut_comp_disabled_branch/SyncUpDetailScreen.stebe" <<'EOF'
 
-export component DetailEditAction(syncUp: SyncUp, onEdit: effect(SyncUp)) requires {
-    slot editTrigger;
-} {
-    slot editTrigger {
+export struct DetailEditAction: View {
+    let syncUp: SyncUp
+    let onEdit: (SyncUp) -> Void
+
+    var body: some View {
         when(syncUp.attendees.count < 3) {
             Button(SyncCopy.editLabel, action: onEdit(syncUp)).disabled(syncUp.attendees.count < 3);
         } else {
@@ -595,10 +597,12 @@ sed -i '' 's/public func syncUp(id:/public var firstSyncUp: SyncUp { syncUps[0] 
 sed -i '' 's/query syncUps: \[SyncUp\];/query syncUps: [SyncUp];\n    query firstSyncUp: SyncUp;/' "$WORK/mut_comp_shadow_rec/SchemaAndWorld.stebe"
 cat >> "$WORK/mut_comp_shadow_rec/SyncUpDetailScreen.stebe" <<'EOF'
 
-export component DetailEditAction(syncUp: SyncUp, fallback: SyncUp, onEdit: effect(SyncUp)) requires {
-    slot editTrigger;
-} {
-    slot editTrigger {
+export struct DetailEditAction: View {
+    let syncUp: SyncUp
+    let fallback: SyncUp
+    let onEdit: (SyncUp) -> Void
+
+    var body: some View {
         when(let syncUp = Optional(fallback)) {
             Button(SyncCopy.editLabel, action: onEdit(syncUp));
         }
@@ -678,11 +682,12 @@ mkdir -p "$WORK/mut_bound_field_local"
 cp -R "$ROOT/examples/syncups"/. "$WORK/mut_bound_field_local/"
 cat >> "$WORK/mut_bound_field_local/SyncUpFormControls.stebe" <<'EOF'
 
-export component GuardedTitleField(title: binding(String), placeholder: LocalizedStringResource) requires {
-    slot input;
-} {
-    local canEdit: Bool = false;
-    slot input {
+export struct GuardedTitleField: View {
+    @Binding var title: String
+    let placeholder: LocalizedStringResource
+    @State private var canEdit: Bool = false
+
+    var body: some View {
         when(canEdit) {
             TextField(placeholder, text: $title);
         }
