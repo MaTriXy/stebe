@@ -352,7 +352,12 @@ export function inspect(node, s, {redline, selected, component, current, action}
       // chrome hides the original row inside the scroll viewport.
       const inView = !a.offset && a.r.y >= thumbTop && a.r.y+a.r.height <= v.y+v.height
       const bar = a.frame?.pinnedTopPt
-      if (bar && a.r.y >= bar.y+bar.height && a.r.y+a.r.height <= v.y+v.height) {
+      if (action?.align && !bar && a.r.height <= v.height*.65) {
+        // Put both revisions of the same row at the same reading height,
+        // within the real scroll range and away from fixed controls.
+        const mid = Math.min(v.y+v.height-a.r.height/2, Math.max(thumbTop+a.r.height/2,s.height*.55))
+        setScroll(centre-mid)
+      } else if (bar && a.r.y >= bar.y+bar.height && a.r.y+a.r.height <= v.y+v.height) {
         setScroll(a.offset)
       } else {
         const bias = action?.result ? .43 : next && a.r.height < v.height/2 ? .6 : .5

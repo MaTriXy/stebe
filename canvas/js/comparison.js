@@ -8,6 +8,7 @@ const sideName = side => side === 'before' ? 'Before' : 'After'
 const paired = step => step.before && step.after
 const named = step => paired(step) && step.after.checkpoint
 const visible = (s, appearance) => s?.captures.some(c => c.appearance === appearance)
+const showRoute = path => path.kind !== 'screen' && !path.keyframes.length
 const visitName = s => s.checkpoint?.title || (s.interaction === 'edit' ? s.stateSummary : s.humanLabel) || s.stateSummary
 
 export function loadComparison(model) {
@@ -72,10 +73,12 @@ function focusVisit(path,pair,side) {
   if (named(pair)) {
     // At a result, keep the same record in view on both devices, even
     // when it is below the fold. A record outline is never a tap target.
-    const previous = steps.slice(0,at+1).reverse().find(p => p[side].recordId)?.[side]
     if (!next || shot.recordId && shot.screenSiteId === shot.targetScreenSiteId) {
+      const recent = path.steps.slice(0,path.steps.indexOf(pair)+1).reverse()
+      const last = key => recent.find(p => p[key]?.recordId)?.[key].recordId
+      const recordId = last('after')
       return {summary:next ? shot.humanLabel : path[side+'Summary'],
-        action:previous && {recordId:previous.recordId,result:true}}
+        action:recordId && recordId === last('before') ? {recordId,result:true,align:true} : null}
     }
     // Describe the actions up to the subject of the edit, not an
     // unrelated subsequent action on another record.
@@ -86,7 +89,10 @@ function focusVisit(path,pair,side) {
       actions.push(step.humanLabel)
       if (step.recordId || named(p) || actions.length === 2) break
     }
-    return {summary:actions.join(' → ') || next.humanLabel,action:next}
+    const other = side === 'before' ? 'after' : 'before'
+    const sibling = path.steps.slice(path.steps.indexOf(pair)+1).find(p => p[other])?.[other]
+    return {summary:actions.join(' → ') || next.humanLabel,
+      action:{...next,align:!!next.recordId && next.recordId===sibling?.recordId}}
   }
   const action = next?.controlId || next?.recordId ? next :
     shot.recordId && shot.screenSiteId === shot.targetScreenSiteId ? {recordId:shot.recordId,result:true} : null
@@ -102,7 +108,7 @@ function controls(model,view,set) {
   const heading = overview ? path.title :
     path.kind === 'screen' ? path.title : visitName(visit)
   const canCompare = path.stops.length > 0
-  const hasRoute = path.kind !== 'screen' && (!overview || canCompare)
+  const hasRoute = (!overview || canCompare) && (path.kind !== 'screen' || path.steps.length > 1)
   const showSteps = current >= 0 && path.stops.length > 1 && !overview
   const destination = step => model.screens.find(s => s.site.screenSiteId === step.after.targetScreenSiteId)?.title
   const two = path.keyframes.length === 2 && showSteps
@@ -137,7 +143,10 @@ function controls(model,view,set) {
       ${!overview && paired(pair) && mobile() ? `<div class="compareSides">${['Both','Before','After'].map((name,i) =>
         `<button data-side="${i}" aria-pressed="${side===i}">${name}</button>`).join('')}</div>` : ''}
     </div>`
-  const choose = index => set({path:diff.paths[index],pair:null,overview:false,side:0,info:false})
+  const choose = index => {
+    const path = diff.paths[index]
+    set({path,pair:null,overview:showRoute(path) || path.steps.length > 1 && !path.stops.length,side:0,info:false})
+  }
   $('#comparePath').onchange = e => choose(e.target.value)
   for (const b of container.querySelectorAll('[data-review]')) b.onclick = () => choose(b.dataset.review)
   if ($('#routeMode')) $('#routeMode').onclick = () => set({overview:!overview, pair:overview && current < 0 ? path.stops[0] : pair})
@@ -278,13 +287,14 @@ function initialPair(path,q) {
 export function renderComparison(model,state,draw) {
   const diff = model.comparison, q = state.compareParams
   const selected = diff.paths.find(p=>p.name===q.get('comparePath') && (!q.has('compareWorld') || p.world===q.get('compareWorld')))
-  const first = selected || diff.featured[0] || diff.paths.find(p=>p.stops.length) || diff.paths[0]
+  const first = selected || diff.featured[0] || diff.paths.find(p=>p.kind==='journey' && p.stops.length) ||
+    diff.paths.find(p=>p.kind!=='test' && p.stops.length) || diff.paths[0]
   const view = state.compare ||= {path:first,pair:initialPair(first,q),side:Number(q.get('compareSide'))||0,
-    overview:q.has('compareAll'),playing:false}
+    overview:q.has('compareAll') || (!q.has('compareStep') && showRoute(first)),playing:false}
   const {path} = view
   const pair = view.pair ||= path.stops[0] || path.steps[0]
   const index = path.stops.indexOf(pair)
-  if (!path.stops.length && !q.has('compareStep') && path.kind !== 'screen') view.overview = true
+  if (!path.stops.length && !q.has('compareStep') && path.steps.length > 1) view.overview = true
   const set = patch => {
     Object.assign(view,{playing:false},patch)
     if (patch.pair && !patch.overview) q.set('compareStep',view.path.steps.indexOf(patch.pair))
