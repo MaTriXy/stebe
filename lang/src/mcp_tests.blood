@@ -1,0 +1,55 @@
+namespace stebe
+
+test "mcp server: handles initialize, tools/list, comments, resolve, copy locks, and layout findings" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/out/layout_audit.json", "{\"screens\":[],\"error_count\":0}")?
+        let pin = add_comment("/proj", CreateCommentRequest {
+            screen_site_id: "PlanFlow.home", x_pt: 88.0, y_pt: 210.0,
+            body: "Button is cramped", component_name: "PlanCard",
+            copy_key: "Words.addMeal",
+        }, 500)?
+        set_copy_lock("/proj", CopyLockRecord {
+            copy_key: "Words.addMeal", text: "Add meal", file: "Words.stebe", locked_at_unix_ms: 500,
+        })?
+
+        // 1. initialize + notification (silent) + tools/list
+        let .Some(init_reply) = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", "/proj", "/out") else { assert false; return }
+        assert init_reply.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert mcp_handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "/proj", "/out").is_none()
+        let .Some(list_reply) = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":\"t1\",\"method\":\"tools/list\"}", "/proj", "/out") else { assert false; return }
+        assert list_reply.contains("stebe_comments") && list_reply.contains("stebe_impact") && list_reply.contains("stebe_copy_locks")
+
+        // 2. stebe_comments returns open pin with compiler anchor metadata
+        let .Some(c_reply) = mcp_handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"stebe_comments\",\"arguments\":{\"status\":\"open\"}}}",
+            "/proj", "/out",
+        ) else { assert false; return }
+        assert c_reply.contains("PlanCard") && c_reply.contains("Button is cramped") && c_reply.contains("Words.addMeal")
+
+        // 3. stebe_resolve_comment marks it resolved
+        let res_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"stebe_resolve_comment\",\"arguments\":{\"id\":${std.json.encode(pin.id)},\"note\":\"Increased padding\"}}}"
+        let .Some(r_reply) = mcp_handle_line(res_req, "/proj", "/out") else { assert false; return }
+        assert r_reply.contains("Increased padding")
+        let .Some(open_after) = mcp_handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"stebe_comments\",\"arguments\":{\"status\":\"open\"}}}",
+            "/proj", "/out",
+        ) else { assert false; return }
+        assert open_after.contains("\"text\":\"[]\"")
+
+        // 4. stebe_copy_locks & stebe_layout_findings
+        let .Some(lk_reply) = mcp_handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"stebe_copy_locks\",\"arguments\":{}}}",
+            "/proj", "/out",
+        ) else { assert false; return }
+        assert lk_reply.contains("Add meal")
+        let .Some(lf_reply) = mcp_handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"stebe_layout_findings\",\"arguments\":{}}}",
+            "/proj", "/out",
+        ) else { assert false; return }
+        assert lf_reply.contains("error_count")
+    }
+    }
+}

@@ -1,0 +1,200 @@
+namespace stebe
+
+// Native stdio MCP server (`stebe mcp <project> [--out <dir>]`) exposing spatial
+// comments, compiler maps, blast radius, human copy locks, and layout findings
+// directly to coding agents over newline-delimited JSON-RPC 2.0.
+
+priv fn mcp_json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn mcp_str_field(obj: std.json.Value, key: str) -> str {
+    if mcp_json_field(obj, key) is .Some(.Str { value }) { return value.clone() }
+    ""
+}
+
+priv fn mcp_bool_field(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    if mcp_json_field(obj, key) is .Some(.Bool { value }) { return value }
+    fallback
+}
+
+priv fn mcp_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+}
+
+priv fn mcp_err(id_json: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn mcp_tool_result(text: str, is_error: bool) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$is_error}"
+}
+
+priv fn mcp_tools_list_json() -> str {
+    let s = "{\"tools\":["
+    s.push("{\"name\":\"stebe_comments\",\"description\":\"List spatial comments pinned on the Stebe canvas with exact screen, coordinates, component, control, copy key, and source location.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"resolved\",\"all\"],\"description\":\"Filter comments by status (default: open).\"}}}},")
+    s.push("{\"name\":\"stebe_resolve_comment\",\"description\":\"Mark a pinned spatial canvas comment as resolved (or reopen it) after addressing it.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\",\"description\":\"Brief note describing what changed.\"},\"resolved\":{\"type\":\"boolean\"}}}},")
+    s.push("{\"name\":\"stebe_map\",\"description\":\"Compile the Stebe project and return the dense plain-text screen, state, transition, control, and component map.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"stebe_impact\",\"description\":\"Return every screen, state, flow, and caller affected by changing a Stebe symbol (component, role, copy key, or flow).\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"symbol\"],\"properties\":{\"symbol\":{\"type\":\"string\"}}}},")
+    s.push("{\"name\":\"stebe_copy_locks\",\"description\":\"List all copy keys edited and locked by the human on the Stebe canvas (changing these fails compilation with E_LOCKED_COPY).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"stebe_layout_findings\",\"description\":\"Read the latest optical redline and layout audit findings (errors, warnings, and post-tap layout jumps).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
+    s.push("]}")
+    move s
+}
+
+priv fn mcp_call_tool(
+    name: str,
+    args: std.json.Value,
+    source: str,
+    out_dir: str,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if name == "stebe_comments" {
+        let status = mcp_str_field(args, "status")
+        let filter = if status.is_empty() { "open" } else { move status }
+        return try {
+            let items = load_comments(source)?
+            let filtered = Vec.new<CanvasComment>()
+            for c in items {
+                if filter == "all" || c.status == filter { filtered.push(c.clone()) }
+            }
+            (std.json.encode(filtered), false)
+        } catch {
+            std.sys.IoError { path, kind } => ("$path: $kind", true)
+        }
+    }
+    if name == "stebe_resolve_comment" {
+        let id = mcp_str_field(args, "id")
+        let note = mcp_str_field(args, "note")
+        let resolved = mcp_bool_field(args, "resolved", true)
+        let now_ms = std.sys.Clock.wall().ns / 1000000
+        return try {
+            let updated = resolve_comment(source, ResolveCommentRequest {
+                id: move id, resolved, resolution_note: move note,
+            }, now_ms)?
+            (std.json.encode(updated), false)
+        } catch {
+            ProblemList { items } => (format_problem_list(items), true)
+            std.sys.IoError { path, kind } => ("$path: $kind", true)
+        }
+    }
+    if name == "stebe_copy_locks" {
+        return try {
+            (std.json.encode(load_copy_locks(source)?), false)
+        } catch {
+            std.sys.IoError { path, kind } => ("$path: $kind", true)
+        }
+    }
+    if name == "stebe_layout_findings" {
+        return try {
+            for candidate in ["$out_dir/layout_audit.json", "$out_dir.failed-layout/layout_audit.json"] {
+                if std.sys.Fs.exists(candidate)? {
+                    return (std.sys.Fs.read_text(candidate)?, false)
+                }
+            }
+            ("{\"screens\":[],\"note\":\"no layout_audit.json found yet; run stebe build first\"}", false)
+        } catch {
+            std.sys.IoError { path, kind } => ("$path: $kind", true)
+            std.Malformed { .. } => ("invalid UTF-8 in layout_audit.json", true)
+        }
+    }
+    if name == "stebe_map" || name == "stebe_impact" {
+        let symbol = mcp_str_field(args, "symbol")
+        if name == "stebe_impact" && symbol.is_empty() {
+            return ("missing required argument 'symbol'", true)
+        }
+        return try {
+            let tmp = std.r#test.TempDir.with_prefix("stebe-mcp")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let project = load_project(source, std.r#test.TempDir.path(tmp))?
+            if name == "stebe_map" {
+                return (format_text_map(project, "base"), false)
+            }
+            let out = format_impact(project, symbol)
+            if out.is_empty() { return ("unknown symbol '$symbol'", true) }
+            (move out, false)
+        } catch {
+            ProblemList { items } => (format_problem_list(items), true)
+            std.sys.IoError { path, kind } => ("$path: $kind", true)
+            std.Malformed { .. } => ("invalid UTF-8 input", true)
+        }
+    }
+    ("unknown tool '$name'", true)
+}
+
+pub fn mcp_handle_line(line: str, source: str, out_dir: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+{
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let .Ok(doc) = try std.json.Value.parse(trimmed) else {
+        return .Some(mcp_err("null", -32700, "parse error"))
+    }
+    let id_opt = mcp_json_field(doc, "id")
+    let method = mcp_str_field(doc, "method")
+    let .Some(id_val) = id_opt else { return .None }
+    let id_json = id_val.encode()
+
+    if method == "initialize" {
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"stebe\",\"version\":\"0.2.0\"}}"
+        return .Some(mcp_ok(id_json, res))
+    }
+    if method == "ping" {
+        return .Some(mcp_ok(id_json, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(mcp_ok(id_json, mcp_tools_list_json()))
+    }
+    if method == "tools/call" {
+        let .Some(params) = mcp_json_field(doc, "params") else {
+            return .Some(mcp_err(id_json, -32602, "missing params"))
+        }
+        let tool_name = mcp_str_field(params, "name")
+        let args = mcp_json_field(params, "arguments") ?? std.json.object().finish()
+        let outcome = mcp_call_tool(tool_name, args, source, out_dir)
+        return .Some(mcp_ok(id_json, mcp_tool_result(outcome.0, outcome.1)))
+    }
+    .Some(mcp_err(id_json, -32601, "method not found: $method"))
+}
+
+priv fn run_mcp_server(source: str, out_dir: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.new()
+    let pending = ""
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n > 0 {
+            let chunk: Option<str> = try std.bytes.to_str(buf.view_of())
+            if chunk is .Some(text) {
+                pending.push(text)
+                buf.clear()
+            } else { continue }
+        }
+        loop {
+            let .Ok(nl) = try pending.find("\n") else { break }
+            let line = pending[0..nl].clone()
+            pending = pending[nl + 1..pending.len()].clone()
+            if mcp_handle_line(line, source, out_dir) is .Some(reply) {
+                std.sys.Stdio.write_out("$reply\n")?
+            }
+        }
+        if n == 0 {
+            if !pending.trim().is_empty() {
+                if mcp_handle_line(pending, source, out_dir) is .Some(reply) {
+                    std.sys.Stdio.write_out("$reply\n")?
+                }
+            }
+            break
+        }
+    }
+    0
+}
