@@ -1,0 +1,66 @@
+module SyncUpsDomain;
+
+import proto "syncups.proto";
+
+/// Schema-validated sample fixture bound by deterministic preview worlds.
+export sampledata defaultSyncUps: SyncUpsData from "default_syncups.textproto";
+
+/// Closed load failure enum for reading persisted sync-ups.
+export failure SyncUpLoadFailure {
+    case unreadable;
+    case corruptFile;
+}
+
+/// Closed write failure enum for saving sync-ups.
+export failure SyncUpWriteFailure {
+    case storageFull;
+    case invalidTitle;
+    case writeFailed;
+}
+
+/// Closed write failure enum for saving recorded meetings.
+export failure MeetingWriteFailure {
+    case teamRemoved;
+    case writeFailed;
+}
+
+/// Closed speech recognition authorization failure enum.
+export failure SpeechPermission {
+    case denied;
+    case restricted;
+}
+
+/// Closed settings capability failure enum.
+export failure SettingsFailure {
+    case unavailable;
+}
+
+/// External persistence capability for the sync-up catalogue.
+export capability Persistence {
+    query loadSyncUps() -> [SyncUp] fails SyncUpLoadFailure;
+    command saveSyncUps(syncUps: [SyncUp]) fails SyncUpWriteFailure;
+}
+
+/// External deterministic clock capability driving meeting timers.
+export capability MeetingClock {
+    query nowEpochSeconds: Int;
+}
+
+/// External speech recognition authorization capability.
+export capability SpeechRecognizer {
+    request permission() -> SpeechAuthStatus fails SpeechPermission;
+}
+
+/// Observable sync-up datastore with closed failures and inline narrowable failure sets.
+export datastore SyncUpsStore needs { Persistence, MeetingClock, SpeechRecognizer } {
+    query syncUps: [SyncUp];
+    query meetings(syncUpId: String) -> [Meeting];
+    request load() fails SyncUpLoadFailure;
+    request refresh() fails { offline, timeout };
+    request requestSpeechPermission() fails { denied, restricted };
+    request openSettings() fails SettingsFailure;
+    command saveSyncUp(commit draft: Draft<SyncUp>) fails SyncUpWriteFailure;
+    command deleteSyncUp(syncUpId: String) fails { alreadyRemoved, writeFailed };
+    command appendMeeting(commit draft: Draft<Meeting>) fails MeetingWriteFailure;
+    command deleteMeeting(meetingId: String) fails { alreadyRemoved, writeFailed };
+}

@@ -1,0 +1,220 @@
+module SyncUpsFlows;
+
+import SyncUpsDomain;
+import SyncUpsViews;
+
+/// Root catalogue screenflow with initial load, refresh failures, and modal presentation.
+export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
+    initial state loading;
+    state ready;
+    state loadError;
+    on enter loading -> call SyncUpsStore.load() {
+        Ok -> become ready;
+        Err(.unreadable) -> become loadError;
+        Err(.corruptFile) -> become loadError;
+    };
+    at loading {
+        show SyncUpsLoadingView() {
+        }
+    }
+    at ready {
+        show SyncUpsListView() {
+            OpenSyncUp -> push SyncUpsDetailFlow();
+            AddSyncUp -> present sheet SyncUpEditorFlow() {
+                cancel -> stay;
+            };
+            EditSyncUp -> present sheet SyncUpEditorFlow() {
+                cancel -> stay;
+            };
+            RefreshSyncUps -> call SyncUpsStore.refresh() {
+                Ok -> stay;
+                Err(.offline) -> become loadError;
+                Err(.timeout) -> become loadError;
+            };
+        }
+    }
+    at loadError {
+        show SyncUpsLoadErrorView() {
+            RetryLoad -> call SyncUpsStore.load() {
+                Ok -> become ready;
+                Err(.unreadable) -> become loadError;
+                Err(.corruptFile) -> become loadError;
+            };
+            DismissError -> become ready;
+        }
+    }
+}
+
+/// Detail screenflow for one sync-up with speech permission, editing, and delete alerts.
+export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
+    initial state detail;
+    state readyToRecord;
+    state speechDenied;
+    state speechRestricted;
+    at detail {
+        show SyncUpsDetailView() {
+            StartMeeting -> call SyncUpsStore.requestSpeechPermission() {
+                Ok -> become readyToRecord;
+                Err(.denied) -> become speechDenied;
+                Err(.restricted) -> become speechRestricted;
+            };
+            EditSyncUp -> present sheet SyncUpEditorFlow() {
+                cancel -> stay;
+            };
+            DeleteSyncUp -> present alert SyncUpsDeleteAlertFlow() {
+                cancel -> stay;
+            };
+            OpenMeeting -> push SyncUpsTranscriptFlow();
+            DeleteMeeting -> present alert SyncUpsDeleteMeetingAlertFlow() {
+                cancel -> stay;
+            };
+        }
+    }
+    at readyToRecord {
+        show SyncUpsReadyToRecordView() {
+            StartRecording -> push SyncUpsRecordingFlow();
+            CancelStart -> become detail;
+        }
+    }
+    at speechDenied {
+        show SyncUpsSpeechDeniedView() {
+            ContinueWithoutSpeech -> push SyncUpsRecordingFlow();
+            OpenSettings -> call SyncUpsStore.openSettings() {
+                Ok -> become detail;
+                Err(.unavailable) -> stay;
+            };
+            CancelSpeech -> become detail;
+        }
+    }
+    at speechRestricted {
+        show SyncUpsSpeechRestrictedView() {
+            ContinueWithoutSpeech -> push SyncUpsRecordingFlow();
+            CancelSpeech -> become detail;
+        }
+    }
+}
+
+/// Sheet screenflow owning an affine Draft<SyncUp> for creating or editing sync-ups.
+export screenflow SyncUpEditorFlow() needs { SyncUpsStore } {
+    local draft: Draft<SyncUp>;
+    initial state editing;
+    state saveFailed;
+    at editing {
+        show SyncUpEditorView() {
+            SaveSyncUp -> call SyncUpsStore.saveSyncUp(draft) {
+                Ok -> return;
+                Err(.storageFull) -> become saveFailed;
+                Err(.invalidTitle) -> stay;
+                Err(.writeFailed) -> become saveFailed;
+            };
+            CancelEdit -> discard draft, return;
+        }
+    }
+    at saveFailed {
+        show SyncUpsSaveFailedView() {
+            RetrySaveSyncUp -> call SyncUpsStore.saveSyncUp(draft) {
+                Ok -> return;
+                Err(.storageFull) -> stay;
+                Err(.invalidTitle) -> stay;
+                Err(.writeFailed) -> stay;
+            };
+            DiscardEdits -> discard draft, return;
+        }
+    }
+}
+
+/// Active meeting recording screenflow owning a Draft<Meeting> and saving the transcript.
+export screenflow SyncUpsRecordingFlow() needs { SyncUpsStore, MeetingClock } {
+    local draft: Draft<Meeting>;
+    initial state recording;
+    state saving;
+    state unsaved;
+    state orphaned;
+    at recording {
+        show SyncUpsMeetingView() {
+            EndMeeting -> become saving;
+            NextSpeaker -> stay;
+        }
+    }
+    on enter saving -> call SyncUpsStore.appendMeeting(draft) {
+        Ok -> return;
+        Err(.teamRemoved) -> become orphaned;
+        Err(.writeFailed) -> become unsaved;
+    };
+    at saving {
+        show SyncUpsSavingView() {
+            DiscardRecording -> discard draft, return;
+        }
+    }
+    at unsaved {
+        show SyncUpsUnsavedView() {
+            RetrySave -> call SyncUpsStore.appendMeeting(draft) {
+                Ok -> return;
+                Err(.teamRemoved) -> become orphaned;
+                Err(.writeFailed) -> stay;
+            };
+            DiscardRecording -> discard draft, return;
+        }
+    }
+    at orphaned {
+        show SyncUpsOrphanedView() {
+            DiscardRecording -> discard draft, return;
+        }
+    }
+}
+
+/// Past meeting transcript screenflow pushed from a sync-up detail screen.
+export screenflow SyncUpsTranscriptFlow(meetingId: String) needs { SyncUpsStore } {
+    initial state transcript;
+    at transcript {
+        show SyncUpsTranscriptView() {
+            ReturnToList -> return;
+        }
+    }
+}
+
+/// Delete confirmation alert flow for a sync-up with exhaustive failure recovery.
+export screenflow SyncUpsDeleteAlertFlow(syncUpId: String) needs { SyncUpsStore } {
+    initial state confirming;
+    state deleteFailed;
+    at confirming {
+        show SyncUpsDeleteConfirmView() {
+            DeleteConfirmed -> call SyncUpsStore.deleteSyncUp(syncUpId) {
+                Ok -> return;
+                Err(.alreadyRemoved) -> return;
+                Err(.writeFailed) -> become deleteFailed;
+            };
+            DeleteCancelled -> return;
+        }
+    }
+    at deleteFailed {
+        show SyncUpsDeleteErrorView() {
+            DismissDeleteError -> return;
+        }
+    }
+}
+
+/// Delete confirmation alert flow for a past meeting with exhaustive failure recovery.
+export screenflow SyncUpsDeleteMeetingAlertFlow(meetingId: String) needs { SyncUpsStore } {
+    initial state confirming;
+    at confirming {
+        show SyncUpsDeleteMeetingConfirmView() {
+            DeleteMeetingConfirmed -> call SyncUpsStore.deleteMeeting(meetingId) {
+                Ok -> return;
+                Err(.alreadyRemoved) -> return;
+                Err(.writeFailed) -> return;
+            };
+            DeleteMeetingCancelled -> return;
+        }
+    }
+}
+
+/// Product guarantees checked statically across the compiled SyncUps screenflow graph.
+export guarantee SyncUpsContracts {
+    at SyncUpsRootFlow.ready offers SyncUpsListView.AddSyncUp direct;
+    at SyncUpsRootFlow.loadError offers SyncUpsLoadErrorView.RetryLoad direct;
+    at SyncUpsDetailFlow.detail offers SyncUpsDetailView.DeleteSyncUp direct;
+    at SyncUpsDetailFlow.detail offers SyncUpsDetailView.StartMeeting direct;
+    at SyncUpsRecordingFlow.recording offers SyncUpsMeetingView.EndMeeting direct;
+    at SyncUpsDeleteAlertFlow.confirming offers SyncUpsDeleteConfirmView.DeleteConfirmed direct;
+}

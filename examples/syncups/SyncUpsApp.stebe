@@ -1,0 +1,26 @@
+module SyncUpsApp;
+
+import SyncUpsDomain;
+import SyncUpsFlows;
+
+/// Composition root binding live, preview, and failing-persistence worlds for SyncUps.
+export application SyncUpsApplication {
+    root: SyncUpsRootFlow();
+    appworld live {
+        SyncUpsStore: LiveSyncUpsStore;
+        Persistence: FilePersistence;
+        MeetingClock: SystemMeetingClock;
+        SpeechRecognizer: LiveSpeechRecognizer;
+    }
+    appworld preview {
+        seed: defaultSyncUps;
+        SyncUpsStore: InMemorySyncUpsStore;
+        Persistence: InMemoryPersistence;
+        MeetingClock: FixedMeetingClock;
+        SpeechRecognizer: ScriptedSpeechRecognizer;
+    }
+    appworld failingPersistence : preview {
+        SyncUpsStore: FailingSyncUpsStore;
+        Persistence: FailingPersistence;
+    }
+}

@@ -1,0 +1,394 @@
+module SyncUpsViews;
+
+import SyncUpsDesign;
+import SyncUpsDomain;
+
+/// Loading indicator shown while the sync-up catalogue opens.
+export struct SyncUpsLoadingView: View {
+    var body: some View {
+        ProgressView(SyncUpCopy.loadingLabel)
+    }
+}
+
+/// Recovery screen for an unreadable or corrupt sync-up catalogue.
+export struct SyncUpsLoadErrorView: View {
+    emits {
+        RetryLoad;
+        DismissError;
+    }
+    var body: some View {
+        ContentUnavailableView(SyncUpCopy.loadErrorTitle) {
+            Button(SyncUpCopy.retryAction, emit: RetryLoad)
+            Button(SyncUpCopy.cancelAction, emit: DismissError)
+        }
+    }
+}
+
+/// Root catalogue listing every sync-up with open, edit, refresh, and empty-state actions.
+export struct SyncUpsListView: View {
+    let syncUps: [SyncUp]
+    emits {
+        OpenSyncUp from syncUps;
+        AddSyncUp;
+        EditSyncUp from syncUps;
+        RefreshSyncUps;
+    }
+    var body: some View {
+        if syncUps.isEmpty {
+            ContentUnavailableView(SyncUpCopy.screenTitle) {
+                Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
+            }
+        } else {
+            List {
+                Section(SyncUpCopy.openCount(syncUps.count)) {
+                    ForEach(syncUps, id: \.id) { syncUp in
+                        HStack(spacing: SyncUpDesign.s) {
+                            Button(SyncUpCopy.openLabel, emit: OpenSyncUp) {
+                                VStack(alignment: .leading, spacing: SyncUpDesign.xs) {
+                                    Text(syncUp.title)
+                                    .viewstyle(SyncUpRowTitleStyle)
+                                    Text(SyncUpCopy.attendeeProgress(syncUp.attendees.count))
+                                    .viewstyle(SyncUpRowMetaStyle)
+                                }
+                            }
+                            Spacer()
+                            Button(SyncUpCopy.editAction, emit: EditSyncUp)
+                        }
+                        .swipeActions {
+                            Button(SyncUpCopy.editAction, emit: EditSyncUp)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(SyncUpCopy.screenTitle)
+            .toolbar {
+                Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
+                Button(SyncUpCopy.retryAction, emit: RefreshSyncUps)
+            }
+        }
+    }
+}
+
+/// Detail screen for one sync-up with meetings, attendees, edit, record, and delete actions.
+export struct SyncUpsDetailView: View {
+    let syncUp: SyncUp
+    let meetings: [Meeting]
+    emits {
+        StartMeeting;
+        EditSyncUp;
+        DeleteSyncUp;
+        OpenMeeting from meetings;
+        DeleteMeeting from meetings;
+    }
+    var body: some View {
+        List {
+            Section(SyncUpCopy.infoSection) {
+                LabeledContent(SyncUpCopy.lengthLabel, value: syncUp.durationMinutes)
+                Button(SyncUpCopy.startMeeting, emit: StartMeeting)
+            }
+            Section(SyncUpCopy.meetingCount(meetings.count)) {
+                ForEach(meetings, id: \.id) { meeting in
+                    HStack(spacing: SyncUpDesign.s) {
+                        Button(SyncUpCopy.transcriptTitle, emit: OpenMeeting) {
+                            VStack(alignment: .leading, spacing: SyncUpDesign.xs) {
+                                Text(meeting.dateISO8601)
+                                .viewstyle(SyncUpRowTitleStyle)
+                                Text(SyncUpCopy.attendeeProgress(meeting.attendees.count))
+                                .viewstyle(SyncUpRowMetaStyle)
+                            }
+                        }
+                        Spacer()
+                        Button(SyncUpCopy.deleteAction, emit: DeleteMeeting)
+                    }
+                    .swipeActions {
+                        Button(SyncUpCopy.deleteAction, emit: DeleteMeeting)
+                    }
+                }
+            }
+            Section(SyncUpCopy.attendeesSection) {
+                ForEach(syncUp.attendees, id: \.id) { attendee in
+                    Text(attendee.name)
+                    .viewstyle(SyncUpRowTitleStyle)
+                }
+            }
+            Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteSyncUp)
+        }
+        .navigationTitle(syncUp.title)
+        .toolbar {
+            Button(SyncUpCopy.editAction, emit: EditSyncUp)
+        }
+    }
+}
+
+/// Create/edit sheet form with explicit binding fields and input purposes.
+export struct SyncUpEditorView: View {
+    @Binding var draftTitle: String
+    @Binding var draftDurationMinutes: Int
+    let draftAttendees: [Attendee]
+    let draftThemeTitle: String
+    emits {
+        SaveSyncUp;
+        CancelEdit;
+    }
+    var body: some View {
+        Form {
+            Section(SyncUpCopy.infoSection) {
+                TextField(SyncUpCopy.titlePrompt, text: $draftTitle, purpose: .freeText)
+                Stepper(SyncUpCopy.lengthLabel, value: $draftDurationMinutes)
+                LabeledContent(SyncUpCopy.themePicker, value: draftThemeTitle)
+            }
+            Section(SyncUpCopy.attendeesSection) {
+                ForEach(draftAttendees, id: \.id) { attendee in
+                    Text(attendee.name)
+                    .viewstyle(SyncUpRowTitleStyle)
+                }
+            }
+        }
+        .navigationTitle(SyncUpCopy.titlePrompt)
+        .toolbar {
+            Button(SyncUpCopy.cancelAction, emit: CancelEdit)
+            Button(SyncUpCopy.saveAction, emit: SaveSyncUp)
+        }
+    }
+}
+
+/// Custom pure-SwiftUI arc shape drawing elapsed meeting progress.
+export struct MeetingArcShape: Shape {
+    let completed: Double
+    let total: Double
+    var body: some View {
+        Circle()
+        .trim(from: 0, to: completed)
+        .stroke(SyncUpDesign.accent, lineWidth: SyncUpDesign.arc)
+    }
+}
+
+/// Active meeting timer with custom arc drawing, speaker progress, and end controls.
+export struct SyncUpsMeetingView: View {
+    let syncUp: SyncUp
+    let elapsedSeconds: Int
+    let remainingSeconds: Int
+    let speakerIndex: Int
+    let speakerTotal: Int
+    let hasMoreSpeakers: Bool
+    emits {
+        EndMeeting;
+        NextSpeaker;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.l) {
+            Text(SyncUpCopy.timeElapsed)
+            .viewstyle(SyncUpTimerStyle)
+            Text(elapsedSeconds)
+            .viewstyle(SyncUpTimerStyle)
+            MeetingArcShape(completed: elapsedSeconds, total: syncUp.durationMinutes)
+            if hasMoreSpeakers {
+                Text(SyncUpCopy.speakerProgress(speakerIndex, speakerTotal))
+                .viewstyle(SyncUpRowMetaStyle)
+            } else {
+                Text(SyncUpCopy.noMoreSpeakers)
+                .viewstyle(SyncUpRowMetaStyle)
+            }
+            Text(SyncUpCopy.timeRemaining)
+            .viewstyle(SyncUpRowMetaStyle)
+            Text(remainingSeconds)
+            .viewstyle(SyncUpRowMetaStyle)
+            Button(SyncUpCopy.nextSpeakerAction, emit: NextSpeaker)
+            Button(SyncUpCopy.endMeeting, emit: EndMeeting)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Past meeting transcript screen with attendee summary and return action.
+export struct SyncUpsTranscriptView: View {
+    let meeting: Meeting
+    emits {
+        ReturnToList;
+    }
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: SyncUpDesign.m) {
+                Text(meeting.dateISO8601)
+                .viewstyle(SyncUpRowTitleStyle)
+                Text(SyncUpCopy.attendeeProgress(meeting.attendees.count))
+                .viewstyle(SyncUpRowMetaStyle)
+                if meeting.transcript.isEmpty {
+                    Text(SyncUpCopy.meetingTranscriptEmpty)
+                    .viewstyle(SyncUpRowMetaStyle)
+                } else {
+                    Text(meeting.transcript)
+                    .viewstyle(SyncUpRowMetaStyle)
+                }
+                Button(SyncUpCopy.backToList, emit: ReturnToList)
+            }
+            .padding(SyncUpDesign.m)
+        }
+        .navigationTitle(SyncUpCopy.transcriptTitle)
+    }
+}
+
+/// Confirmation screen shown after speech permission is granted before recording starts.
+export struct SyncUpsReadyToRecordView: View {
+    emits {
+        StartRecording;
+        CancelStart;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.readyToRecordTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.startRecording, emit: StartRecording)
+            Button(SyncUpCopy.cancelAction, emit: CancelStart)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Alert content explaining speech permission was denied with continue, settings, and cancel actions.
+export struct SyncUpsSpeechDeniedView: View {
+    emits {
+        ContinueWithoutSpeech;
+        OpenSettings;
+        CancelSpeech;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.speechDeniedTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.continueWithoutSpeech, emit: ContinueWithoutSpeech)
+            Button(SyncUpCopy.openSettingsAction, emit: OpenSettings)
+            Button(SyncUpCopy.cancelAction, emit: CancelSpeech)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Alert content explaining speech recognition is restricted with continue and cancel actions.
+export struct SyncUpsSpeechRestrictedView: View {
+    emits {
+        ContinueWithoutSpeech;
+        CancelSpeech;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.speechRestrictedTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.continueWithoutSpeech, emit: ContinueWithoutSpeech)
+            Button(SyncUpCopy.cancelAction, emit: CancelSpeech)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Saving indicator with an explicit discard escape while a meeting write settles.
+export struct SyncUpsSavingView: View {
+    emits {
+        DiscardRecording;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            ProgressView(SyncUpCopy.savingLabel)
+            Button(SyncUpCopy.discardAction, emit: DiscardRecording)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Recovery view when saving a meeting fails with a retryable persistence error.
+export struct SyncUpsUnsavedView: View {
+    emits {
+        RetrySave;
+        DiscardRecording;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.unsavedMeetingTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.retryAction, emit: RetrySave)
+            Button(SyncUpCopy.discardAction, emit: DiscardRecording)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Recovery view when the parent sync-up was removed before a meeting could be saved.
+export struct SyncUpsOrphanedView: View {
+    emits {
+        DiscardRecording;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.orphanedMeetingTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.discardAction, emit: DiscardRecording)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Recovery view for a failed sync-up save with retry and discard actions.
+export struct SyncUpsSaveFailedView: View {
+    emits {
+        RetrySaveSyncUp;
+        DiscardEdits;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.cannotSaveTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.retryAction, emit: RetrySaveSyncUp)
+            Button(SyncUpCopy.discardAction, emit: DiscardEdits)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Confirmation content for deleting a sync-up.
+export struct SyncUpsDeleteConfirmView: View {
+    emits {
+        DeleteConfirmed;
+        DeleteCancelled;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.deleteConfirmTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteConfirmed)
+            Button(SyncUpCopy.cancelAction, emit: DeleteCancelled)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Recovery view for a failed delete with a dismiss action.
+export struct SyncUpsDeleteErrorView: View {
+    emits {
+        DismissDeleteError;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.cannotDeleteTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.cancelAction, emit: DismissDeleteError)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
+
+/// Confirmation content for deleting a past meeting.
+export struct SyncUpsDeleteMeetingConfirmView: View {
+    emits {
+        DeleteMeetingConfirmed;
+        DeleteMeetingCancelled;
+    }
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            Text(SyncUpCopy.deleteMeetingConfirmTitle)
+            .viewstyle(SyncUpScreenTitleStyle)
+            Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteMeetingConfirmed)
+            Button(SyncUpCopy.cancelAction, emit: DeleteMeetingCancelled)
+        }
+        .padding(SyncUpDesign.m)
+    }
+}
