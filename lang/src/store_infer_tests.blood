@@ -1,0 +1,69 @@
+namespace stebe
+
+test "store binding inference derives queries and commands from Swift without a manual FFI mirror" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("stebe-store-infer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        std.sys.write_text("$dir/NotesStore.swift", r#"import Foundation
+import Observation
+
+@Observable @MainActor
+public final class NotesStore {
+    public var notes: [String] = []
+    private var hiddenCount: Int = 0
+    public func summary(_ id: String) -> String { id }
+    public func addNote(text: String) { notes.append(text) }
+    public func reloadNotes() async throws(ReloadNotesError) { }
+}
+
+public extension NotesStore {
+    var totalCount: Int { notes.count }
+    func clearAll() { notes.removeAll() }
+}
+"#)?
+        let stebe_src = r#"module NotesMod;
+export copy Words { add = "Add"; clear = "Clear"; reload = "Reload"; }
+export store NotesStore {
+    request reloadNotes() fails { offline };
+}
+export flow NotesFlow(store: NotesStore) {
+    state list;
+    state loading;
+    state failed;
+    action add from list { emit store.addNote(text: Words.add), stay; }
+    action clear from list { emit store.clearAll, stay; }
+    request reloadNotes from list, failed -> loading fails { offline } {
+        on .loaded -> become list;
+        on fail .offline -> become failed;
+    }
+    view list {
+        VStack {
+            Text(store.summary(Words.add))
+            Button(Words.add, action: add)
+            Button(Words.clear, action: clear)
+            Button(Words.reload, action: reloadNotes)
+        }
+    }
+    view loading { ProgressView() }
+    view failed { Button(Words.reload, action: reloadNotes) }
+}
+"#
+        let mods: Vec<StebeModule> = [parse_module("NotesMod.stebe", stebe_src)?]
+        infer_swift_store_members(mut mods, dir)?
+        let proj = compile_modules(move mods)?
+        let sig = format_app_sig(proj.modules)
+        assert sig.contains("query notes: [String]")
+        assert sig.contains("query totalCount: Int")
+        assert sig.contains("command addNote(text: String)")
+        assert sig.contains("command clearAll()")
+        assert !sig.contains("hiddenCount")
+
+        // Views still cannot call inferred commands directly!
+        let bad_view = stebe_src.replace("Text(store.summary(Words.add))", "Text(store.clearAll())")
+        let bad_mods: Vec<StebeModule> = [parse_module("NotesMod.stebe", bad_view)?]
+        infer_swift_store_members(mut bad_mods, dir)?
+        let err_msg = try { let _ = compile_modules_all(move bad_mods)?; "" } catch { ProblemList { items } => format_problem_list(items) }
+        assert err_msg.contains("E_RENDER_EFFECT")
+    }
+}

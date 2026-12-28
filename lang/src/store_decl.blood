@@ -18,6 +18,7 @@ pub struct StoreMember {
     params: Vec<StoreParam>,
     return_ty: str,
     fails_cases: Vec<Token>,
+    inferred: bool = false,
 }
 
 pub struct StoreDecl {
@@ -37,8 +38,11 @@ pub fn Parser.parse_store(mut p: Parser, exported: bool) -> StoreDecl fails { Pr
             let _ = p.eat(",")
         }
     }
-    p.expect("{")?
     let members = Vec.new<StoreMember>()
+    if p.eat(";") {
+        return StoreDecl { exported, name: move name, needs: move needs, members: move members }
+    }
+    p.expect("{")?
     while !p.eat("}") {
         if p.at().text == ";" { p.reject_block_semi()?; continue }
         let kw = p.expect_ident()?
@@ -96,11 +100,6 @@ pub fn Parser.parse_store(mut p: Parser, exported: bool) -> StoreDecl fails { Pr
             params: move params, return_ty: move return_ty, fails_cases: move fails_cases,
         })
     }
-    if members.is_empty() {
-        fail err_fix(name.span, "E_STORE",
-            "store '${name.text}' must declare at least one query, command, or request",
-            "declare the store's public `query`, `command`, and `request` surface")
-    }
     StoreDecl { exported, name: move name, needs: move needs, members: move members }
 }
 
@@ -113,8 +112,13 @@ pub fn fmt_store(mut w: FmtWriter, st: StoreDecl) {
         for n in st.needs { ns.push(n.text.clone()) }
         needs_part = " needs { ${std.text.join(ns, ", ")} }"
     }
+    if st.members.is_empty() {
+        w.out.push("${ex}store ${st.name.text}$needs_part;\n")
+        return
+    }
     w.out.push("${ex}store ${st.name.text}$needs_part {\n")
     for m in st.members {
+        if m.inferred { continue }
         w.flush_comments_to(m.name.span.line, 1)
         w.out.push("    ${format_store_member(m)};\n")
     }
@@ -217,6 +221,7 @@ pub fn check_stores(modules: Vec<StebeModule>, idx: SymbolIndex, mut errors: Vec
             }
             let seen = Set.new<str>()
             for mem in st.members {
+                if mem.inferred { continue }
                 if !seen.insert(mem.name.text.clone()) {
                     errors.push(err_fix(mem.name.span, "E_DUP_STORE_MEMBER",
                         "duplicate member '${mem.name.text}' in store '${st.name.text}'",
@@ -276,10 +281,12 @@ pub fn check_stores(modules: Vec<StebeModule>, idx: SymbolIndex, mut errors: Vec
 }
 
 pub fn emit_store_contract_protocol_swift(file_path: str, st: StoreDecl, mut out: str) {
+    let explicit = [m.clone() for m in st.members if !m.inferred]
+    if explicit.is_empty() { return }
     let vis = if st.exported { "public " } else { "internal " }
     out.push("#sourceLocation(file: \"$file_path\", line: ${st.name.span.line})\n")
     out.push("@MainActor\n${vis}protocol StebeStore_${st.name.text}: AnyObject {\n")
-    for mem in st.members {
+    for mem in explicit {
         if mem.is_property {
             out.push("    var ${swift_ident(mem.name.text)}: ${mem.return_ty} { get }\n")
         } else {

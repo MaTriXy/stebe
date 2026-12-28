@@ -105,16 +105,21 @@ priv fn check_read(use: ViewUse, owner: str, scope: ViewScope, position: UsePosi
         if position is .StoreInput { return }
         fail err(use.span, "E_STORE_VALUE", "pass '$root' directly to a typed store input or read a declared query")
     }
+    let matched_member: Option<StoreMember> = .None
     for member in store.members {
         if member.name.text != parts[1] { continue }
         if member.kind is "query" | "selection" {
             if matches_query(member, use, parts.len()) { return }
-            fail err(use.span, "E_UNDECLARED_QUERY", "'$path' does not match '${format_store_member(member)}'")
+            matched_member = .Some(member.clone())
+            continue
         }
         if member.kind == "command" && member.fails_cases.is_empty() && !has_selection_operand(member) &&
            (position is .Delete || (position is .Forward && !use.called)) { return }
         fail err_fix(use.span, "E_RENDER_EFFECT", "rendering '$owner' cannot run ${member.kind} '$path'",
             "emit it from the flow and give the view a query result")
+    }
+    if matched_member is .Some(member) {
+        fail err(use.span, "E_UNDECLARED_QUERY", "'$path' does not match '${format_store_member(member)}'")
     }
     fail err_fix(use.span, "E_UNDECLARED_QUERY", "'$path' is outside the read interface of '${store.name.text}'",
         "declare the query or move the operation into a flow action")
