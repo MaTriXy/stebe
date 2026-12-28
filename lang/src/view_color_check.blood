@@ -169,7 +169,9 @@ fn check_view_colors(pairs: Vec<ViewColorPair>, design: DesignTable, mut warning
             let guard = combine_guards(p.inner.condition, p.outer.condition)
             let result = coverage(combine_guards(p.condition, guard), "true")
             if !result.possible && result.failure.is_empty() { continue }
-            if issue.code == "E_CONTRAST" && !guard.is_empty() { issue.code = "W_UNVERIFIED_CONTRAST" }
+            if issue.code == "E_CONTRAST" && !guard.is_empty() && !coverage(p.condition, guard).failure.is_empty() {
+                issue.code = "W_UNVERIFIED_CONTRAST"
+            }
             if !seen.insert("${p.at.file}:${p.at.line}:${p.at.column}:${issue.code}:$mode") { continue }
             if !guard.is_empty() { issue.message.push(" when $guard") }
             if issue.code == "E_CONTRAST" { errors.push(move issue) }

@@ -84,6 +84,25 @@ test "tasks check each available result and resume reading after another book is
     }
 }
 
+test "tasks flag commands that could write to a different selection, including interruptions" {
+    let scoped = review_books()
+        .replace("store Library {", "store Library { selection account: Account;")
+        .replace("Search(store: Library)", "Search(store: Library, account: selection(Account))")
+        .replace("Search(store: model)", "Search(store: model, account: model.account)")
+    let unchecked = compile_modules([parse_module("Library.stebe", scoped)?])?
+    assert unchecked.warnings.len() == 1 && unchecked.warnings[0].code == "W_TASK_SELECTION"
+    assert format_text_map(unchecked, "base").contains("No explicit account: store.add")
+    let bound = scoped.replace("command add(_ book: Book)", "command add(_ book: Book, account: selection(Account))")
+        .replace("emit store.add(book)", "emit store.add(book, account: account)")
+    let checked = compile_modules([parse_module("Library.stebe", bound)?])?
+    assert checked.warnings.is_empty()
+    assert format_text_map(checked, "base").contains("Passed to: store.add")
+    let interrupt = scoped.replace("task addBook from search using preview {", "journey addBook from search using preview {")
+        .replace("        tap each add;\n        require store.contains(book.id);", "        tap add;")
+    let again = compile_modules([parse_module("Library.stebe", interrupt)?])?
+    assert again.warnings[0].message.contains("finishList")
+}
+
 test "an inserted trip to details preserves comparison by action and record across a change of gesture" {
     let first = CompiledJourneyStepRecord { action_name: "save", screen_site_id: "Shelf", interaction: "longPress", record_id: "a" }
     let second = first.clone()

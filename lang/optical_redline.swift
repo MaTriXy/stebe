@@ -913,8 +913,12 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
             if fixedChromeRects.contains(where: { overlapRect(label.frame_pt, $0) != nil }) { continue }
             guard label.is_interactive != true, let ratio = pixels.lowRange(in: label.frame_pt) else { continue }
             let bound = String(format: "%.2f:1", ratio)
+            // A weak contrast bound is advisory. A measured text layer
+            // with no luminance variation has no visible lettering.
+            let blank = ratio == 1
+            if blank && coverageStatus == .complete { coverageStatus = .incomplete }
             findings.append(OpticalFinding(
-                severity: .warn, code: "LOW_VISIBLE_CONTRAST", rect: label.frame_pt,
+                severity: blank ? .error : .warn, code: blank ? "E_CAPTURE_BLIND" : "LOW_VISIBLE_CONTRAST", rect: label.frame_pt,
                 affectedNodeId: label.node_id, affectedComponentName: componentName(label),
                 detail: "\(context(label)) · “\(label.text.prefix(48))” has at most \(bound) visible contrast",
                 measuredValue: bound, expectedValue: "review below 2:1",

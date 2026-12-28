@@ -99,9 +99,9 @@ priv fn comparison_changes(before: ApplicationScreenGraph, after: ApplicationScr
         let kept = for w in after.presentation_warnings {
             if w.code == old.code && w.detail == old.detail { break true }
         } else { false }
-        if !kept { changes.push("No longer reported · ${old.title}") }
+        if !kept { changes.push("No longer reported · ${warning_summary(old)}") }
     }
-    for w in after.presentation_warnings { changes.push("Review · ${w.title}") }
+    for w in after.presentation_warnings { changes.push("Review · ${warning_summary(w)}") }
     for old in before.tasks {
         let match_found = for task in after.tasks {
             if old.name == task.name && old.world == task.world && old.requirement == task.requirement { break true }
@@ -118,6 +118,13 @@ priv fn comparison_changes(before: ApplicationScreenGraph, after: ApplicationScr
         else { changes.push("${humanize_ident(t.name)} · ${t.answers} choices checked") }
     }
     move changes
+}
+
+// Two different controls can trigger the same diagnostic across revisions.
+// Preserve the affected action instead of announcing that a whole class
+// of problems was both resolved and introduced.
+priv fn warning_summary(w: PresentationWarning) -> str {
+    if w.detail.is_empty() { w.title.clone() } else { w.detail.clone() }
 }
 
 priv fn path_report(path: ComparedPath) -> str {

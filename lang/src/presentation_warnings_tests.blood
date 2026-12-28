@@ -64,6 +64,8 @@ component ShelfRow(title: String, selected: Bool, change: effect()) {
     let unreadable = source.replace("selected ? color.paper : color.ink", "color.ink")
     let risk = compile_review(unreadable)?.warnings[0]
     assert risk.code == "W_UNVERIFIED_CONTRAST" && risk.message.contains("selected")
+    let always_selected = unreadable.replace("selected: selected", "selected: true")
+    assert compile_error([("Shelf.stebe", always_selected)]).contains("E_CONTRAST")
     let badge = source.replace("foregroundStyle(color.badgeInk)", "foregroundStyle(color.ink)")
     let dark = compile_review(badge)?.warnings[0]
     assert dark.code == "W_UNVERIFIED_CONTRAST" && dark.message.contains("dark")

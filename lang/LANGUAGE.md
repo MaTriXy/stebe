@@ -78,14 +78,15 @@ Length and fit are separate questions. The native layout pass can catch clipping
 
 ## 4. First-Class Controls, Shapes, Bindings & Declarative Modifiers
 
-<!-- Alignment and presentation warnings written by AI on 2026.12.27 by model GPT-6.3 Astra. -->
+<!-- Alignment and presentation warnings written by AI on 2026.12.27 and 2026.12.28 by model GPT-6.3 Astra. -->
 
 An icon can line up with the first line of a label without changing the icon’s frame. For example, `.alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + space.xs }` reads the centre of the icon and applies a spacing token. The expression can read the view’s dimensions, alignment guides and declared inputs. It cannot dispatch an event.
 
 Stebe reports presentation risks during `check`, `build` and `map`. Redline shows these warnings once for the whole program, above the measurements for individual captures.
 
 - `W_GESTURE_ONLY` identifies actions available solely by long press or row swipe, including commands that stay on the same screen. A visible button for the same action removes the warning. A separate action that opens the same editor with different data does not. A conditional alternative may still be unavailable in a particular state.
-- `W_UNVERIFIED_CONTRAST` flags a risky pairing of explicit foreground and solid background colours, including conditional selection styles. An unconditional text label with identical opaque foreground and background fails with `E_CONTRAST`. The compiler checks named colours in both appearances. A system label on a custom fill uses black and white as reference colours. Actual system colours, materials and photographs require native review.
+- `W_UNVERIFIED_CONTRAST` flags a risky pairing of foreground and background colours. If the enclosing conditions force an identical opaque text and background colour, the compiler reports `E_CONTRAST`. It checks named colours in both appearances. A system label on a custom fill uses black and white as reference colours. Actual system colours, materials and photographs require native review.
+- `W_DISABLED_STYLE` flags a custom button style used on a button that can be disabled when its label modifiers ignore the enabled state. Declare `@Environment(\.isEnabled) private var enabled` inside the style and use it to change the appearance, for example with `.opacity(enabled ? 1 : 0.4)`. Keep the rule that disables the button at the call site. A label may already provide a visual cue, so this is advisory.
 - `W_BUTTON_SURFACE` flags a button whose fill can merge with its surroundings. A border or another visible cue may still distinguish that control.
 - `W_REVERSED_ACTION_LABEL` means a spoken label and visible title for the same action choose opposite branches for the same condition. This compares expressions. Deciding whether a label should describe the current state or the next action requires judgement.
 
@@ -203,8 +204,6 @@ The second task follows a single next choice, letting declared timers settle aft
 
 Use a declared Boolean query for the result. A per-record result must change from false to true. A missing choice, ambiguous next record, empty experiment, failed effect or unfinished task fails the build. A loop stops with an error after 128 answers. These checks cover one interruption at a time in the chosen provider. They do not enumerate arbitrary schedules or prove that every possible record was offered. Use a required action for that separate obligation.
 
-For a sheet callback, `save: store.file(_, account: account)` binds the selection when the sheet opens. The sheet supplies the record when saving. Child sheets can inherit that callback. The store decides how to handle a destination that has ceased to be valid.
-
 ### Returning to a presented sheet
 
 An action declared inside a sheet can present a child. The parent stays mounted with its own inputs and edits. The child receives the selected value when the action fires. For example, an index can open a chapter in the same model.
@@ -224,7 +223,7 @@ sheet Index(store: Library) {
 }
 ```
 
-Dismissal returns to the immediate presenter. The graph retains that caller. A preview image for the child comes from an actual journey reaching it in the chosen sample. Other cases stay unverified. A scroll view can use `onScrollGeometryChange(for: Bool.self)` with a read-only transform and a single assignment to a local Boolean. The assignment cannot invoke a command.
+Dismissal returns to the immediate presenter. The graph retains that caller. When a sheet has no standalone sample, its first captured arrival from that caller supplies the preview. This includes editing an item that a journey just created. Other samples stay unverified. A scroll view can use `onScrollGeometryChange(for: Bool.self)` with a read-only transform and a single assignment to a local Boolean. The assignment cannot invoke a command.
 
 Use `commit(TaskDraft)` as the callback type for an editor that can fail. The editor works on a local copy. Bind the callback at presentation to a declared store command such as `command saveTask(_ draft: TaskDraft) fails { invalid, unavailable };`.
 
@@ -319,6 +318,8 @@ flow Inbox(store: MailStore, account: selection(Account)) {
 
 In the app, mount `Inbox(store: model, account: model.personal)` as a tab or root. The command's selection parameter names the flow input it requires. Passing another account, shadowing the selection with a row or omitting the input fails with `E_SELECTION`. Swift supplies the read-only property and implements the operation. Stebe checks the binding up to that call. A journey can check which record Swift actually changed.
 
+The map groups direct flow commands by whether they receive each selection. `W_TASK_SELECTION` flags a task action or interruption that calls a store command without any selection parameter from a flow that has one. This can be intentional for operations that act independently of the current selection. A passing sample alone cannot establish where an opaque store command writes.
+
 For a sheet callback, leave the record argument open. In `present Details(message: message, save: store.file(_, account: account))`, the first argument comes from the sheet’s `save` effect when tapped. The remaining arguments must be selections. Stebe captures their values when the sheet opens. A child sheet can forward that callback with `save: save`. If the underlying account changes, the store can reject a stale save using the supplied account.
 
 `stebe impact <project> model.personal` shows the connected flows and direct commands. The map and compiled graph record the bindings. Comparison reports a switch from one property to another.
@@ -357,7 +358,7 @@ To test a narrow layout, set `STEBE_STORYBOARD_DEVICE=iphone-12-mini` for a sepa
 
 The native audit checks measured control frames, clipping, overlap and truncation in the chosen captures. A control rectangle does not establish how its gesture recogniser handles a physical tap. Redline keeps findings from a later scroll position with that observation.
 
-`LOW_VISIBLE_CONTRAST` is a review warning. For eligible painted text in the first viewport, even the lightest and darkest pixels inside the label differ by less than 2∶1. The check excludes native field prompts and areas under fixed bars. A busy background can conceal a contrast problem. A warning-free screen still needs visual judgement.
+For eligible painted text in the first viewport, a contrast range below 2∶1 produces a `LOW_VISIBLE_CONTRAST` warning. The check excludes native field prompts and areas under fixed bars. Uniform luminance across a measured label fails the build with `E_CAPTURE_BLIND`. Stebe also checks for blank text in the assembled scroll image, where a lazy list can report a row before painting it. A busy background can conceal a contrast problem. A warning-free screen still needs visual judgement.
 
 ### Compare a change
 

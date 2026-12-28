@@ -117,9 +117,40 @@ fn emit_replay_selections(ir: FlowIR, pad: str, mut out: str) {
     }
 }
 
-fn append_selection_map(irs: Vec<FlowIR>, mut out: str) {
+// A task can succeed on sample data even if Swift picks its own destination.
+// Only report calls that actually participate in the task. Unrelated commands
+// such as opening Settings need no selection parameter.
+fn check_task_selections(app: CheckedApp, modules: Vec<StebeModule>, mut warnings: Vec<Problem>) {
+    let seen = Set.new<str>()
+    for checked in app.tasks {
+        let task = checked.task
+        let actions: Vec<(str, str)> = [(task.start.text.clone(), task.action.text.clone())]
+        if checked.interrupt is .Some(other) {
+            actions.push((other.start_tab.clone(), other.steps[other.steps.len()-1].action_name.clone()))
+        }
+        for entry in actions {
+            let .Some(owner) = app.tab_flows.lookup(entry.0) else { continue }
+            if !seen.insert("$owner.${entry.1}") { continue }
+            for binding in app.bindings {
+                if binding.flow_qname != owner || binding.ir.selections.is_empty() { continue }
+                for act in binding.flow.actions {
+                    if act.name.text != entry.1 || act.emit_effect.is_empty() { continue }
+                    let .Some(command) = bound_store_member(modules, binding.flow, act.emit_effect) else { continue }
+                    if has_selection_operand(command) { continue }
+                    let names = [s.source.clone() for s in binding.ir.selections]
+                    warnings.push(err_fix(act.name.span, "W_TASK_SELECTION",
+                        "'${task.name.text}' checks '$owner.${act.name.text}', but '${act.emit_effect}' takes no selection. Destination unverified for ${std.text.join(names, ", ")}",
+                        "if the command changes the selected record, pass the flow's selection to the command"))
+                }
+            }
+        }
+    }
+}
+
+fn append_selection_map(app: CheckedApp, mut out: str) {
     let heading = false
-    for ir in irs {
+    for b in app.bindings {
+        let ir = b.ir
         let tab = if ir.tab_name.is_empty() { "root" } else { ir.tab_name.clone() }
         for s in ir.selections {
             if !heading {
@@ -127,6 +158,18 @@ fn append_selection_map(irs: Vec<FlowIR>, mut out: str) {
                 heading = true
             }
             out.push("  - ${s.source}: ${s.ty} -> $tab / ${ir.flow_qname}.${s.input}\n")
+            let uses = Vec.new<str>()
+            let unbound = Vec.new<str>()
+            for a in b.flow.actions {
+                if a.emit_effect.is_empty() { continue }
+                let takes_input = for arg in a.emit_args {
+                    if arg.expr == s.input && a.param_name != s.input { break true }
+                } else { false }
+                if takes_input { push_unique_str(mut uses, a.emit_effect) }
+                else { push_unique_str(mut unbound, a.emit_effect) }
+            }
+            if !uses.is_empty() { out.push("    Passed to: ${std.text.join(uses, ", ")}\n") }
+            if !unbound.is_empty() { out.push("    No explicit ${s.input}: ${std.text.join(unbound, ", ")}\n") }
         }
     }
 }
