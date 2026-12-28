@@ -2,35 +2,28 @@ module StatusViews;
 import DesignSystem;
 import RemindersCopy;
 
-export component RemindersLoadingView requires {
-    slot loadingIndicator;
-} {
-    VStack(spacing: space.gutter) {
-        slot loadingIndicator {
+export struct RemindersLoadingView: View {
+    var body: some View {
+        VStack(spacing: space.gutter) {
             ProgressView();
             Text(RemindersCopy.loadingLabel).role(statusSecondary);
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(color.ground);
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(color.ground);
 }
 
-export component RemindersLoadErrorView(
-    errorMessage: String,
-    onRetry: effect(),
-    onLoadSampleData: effect(),
-) requires {
-    slot errorMessage;
-    slot recoveryActions;
-} {
-    ContentUnavailableView {
-        Label(RemindersCopy.loadErrorTitle, icon: icon.errorOctagon);
-    } description: {
-        slot errorMessage {
+export struct RemindersLoadErrorView: View {
+    let errorMessage: String
+    let onRetry: () -> Void
+    let onLoadSampleData: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(RemindersCopy.loadErrorTitle, icon: icon.errorOctagon);
+        } description: {
             Text(errorMessage);
-        }
-    } actions: {
-        slot recoveryActions {
+        } actions: {
             VStack(spacing: space.tight) {
                 Button(RemindersCopy.tryAgainLabel, action: onRetry)
                     .buttonStyle(.borderedProminent)
@@ -42,14 +35,14 @@ export component RemindersLoadErrorView(
                     .frame(minHeight: hitTarget.tap);
             }
         }
+        .navigationTitle(RemindersCopy.listsTitle);
     }
-    .navigationTitle(RemindersCopy.listsTitle);
 }
 
-export component RemindersSaveErrorBanner(message: String) requires {
-    slot bannerText;
-} {
-    slot bannerText {
+export struct RemindersSaveErrorBanner: View {
+    let message: String
+
+    var body: some View {
         HStack(spacing: space.tight) {
             Icon(icon.errorOctagon).foregroundStyle(color.dangerRed);
             Text(message).role(errorBannerText);
@@ -60,10 +53,12 @@ export component RemindersSaveErrorBanner(message: String) requires {
     }
 }
 
-export component MissingReminderList {
-    ContentUnavailableView {
-        Label(RemindersCopy.emptyListTitle, icon: icon.allTray);
-    } description: {
-        Text(RemindersCopy.emptyListBody);
+export struct MissingReminderList: View {
+    var body: some View {
+        ContentUnavailableView {
+            Label(RemindersCopy.emptyListTitle, icon: icon.allTray);
+        } description: {
+            Text(RemindersCopy.emptyListBody);
+        }
     }
 }

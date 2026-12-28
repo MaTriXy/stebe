@@ -15,7 +15,6 @@ pub struct SymbolIndex {
     exported_symbols: Set<str>,
     // "Module.Symbol" -> "tokens" | "palette" | "role" | "schema" | "copy" | "service" | "component" | "sheet" | "variant" | "flow"
     symbol_kinds: Map<str, str>,
-    component_slots: Map<str, Vec<str>>,
     component_indices: Map<str, u64>,
     flow_states: Map<str, Vec<str>>,
 }
@@ -35,7 +34,6 @@ pub fn build_symbol_index(modules: Vec<StebeModule>) -> SymbolIndex fails { Prob
     let mod_map = Map.new<str, u64>()
     let exported = Set.new<str>()
     let kinds = Map.new<str, str>()
-    let slots = Map.new<str, Vec<str>>()
     let comp_idx = Map.new<str, u64>()
     let fstates = Map.new<str, Vec<str>>()
 
@@ -114,9 +112,6 @@ pub fn build_symbol_index(modules: Vec<StebeModule>) -> SymbolIndex fails { Prob
             if kinds.contains(key) { fail err(c.name.span, "E_DUP_SYM", "duplicate symbol '$key'") }
             kinds.insert(key.clone(), kind_str)
             if c.exported { let _ = exported.insert(key.clone()) }
-            let req = Vec.new<str>()
-            for s in c.required_slots { req.push(s.text.clone()) }
-            slots.insert(key.clone(), move req)
             comp_idx.insert(move key, ci)
             ci += 1
         }
@@ -143,7 +138,6 @@ pub fn build_symbol_index(modules: Vec<StebeModule>) -> SymbolIndex fails { Prob
         module_by_name: move mod_map,
         exported_symbols: move exported,
         symbol_kinds: move kinds,
-        component_slots: move slots,
         component_indices: move comp_idx,
         flow_states: move fstates,
     }
@@ -294,10 +288,10 @@ fn first_ident_segment(path: str) -> str {
 fn check_not_shallow_wrapper(c: ComponentDecl, m: StebeModule, idx: SymbolIndex) fails { Problem } {
     let b = c.body
     if b.kind != "view" { return }
-    if !b.children.is_empty() || !b.mods.is_empty() || !c.required_slots.is_empty() { return }
+    if !b.children.is_empty() || !b.mods.is_empty() { return }
     let callee = resolve_visible_symbol(idx, m, b.name.text, "component", b.name.span)?
     if callee is .Some(target_qname) {
         fail err(c.name.span, "E_SHALLOW_WRAPPER",
-            "component '${c.name.text}' is a shallow pass-through wrapper around '$target_qname'; inline it or add real layout/slot value")
+            "component '${c.name.text}' is a shallow pass-through wrapper around '$target_qname'; inline it or add real layout value")
     }
 }

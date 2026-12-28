@@ -86,15 +86,11 @@ export copy MessyCopy {
   title = "Hello",
     save = "Save"
 };
-export component MessyCard(title: String, onSave: effect()) requires {
-  slot header
-} {
+export component MessyCard(title: String, onSave: effect()) {
     local count: Int = 0
   // Inside component
     VStack(spacing: space.standard) {
-        slot header {
-          Text(MessyCopy.title).role(pageTitle)
-        }
+        Text(MessyCopy.title).role(pageTitle)
         Button(MessyCopy.save, action: onSave)
           .padding(space.tight)
           .frame(height: hitTarget.touch)
@@ -109,7 +105,6 @@ export component MessyCard(title: String, onSave: effect()) requires {
     assert pass1.contains("// Top file comment\nmodule MessyMod;\n")
     assert pass1.contains("// Inside component\n")
     assert pass1.contains("    title = \"Hello\";\n")
-    assert pass1.contains("    slot header;\n")
     assert pass1.contains("    local count: Int = 0;\n")
     assert pass1.contains("        .frame(height: hitTarget.touch)\n")
     assert pass1.contains("    .clipShape(RoundedRectangle(cornerRadius: radius.card, style: .continuous))\n")
@@ -248,32 +243,29 @@ app DemoApp {
     assert aw_diag.contains("provide preview")
 }
 
-test "stage3: recognizes required slots placed inside named closures (e.g. ContentUnavailableView)" {
-    let mod = r#"module NamedClosureSlots;
+test "stage3: compiles views inside named closures (e.g. ContentUnavailableView)" {
+    let mod = r#"module NamedClosureViews;
 import DesignSystem;
 export copy ErrCopy {
     title = "Failed";
     retry = "Retry";
 }
-export component ErrorStateCard(message: String, onRetry: effect()) requires {
-    slot errorBody;
-    slot retryAction;
-} {
-    ContentUnavailableView {
-        Text(ErrCopy.title).role(pageTitle);
-    } description: {
-        slot errorBody {
-            Text(message).role(pageTitle);
-        }
-    } actions: {
-        slot retryAction {
-            Button(ErrCopy.retry, action: onRetry).buttonStyle(.borderedProminent);
+export struct ErrorStateCard: View {
+    let message: String
+    let onRetry: () -> Void
+    var body: some View {
+        ContentUnavailableView {
+            Text(ErrCopy.title).role(pageTitle)
+        } description: {
+            Text(message).role(pageTitle)
+        } actions: {
+            Button(ErrCopy.retry, action: onRetry).buttonStyle(.borderedProminent)
         }
     }
 }
 "#
     let mods = Vec.new<StebeModule>()
     mods.push(parse_module("DesignSystem.stebe", base_design_module())?)
-    mods.push(parse_module("NamedClosureSlots.stebe", mod)?)
+    mods.push(parse_module("NamedClosureViews.stebe", mod)?)
     let _ = compile_modules(move mods)?
 }

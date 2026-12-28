@@ -18,14 +18,10 @@ test "remediation: always-false guards and permanently disabled controls fail co
     let dead_del = r#"module DeadDeleteMod;
 import DesignSystem;
 export copy DelCopy { del = "Delete"; done = "Done"; }
-export sheet DeadSheet(draft: String, onSave: effect(String), onDelete: effect(String)) requires {
-    slot deleteAction;
-} {
+export sheet DeadSheet(draft: String, onSave: effect(String), onDelete: effect(String)) {
     VStack {
-        slot deleteAction {
-            when(false) {
-                Button(DelCopy.del, role: .destructive, action: onDelete(draft), dismiss);
-            }
+        when(false) {
+            Button(DelCopy.del, role: .destructive, action: onDelete(draft), dismiss);
         }
         Button(DelCopy.done, action: onSave(draft), dismiss).role(primaryCta);
     }

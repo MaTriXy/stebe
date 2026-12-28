@@ -4,21 +4,19 @@ import RemindersCopy;
 import SchemaAndWorld;
 import ReminderTaskRow;
 
-export component ReminderFlatList(
-    reminders: [Reminder],
-    store: RemindersStore,
-    accentColor: Color,
-    emptyTitle: LocalizedStringResource,
-    emptyIcon: String,
-    emptyMessage: LocalizedStringResource,
-    showListName: Bool,
-    onToggleFlag: effect(String),
-    onInspect: effect(Reminder),
-    onDelete: effect(String),
-) requires {
-    slot listContent;
-} {
-    slot listContent {
+export struct ReminderFlatList: View {
+    let reminders: [Reminder]
+    let store: RemindersStore
+    let accentColor: Color
+    let emptyTitle: LocalizedStringResource
+    let emptyIcon: String
+    let emptyMessage: LocalizedStringResource
+    let showListName: Bool
+    let onToggleFlag: (String) -> Void
+    let onInspect: (Reminder) -> Void
+    let onDelete: (String) -> Void
+
+    var body: some View {
         when(reminders.isEmpty) {
             ContentUnavailableView {
                 Label(emptyTitle, icon: emptyIcon);
@@ -73,18 +71,16 @@ export component ReminderFlatList(
     }
 }
 
-export component ReminderListSection(
-    list: ReminderList,
-    reminders: [Reminder],
-    store: RemindersStore,
-    onToggleFlag: effect(String),
-    onInspect: effect(Reminder),
-    onDelete: effect(String),
-) requires {
-    slot sectionRows;
-} {
-    Section {
-        slot sectionRows {
+export struct ReminderListSection: View {
+    let list: ReminderList
+    let reminders: [Reminder]
+    let store: RemindersStore
+    let onToggleFlag: (String) -> Void
+    let onInspect: (Reminder) -> Void
+    let onDelete: (String) -> Void
+
+    var body: some View {
+        Section {
             ForEach(reminders) { item in
                 ReminderTaskRow(
                     reminder: item,
@@ -111,23 +107,21 @@ export component ReminderListSection(
                         .tint(color.flaggedOrange);
                     }
             }
+        } header: {
+            Text(list.displayName)
+                .role(groupSectionHeading)
+                .foregroundStyle(list.color.paletteFill);
         }
-    } header: {
-        Text(list.displayName)
-            .role(groupSectionHeading)
-            .foregroundStyle(list.color.paletteFill);
     }
 }
 
-export component ReminderGroupedList(
-    activeLists: [ReminderList],
-    store: RemindersStore,
-    onInspect: effect(Reminder),
-    onDelete: effect(String),
-) requires {
-    slot groupedContent;
-} {
-    slot groupedContent {
+export struct ReminderGroupedList: View {
+    let activeLists: [ReminderList]
+    let store: RemindersStore
+    let onInspect: (Reminder) -> Void
+    let onDelete: (String) -> Void
+
+    var body: some View {
         when(activeLists.isEmpty) {
             ContentUnavailableView {
                 Label(RemindersCopy.emptyAllTitle, icon: icon.allTray);

@@ -6,10 +6,11 @@ import FlightyCopy;
 import FlightHeroCard;
 import FlightLookupViews;
 
-export component FlightLoadErrorView(errorMessage: String, onLoadSampleData: effect()) requires {
-    slot errorBody;
-} {
-    slot errorBody {
+export struct FlightLoadErrorView: View {
+    let errorMessage: String
+    let onLoadSampleData: () -> Void
+
+    var body: some View {
         VStack(spacing: space.standard) {
             Icon(icon.warning).role(redIconAccent);
             Text(FlightsCopy.loadErrorTitle).role(flightNumberHeading);
@@ -23,23 +24,18 @@ export component FlightLoadErrorView(errorMessage: String, onLoadSampleData: eff
     }
 }
 
-export component UpcomingBoardView(
-    store: FlightyStore,
-    onShowUpcoming: effect(),
-    onShowPast: effect(),
-    onOpenDetail: effect(String),
-    onOpenQuickLookup: effect(),
-    onOpenAddSheet: effect(),
-) requires {
-    slot segmentHeader;
-    slot boardBody;
-} {
-    ScrollView {
-        VStack(alignment: .leading, spacing: space.section) {
-            slot segmentHeader {
+export struct UpcomingBoardView: View {
+    let store: FlightyStore
+    let onShowUpcoming: () -> Void
+    let onShowPast: () -> Void
+    let onOpenDetail: (String) -> Void
+    let onOpenQuickLookup: () -> Void
+    let onOpenAddSheet: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: space.section) {
                 FlightsSegmentBar(isUpcoming: true, onUpcoming: onShowUpcoming, onPast: onShowPast);
-            }
-            slot boardBody {
                 when(let active = store.activeFlight) {
                     VStack(alignment: .leading, spacing: space.gutter) {
                         Text(FlightsCopy.liveRadarHeading).role(telemetryLabel);
@@ -63,38 +59,33 @@ export component UpcomingBoardView(
                     }
                 }
             }
+            .padding(space.standard);
         }
-        .padding(space.standard);
-    }
-    .background(color.ground)
-    .navigationTitle(FlightsCopy.boardTitle)
-    .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
-            Button(action: onOpenQuickLookup) { Icon(icon.search); }
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-            Button(action: onOpenAddSheet) { Icon(icon.plus); }
+        .background(color.ground)
+        .navigationTitle(FlightsCopy.boardTitle)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: onOpenQuickLookup) { Icon(icon.search); }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: onOpenAddSheet) { Icon(icon.plus); }
+            }
         }
     }
 }
 
-export component PastBoardView(
-    store: FlightyStore,
-    onShowUpcoming: effect(),
-    onShowPast: effect(),
-    onOpenDetail: effect(String),
-    onOpenQuickLookup: effect(),
-    onOpenAddSheet: effect(),
-) requires {
-    slot segmentHeader;
-    slot pastList;
-} {
-    ScrollView {
-        VStack(alignment: .leading, spacing: space.section) {
-            slot segmentHeader {
+export struct PastBoardView: View {
+    let store: FlightyStore
+    let onShowUpcoming: () -> Void
+    let onShowPast: () -> Void
+    let onOpenDetail: (String) -> Void
+    let onOpenQuickLookup: () -> Void
+    let onOpenAddSheet: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: space.section) {
                 FlightsSegmentBar(isUpcoming: false, onUpcoming: onShowUpcoming, onPast: onShowPast);
-            }
-            slot pastList {
                 VStack(alignment: .leading, spacing: space.gutter) {
                     Text(FlightsCopy.pastArchiveHeading).role(sectionHeading);
                     ForEach(store.pastFlights) { leg in
@@ -102,25 +93,26 @@ export component PastBoardView(
                     }
                 }
             }
+            .padding(space.standard);
         }
-        .padding(space.standard);
-    }
-    .background(color.ground)
-    .navigationTitle(FlightsCopy.boardTitle)
-    .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
-            Button(action: onOpenQuickLookup) { Icon(icon.search); }
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-            Button(action: onOpenAddSheet) { Icon(icon.plus); }
+        .background(color.ground)
+        .navigationTitle(FlightsCopy.boardTitle)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: onOpenQuickLookup) { Icon(icon.search); }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: onOpenAddSheet) { Icon(icon.plus); }
+            }
         }
     }
 }
 
-export component FlightSearchResultsView(matches: [FlightRecord], onOpenDetail: effect(String)) requires {
-    slot resultsBody;
-} {
-    slot resultsBody {
+export struct FlightSearchResultsView: View {
+    let matches: [FlightRecord]
+    let onOpenDetail: (String) -> Void
+
+    var body: some View {
         when(matches.isEmpty) {
             ContentUnavailableView {
                 Label(FlightsCopy.emptySearchTitle, icon: icon.search);

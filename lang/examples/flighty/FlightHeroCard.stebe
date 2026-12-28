@@ -4,10 +4,10 @@ import FlightyRoles;
 import SchemaAndWorld;
 import FlightyCopy;
 
-export component FlightStatusPill(flight: FlightRecord) requires {
-    slot badge;
-} {
-    slot badge {
+export struct FlightStatusPill: View {
+    let flight: FlightRecord
+
+    var body: some View {
         Text(flight.statusShortLabel)
             .role(statusBadgeBase)
             .foregroundStyle(flight.status.paletteInk)
@@ -16,16 +16,13 @@ export component FlightStatusPill(flight: FlightRecord) requires {
     }
 }
 
-export component LiveFlightHeroCard(flight: FlightRecord, onOpenDetail: effect(String)) requires {
-    slot airlineHeader;
-    slot routeCodes;
-    slot progressTrack;
-    slot gateStrip;
-    slot inboundStrip;
-} {
-    Button(action: onOpenDetail(flight.id)) {
-        VStack(alignment: .leading, spacing: space.standard) {
-            slot airlineHeader {
+export struct LiveFlightHeroCard: View {
+    let flight: FlightRecord
+    let onOpenDetail: (String) -> Void
+
+    var body: some View {
+        Button(action: onOpenDetail(flight.id)) {
+            VStack(alignment: .leading, spacing: space.standard) {
                 HStack(spacing: space.tight) {
                     VStack(alignment: .leading, spacing: space.xxs) {
                         Text(flight.flightNumber).role(flightNumberHeading);
@@ -34,8 +31,6 @@ export component LiveFlightHeroCard(flight: FlightRecord, onOpenDetail: effect(S
                     Spacer();
                     FlightStatusPill(flight: flight);
                 }
-            }
-            slot routeCodes {
                 HStack(alignment: .top, spacing: space.gutter) {
                     VStack(alignment: .leading, spacing: space.xxs) {
                         Text(flight.originCode).role(airportCodeLeading);
@@ -51,8 +46,6 @@ export component LiveFlightHeroCard(flight: FlightRecord, onOpenDetail: effect(S
                         Text(flight.destCity).role(rowSubtitleTrailing);
                     }
                 }
-            }
-            slot progressTrack {
                 VStack(alignment: .leading, spacing: space.xs) {
                     when(flight.isDelayedStatus) {
                         ProgressView(value: flight.progress).tint(color.statusAmber);
@@ -65,8 +58,6 @@ export component LiveFlightHeroCard(flight: FlightRecord, onOpenDetail: effect(S
                         Text(flight.durationFormatted).role(telemetryLabel);
                     }
                 }
-            }
-            slot gateStrip {
                 HStack(spacing: space.gutter) {
                     VStack(alignment: .leading, spacing: space.xxs) {
                         Text(FlightsCopy.labelDep).role(telemetryLabel);
@@ -86,8 +77,6 @@ export component LiveFlightHeroCard(flight: FlightRecord, onOpenDetail: effect(S
                 }
                 .padding(space.gutter)
                 .background(color.elevated, in: RoundedRectangle(cornerRadius: radius.tile, style: .continuous));
-            }
-            slot inboundStrip {
                 VStack(alignment: .leading, spacing: space.xxs) {
                     HStack(spacing: space.tight) {
                         Icon(icon.radar).role(greenMicroIcon);
@@ -98,22 +87,23 @@ export component LiveFlightHeroCard(flight: FlightRecord, onOpenDetail: effect(S
                     Text(flight.inboundStatus).role(rowSubtitleSingle);
                 }
             }
+            .padding(space.standard)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(color.card, in: RoundedRectangle(cornerRadius: radius.card, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: radius.card, style: .continuous)
+                    .strokeBorder(color.borderSubtle, lineWidth: 1);
+            }
         }
-        .padding(space.standard)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(color.card, in: RoundedRectangle(cornerRadius: radius.card, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: radius.card, style: .continuous)
-                .strokeBorder(color.borderSubtle, lineWidth: 1);
-        }
+        .buttonStyle(.plain);
     }
-    .buttonStyle(.plain);
 }
 
-export component FlightBoardRow(flight: FlightRecord, onOpenDetail: effect(String)) requires {
-    slot rowBody;
-} {
-    slot rowBody {
+export struct FlightBoardRow: View {
+    let flight: FlightRecord
+    let onOpenDetail: (String) -> Void
+
+    var body: some View {
         Button(action: onOpenDetail(flight.id)) {
             HStack(spacing: space.gutter) {
                 VStack(alignment: .leading, spacing: space.xxs) {

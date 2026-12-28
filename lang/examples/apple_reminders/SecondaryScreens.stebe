@@ -4,83 +4,89 @@ import RemindersCopy;
 import SchemaAndWorld;
 import ReminderListViews;
 
-export component CompletedRemindersScreen(
-    store: RemindersStore,
-    onClearCompleted: effect(),
-    onInspect: effect(Reminder),
-    onDelete: effect(String),
-) {
-    ReminderFlatList(
-        reminders: store.completedReminders,
-        store: store,
-        accentColor: color.completedGray,
-        emptyTitle: RemindersCopy.emptyCompletedTitle,
-        emptyIcon: icon.completed,
-        emptyMessage: RemindersCopy.emptyCompletedBody,
-        showListName: true,
-        onToggleFlag: store.toggleFlag,
-        onInspect: onInspect,
-        onDelete: onDelete,
-    )
-        .navigationTitle(RemindersCopy.completedTitle)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(RemindersCopy.clearLabel, action: onClearCompleted);
-            }
-        }
-}
+export struct CompletedRemindersScreen: View {
+    let store: RemindersStore
+    let onClearCompleted: () -> Void
+    let onInspect: (Reminder) -> Void
+    let onDelete: (String) -> Void
 
-export component CustomListRemindersScreen(
-    list: ReminderList,
-    store: RemindersStore,
-    onNewReminder: effect(String),
-    onInspect: effect(Reminder),
-    onDelete: effect(String),
-) {
-    ReminderFlatList(
-        reminders: store.reminders(in: list.id),
-        store: store,
-        accentColor: list.color.paletteFill,
-        emptyTitle: RemindersCopy.emptyListTitle,
-        emptyIcon: list.icon.symbolName,
-        emptyMessage: RemindersCopy.emptyListBody,
-        showListName: false,
-        onToggleFlag: store.toggleFlag,
-        onInspect: onInspect,
-        onDelete: onDelete,
-    )
-        .navigationTitle(list.displayName)
-        .toolbar {
-            ToolbarItem(placement: .bottomBar) {
-                Button(action: onNewReminder(list.id)) {
-                    HStack(spacing: space.xs) {
-                        Icon(icon.addCircle);
-                        Text(RemindersCopy.newReminder);
-                    }
+    var body: some View {
+        ReminderFlatList(
+            reminders: store.completedReminders,
+            store: store,
+            accentColor: color.completedGray,
+            emptyTitle: RemindersCopy.emptyCompletedTitle,
+            emptyIcon: icon.completed,
+            emptyMessage: RemindersCopy.emptyCompletedBody,
+            showListName: true,
+            onToggleFlag: store.toggleFlag,
+            onInspect: onInspect,
+            onDelete: onDelete,
+        )
+            .navigationTitle(RemindersCopy.completedTitle)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(RemindersCopy.clearLabel, action: onClearCompleted);
                 }
-                .tint(list.color.paletteFill);
             }
-            ToolbarSpacer(.flexible, placement: .bottomBar);
-        }
+    }
 }
 
-export component SearchResultsScreen(
-    query: String,
-    store: RemindersStore,
-    onInspect: effect(Reminder),
-    onDelete: effect(String),
-) {
-    ReminderFlatList(
-        reminders: store.searchResults(query: query),
-        store: store,
-        accentColor: color.accent,
-        emptyTitle: RemindersCopy.noSearchResultsTitle,
-        emptyIcon: icon.search,
-        emptyMessage: RemindersCopy.noSearchResultsBody,
-        showListName: true,
-        onToggleFlag: store.toggleFlag,
-        onInspect: onInspect,
-        onDelete: onDelete,
-    )
-        .navigationTitle(RemindersCopy.searchResultsHeader);
+export struct CustomListRemindersScreen: View {
+    let list: ReminderList
+    let store: RemindersStore
+    let onNewReminder: (String) -> Void
+    let onInspect: (Reminder) -> Void
+    let onDelete: (String) -> Void
+
+    var body: some View {
+        ReminderFlatList(
+            reminders: store.reminders(in: list.id),
+            store: store,
+            accentColor: list.color.paletteFill,
+            emptyTitle: RemindersCopy.emptyListTitle,
+            emptyIcon: list.icon.symbolName,
+            emptyMessage: RemindersCopy.emptyListBody,
+            showListName: false,
+            onToggleFlag: store.toggleFlag,
+            onInspect: onInspect,
+            onDelete: onDelete,
+        )
+            .navigationTitle(list.displayName)
+            .toolbar {
+                ToolbarItem(placement: .bottomBar) {
+                    Button(action: onNewReminder(list.id)) {
+                        HStack(spacing: space.xs) {
+                            Icon(icon.addCircle);
+                            Text(RemindersCopy.newReminder);
+                        }
+                    }
+                    .tint(list.color.paletteFill);
+                }
+                ToolbarSpacer(.flexible, placement: .bottomBar);
+            }
+    }
+}
+
+export struct SearchResultsScreen: View {
+    let query: String
+    let store: RemindersStore
+    let onInspect: (Reminder) -> Void
+    let onDelete: (String) -> Void
+
+    var body: some View {
+        ReminderFlatList(
+            reminders: store.searchResults(query: query),
+            store: store,
+            accentColor: color.accent,
+            emptyTitle: RemindersCopy.noSearchResultsTitle,
+            emptyIcon: icon.search,
+            emptyMessage: RemindersCopy.noSearchResultsBody,
+            showListName: true,
+            onToggleFlag: store.toggleFlag,
+            onInspect: onInspect,
+            onDelete: onDelete,
+        )
+            .navigationTitle(RemindersCopy.searchResultsHeader);
+    }
 }

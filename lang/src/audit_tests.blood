@@ -8,9 +8,9 @@ test "shift-left 12: handles UTF-8 Chinese/emoji copy and rejects silent-drop/or
     mods.push(parse_module("Utf8Mod.stebe", utf8_mod)?)
     let _ = compile_modules(move mods)?
 
-    // 2. Undeclared slot inside component is rejected instead of becoming a comment.
+    // 2. Legacy slot wrapper inside component is rejected with E_OLD_SYNTAX.
     let bad_slot = "module BadSlot;\nimport DesignSystem;\nexport component SlotCard(title: String) { slot ghost { Text(title).role(pageTitle); } }\n"
-    assert compile_error([("DesignSystem.stebe", base_design_module()), ("BadSlot.stebe", bad_slot)]).contains("E_UNKNOWN_SLOT")
+    assert compile_error([("DesignSystem.stebe", base_design_module()), ("BadSlot.stebe", bad_slot)]).contains("E_OLD_SYNTAX")
 
     // 3. `.font(...)` BEFORE `.role(...)` is rejected (order-independent).
     let font_before = "module FontOrder;\nimport DesignSystem;\nexport component OrderCard(title: String) { Text(title).font(raw(.caption)).role(pageTitle); }\n"

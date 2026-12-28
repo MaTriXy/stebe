@@ -7,11 +7,10 @@ pub fn fmt_component(mut w: FmtWriter, c: ComponentDecl) {
     if c.is_struct { fmt_view_struct(mut w, c); return }
     let ex = if c.exported { "export " } else { "" }
     let kw = if c.is_sheet { "sheet" } else { "component" }
-    let suffix = if c.required_slots.is_empty() { " {" } else { " requires {" }
     let inputs = Vec.new<ParamDecl>()
     for p in c.params { if p.event_source.is_empty() { inputs.push(p.clone()) } }
     let emits = inputs.len() != c.params.len()
-    w.out.push(fmt_params_block("${ex}$kw ${c.name.text}", inputs, if emits { " emits {" } else { suffix.clone() }, 0))
+    w.out.push(fmt_params_block("${ex}$kw ${c.name.text}", inputs, if emits { " emits {" } else { " {" }, 0))
     if emits {
         w.out.push("\n")
         for p in c.params {
@@ -19,16 +18,9 @@ pub fn fmt_component(mut w: FmtWriter, c: ComponentDecl) {
             w.flush_comments_to(p.name.span.line, 1)
             w.out.push("    ${p.name.text} from ${p.event_source};\n")
         }
-        w.out.push("}$suffix")
+        w.out.push("} {")
     }
     w.out.push("\n")
-    if !c.required_slots.is_empty() {
-        for sl in c.required_slots {
-            w.flush_comments_to(sl.span.line, 1)
-            w.out.push("    slot ${sl.text};\n")
-        }
-        w.out.push("} {\n")
-    }
     for lv in c.locals {
         w.flush_comments_to(lv.name.span.line, 1)
         if lv.is_focus {
@@ -46,9 +38,7 @@ pub fn fmt_component(mut w: FmtWriter, c: ComponentDecl) {
 pub fn fmt_variant(mut w: FmtWriter, v: VariantDecl) {
     w.flush_comments_to(v.name.span.line, 0)
     let ex = if v.exported { "export " } else { "" }
-    let hdr = "${ex}variant ${v.name.text} of ${v.target_name.text}"
-    for d in v.demoted_slots { hdr.push(" demote ${d.text} to menu") }
-    w.out.push("$hdr {\n")
+    w.out.push("${ex}variant ${v.name.text} of ${v.target_name.text} {\n")
     if v.is_flow_variant {
         let i = 0u64
         while i < v.flow_views.len() {

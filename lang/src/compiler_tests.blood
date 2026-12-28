@@ -73,8 +73,8 @@ export component LeakyRow(title: String) {
 test "shift-left 3: rejects shallow pass-through wrapper components" {
     let bad = r#"module Wrappers;
 import DesignSystem;
-export component RealTile(label: String) requires { slot title; } {
-    VStack { slot title { Text(label).role(cardTitle); } }
+export component RealTile(label: String) {
+    VStack { Text(label).role(cardTitle); }
 }
 export component PointlessWrapper(label: String) {
     RealTile(label);
@@ -143,50 +143,14 @@ export component BadCard {
     assert compile_error([("DesignSystem.stebe", base_design_module()), ("RawCopy.stebe", raw_copy)]).contains("E_RAW_COPY")
 }
 
-test "shift-left 7: rejects variant dropping required slot or burying it in Menu" {
-    let base_row = r#"module PantryRow;
+test "shift-left 7: rejects legacy requires/slot syntax" {
+    let legacy = r#"module LegacyRow;
 import DesignSystem;
-export component IngredientRow(item: PantryItem, choices: [StockChoice], onPick: effect(StockChoice)) requires {
-    slot name;
-    slot shopBadge;
-    slot stockChoices;
-} {
-    VStack {
-        slot name { Text(item.name).role(cardTitle); }
-        slot shopBadge { Text(item.shopName).role(secondary); }
-        slot stockChoices { peerChoices(choices, role: peerChoice, action: onPick); }
-    }
-}
-export variant threeColumn of IngredientRow {
-    HStack {
-        slot name { Text(item.name).role(cardTitle); }
-        slot stockChoices { peerChoices(choices, role: peerChoice, action: onPick); }
-    }
+export component IngredientRow(item: PantryItem) requires { slot name; } {
+    VStack { slot name { Text(item.name).role(cardTitle); } }
 }
 "#
-    assert compile_error([("DesignSystem.stebe", base_design_module()), ("PantryRow.stebe", base_row)]).contains("E_DROPPED_SLOT")
-
-    let buried_row = r#"module PantryRowBuried;
-import DesignSystem;
-export component IngredientRow(item: PantryItem, choices: [StockChoice], onPick: effect(StockChoice)) requires {
-    slot name;
-    slot stockChoices;
-} {
-    VStack {
-        slot name { Text(item.name).role(cardTitle); }
-        slot stockChoices { peerChoices(choices, role: peerChoice, action: onPick); }
-    }
-}
-export variant hiddenInMenu of IngredientRow {
-    VStack {
-        slot name { Text(item.name).role(cardTitle); }
-        Menu(copy.pantry.options) {
-            slot stockChoices { peerChoices(choices, role: peerChoice, action: onPick); }
-        }
-    }
-}
-"#
-    assert compile_error([("DesignSystem.stebe", base_design_module()), ("PantryRowBuried.stebe", buried_row)]).contains("E_DEMOTED_SLOT")
+    assert compile_error([("DesignSystem.stebe", base_design_module()), ("LegacyRow.stebe", legacy)]).contains("E_OLD_SYNTAX")
 }
 
 test "shift-left 8: rejects unreachable flow states and illegal cross-state actions" {
@@ -222,15 +186,11 @@ export flow QuizFlow {
 test "positive: multi-module meal planner slice compiles cleanly and emits Protobuf" {
     let row_mod = r#"module PantryRow;
 import DesignSystem;
-export component IngredientRow(item: PantryItem, choices: [StockChoice], onPick: effect(StockChoice)) requires {
-    slot name;
-    slot shopBadge;
-    slot stockChoices;
-} {
+export component IngredientRow(item: PantryItem, choices: [StockChoice], onPick: effect(StockChoice)) {
     VStack(alignment: .leading, spacing: space.tight) {
-        slot name { Text(item.name).role(cardTitle); }
-        slot shopBadge { Text(item.shopName).role(secondary); }
-        slot stockChoices { peerChoices(choices, role: peerChoice, action: onPick); }
+        Text(item.name).role(cardTitle);
+        Text(item.shopName).role(secondary);
+        peerChoices(choices, role: peerChoice, action: onPick);
     }
     .padding(space.standard)
     .background(color.elevated)
@@ -238,9 +198,9 @@ export component IngredientRow(item: PantryItem, choices: [StockChoice], onPick:
 }
 export variant compact of IngredientRow {
     HStack(spacing: space.standard) {
-        slot name { Text(item.name).role(cardTitle); }
-        slot shopBadge { Text(item.shopName).role(secondary); }
-        slot stockChoices { peerChoices(choices, role: peerChoice, action: onPick); }
+        Text(item.name).role(cardTitle);
+        Text(item.shopName).role(secondary);
+        peerChoices(choices, role: peerChoice, action: onPick);
     }
 }
 "#

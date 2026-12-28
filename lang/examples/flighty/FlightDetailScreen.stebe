@@ -5,17 +5,13 @@ import SchemaAndWorld;
 import FlightyCopy;
 import FlightHeroCard;
 
-export component FlightDetailContent(flight: FlightRecord, onRequestDelete: effect(String)) requires {
-    slot routeCard;
-    slot telemetryCard;
-    slot delayForecastCard;
-    slot inboundPlaneCard;
-    slot aircraftCard;
-    slot deleteAction;
-} {
-    ScrollView {
-        VStack(alignment: .leading, spacing: space.standard) {
-            slot routeCard {
+export struct FlightDetailContent: View {
+    let flight: FlightRecord
+    let onRequestDelete: (String) -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: space.standard) {
                 VStack(alignment: .leading, spacing: space.standard) {
                     HStack(spacing: space.tight) {
                         VStack(alignment: .leading, spacing: space.xxs) {
@@ -64,8 +60,6 @@ export component FlightDetailContent(flight: FlightRecord, onRequestDelete: effe
                     RoundedRectangle(cornerRadius: radius.card, style: .continuous)
                         .strokeBorder(color.borderSubtle, lineWidth: 1);
                 }
-            }
-            slot telemetryCard {
                 HStack(spacing: space.tight) {
                     VStack(alignment: .leading, spacing: space.xs) {
                         Text(FlightsCopy.labelDep).role(telemetryLabel);
@@ -92,8 +86,6 @@ export component FlightDetailContent(flight: FlightRecord, onRequestDelete: effe
                     RoundedRectangle(cornerRadius: radius.tile, style: .continuous)
                         .strokeBorder(color.borderSubtle, lineWidth: 1);
                 }
-            }
-            slot delayForecastCard {
                 VStack(alignment: .leading, spacing: space.tight) {
                     HStack(spacing: space.tight) {
                         Text(FlightsCopy.delayForecastHeading).role(sectionHeading);
@@ -116,8 +108,6 @@ export component FlightDetailContent(flight: FlightRecord, onRequestDelete: effe
                     RoundedRectangle(cornerRadius: radius.tile, style: .continuous)
                         .strokeBorder(color.borderSubtle, lineWidth: 1);
                 }
-            }
-            slot inboundPlaneCard {
                 VStack(alignment: .leading, spacing: space.tight) {
                     HStack(spacing: space.tight) {
                         Icon(icon.radar).role(greenIconAccent);
@@ -134,8 +124,6 @@ export component FlightDetailContent(flight: FlightRecord, onRequestDelete: effe
                     RoundedRectangle(cornerRadius: radius.tile, style: .continuous)
                         .strokeBorder(color.borderSubtle, lineWidth: 1);
                 }
-            }
-            slot aircraftCard {
                 HStack(spacing: space.gutter) {
                     VStack(alignment: .leading, spacing: space.xxs) {
                         Text(FlightsCopy.aircraftHeading).role(telemetryLabel);
@@ -153,15 +141,13 @@ export component FlightDetailContent(flight: FlightRecord, onRequestDelete: effe
                     RoundedRectangle(cornerRadius: radius.tile, style: .continuous)
                         .strokeBorder(color.borderSubtle, lineWidth: 1);
                 }
-            }
-            slot deleteAction {
                 Button(FlightsCopy.deleteFlightButton, action: onRequestDelete(flight.id))
                     .role(destructiveActionButton);
             }
+            .padding(space.standard);
         }
-        .padding(space.standard);
+        .background(color.ground)
+        .navigationTitle(flight.flightNumber)
+        .navigationBarTitleDisplayMode(.inline);
     }
-    .background(color.ground)
-    .navigationTitle(flight.flightNumber)
-    .navigationBarTitleDisplayMode(.inline);
 }

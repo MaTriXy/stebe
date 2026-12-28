@@ -210,12 +210,9 @@ pub fn Parser.parse_view_node(mut p: Parser, depth: u64) -> ViewNode fails { Pro
         return move node
     }
     if head.text == "slot" {
-        let sname = p.expect_ident()?
-        node.kind = "slot"
-        node.slot_name = sname.text
-        node.has_block = true
-        p.expect("{")?
-        while !p.eat("}") { node.children.push(p.parse_view_node(depth + 1)?) }
+        fail err_fix(head.span, "E_OLD_SYNTAX",
+            "legacy 'slot' wrapper has been removed",
+            "write the inner view directly without a `slot` wrapper")
     } else if head.text is "if" | "when" | "unless" {
         let native_if = head.text == "if"
         node.kind = if native_if { "when" } else { head.text.clone() }

@@ -5,23 +5,18 @@ import SchemaAndWorld;
 import FlightyCopy;
 import PassportComponents;
 
-export component PassportDashboardView(
-    summary: PassportSummary,
-    isAllTime: Bool,
-    is2026: Bool,
-    is2025: Bool,
-    onAllTime: effect(),
-    on2026: effect(),
-    on2025: effect(),
-) requires {
-    slot yearFilter;
-    slot heroSection;
-    slot metricsGrid;
-    slot rankings;
-} {
-    ScrollView {
-        VStack(alignment: .leading, spacing: space.section) {
-            slot yearFilter {
+export struct PassportDashboardView: View {
+    let summary: PassportSummary
+    let isAllTime: Bool
+    let is2026: Bool
+    let is2025: Bool
+    let onAllTime: () -> Void
+    let on2026: () -> Void
+    let on2025: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: space.section) {
                 PassportYearBar(
                     isAllTime: isAllTime,
                     is2026: is2026,
@@ -30,11 +25,7 @@ export component PassportDashboardView(
                     on2026: on2026,
                     on2025: on2025,
                 );
-            }
-            slot heroSection {
                 PassportHeroCard(summary: summary);
-            }
-            slot metricsGrid {
                 LazyVGrid(columns: 2, spacing: space.gutter) {
                     PassportMetricTile(label: PassportCopy.metricFlights, value: summary.flightCountText);
                     PassportMetricTile(label: PassportCopy.metricCountries, value: summary.countriesCountText);
@@ -43,8 +34,6 @@ export component PassportDashboardView(
                     PassportMetricTile(label: PassportCopy.metricHours, value: summary.hoursFormatted);
                     PassportMetricTile(label: PassportCopy.metricDelay, value: summary.delayFormatted);
                 }
-            }
-            slot rankings {
                 when(summary.hasTopAircraft) {
                     PassportRankSection(
                         heading: PassportCopy.topAircraftHeading,
@@ -60,11 +49,11 @@ export component PassportDashboardView(
                     );
                 }
             }
+            .padding(space.standard);
         }
-        .padding(space.standard);
+        .background(color.ground)
+        .navigationTitle(PassportCopy.screenTitle);
     }
-    .background(color.ground)
-    .navigationTitle(PassportCopy.screenTitle);
 }
 
 export flow FlightPassportFlow(store: FlightyStore) navigation: stack {

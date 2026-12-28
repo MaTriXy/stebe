@@ -2,31 +2,27 @@ module SyncUpFormControls;
 import DesignSystem;
 import SchemaAndWorld;
 
-export component SyncUpLengthSlider(
-    minutes: binding(Int32),
-    duration: Duration,
-    label: LocalizedStringResource,
-) requires {
-    slot sliderControl;
-    slot durationValue;
-} {
-    HStack {
-        slot sliderControl {
+export struct SyncUpLengthSlider: View {
+    @Binding var minutes: Int32
+    let duration: Duration
+    let label: LocalizedStringResource
+
+    var body: some View {
+        HStack {
             Slider(value: $minutes, in: 5...30, step: 1) {
                 Text(label);
             }
-        }
-        Spacer();
-        slot durationValue {
+            Spacer();
             Text(duration, format: .units());
         }
     }
 }
 
-export component SyncUpThemePicker(theme: binding(SyncUpTheme), label: LocalizedStringResource) requires {
-    slot pickerControl;
-} {
-    slot pickerControl {
+export struct SyncUpThemePicker: View {
+    @Binding var theme: SyncUpTheme
+    let label: LocalizedStringResource
+
+    var body: some View {
         Picker(label, selection: $theme) {
             ForEach(SyncUpTheme.selectableCases) { option in
                 ZStack {
@@ -45,21 +41,14 @@ export component SyncUpAttendeesEditor(
     syncUp: binding(SyncUp),
     namePlaceholder: LocalizedStringResource,
     addLabel: LocalizedStringResource,
-) requires {
-    slot attendeeRows;
-    slot addAttendeeButton;
-} {
+) {
     focus focusedAttendeeId: String;
 
     Group {
-        slot attendeeRows {
-            ForEach($syncUp.attendees) { $attendee in
-                TextField(namePlaceholder, text: $attendee.name).focused($focusedAttendeeId, equals: attendee.id);
-            }
-            .onDelete(perform: syncUp.deleteAttendees, focus: $focusedAttendeeId);
+        ForEach($syncUp.attendees) { $attendee in
+            TextField(namePlaceholder, text: $attendee.name).focused($focusedAttendeeId, equals: attendee.id);
         }
-        slot addAttendeeButton {
-            Button(addLabel, action: focusedAttendeeId = syncUp.appendEmptyAttendee);
-        }
+        .onDelete(perform: syncUp.deleteAttendees, focus: $focusedAttendeeId);
+        Button(addLabel, action: focusedAttendeeId = syncUp.appendEmptyAttendee);
     }
 }

@@ -4,34 +4,26 @@ import FlightyRoles;
 import SchemaAndWorld;
 import FlightyCopy;
 
-export component PassportYearBar(
-    isAllTime: Bool,
-    is2026: Bool,
-    is2025: Bool,
-    onAllTime: effect(),
-    on2026: effect(),
-    on2025: effect(),
-) requires {
-    slot allTimePill;
-    slot year2026Pill;
-    slot year2025Pill;
-} {
-    HStack(spacing: space.tight) {
-        slot allTimePill {
+export struct PassportYearBar: View {
+    let isAllTime: Bool
+    let is2026: Bool
+    let is2025: Bool
+    let onAllTime: () -> Void
+    let on2026: () -> Void
+    let on2025: () -> Void
+
+    var body: some View {
+        HStack(spacing: space.tight) {
             when(isAllTime) {
                 Button(PassportCopy.filterAllTime, action: onAllTime).role(segmentButtonActive);
             } else {
                 Button(PassportCopy.filterAllTime, action: onAllTime).role(segmentButtonIdle);
             }
-        }
-        slot year2026Pill {
             when(is2026) {
                 Button(PassportCopy.filter2026, action: on2026).role(segmentButtonActive);
             } else {
                 Button(PassportCopy.filter2026, action: on2026).role(segmentButtonIdle);
             }
-        }
-        slot year2025Pill {
             when(is2025) {
                 Button(PassportCopy.filter2025, action: on2025).role(segmentButtonActive);
             } else {
@@ -41,23 +33,19 @@ export component PassportYearBar(
     }
 }
 
-export component PassportHeroCard(summary: PassportSummary) requires {
-    slot distanceSummary;
-    slot onTimeRing;
-    slot longestStrip;
-} {
-    VStack(alignment: .leading, spacing: space.standard) {
-        HStack(spacing: space.standard) {
-            slot distanceSummary {
+export struct PassportHeroCard: View {
+    let summary: PassportSummary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: space.standard) {
+            HStack(spacing: space.standard) {
                 VStack(alignment: .leading, spacing: space.xs) {
                     Text(PassportCopy.totalDistanceLabel).role(telemetryLabel);
                     Text(summary.milesFormatted).role(passportHeroValue);
                     Text(summary.earthLapsFormatted).role(telemetryValueGreen);
                     Text(summary.hoursFormatted).role(rowSubtitleSingle);
                 }
-            }
-            Spacer();
-            slot onTimeRing {
+                Spacer();
                 ZStack {
                     SegmentedRing(
                         completed: summary.onTimeFlightCount,
@@ -73,8 +61,6 @@ export component PassportHeroCard(summary: PassportSummary) requires {
                 }
                 .frame(width: 96, height: 96);
             }
-        }
-        slot longestStrip {
             VStack(alignment: .leading, spacing: space.xs) {
                 HStack(spacing: space.xs) {
                     Icon(icon.plane).role(goldMicroIcon);
@@ -87,19 +73,20 @@ export component PassportHeroCard(summary: PassportSummary) requires {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(color.elevated, in: RoundedRectangle(cornerRadius: radius.tile, style: .continuous));
         }
-    }
-    .padding(space.standard)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(color.card, in: RoundedRectangle(cornerRadius: radius.card, style: .continuous))
-    .overlay {
-        RoundedRectangle(cornerRadius: radius.card, style: .continuous).strokeBorder(color.proGold, lineWidth: 1);
+        .padding(space.standard)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.card, in: RoundedRectangle(cornerRadius: radius.card, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: radius.card, style: .continuous).strokeBorder(color.proGold, lineWidth: 1);
+        }
     }
 }
 
-export component PassportMetricTile(label: LocalizedStringResource, value: String) requires {
-    slot tileBody;
-} {
-    slot tileBody {
+export struct PassportMetricTile: View {
+    let label: LocalizedStringResource
+    let value: String
+
+    var body: some View {
         VStack(alignment: .leading, spacing: space.xs) {
             Text(label).role(telemetryLabel);
             Text(value).role(passportMetricValue);
@@ -114,16 +101,14 @@ export component PassportMetricTile(label: LocalizedStringResource, value: Strin
     }
 }
 
-export component PassportRankSection(
-    heading: LocalizedStringResource,
-    items: [PassportRankItem],
-    barTint: Color,
-) requires {
-    slot rows;
-} {
-    VStack(alignment: .leading, spacing: space.gutter) {
-        Text(heading).role(sectionHeading);
-        slot rows {
+export struct PassportRankSection: View {
+    let heading: LocalizedStringResource
+    let items: [PassportRankItem]
+    let barTint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: space.gutter) {
+            Text(heading).role(sectionHeading);
             VStack(alignment: .leading, spacing: space.standard) {
                 ForEach(items) { item in
                     VStack(alignment: .leading, spacing: space.xs) {

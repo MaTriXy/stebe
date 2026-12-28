@@ -12,21 +12,6 @@ pub struct TokenCheckEnv {
     copy_keys: Map<str, Set<str>>,
 }
 
-pub fn check_declared_slots(node: ViewNode, allowed: Set<str>, owner: str) fails { Problem } {
-    if node.kind == "slot" && !allowed.contains(node.slot_name) {
-        fail err(node.name.span, "E_UNKNOWN_SLOT",
-            "undeclared slot '${node.slot_name}' in '$owner'; add 'slot ${node.slot_name}' to its requires block")
-    }
-    for md in node.mods {
-        for mc in md.children { check_declared_slots(mc, allowed, owner)? }
-    }
-    for ch in node.children { check_declared_slots(ch, allowed, owner)? }
-    for ec in node.else_children { check_declared_slots(ec, allowed, owner)? }
-    for cl in node.extra_closures {
-        for ch in cl.children { check_declared_slots(ch, allowed, owner)? }
-    }
-}
-
 priv fn check_token_ref(expr: str, at: SourceSpan, env: TokenCheckEnv) fails { Problem } {
     if expr.starts_with("color.") {
         let k = expr[6..expr.len()]

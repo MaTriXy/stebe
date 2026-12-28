@@ -3,17 +3,15 @@ import DesignSystem;
 import CopyDeck;
 import SchemaAndWorld;
 
-export component MeetingProgressBar(progress: Double, theme: SyncUpTheme) requires {
-    slot track;
-    slot indicator;
-} {
-    ZStack {
-        slot track {
+export struct MeetingProgressBar: View {
+    let progress: Double
+    let theme: SyncUpTheme
+
+    var body: some View {
+        ZStack {
             RoundedRectangle(cornerRadius: radius.progressTrack)
                 .fill(theme.paletteInk)
                 .frame(height: 20);
-        }
-        slot indicator {
             ProgressView(value: progress)
                 .tint(theme.paletteFill)
                 .frame(height: 12)
@@ -22,16 +20,13 @@ export component MeetingProgressBar(progress: Double, theme: SyncUpTheme) requir
     }
 }
 
-export component SpeakerRingView(
-    speakerName: String,
-    completedSegments: Int,
-    totalSegments: Int,
-    theme: SyncUpTheme,
-) requires {
-    slot progressRing;
-    slot speakerLabel;
-} {
-    slot progressRing {
+export struct SpeakerRingView: View {
+    let speakerName: String
+    let completedSegments: Int
+    let totalSegments: Int
+    let theme: SyncUpTheme
+
+    var body: some View {
         SegmentedRing(
             completed: completedSegments,
             total: totalSegments,
@@ -40,16 +35,14 @@ export component SpeakerRingView(
             progressColor: theme.paletteFill,
         )
             .overlay {
-                slot speakerLabel {
-                    VStack(spacing: space.xs) {
-                        Text(speakerName).role(speakerTitle);
-                        Text(SyncCopy.isSpeaking).role(cardMeta);
-                        Icon(icon.mic)
-                            .role(speakerMicIcon)
-                            .padding(.top, space.standard);
-                    }
-                    .foregroundStyle(theme.paletteInk);
+                VStack(spacing: space.xs) {
+                    Text(speakerName).role(speakerTitle);
+                    Text(SyncCopy.isSpeaking).role(cardMeta);
+                    Icon(icon.mic)
+                        .role(speakerMicIcon)
+                        .padding(.top, space.standard);
                 }
+                .foregroundStyle(theme.paletteInk);
             }
             .padding(.horizontal, space.standard);
     }

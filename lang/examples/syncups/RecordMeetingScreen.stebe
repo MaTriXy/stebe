@@ -4,23 +4,19 @@ import CopyDeck;
 import SchemaAndWorld;
 import MeetingComponents;
 
-export component RecordMeetingView(
-    syncUp: SyncUp,
-    store: SyncUpsStore,
-    speakerIndex: Int,
-    isLastSpeaker: Bool,
-    onEndMeeting: effect(String),
-    onNextSpeaker: effect(String),
-    onFinishLastSpeaker: effect(String),
-) requires {
-    slot progressHeader;
-    slot speakerRing;
-    slot speakerFooter;
-} {
-    ZStack {
-        RoundedRectangle(cornerRadius: radius.card, style: .continuous).fill(syncUp.theme.paletteFill);
-        VStack(spacing: space.standard) {
-            slot progressHeader {
+export struct RecordMeetingView: View {
+    let syncUp: SyncUp
+    let store: SyncUpsStore
+    let speakerIndex: Int
+    let isLastSpeaker: Bool
+    let onEndMeeting: (String) -> Void
+    let onNextSpeaker: (String) -> Void
+    let onFinishLastSpeaker: (String) -> Void
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: radius.card, style: .continuous).fill(syncUp.theme.paletteFill);
+            VStack(spacing: space.standard) {
                 VStack(spacing: space.gutter) {
                     MeetingProgressBar(progress: store.recordingProgress(for: syncUp), theme: syncUp.theme);
                     HStack(spacing: space.tight) {
@@ -52,18 +48,14 @@ export component RecordMeetingView(
                 }
                 .padding(.top, space.standard)
                 .padding(.horizontal, space.standard);
-            }
-            Spacer();
-            slot speakerRing {
+                Spacer();
                 SpeakerRingView(
                     speakerName: store.currentSpeaker(for: syncUp, speakerIndex: speakerIndex),
                     completedSegments: store.completedSpeakers(for: syncUp, speakerIndex: speakerIndex),
                     totalSegments: store.totalSpeakers(for: syncUp),
                     theme: syncUp.theme,
                 );
-            }
-            Spacer();
-            slot speakerFooter {
+                Spacer();
                 HStack(spacing: space.tight) {
                     when(isLastSpeaker) {
                         Text(SyncCopy.noMoreSpeakers).role(cardMeta);
@@ -82,15 +74,15 @@ export component RecordMeetingView(
                 .padding(.bottom, space.standard)
                 .padding(.horizontal, space.standard);
             }
+            .foregroundStyle(syncUp.theme.paletteInk);
         }
-        .foregroundStyle(syncUp.theme.paletteInk);
-    }
-    .padding(space.standard)
-    .navigationBarTitleDisplayMode(.inline)
-    .navigationBarBackButtonHidden(true)
-    .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-            Button(SyncCopy.endMeeting, action: onEndMeeting(syncUp.id));
+        .padding(space.standard)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(SyncCopy.endMeeting, action: onEndMeeting(syncUp.id));
+            }
         }
     }
 }

@@ -4,23 +4,18 @@ import FlightyRoles;
 import SchemaAndWorld;
 import FlightyCopy;
 
-export component AlertsProfileBar(
-    isAll: Bool,
-    onAll: effect(),
-    onCritical: effect(),
-) requires {
-    slot allButton;
-    slot criticalButton;
-} {
-    HStack(spacing: space.tight) {
-        slot allButton {
+export struct AlertsProfileBar: View {
+    let isAll: Bool
+    let onAll: () -> Void
+    let onCritical: () -> Void
+
+    var body: some View {
+        HStack(spacing: space.tight) {
             when(isAll) {
                 Button(AlertsCopy.profileAll, action: onAll).role(segmentButtonActive);
             } else {
                 Button(AlertsCopy.profileAll, action: onAll).role(segmentButtonIdle);
             }
-        }
-        slot criticalButton {
             when(isAll) {
                 Button(AlertsCopy.profileCritical, action: onCritical).role(segmentButtonIdle);
             } else {
@@ -30,10 +25,11 @@ export component AlertsProfileBar(
     }
 }
 
-export component AlertChannelRow(channel: AlertChannel, onToggle: effect(String)) requires {
-    slot rowContent;
-} {
-    slot rowContent {
+export struct AlertChannelRow: View {
+    let channel: AlertChannel
+    let onToggle: (String) -> Void
+
+    var body: some View {
         Button(action: onToggle(channel.id)) {
             HStack(spacing: space.gutter) {
                 VStack(alignment: .leading, spacing: space.xs) {
@@ -86,16 +82,13 @@ export component AlertChannelRow(channel: AlertChannel, onToggle: effect(String)
     }
 }
 
-export component CalendarSyncCard(
-    accountLabel: String,
-    statusSummary: String,
-    onSync: effect(),
-) requires {
-    slot syncSummary;
-    slot syncAction;
-} {
-    VStack(alignment: .leading, spacing: space.gutter) {
-        slot syncSummary {
+export struct CalendarSyncCard: View {
+    let accountLabel: String
+    let statusSummary: String
+    let onSync: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: space.gutter) {
             HStack(spacing: space.tight) {
                 Icon(icon.calendar).role(blueIconAccent);
                 VStack(alignment: .leading, spacing: space.xxs) {
@@ -105,23 +98,22 @@ export component CalendarSyncCard(
                 Spacer();
             }
             Text(statusSummary).role(telemetryValueGreen);
-        }
-        slot syncAction {
             Button(AlertsCopy.syncNowButton, action: onSync).role(primaryActionButton);
         }
-    }
-    .padding(space.standard)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(color.card, in: RoundedRectangle(cornerRadius: radius.card, style: .continuous))
-    .overlay {
-        RoundedRectangle(cornerRadius: radius.card, style: .continuous).strokeBorder(color.borderSubtle, lineWidth: 1);
+        .padding(space.standard)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.card, in: RoundedRectangle(cornerRadius: radius.card, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: radius.card, style: .continuous)
+                .strokeBorder(color.borderSubtle, lineWidth: 1);
+        }
     }
 }
 
-export component FlightyProBanner(onOpenPro: effect()) requires {
-    slot bannerBody;
-} {
-    slot bannerBody {
+export struct FlightyProBanner: View {
+    let onOpenPro: () -> Void
+
+    var body: some View {
         Button(action: onOpenPro) {
             VStack(alignment: .leading, spacing: space.xs) {
                 HStack(spacing: space.tight) {

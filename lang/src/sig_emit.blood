@@ -122,15 +122,12 @@ pub fn format_app_sig(modules: Vec<StebeModule>) -> str {
 
         for c in m.components {
             let kind = if c.is_sheet { "sheet" } else { "component" }
-            let slots = Vec.new<str>()
-            for s in c.required_slots { slots.push(s.text.clone()) }
-            let slot_str = if slots.is_empty() { "" } else { " slots=[${std.text.join(slots, ",")}]" }
             let events = Vec.new<str>()
             for p in c.params {
                 if !p.event_source.is_empty() { events.push("${p.name.text} from ${p.event_source};") }
             }
             let emits = if events.is_empty() { "" } else { " emits { ${std.text.join(events, " ")} }" }
-            lines.push("$kind $mn.${c.name.text}(${fmt_params(c.params)})$emits$slot_str @ $fp:${c.name.span.line}")
+            lines.push("$kind $mn.${c.name.text}(${fmt_params(c.params)})$emits @ $fp:${c.name.span.line}")
         }
 
         for f in m.flows {

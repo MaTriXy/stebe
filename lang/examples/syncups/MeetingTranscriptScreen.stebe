@@ -3,22 +3,20 @@ import DesignSystem;
 import CopyDeck;
 import SchemaAndWorld;
 
-export component MeetingTranscriptView(store: SyncUpsStore, meetingRef: SyncUpMeetingRef) requires {
-    slot attendeesList;
-    slot transcriptBody;
-} {
-    ScrollView {
-        VStack(alignment: .leading, spacing: space.tight) {
-            Divider().padding(.bottom, space.standard);
-            slot attendeesList {
+export struct MeetingTranscriptView: View {
+    let store: SyncUpsStore
+    let meetingRef: SyncUpMeetingRef
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: space.tight) {
+                Divider().padding(.bottom, space.standard);
                 Text(SyncCopy.sectionPeople).role(sectionHeading);
                 when(let syncUp = store.syncUp(id: meetingRef.syncUpId)) {
                     ForEach(syncUp.attendees) { attendee in
                         Text(attendee.name).role(rowLabel);
                     }
                 }
-            }
-            slot transcriptBody {
                 Text(SyncCopy.transcriptHeading)
                     .role(sectionHeading)
                     .padding(.top, space.standard);
@@ -26,9 +24,9 @@ export component MeetingTranscriptView(store: SyncUpsStore, meetingRef: SyncUpMe
                     Text(meeting.transcript).role(rowLabel);
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading);
         }
-        .frame(maxWidth: .infinity, alignment: .leading);
+        .padding(space.standard)
+        .navigationTitle(Text(store.meetingDate(for: meetingRef), style: .date));
     }
-    .padding(space.standard)
-    .navigationTitle(Text(store.meetingDate(for: meetingRef), style: .date));
 }

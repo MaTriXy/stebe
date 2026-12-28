@@ -31,7 +31,6 @@ pub struct DesignTable {
     radii: Map<str, u64>,
     hit_targets: Map<str, u64>,
     roles: Map<str, ResolvedRole>,
-    base_slot_menu_depth: Map<str, Map<str, u64>>,
 }
 
 pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> DesignTable fails { Problem } {
@@ -47,7 +46,6 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
     let icon_names = Set.new<str>()
     let copy_keys = Map.new<str, Set<str>>()
     let roles = Map.new<str, ResolvedRole>()
-    let base_slot_depth = Map.new<str, Map<str, u64>>()
 
     for m in modules {
         for cp in m.copies {
@@ -203,19 +201,6 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
             } else {
                 check_view_design(c.body, m, idx, env)?
             }
-            let qname = "${m.name.text}.${c.name.text}"
-            let allowed_slots = Set.new<str>()
-            for req in c.required_slots { let _ = allowed_slots.insert(req.text.clone()) }
-            check_declared_slots(c.body, allowed_slots, c.name.text)?
-            let depths = Map.new<str, u64>()
-            collect_unconditional_slots(c.body, 0, mut depths)
-            for req in c.required_slots {
-                if !depths.contains(req.text) {
-                    fail err(req.span, "E_MISSING_SLOT",
-                        "component '${c.name.text}' declares required slot '${req.text}' but does not place it unconditionally")
-                }
-            }
-            base_slot_depth.insert(move qname, move depths)
         }
     }
 
@@ -239,30 +224,6 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
             }
 
             check_view_design(v.body, m, idx, env)?
-            let .Some(qtarget) = resolve_visible_symbol(idx, m, v.target_name.text, "component", v.target_name.span)? else { continue }
-            let .Some(req_slots) = idx.component_slots.lookup(qtarget) else { continue }
-            let allowed_slots = Set.new<str>()
-            for sname in req_slots { let _ = allowed_slots.insert(sname.clone()) }
-            check_declared_slots(v.body, allowed_slots, v.name.text)?
-            let vdepths = Map.new<str, u64>()
-            collect_unconditional_slots(v.body, 0, mut vdepths)
-            let allowed_demote = Set.new<str>()
-            for d in v.demoted_slots { let _ = allowed_demote.insert(d.text.clone()) }
-
-            for sname in req_slots {
-                let .Some(vd) = vdepths.lookup(sname) else {
-                    fail err(v.name.span, "E_DROPPED_SLOT",
-                        "variant '${v.name.text}' of '${v.target_name.text}' drops required slot '$sname'")
-                }
-                if base_slot_depth.lookup(qtarget) is .Some(bmap) {
-                    if bmap.lookup(sname) is .Some(bd) {
-                        if vd > bd && !allowed_demote.contains(sname) {
-                            fail err(v.name.span, "E_DEMOTED_SLOT",
-                                "variant '${v.name.text}' buries required slot '$sname' inside a Menu; declare 'demote $sname to menu' if intentional")
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -279,32 +240,5 @@ pub fn check_design_system(modules: Vec<StebeModule>, idx: SymbolIndex) -> Desig
         type_size: move type_size, type_rank: move type_rank,
         spaces: move spaces, radii: move radii,
         hit_targets: move hit_targets, roles: move roles,
-        base_slot_menu_depth: move base_slot_depth,
-    }
-}
-
-fn collect_unconditional_slots(node: ViewNode, menu_depth: u64, mut out: Map<str, u64>) {
-    if node.kind is "when" | "unless" | "switch" { return }
-    let next_depth = if node.kind == "view" && (node.name.text == "Menu" || node.name.text == "ContextMenu") {
-        menu_depth + 1
-    } else {
-        menu_depth
-    }
-    if node.kind == "slot" {
-        if out.lookup(node.slot_name) is .Some(prev) {
-            if next_depth < prev { out.insert(node.slot_name.clone(), next_depth) }
-        } else {
-            out.insert(node.slot_name.clone(), next_depth)
-        }
-    }
-    for md in node.mods {
-        let md_depth = if md.name.text == "contextMenu" { next_depth + 1 } else { next_depth }
-        for mc in md.children { collect_unconditional_slots(mc, md_depth, mut out) }
-    }
-    for ch in node.children {
-        collect_unconditional_slots(ch, next_depth, mut out)
-    }
-    for cl in node.extra_closures {
-        for ch in cl.children { collect_unconditional_slots(ch, next_depth, mut out) }
     }
 }

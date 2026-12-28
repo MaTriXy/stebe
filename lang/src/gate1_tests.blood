@@ -83,34 +83,13 @@ component Choices(status: String) {
     assert swift.contains(".stebeTrackText(stebeTextString(status))")
 }
 
-test "gate1: catalogue bug fix rejects empty required slot and unwired effect parameter when Delete button is removed or replaced with Text" {
-    let empty_slot = r#"module EmptyDeleteSlot;
-import DesignSystem;
-export copy DelCopy { del = "Delete Reminder"; cancel = "Cancel"; done = "Done"; }
-export sheet InspectorSheet(draft: String, onSave: effect(String), onDelete: effect(String)) requires {
-    slot deleteAction;
-} {
-    VStack {
-        slot deleteAction {
-        }
-        Button(DelCopy.done, action: onSave(draft), dismiss).role(primaryCta);
-    }
-}
-"#
-    let empty_err = compile_error([("DesignSystem.stebe", base_design_module()), ("EmptyDeleteSlot.stebe", empty_slot)])
-    assert empty_err.contains("E_EMPTY_SLOT") || empty_err.contains("E_UNUSED_EFFECT")
-
-    // Replacing Delete Button with plain Text leaves slot non-empty, but E_UNUSED_EFFECT rejects unwired onDelete!
+test "gate1: rejects unwired effect parameter when Delete button is removed or replaced with Text" {
     let text_only = r#"module TextOnlyDeleteSlot;
 import DesignSystem;
 export copy DelCopy { del = "Delete Reminder"; done = "Done"; }
-export sheet InspectorSheet(draft: String, onSave: effect(String), onDelete: effect(String)) requires {
-    slot deleteAction;
-} {
+export sheet InspectorSheet(draft: String, onSave: effect(String), onDelete: effect(String)) {
     VStack {
-        slot deleteAction {
-            Text(DelCopy.del).role(cardTitle);
-        }
+        Text(DelCopy.del).role(cardTitle);
         Button(DelCopy.done, action: onSave(draft), dismiss).role(primaryCta);
     }
 }
@@ -309,12 +288,8 @@ export store DriftStore needs { Clock, Network } {
 import DesignSystem;
 import StoreDrift;
 export copy DriftCopy { title = "Home"; del = "Delete"; }
-export sheet DriftEditor(onDelete: effect(String)) requires {
-    slot deleteAction;
-} {
-    slot deleteAction {
-        Button(DriftCopy.del, action: dismiss);
-    }
+export sheet DriftEditor(onDelete: effect(String)) {
+    Button(DriftCopy.del, action: dismiss);
 }
 export flow DriftFlow(store: DriftStore) {
     state home;

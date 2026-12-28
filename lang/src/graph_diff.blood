@@ -58,15 +58,13 @@ pub fn format_text_map(project: CompiledProject, variant: str) -> str {
         out.push("  - ${m.name.text} (${m.line_count}/$limit lines) imports=[${std.text.join(imps, ", ")}]\n")
     }
 
-    out.push("\nCOMPONENTS, SHEETS & REQUIRED SLOTS\n")
+    out.push("\nCOMPONENTS & SHEETS\n")
     for m in modules {
         for c in m.components {
-            let slots = Vec.new<str>()
-            for s in c.required_slots { slots.push(s.text.clone()) }
             let vis = if c.exported { "export" } else { "priv" }
             let kind = if c.is_sheet { "sheet" } else { "component" }
             let cq = "${m.name.text}.${c.name.text}"
-            out.push("  - $cq [$vis $kind] slots=[${std.text.join(slots, ", ")}]\n")
+            out.push("  - $cq [$vis $kind]\n")
             for action in c.presentations {
                 out.push("      present ${describe_sheet_action(action)}\n")
             }
@@ -218,27 +216,16 @@ pub fn compare_projects(before: CompiledProject, after: CompiledProject) -> (str
     let report = ""
     let regressed = compare_display(before.display, after.display, mut report)
 
-    let after_comp_slots = Map.new<str, Set<str>>()
+    let after_comps = Set.new<str>()
     for m in after_mods {
-        for c in m.components {
-            let ss = Set.new<str>()
-            for s in c.required_slots { let _ = ss.insert(s.text.clone()) }
-            after_comp_slots.insert("${m.name.text}.${c.name.text}", move ss)
-        }
+        for c in m.components { let _ = after_comps.insert("${m.name.text}.${c.name.text}") }
     }
     for m in before_mods {
         for c in m.components {
             let q = "${m.name.text}.${c.name.text}"
-            let .Some(aslots) = after_comp_slots.lookup(q) else {
+            if !after_comps.contains(q) {
                 report.push("- removed component $q\n")
                 regressed = true
-                continue
-            }
-            for s in c.required_slots {
-                if !aslots.contains(s.text) {
-                    report.push("- dropped required slot '${s.text}' from component $q\n")
-                    regressed = true
-                }
             }
         }
     }
@@ -315,7 +302,7 @@ pub fn compare_projects(before: CompiledProject, after: CompiledProject) -> (str
     if compare_flow_sessions(before_mods, after_mods, mut report) { regressed = true }
 
     if report.is_empty() {
-        report.push("No structural regressions detected across modules, slots, flows, or visual roles.\n")
+        report.push("No structural regressions detected across modules, components, flows, or visual roles.\n")
     }
     (move report, regressed)
 }

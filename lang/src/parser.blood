@@ -179,14 +179,10 @@ priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) ->
         p.parse_component_events(mut params)?
         p.collect_value_refs = true
     }
-    let slots = Vec.new<Token>()
     if p.eat("requires") {
-        p.expect("{")?
-        while !p.eat("}") {
-            p.expect("slot")?
-            slots.push(p.expect_ident()?)
-            p.expect_semi()?
-        }
+        fail err_fix(p.tokens[p.pos - 1].span, "E_OLD_SYNTAX",
+            "legacy 'requires { slot ... }' declaration has been removed",
+            "write SwiftUI views directly using `struct Name: View` without slot wrappers")
     }
     p.expect("{")?
     let locals = Vec.new<LocalVarDecl>()
@@ -213,7 +209,7 @@ priv fn Parser.parse_component(mut p: Parser, exported: bool, is_sheet: bool) ->
     ComponentDecl {
         presentations: move children, environment: move environment,
         exported, is_sheet, name: move name, params: move params,
-        locals: move locals, required_slots: move slots, value_refs: p.take_value_refs(), body: move body,
+        locals: move locals, value_refs: p.take_value_refs(), body: move body,
     }
 }
 
@@ -221,16 +217,10 @@ priv fn Parser.parse_variant(mut p: Parser, exported: bool) -> VariantDecl fails
     let name = p.expect_ident()?
     p.expect("of")?
     let target = p.expect_ident()?
-    let demoted = Vec.new<Token>()
-    while p.eat("demote") {
-        demoted.push(p.expect_ident()?)
-        p.expect("to")?
-        p.expect("menu")?
-    }
     p.expect("{")?
     let dummy = Token { kind: TokenKind.Ident, text: "", span: name.span.clone() }
     let empty_view = ViewNode {
-        kind: "view", name: dummy.clone(), slot_name: "", let_name: "", let_expr: "", loop_item: "", loop_source: "",
+        kind: "view", name: dummy.clone(), let_name: "", let_expr: "", loop_item: "", loop_source: "",
         peer_collection: "", peer_axis: "fillRow", peer_role: dummy.clone(), peer_action: dummy.clone(),
         args: Vec.new<ViewArg>(), children: Vec.new<ViewNode>(), else_children: Vec.new<ViewNode>(),
         extra_closures: Vec.new<NamedClosure>(), mods: Vec.new<ModifierCall>(), has_block: false,
@@ -247,7 +237,7 @@ priv fn Parser.parse_variant(mut p: Parser, exported: bool) -> VariantDecl fails
         }
         return VariantDecl {
             exported, name: move name, target_name: move target, is_flow_variant: true,
-            demoted_slots: move demoted, body: move empty_view, flow_views: move fviews,
+            body: move empty_view, flow_views: move fviews,
         }
     }
     p.collect_value_refs = true
@@ -255,7 +245,7 @@ priv fn Parser.parse_variant(mut p: Parser, exported: bool) -> VariantDecl fails
     p.expect("}")?
     VariantDecl {
         exported, name: move name, target_name: move target, is_flow_variant: false,
-        demoted_slots: move demoted, value_refs: p.take_value_refs(), body: move body, flow_views: Vec.new<StateViewDecl>(),
+        value_refs: p.take_value_refs(), body: move body, flow_views: Vec.new<StateViewDecl>(),
     }
 }
 

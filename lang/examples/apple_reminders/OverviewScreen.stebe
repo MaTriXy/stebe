@@ -5,28 +5,25 @@ import SchemaAndWorld;
 import SmartListTile;
 import StatusViews;
 
-export component RemindersOverviewContent(
-    store: RemindersStore,
-    onOpenToday: effect(),
-    onOpenScheduled: effect(),
-    onOpenAll: effect(),
-    onOpenFlagged: effect(),
-    onOpenCompleted: effect(),
-    onOpenCustomList: effect(String),
-    onNewReminder: effect(String),
-    onAddList: effect(),
-    onToggleEditing: effect(),
-    onDeleteList: effect(String),
-) requires {
-    slot smartListsGrid;
-    slot userListsSection;
-} {
-    ScrollView {
-        VStack(alignment: .leading, spacing: space.section) {
-            when(let saveErr = store.persistenceErrorMessage) {
-                RemindersSaveErrorBanner(message: saveErr);
-            }
-            slot smartListsGrid {
+export struct RemindersOverviewContent: View {
+    let store: RemindersStore
+    let onOpenToday: () -> Void
+    let onOpenScheduled: () -> Void
+    let onOpenAll: () -> Void
+    let onOpenFlagged: () -> Void
+    let onOpenCompleted: () -> Void
+    let onOpenCustomList: (String) -> Void
+    let onNewReminder: (String) -> Void
+    let onAddList: () -> Void
+    let onToggleEditing: () -> Void
+    let onDeleteList: (String) -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: space.section) {
+                when(let saveErr = store.persistenceErrorMessage) {
+                    RemindersSaveErrorBanner(message: saveErr);
+                }
                 LazyVGrid(columns: 2, spacing: space.gutter) {
                     Button(action: onOpenToday) {
                         SmartListTile(
@@ -79,8 +76,6 @@ export component RemindersOverviewContent(
                     }
                     .buttonStyle(.plain);
                 }
-            }
-            slot userListsSection {
                 VStack(alignment: .leading, spacing: space.tight) {
                     Text(RemindersCopy.myListsHeader).role(sectionHeading);
                     VStack(spacing: space.xxs) {
@@ -108,33 +103,33 @@ export component RemindersOverviewContent(
                     .background(color.card, in: RoundedRectangle(cornerRadius: radius.smartTile, style: .continuous));
                 }
             }
+            .padding(.horizontal, space.standard)
+            .padding(.vertical, space.tight);
         }
-        .padding(.horizontal, space.standard)
-        .padding(.vertical, space.tight);
-    }
-    .background(color.ground)
-    .navigationBarTitleDisplayMode(.inline)
-    .safeAreaInset(edge: .bottom) {
-        HStack {
-            Spacer();
-            Button(action: onNewReminder(store.defaultListId)) { Icon(icon.plus).role(floatingAddButton); }
-            .buttonStyle(.glassProminent)
-            .buttonBorderShape(.circle)
-            .tint(color.fabBlue)
-            .accessibilityLabel(RemindersCopy.newReminder);
+        .background(color.ground)
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                Spacer();
+                Button(action: onNewReminder(store.defaultListId)) { Icon(icon.plus).role(floatingAddButton); }
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.circle)
+                .tint(color.fabBlue)
+                .accessibilityLabel(RemindersCopy.newReminder);
+            }
+            .padding(.horizontal, space.standard)
+            .padding(.bottom, space.tight);
         }
-        .padding(.horizontal, space.standard)
-        .padding(.bottom, space.tight);
-    }
-    .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
-            Button(action: onAddList) { Label(RemindersCopy.addList, icon: icon.addList); }
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-            when(store.isEditingLists) {
-                Button(RemindersCopy.doneLabel, action: onToggleEditing);
-            } else {
-                Button(RemindersCopy.editLabel, action: onToggleEditing);
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: onAddList) { Label(RemindersCopy.addList, icon: icon.addList); }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                when(store.isEditingLists) {
+                    Button(RemindersCopy.doneLabel, action: onToggleEditing);
+                } else {
+                    Button(RemindersCopy.editLabel, action: onToggleEditing);
+                }
             }
         }
     }
