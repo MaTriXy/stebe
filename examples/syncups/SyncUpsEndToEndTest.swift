@@ -68,15 +68,15 @@ struct SyncUpsEndToEndRunner {
         expect(transcript.machine.didReturn, "Expected transcript flow to set didReturn")
         expect(detail.machine.navigationPath.isEmpty, "Expected ReturnToList onReturn to pop detail.navigationPath")
 
-        // 5. Real meeting recording on "eng": speech permission -> push recording -> advanceSpeaker -> endMeeting alert (Resume, then Save and End) -> saves & pops!
+        // 5. Real meeting recording on "eng": 1-tap StartMeeting pushes recording -> speech permission -> startRecording -> advanceSpeaker -> endMeeting alert (Resume, then Save and End) -> saves & pops!
         detail.dispatch(.startMeeting)
-        await detail.waitForIdle()
-        expect(detail.machine.phase == .readyToRecord, "Expected .readyToRecord after authorized speech permission")
-        detail.dispatch(.startRecording)
         guard let recRoute = detail.machine.navigationPath.last,
               case .syncUpsRecordingFlow(let recording) = detail.makeChildRuntime(for: recRoute) else {
             fail("Expected detail.navigationPath to push SyncUpsRecordingFlow for 'eng'")
         }
+        expect(recording.machine.phase == .checkingSpeech, "Expected initial .checkingSpeech phase")
+        await recording.runOnEnter()
+        expect(recording.machine.phase == .recording, "Expected .recording after authorized speech permission")
         await recording.runOnEnter()
         expect(previewStore.recordingSpeakerIndex(syncUpId: "eng") == 0, "Expected speaker index 0 initially")
         recording.dispatch(.nextSpeaker)
@@ -191,10 +191,14 @@ struct SyncUpsEndToEndRunner {
             fail("Expected detail route on failing root")
         }
         failDetail.dispatch(.startMeeting)
-        await failDetail.waitForIdle()
-        expect(failDetail.machine.phase == .speechDenied, "Expected .speechDenied on thrown .denied speech permission")
-        failDetail.dispatch(.cancelSpeech)
-        expect(failDetail.machine.phase == .detail, "Expected cancelSpeech to recover to .detail")
+        guard let failRecRoute = failDetail.machine.navigationPath.last,
+              case .syncUpsRecordingFlow(let failRec) = failDetail.makeChildRuntime(for: failRecRoute) else {
+            fail("Expected failing detail to push recording flow")
+        }
+        await failRec.runOnEnter()
+        expect(failRec.machine.phase == .speechDenied, "Expected .speechDenied on thrown .denied speech permission")
+        failRec.dispatch(.cancelSpeech)
+        expect(failDetail.machine.navigationPath.isEmpty, "Expected cancelSpeech to pop back to .detail")
 
         print("PASS: SyncUps root-driven end-to-end execution verified")
     }

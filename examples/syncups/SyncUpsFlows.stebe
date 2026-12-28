@@ -45,19 +45,12 @@ export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
     }
 }
 
-/// Detail screenflow for one sync-up with speech permission, editing, and delete alerts.
+/// Detail screenflow for one sync-up with meetings, attendees, editing, recording, and delete alerts.
 export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
     initial state detail;
-    state readyToRecord;
-    state speechDenied;
-    state speechRestricted;
     at detail {
         show SyncUpsDetailView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), meetings: SyncUpsStore.meetings(syncUpId: syncUpId)) {
-            StartMeeting -> call SyncUpsStore.requestSpeechPermission() {
-                Ok -> become readyToRecord;
-                Err(.denied) -> become speechDenied;
-                Err(.restricted) -> become speechRestricted;
-            };
+            StartMeeting -> push SyncUpsRecordingFlow(syncUpId: syncUpId);
             EditSyncUp -> present sheet SyncUpEditorFlow(syncUpId: syncUpId) {
                 cancel -> stay;
             };
@@ -69,28 +62,6 @@ export screenflow SyncUpsDetailFlow(syncUpId: String) needs { SyncUpsStore } {
             DeleteMeeting(meetingId) -> present alert SyncUpsDeleteMeetingAlertFlow(meetingId: meetingId) {
                 cancel -> stay;
             };
-        }
-    }
-    at readyToRecord {
-        show SyncUpsReadyToRecordView() {
-            StartRecording -> push SyncUpsRecordingFlow(syncUpId: syncUpId);
-            CancelStart -> become detail;
-        }
-    }
-    at speechDenied {
-        show SyncUpsSpeechDeniedView() {
-            ContinueWithoutSpeech -> push SyncUpsRecordingFlow(syncUpId: syncUpId);
-            OpenSettings -> call SyncUpsStore.openSettings() {
-                Ok -> become detail;
-                Err(.unavailable) -> stay;
-            };
-            CancelSpeech -> become detail;
-        }
-    }
-    at speechRestricted {
-        show SyncUpsSpeechRestrictedView() {
-            ContinueWithoutSpeech -> push SyncUpsRecordingFlow(syncUpId: syncUpId);
-            CancelSpeech -> become detail;
         }
     }
 }
@@ -125,14 +96,26 @@ export screenflow SyncUpEditorFlow(syncUpId: String) needs { SyncUpsStore } {
     }
 }
 
-/// Active meeting recording screenflow with live timer and end-meeting confirmation alert.
+/// Active meeting recording screenflow with speech permission check, live timer, and end-meeting alert.
 export screenflow SyncUpsRecordingFlow(syncUpId: String) needs { SyncUpsStore, MeetingClock } {
-    initial state recording;
+    initial state checkingSpeech;
+    state recording;
+    state speechDenied;
+    state speechRestricted;
     state orphaned;
+    on enter checkingSpeech -> call SyncUpsStore.requestSpeechPermission() {
+        Ok -> become recording;
+        Err(.denied) -> become speechDenied;
+        Err(.restricted) -> become speechRestricted;
+    };
     on enter recording -> call SyncUpsStore.startRecording(syncUpId: syncUpId) {
         Ok -> stay;
         Err(.teamRemoved) -> become orphaned;
     };
+    at checkingSpeech {
+        show SyncUpsLoadingView() {
+        }
+    }
     at recording {
         show SyncUpsMeetingView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), startedEpochSeconds: SyncUpsStore.recordingStartedEpochSeconds(syncUpId: syncUpId), elapsedSeconds: SyncUpsStore.recordingElapsedSeconds(syncUpId: syncUpId), remainingSeconds: SyncUpsStore.recordingRemainingSeconds(syncUpId: syncUpId), speakerIndex: SyncUpsStore.recordingSpeakerIndex(syncUpId: syncUpId), speakerTotal: SyncUpsStore.recordingSpeakerTotal(syncUpId: syncUpId), hasMoreSpeakers: SyncUpsStore.recordingHasMoreSpeakers(syncUpId: syncUpId)) {
             EndMeeting -> present alert SyncUpsEndMeetingAlertFlow(syncUpId: syncUpId) {
@@ -143,6 +126,22 @@ export screenflow SyncUpsRecordingFlow(syncUpId: String) needs { SyncUpsStore, M
                 Ok -> stay;
                 Err(.teamRemoved) -> become orphaned;
             };
+        }
+    }
+    at speechDenied {
+        show SyncUpsSpeechDeniedView() {
+            ContinueWithoutSpeech -> become recording;
+            OpenSettings -> call SyncUpsStore.openSettings() {
+                Ok -> pop;
+                Err(.unavailable) -> stay;
+            };
+            CancelSpeech -> pop;
+        }
+    }
+    at speechRestricted {
+        show SyncUpsSpeechRestrictedView() {
+            ContinueWithoutSpeech -> become recording;
+            CancelSpeech -> pop;
         }
     }
     at orphaned {
