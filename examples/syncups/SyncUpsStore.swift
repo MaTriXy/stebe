@@ -108,6 +108,15 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         max(syncUp(syncUpId: syncUpId).attendees.count, 1)
     }
 
+    public func recordingSpeakerName(syncUpId: Id<SyncUp>) -> String {
+        let attendees = syncUp(syncUpId: syncUpId).attendees
+        let idx = recordingSpeakerIndex(syncUpId: syncUpId)
+        if idx >= 0 && idx < attendees.count {
+            return attendees[idx].name
+        }
+        return attendees.first?.name ?? ""
+    }
+
     public func recordingHasMoreSpeakers(syncUpId: Id<SyncUp>) -> Bool {
         recordingSpeakerIndex(syncUpId: syncUpId) + 1 < recordingSpeakerTotal(syncUpId: syncUpId)
     }

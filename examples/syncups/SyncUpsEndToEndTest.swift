@@ -27,7 +27,7 @@ struct SyncUpsEndToEndRunner {
         expect(previewStore.syncUps.isEmpty, "Store must not be pre-populated before on enter load()")
         await root.runOnEnter()
         expect(root.machine.phase == .ready, "Expected .ready after on enter load(), got \(root.machine.phase)")
-        expect(previewStore.syncUps.count == 2, "Expected 2 seeded sync-ups from default_syncups.textproto")
+        expect(previewStore.syncUps.count == 3, "Expected 3 seeded sync-ups from default_syncups.textproto")
         expect(previewStore.syncUp(syncUpId: Id<SyncUp>(rawValue: "design")).title == "Design", "Expected second seeded sync-up 'Design'")
 
         // 2. Edit the SECOND record ("design") in place from root via parent -> modal wiring + double-tap guard!
@@ -53,7 +53,7 @@ struct SyncUpsEndToEndRunner {
         await editFlow.waitForIdle()
         expect(editFlow.machine.didReturn, "Expected editor flow to return on save")
         expect(root.machine.activeModal == nil, "Expected parent modal dismissed automatically via onReturn")
-        expect(previewStore.syncUps.count == 2, "Expected in-place edit + double-tap guard to keep exactly 2 records (no duplicate!)")
+        expect(previewStore.syncUps.count == 3, "Expected in-place edit + double-tap guard to keep exactly 3 records (no duplicate!)")
         expect(previewStore.syncUp(syncUpId: Id<SyncUp>(rawValue: "design")).title == "Design Critique", "Expected updated title in place")
 
         // 3. Push Detail for "eng" from root via parent -> child wiring

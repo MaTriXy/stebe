@@ -190,6 +190,7 @@ public final class InMemorySyncUpsStore: SyncUpsStore {
     public func recordingRemainingSeconds(syncUpId: Id<SyncUp>) -> Int { backing.recordingRemainingSeconds(syncUpId: syncUpId) }
     public func recordingSpeakerIndex(syncUpId: Id<SyncUp>) -> Int { backing.recordingSpeakerIndex(syncUpId: syncUpId) }
     public func recordingSpeakerTotal(syncUpId: Id<SyncUp>) -> Int { backing.recordingSpeakerTotal(syncUpId: syncUpId) }
+    public func recordingSpeakerName(syncUpId: Id<SyncUp>) -> String { backing.recordingSpeakerName(syncUpId: syncUpId) }
     public func recordingHasMoreSpeakers(syncUpId: Id<SyncUp>) -> Bool { backing.recordingHasMoreSpeakers(syncUpId: syncUpId) }
     public func meetings(syncUpId: Id<SyncUp>) -> [Meeting] { backing.meetings(syncUpId: syncUpId) }
     public func meeting(meetingId: Id<Meeting>) -> Meeting { backing.meeting(meetingId: meetingId) }
@@ -232,6 +233,7 @@ public final class FailingSyncUpsStore: SyncUpsStore {
     public func recordingRemainingSeconds(syncUpId: Id<SyncUp>) -> Int { backing.recordingRemainingSeconds(syncUpId: syncUpId) }
     public func recordingSpeakerIndex(syncUpId: Id<SyncUp>) -> Int { backing.recordingSpeakerIndex(syncUpId: syncUpId) }
     public func recordingSpeakerTotal(syncUpId: Id<SyncUp>) -> Int { backing.recordingSpeakerTotal(syncUpId: syncUpId) }
+    public func recordingSpeakerName(syncUpId: Id<SyncUp>) -> String { backing.recordingSpeakerName(syncUpId: syncUpId) }
     public func recordingHasMoreSpeakers(syncUpId: Id<SyncUp>) -> Bool { backing.recordingHasMoreSpeakers(syncUpId: syncUpId) }
     public func meetings(syncUpId: Id<SyncUp>) -> [Meeting] { backing.meetings(syncUpId: syncUpId) }
     public func meeting(meetingId: Id<Meeting>) -> Meeting { backing.meeting(meetingId: meetingId) }

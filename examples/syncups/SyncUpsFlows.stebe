@@ -26,11 +26,6 @@ export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
             EditSyncUp(syncUpId) -> present sheet SyncUpEditorFlow(syncUpId: syncUpId) {
                 cancel -> stay;
             };
-            RefreshSyncUps -> call SyncUpsStore.refresh() {
-                Ok -> stay;
-                Err(.offline) -> become loadError;
-                Err(.timeout) -> become loadError;
-            };
         }
     }
     at loadError {
@@ -125,11 +120,11 @@ export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStor
         Err(.teamRemoved) -> become orphaned;
     };
     at checkingSpeech {
-        show SyncUpsLoadingView() {
+        show SyncUpsAuthorizingSpeechView() {
         }
     }
     at recording {
-        show SyncUpsMeetingView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), startedEpochSeconds: SyncUpsStore.recordingStartedEpochSeconds(syncUpId: syncUpId), elapsedSeconds: SyncUpsStore.recordingElapsedSeconds(syncUpId: syncUpId), remainingSeconds: SyncUpsStore.recordingRemainingSeconds(syncUpId: syncUpId), speakerIndex: SyncUpsStore.recordingSpeakerIndex(syncUpId: syncUpId), speakerTotal: SyncUpsStore.recordingSpeakerTotal(syncUpId: syncUpId), hasMoreSpeakers: SyncUpsStore.recordingHasMoreSpeakers(syncUpId: syncUpId)) {
+        show SyncUpsMeetingView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), startedEpochSeconds: SyncUpsStore.recordingStartedEpochSeconds(syncUpId: syncUpId), elapsedSeconds: SyncUpsStore.recordingElapsedSeconds(syncUpId: syncUpId), remainingSeconds: SyncUpsStore.recordingRemainingSeconds(syncUpId: syncUpId), speakerIndex: SyncUpsStore.recordingSpeakerIndex(syncUpId: syncUpId), speakerTotal: SyncUpsStore.recordingSpeakerTotal(syncUpId: syncUpId), speakerName: SyncUpsStore.recordingSpeakerName(syncUpId: syncUpId), hasMoreSpeakers: SyncUpsStore.recordingHasMoreSpeakers(syncUpId: syncUpId)) {
             EndMeeting -> present alert SyncUpsEndMeetingAlertFlow(syncUpId: syncUpId) {
                 Ok -> pop;
                 cancel -> stay;

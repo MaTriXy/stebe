@@ -142,15 +142,32 @@ fn check_hidden_actions_in_view(v: stebe.core.ViewDecl, spans: stebe.core.SpanTa
     let direct_events = Set.new<str>()
     let hidden_events: Vec<(str, stebe.core.SpanId)> = []
     collect_action_visibility(v.body, false, mut direct_events, mut hidden_events)
+    let event_collection = Map.new<str, str>()
+    for ev in v.emits {
+        if ev.from_collection is .Some(coll) {
+            event_collection.insert(ev.name.clone(), coll.clone())
+        }
+    }
+    let collections_with_direct = Set.new<str>()
+    for ev in v.emits {
+        if direct_events.contains(ev.name) {
+            if ev.from_collection is .Some(coll) {
+                let _ = collections_with_direct.insert(coll.clone())
+            }
+        }
+    }
     for pair in hidden_events {
         let (ev_name, sp) = pair
-        if !direct_events.contains(ev_name) {
-            sink.push(
-                stebe.core.DiagnosticCode.HiddenPrimaryAction,
-                spans.get(sp),
-                "Action `${ev_name}` in `${v.name}` is reachable only inside swipeActions or contextMenu.",
-            )
+        if direct_events.contains(ev_name) { continue }
+        // Standard iOS secondary swipe actions on a row that already exposes a direct primary action are intentional.
+        if event_collection.lookup(ev_name) is .Some(coll) {
+            if collections_with_direct.contains(coll) { continue }
         }
+        sink.push(
+            stebe.core.DiagnosticCode.HiddenPrimaryAction,
+            spans.get(sp),
+            "Action `${ev_name}` in `${v.name}` is reachable only inside swipeActions or contextMenu.",
+        )
     }
 }
 
@@ -162,7 +179,7 @@ fn collect_action_visibility(
 ) {
     for node in nodes {
         match node {
-            stebe.core.ViewExpr.Control { emits_event, children, modifiers, span, .. } => {
+            stebe.core.ViewExpr.Control { emits_event, children, extra_closures, modifiers, span, .. } => {
                 if emits_event is .Some(ev) {
                     if in_hidden {
                         hidden_events.push((ev.clone(), span))
@@ -175,6 +192,9 @@ fn collect_action_visibility(
                     collect_action_visibility(m.children, mod_hidden, mut direct_events, mut hidden_events)
                 }
                 collect_action_visibility(children, in_hidden, mut direct_events, mut hidden_events)
+                for ec in extra_closures {
+                    collect_action_visibility(ec.children, in_hidden, mut direct_events, mut hidden_events)
+                }
             },
             stebe.core.ViewExpr.If { then_branch, else_branch, .. } => {
                 collect_action_visibility(then_branch, in_hidden, mut direct_events, mut hidden_events)

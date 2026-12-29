@@ -890,15 +890,19 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
             let _ = p.eat(TokenKind.RBrace)
         }
     }
-    // Optional SwiftUI multiple trailing closures (e.g. `footer: { ... }`, `actions: { ... }`)
-    while p.peek().kind == TokenKind.Ident {
+    // Optional SwiftUI multiple trailing closures (e.g. `description: { ... }`, `actions: { ... }`, `icon: { ... }`, `footer: { ... }`)
+    let extra_closures: Vec<NamedViewClosure> = []
+    while p.peek().kind.is_contextual_ident() {
         let saved = p.pos
-        let _ = p.bump()
+        let ltok = p.bump()
+        let lbl = token_text(p.source, ltok)
         if p.eat(TokenKind.Colon) && p.peek().kind == TokenKind.LBrace {
             let extra = p.parse_view_block(mut spans, mut sink)
-            for child in extra {
-                children.push(child.clone())
-            }
+            extra_closures.push(NamedViewClosure {
+                label: lbl,
+                children: extra,
+                span: p.span_of(ltok.start, p.last_end, mut spans),
+            })
         } else {
             p.pos = saved
             break
@@ -949,6 +953,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         raw_closure_body: raw_closure_body,
         raw_action_body: raw_action_body,
         children: children,
+        extra_closures: extra_closures,
         modifiers: modifiers,
         span: p.span_of(name_tok.start, p.peek().start, mut spans),
     }

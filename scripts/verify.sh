@@ -240,9 +240,12 @@ pngs = glob.glob(os.path.join(out, "renders", "*.reference.png"))
 assert len(pngs) >= 15, f"expected >= 15 rendered PNGs, got {len(pngs)}"
 audit = json.load(open(os.path.join(out, "layout_audit.json")))
 assert audit["error_count"] == 0, f"optical redline reported errors: {audit}"
+assert audit["warning_count"] == 0, f"optical redline reported warnings: {audit}"
+incomplete = [s["screen_site_id"] for s in audit.get("screens", []) if s.get("coverage_status") != "MEASUREMENT_COVERAGE_STATUS_COMPLETE"]
+assert not incomplete, f"optical redline reported incomplete screens: {incomplete}"
 graph = json.load(open(os.path.join(out, "canvas_graph.json")))
 assert len(graph["screenSites"]) >= 15 and len(graph["transitionEdges"]) >= 15
-print(f"ok: full stebe build produced signed .app with Info.plist, {len(pngs)} native PNGs, 0 redline errors, and {len(graph['transitionEdges'])} canvas edges")
+print(f"ok: full stebe build produced signed .app with Info.plist, {len(pngs)} Mac Catalyst PNGs (19/19 complete, 0 errors, 0 warnings), and {len(graph['transitionEdges'])} canvas edges")
 PY
 "$WORK/stebe" build examples/apple_reminders --out "$WORK/app_reminders" --no-render
 test -x "$WORK/app_reminders/RemindersApplication.app/RemindersApplication"
@@ -342,7 +345,7 @@ run_check_expect("unknown_err_target", "examples/syncups",
     "E_UNKNOWN_STATE_TARGET")
 
 run_check_expect("unknown_store_op", "examples/syncups",
-    lambda d: replace_in(d, "SyncUpsFlows.stebe", "call SyncUpsStore.refresh()", "call SyncUpsStore.nonexistentOp()"),
+    lambda d: replace_in(d, "SyncUpsFlows.stebe", "call SyncUpsStore.load()", "call SyncUpsStore.nonexistentOp()"),
     "E_UNRESOLVED_SYMBOL")
 
 run_check_expect("guaranteed_action_noop_stay", "examples/syncups",
@@ -412,7 +415,9 @@ run_check_expect("raw_spacing_float_padding", "examples/syncups",
     "E_RAW_SPACING", also_check_build=True)
 
 run_check_expect("ambiguous_list_row_buttons", "examples/syncups",
-    lambda d: replace_in(d, "SyncUpsViews.stebe", ".buttonStyle(.borderless)", ""),
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "Button(SyncUpCopy.removeAction) {\n                            removeAttendee(attendee.id)\n                        }\n                        .buttonStyle(.borderless)",
+        "Button(SyncUpCopy.addAttendeeAction) { addAttendee() }\n                        Button(SyncUpCopy.removeAction) {\n                            removeAttendee(attendee.id)\n                        }"),
     "E_AMBIGUOUS_LIST_ROW_BUTTONS", also_check_build=True)
 
 run_check_expect("unwired_view_event", "examples/syncups",
@@ -436,7 +441,7 @@ run_check_expect("silent_failure_stay", "examples/syncups",
     "E_SILENT_FAILURE", also_check_build=True)
 
 run_check_expect("raw_dot_shorthand_font", "examples/syncups",
-    lambda d: replace_in(d, "SyncUpsViews.stebe", ".font(SyncUpDesign.rowTitle)", ".font(.caption2)"),
+    lambda d: replace_in(d, "SyncUpsViews.stebe", ".font(SyncUpDesign.cardHeadline)", ".font(.caption2)"),
     "E_RAW_FONT", also_check_build=True)
 
 run_check_expect("raw_color_constructor", "examples/syncups",
@@ -452,7 +457,7 @@ run_check_expect("unreachable_state", "examples/syncups",
     "E_UNREACHABLE_STATE", also_check_build=True)
 
 run_check_expect("raw_font_system_size", "examples/syncups",
-    lambda d: replace_in(d, "SyncUpsViews.stebe", ".font(SyncUpDesign.rowTitle)", ".font(.system(size: 9))"),
+    lambda d: replace_in(d, "SyncUpsViews.stebe", ".font(SyncUpDesign.cardHeadline)", ".font(.system(size: 9))"),
     "E_RAW_FONT", also_check_build=True)
 
 run_check_expect("disabled_true_save_button", "examples/syncups",

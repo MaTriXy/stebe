@@ -21,9 +21,14 @@ pub fn walk_view_exprs(nodes: [ViewExpr], on_node: |ViewExpr| -> ()) {
 pub fn walk_view_expr(node: ViewExpr, on_node: |ViewExpr| -> ()) {
     on_node(node)
     match node {
-        ViewExpr.Control { children, modifiers, .. } => {
+        ViewExpr.Control { children, extra_closures, modifiers, .. } => {
             for child in children {
                 walk_view_expr(child, on_node)
+            }
+            for ec in extra_closures {
+                for child in ec.children {
+                    walk_view_expr(child, on_node)
+                }
             }
             for m in modifiers {
                 for mc in m.children {
@@ -89,7 +94,7 @@ fn modifier_is_statically_disabled(m: ViewModifierCall) -> bool {
 
 fn collect_summary_node(node: ViewExpr, mut summary: ViewWalkSummary) {
     match node {
-        ViewExpr.Control { name, args, emits_event, children, modifiers, .. } => {
+        ViewExpr.Control { name, args, emits_event, children, extra_closures, modifiers, .. } => {
             summary.control_count = summary.control_count + 1u64
             if !summary.control_names.contains(name) {
                 summary.control_names.push(name.clone())
@@ -116,6 +121,9 @@ fn collect_summary_node(node: ViewExpr, mut summary: ViewWalkSummary) {
                 collect_summary_list(m.children, mut summary)
             }
             collect_summary_list(children, mut summary)
+            for ec in extra_closures {
+                collect_summary_list(ec.children, mut summary)
+            }
         },
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
             collect_value_holes(condition, mut summary)

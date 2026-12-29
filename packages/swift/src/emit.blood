@@ -155,7 +155,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                 modifiers: out_mods,
             }
         },
-        stebe.core.ViewExpr.Control { id, name, args, has_parens, emits_event, closure_params, raw_closure_body, raw_action_body, children, modifiers, .. } => {
+        stebe.core.ViewExpr.Control { id, name, args, has_parens, emits_event, closure_params, raw_closure_body, raw_action_body, children, extra_closures, modifiers, .. } => {
             let out_args: Vec<ArgIr> = []
             let emit_expr: Option<ExprIr> = .None
             let purpose_expr: Option<ExprIr> = .None
@@ -210,6 +210,13 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                     children: lower_view_nodes(view_name, m.children, mut hole_count),
                 })
             }
+            let out_extra_closures: Vec<NamedNodeClosureIr> = []
+            for ec in extra_closures {
+                out_extra_closures.push(NamedNodeClosureIr {
+                    label: ec.label.clone(),
+                    children: lower_view_nodes(view_name, ec.children, mut hole_count),
+                })
+            }
             let sem_id = "${view_name}.${name}#${id.raw}"
             NodeIr.Call {
                 semantic_id: .Some(sem_id),
@@ -220,6 +227,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                 raw_closure_body: raw_closure_body.clone(),
                 raw_action_body: raw_action_body.clone(),
                 children: lower_view_nodes(view_name, children, mut hole_count),
+                extra_closures: out_extra_closures,
                 modifiers: out_mods,
             }
         },
@@ -1420,10 +1428,28 @@ public extension View {
         modifier(StebeInputPurposeModifier(purpose: purpose))
     }
 
+    #if os(iOS)
+    func stebeNavigationBarTitleDisplayMode(_ mode: NavigationBarItem.TitleDisplayMode) -> some View {
+        navigationBarTitleDisplayMode(mode)
+    }
+    #else
+    func stebeNavigationBarTitleDisplayMode(_ mode: StebeTitleDisplayMode) -> some View {
+        self
+    }
+    #endif
+
     func viewstyle<Style: ViewModifier>(_ style: Style) -> some View {
         modifier(style)
     }
 }
+
+#if !os(iOS)
+public enum StebeTitleDisplayMode: Sendable {
+    case automatic
+    case inline
+    case large
+}
+#endif
 "#
 }
 
@@ -1685,7 +1711,11 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
             for m in modifiers {
                 push_swift_indent(mut out, depth + 1u32)
                 out.push_byte(46u8)
-                out.push_str(swift_ident(m.name))
+                if m.name == "navigationBarTitleDisplayMode" {
+                    out.push_str("stebeNavigationBarTitleDisplayMode")
+                } else {
+                    out.push_str(swift_ident(m.name))
+                }
                 if m.args.len() > 0u64 {
                     render_modifier_args(m.args, m.name, copy_decks, mut out)
                 } else if m.has_parens {
@@ -1704,7 +1734,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                 out.push_byte(10u8)
             }
         },
-        NodeIr.Call { semantic_id, name, args, has_parens, closure_params, raw_closure_body, raw_action_body, children, modifiers } => {
+        NodeIr.Call { semantic_id, name, args, has_parens, closure_params, raw_closure_body, raw_action_body, children, extra_closures, modifiers } => {
             let handled_button = false
             if name == "Button" {
                 let action_expr: Option<ExprIr> = .None
@@ -1845,12 +1875,24 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                     push_swift_indent(mut out, depth)
                     out.push_byte(125u8)
                 }
+                for ec in extra_closures {
+                    out.push_byte(32u8)
+                    out.push_str(swift_ident(ec.label))
+                    out.push_str(": {\n")
+                    for c in ec.children { render_swift_node(c, depth + 1u32, copy_decks, mut out) }
+                    push_swift_indent(mut out, depth)
+                    out.push_byte(125u8)
+                }
             }
             out.push_byte(10u8)
             for m in modifiers {
                 push_swift_indent(mut out, depth + 1u32)
                 out.push_byte(46u8)
-                out.push_str(swift_ident(m.name))
+                if m.name == "navigationBarTitleDisplayMode" {
+                    out.push_str("stebeNavigationBarTitleDisplayMode")
+                } else {
+                    out.push_str(swift_ident(m.name))
+                }
                 if m.args.len() > 0u64 {
                     render_modifier_args(m.args, m.name, copy_decks, mut out)
                 } else if m.has_parens {
@@ -1874,19 +1916,30 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
             let skip_anchor = has_tag_mod
                 || name == "ToolbarItem" || name == "ToolbarItemGroup" || name == "Tab" || name == "TableColumn"
                 || name == "Section" || name == "Spacer" || name == "Form" || name == "List" || name == "Group"
-                || name == "Picker" || name == "Divider"
+                || name == "Divider"
             if !skip_anchor {
-                if (name == "Text" || name == "Button") && args.len() > 0u64 && args[0].label.is_none() {
-                    if args[0].expr is ExprIr.Member { segments } {
-                        if segments.len() == 2u64 && copy_deck_contains(copy_decks, segments[0]) {
-                            let ckey = "${segments[0]}.${segments[1]}"
-                            push_swift_indent(mut out, depth + 1u32)
-                            out.push_str(".stebeTrackText(")
-                            render_swift_expr(args[0].expr, copy_decks, mut out)
-                            out.push_str(", copyKey: ")
-                            push_swift_string(mut out, ckey)
-                            out.push_str(")\n")
-                        }
+                if (name == "Text" || name == "Button" || name == "Label" || name == "Picker") && args.len() > 0u64 && args[0].label.is_none() {
+                    if args[0].expr is ExprIr.Member { segments } && segments.len() == 2u64 && copy_deck_contains(copy_decks, segments[0]) {
+                        let ckey = "${segments[0]}.${segments[1]}"
+                        push_swift_indent(mut out, depth + 1u32)
+                        out.push_str(".stebeTrackText(")
+                        render_swift_expr(args[0].expr, copy_decks, mut out)
+                        out.push_str(", copyKey: ")
+                        push_swift_string(mut out, ckey)
+                        out.push_str(")\n")
+                    } else if args[0].expr is ExprIr.Call { callee, .. } && callee.len() == 2u64 && copy_deck_contains(copy_decks, callee[0]) {
+                        let ckey = "${callee[0]}.${callee[1]}"
+                        push_swift_indent(mut out, depth + 1u32)
+                        out.push_str(".stebeTrackText(")
+                        render_swift_expr(args[0].expr, copy_decks, mut out)
+                        out.push_str(", copyKey: ")
+                        push_swift_string(mut out, ckey)
+                        out.push_str(")\n")
+                    } else if name == "Text" && args.len() == 1u64 {
+                        push_swift_indent(mut out, depth + 1u32)
+                        out.push_str(".stebeTrackText(String(describing: ")
+                        render_swift_expr(args[0].expr, copy_decks, mut out)
+                        out.push_str("))\n")
                     }
                 }
                 if semantic_id is .Some(sid) {
@@ -2562,12 +2615,16 @@ fn find_flow_alert_spec(file: FileIr, flow_name: str) -> Option<FlowAlertSpecIr>
     .None
 }
 
-fn extract_alert_elements(nodes: [stebe.core.ViewExpr], mut title_out: Option<ExprIr>, mut buttons: Vec<AlertButtonSpecIr>) {
+fn extract_alert_elements(nodes: [stebe.core.ViewExpr], mut title_out: Option<ExprIr>, mut message_out: Option<ExprIr>, mut buttons: Vec<AlertButtonSpecIr>) {
     for node in nodes {
         match node {
-            stebe.core.ViewExpr.Control { name, args, emits_event, children, .. } => {
-                if name == "Text" && title_out.is_none() && args.len() > 0u64 {
-                    title_out = .Some(lower_value_expr(args[0].value))
+            stebe.core.ViewExpr.Control { name, args, emits_event, children, extra_closures, .. } => {
+                if (name == "Text" || name == "Label") && args.len() > 0u64 && args[0].label.is_none() {
+                    if title_out.is_none() {
+                        title_out = .Some(lower_value_expr(args[0].value))
+                    } else if name == "Text" && message_out.is_none() {
+                        message_out = .Some(lower_value_expr(args[0].value))
+                    }
                 } else if name == "Button" && emits_event is .Some(ev) {
                     let btn_title: Option<ExprIr> = .None
                     let is_destr = false
@@ -2593,11 +2650,14 @@ fn extract_alert_elements(nodes: [stebe.core.ViewExpr], mut title_out: Option<Ex
                         })
                     }
                 }
-                extract_alert_elements(children, mut title_out, mut buttons)
+                extract_alert_elements(children, mut title_out, mut message_out, mut buttons)
+                for ec in extra_closures {
+                    extract_alert_elements(ec.children, mut title_out, mut message_out, mut buttons)
+                }
             },
             stebe.core.ViewExpr.If { then_branch, else_branch, .. } => {
-                extract_alert_elements(then_branch, mut title_out, mut buttons)
-                extract_alert_elements(else_branch, mut title_out, mut buttons)
+                extract_alert_elements(then_branch, mut title_out, mut message_out, mut buttons)
+                extract_alert_elements(else_branch, mut title_out, mut message_out, mut buttons)
             },
             _ => {},
         }
@@ -2615,15 +2675,17 @@ fn collect_program_flow_alerts(program: stebe.core.Program) -> Vec<FlowAlertSpec
             let st_specs: Vec<AlertStateSpecIr> = []
             for st in sf.states {
                 let title: Option<ExprIr> = .None
+                let message: Option<ExprIr> = .None
                 let buttons: Vec<AlertButtonSpecIr> = []
                 if st.rendered_view is .Some(vname) {
                     if views.lookup(vname) is .Some(vdecl) {
-                        extract_alert_elements(vdecl.body, mut title, mut buttons)
+                        extract_alert_elements(vdecl.body, mut title, mut message, mut buttons)
                     }
                 }
                 st_specs.push(AlertStateSpecIr {
                     state_name: st.name.clone(),
                     title_expr: title,
+                    message_expr: message,
                     buttons: buttons,
                 })
             }
@@ -3218,7 +3280,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             pi = pi + 1u64
         }
         if m.params.len() > 0u64 { out.push_str(", ") }
-        out.push_str("initialPhase: Phase? = nil) {\n")
+        out.push_str("initialPhase: Phase? = nil")
+        if has_modal {
+            out.push_str(", initialModal: ActiveModal? = nil")
+        }
+        out.push_str(") {\n")
         for p in m.params {
             out.push_str("        self.")
             out.push_str(swift_ident(p.name))
@@ -3227,7 +3293,12 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_byte(10u8)
         }
         out.push_str("        if let initialPhase { self.phase = initialPhase }\n")
+        if has_modal {
+            out.push_str("        if let initialModal { self.activeModal = initialModal }\n")
+        }
         out.push_str("    }\n")
+        out.push_str("    public mutating func setInitialPhaseForPreview(_ phase: Phase) {\n")
+        out.push_str("        self.phase = phase\n    }\n")
 
         if has_modal {
             out.push_str("    public mutating func dismissModal(confirmed: Bool = false) {\n")
@@ -3493,7 +3564,20 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         if !rfirst { out.push_str(", ") }
         out.push_str("initialPhase: ")
         out.push_str(swift_ident("${m.name}Machine"))
-        out.push_str(".Phase? = nil, skipOnEnter: Bool? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ((Bool) -> Void)? = nil) {\n")
+        out.push_str(".Phase? = nil")
+        if has_modal {
+            out.push_str(", initialModal: ")
+            out.push_str(swift_ident("${m.name}Machine"))
+            out.push_str(".ActiveModal? = nil")
+        }
+        for amd in alert_or_dialog_modals {
+            out.push_str(", initialAlertPhase_")
+            out.push_str(swift_ident(amd.child_flow))
+            out.push_str(": ")
+            out.push_str(swift_ident("${amd.child_flow}Machine"))
+            out.push_str(".Phase? = nil")
+        }
+        out.push_str(", skipOnEnter: Bool? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ((Bool) -> Void)? = nil) {\n")
         out.push_str("        self.skipOnEnter = skipOnEnter ?? (initialPhase != nil)\n")
         out.push_str("        self.machine = ")
         out.push_str(swift_ident("${m.name}Machine"))
@@ -3507,7 +3591,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             mpi = mpi + 1u64
         }
         if m.params.len() > 0u64 { out.push_str(", ") }
-        out.push_str("initialPhase: initialPhase)\n")
+        out.push_str("initialPhase: initialPhase")
+        if has_modal {
+            out.push_str(", initialModal: initialModal")
+        }
+        out.push_str(")\n")
         for iface in host_ifaces {
             out.push_str("        self.")
             out.push_str(lower_camel(iface))
@@ -3525,7 +3613,20 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             }
         }
         out.push_str("        self.onReturn = onReturn\n")
-        out.push_str("        self.onModalReturn = onModalReturn\n    }\n")
+        out.push_str("        self.onModalReturn = onModalReturn\n")
+        if !alert_or_dialog_modals.is_empty() {
+            out.push_str("        if initialModal != nil {\n")
+            out.push_str("            syncActiveAlertRuntimes()\n")
+            for amd in alert_or_dialog_modals {
+                out.push_str("            if let p = initialAlertPhase_")
+                out.push_str(swift_ident(amd.child_flow))
+                out.push_str(" { activeAlertRuntime_")
+                out.push_str(swift_ident(amd.child_flow))
+                out.push_str("?.machine.setInitialPhaseForPreview(p) }\n")
+            }
+            out.push_str("        }\n")
+        }
+        out.push_str("    }\n")
         out.push_str("    private func notifyReturnIfNeeded() {\n")
         out.push_str("        guard machine.didReturn && !didNotifyReturn else { return }\n")
         out.push_str("        didNotifyReturn = true\n")
@@ -3858,7 +3959,20 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         if !hfirst { out.push_str(", ") }
         out.push_str("initialPhase: ")
         out.push_str(swift_ident("${m.name}Machine"))
-        out.push_str(".Phase? = nil, skipOnEnter: Bool? = nil, navCoordinator: StebeNavigationCoordinator? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ((Bool) -> Void)? = nil) {\n")
+        out.push_str(".Phase? = nil")
+        if has_modal {
+            out.push_str(", initialModal: ")
+            out.push_str(swift_ident("${m.name}Machine"))
+            out.push_str(".ActiveModal? = nil")
+        }
+        for amd in alert_or_dialog_modals {
+            out.push_str(", initialAlertPhase_")
+            out.push_str(swift_ident(amd.child_flow))
+            out.push_str(": ")
+            out.push_str(swift_ident("${amd.child_flow}Machine"))
+            out.push_str(".Phase? = nil")
+        }
+        out.push_str(", skipOnEnter: Bool? = nil, navCoordinator: StebeNavigationCoordinator? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ((Bool) -> Void)? = nil) {\n")
         out.push_str("        self.navCoordinator = navCoordinator\n")
         out.push_str("        _runtime = State(initialValue: ")
         out.push_str(swift_ident("${m.name}Runtime"))
@@ -3879,7 +3993,17 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(lower_camel(iface))
         }
         if !hcall_first { out.push_str(", ") }
-        out.push_str("initialPhase: initialPhase, skipOnEnter: skipOnEnter, onReturn: onReturn, onModalReturn: onModalReturn))\n    }\n}\n")
+        out.push_str("initialPhase: initialPhase")
+        if has_modal {
+            out.push_str(", initialModal: initialModal")
+        }
+        for amd in alert_or_dialog_modals {
+            out.push_str(", initialAlertPhase_")
+            out.push_str(swift_ident(amd.child_flow))
+            out.push_str(": initialAlertPhase_")
+            out.push_str(swift_ident(amd.child_flow))
+        }
+        out.push_str(", skipOnEnter: skipOnEnter, onReturn: onReturn, onModalReturn: onModalReturn))\n    }\n}\n")
 
         out.push_str("extension ")
         out.push_str(swift_ident(host_name))
@@ -4124,6 +4248,39 @@ fn render_alert_title_helper(file: FileIr, child_flow: str, mut out: std.bytes.B
         out.push_str("        return \"\"\n")
     }
     out.push_str("    }\n")
+    out.push_str("    private func alertMessage_")
+    out.push_str(swift_ident(child_flow))
+    out.push_str("() -> String {\n")
+    if find_flow_alert_spec(file, child_flow) is .Some(spec) {
+        if !spec.states.is_empty() {
+            out.push_str("        guard let childRt = runtime.activeAlertRuntime_")
+            out.push_str(swift_ident(child_flow))
+            out.push_str(" else { return ")
+            if spec.states[0].message_expr is .Some(mex) {
+                render_swift_expr(mex, file.known_copy_decks, mut out)
+            } else {
+                out.push_str("\"\"")
+            }
+            out.push_str(" }\n        switch childRt.machine.phase {\n")
+            for st in spec.states {
+                out.push_str("        case .")
+                out.push_str(swift_ident(st.state_name))
+                out.push_str(": return ")
+                if st.message_expr is .Some(mex) {
+                    render_swift_expr(mex, file.known_copy_decks, mut out)
+                } else {
+                    out.push_str("\"\"")
+                }
+                out.push_byte(10u8)
+            }
+            out.push_str("        }\n")
+        } else {
+            out.push_str("        return \"\"\n")
+        }
+    } else {
+        out.push_str("        return \"\"\n")
+    }
+    out.push_str("    }\n")
 }
 
 fn render_native_alert_or_dialog(file: FileIr, child_flow: str, is_dialog: bool, mut out: std.bytes.Bytes) {
@@ -4168,6 +4325,11 @@ fn render_native_alert_or_dialog(file: FileIr, child_flow: str, is_dialog: bool,
             out.push_str("                }\n            }\n")
         }
     }
+    out.push_str("        } message: {\n")
+    out.push_str("            let msg = alertMessage_")
+    out.push_str(swift_ident(child_flow))
+    out.push_str("()\n")
+    out.push_str("            if !msg.isEmpty { Text(msg) }\n")
     out.push_str("        }\n")
 }
 
@@ -4365,6 +4527,62 @@ fn resolve_sample_param_swift_expr(
     default_swift_value(base)
 }
 
+fn emit_host_call_expr(
+    program: stebe.core.Program,
+    sf: stebe.core.ScreenflowDecl,
+    sf_needs: [str],
+    seed_name: Option<str>,
+    initial_phase_name: str,
+    use_nil_optional_id: bool,
+    nav_var_expr: Option<str>,
+    initial_modal_expr: Option<str>,
+    initial_alert_phase_arg: Option<(str, str)>,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str(swift_ident("${sf.name}Host"))
+    out.push_byte(40u8)
+    let first_arg = true
+    for fp in sf.params {
+        if !first_arg { out.push_str(", ") }
+        first_arg = false
+        out.push_str(swift_ident(fp.name))
+        out.push_str(": ")
+        let trimmed = fp.type_name.trim()
+        if use_nil_optional_id && trimmed.ends_with("?") {
+            out.push_str("nil")
+        } else {
+            out.push_str(resolve_sample_param_swift_expr(program, seed_name, fp.type_name))
+        }
+    }
+    for iface in sf_needs {
+        if !first_arg { out.push_str(", ") }
+        first_arg = false
+        out.push_str(lower_camel(iface))
+        out.push_str(": ")
+        out.push_str(lower_camel(iface))
+    }
+    if !first_arg { out.push_str(", ") }
+    out.push_str("initialPhase: .")
+    out.push_str(swift_ident(initial_phase_name))
+    if initial_modal_expr is .Some(mexpr) {
+        out.push_str(", initialModal: ")
+        out.push_str(mexpr)
+    }
+    if initial_alert_phase_arg is .Some(apair) {
+        let (aflow, aphase) = apair
+        out.push_str(", initialAlertPhase_")
+        out.push_str(swift_ident(aflow))
+        out.push_str(": .")
+        out.push_str(swift_ident(aphase))
+    }
+    out.push_str(", skipOnEnter: true")
+    if nav_var_expr is .Some(nvar) {
+        out.push_str(", navCoordinator: ")
+        out.push_str(nvar)
+    }
+    out.push_byte(41u8)
+}
+
 fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     let app_opt: Option<stebe.core.ApplicationDecl> = .None
     for m in program.modules {
@@ -4393,11 +4611,70 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
         }
     }
 
+    // Derive mount context purely from TORSM flow graph (pushed nav depth, alert presenters, error-entered states).
+    let flow_by_name = Map.new<str, stebe.core.ScreenflowDecl>()
+    let pushed_flows = Set.new<str>()
+    let alert_presenters = Map.new<str, (str, str)>()
+    let err_entered = Set.new<str>()
+    let normal_entered = Set.new<str>()
+    for m in program.modules {
+        for sf in m.screenflows {
+            flow_by_name.insert(sf.name.clone(), sf.clone())
+            for st in sf.states {
+                if st.is_initial { let _ = normal_entered.insert("${sf.name}.${st.name}") }
+                for tr in st.transitions {
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Push { child_flow, .. } => {
+                            let _ = pushed_flows.insert(child_flow.clone())
+                        },
+                        stebe.core.TransitionEffect.Present { style, child_flow, .. } => {
+                            if style == stebe.core.PresentationStyle.Alert || style == stebe.core.PresentationStyle.Dialog {
+                                if !alert_presenters.contains(child_flow) {
+                                    alert_presenters.insert(child_flow.clone(), (sf.name.clone(), st.name.clone()))
+                                }
+                            }
+                        },
+                        stebe.core.TransitionEffect.Become { target_state } => {
+                            let _ = normal_entered.insert("${sf.name}.${target_state}")
+                        },
+                        stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            if ok_target is stebe.core.CallOutcomeTarget.Become { target_state } {
+                                let _ = normal_entered.insert("${sf.name}.${target_state}")
+                            }
+                            for arm in err_arms {
+                                if arm.target is stebe.core.CallOutcomeTarget.Become { target_state } {
+                                    let _ = err_entered.insert("${sf.name}.${target_state}")
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
     let out = std.bytes.Bytes.new()
-    out.push_str("// Generated by Stebe compiler — direct-mount native storyboard capture host.\n")
+    out.push_str("// Generated by Stebe compiler — context-aware native storyboard capture host.\n")
     out.push_str("#if STEBE_EXPORT_HOST\n")
     out.push_str("import Foundation\nimport SwiftUI\nimport UIKit\n")
     out.push_str("#if canImport(StebeLayerExporterCore)\nimport StebeLayerExporterCore\n#endif\n\n")
+    out.push_str("private struct StebePreviewNavStack<Content: View>: View {\n")
+    out.push_str("    let content: (StebeNavigationCoordinator) -> Content\n")
+    out.push_str("    @State private var coordinator: StebeNavigationCoordinator = {\n")
+    out.push_str("        let c = StebeNavigationCoordinator()\n")
+    out.push_str("        c.path.append(0)\n")
+    out.push_str("        return c\n")
+    out.push_str("    }()\n")
+    out.push_str("    var body: some View {\n")
+    out.push_str("        NavigationStack(path: $$coordinator.path) {\n")
+    out.push_str("            Color.clear\n")
+    out.push_str("                .navigationDestination(for: Int.self) { _ in\n")
+    out.push_str("                    content(coordinator)\n")
+    out.push_str("                }\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
     out.push_str("@main\nstruct StebeStoryboardHostEntry {\n")
     out.push_str("    private static func resolvedAppearances() -> [RenderAppearanceMode] {\n")
     out.push_str("        if let raw = ProcessInfo.processInfo.environment[\"STEBE_STORYBOARD_APPEARANCES\"], !raw.isEmpty {\n")
@@ -4490,6 +4767,10 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                         }
                     }
                 }
+                let is_alert_child = alert_presenters.contains(sf.name)
+                let settle_delay = if is_alert_child { "0.25" } else { "0.10" }
+                let use_nil_opt_id = err_entered.contains(site_id) && !normal_entered.contains(site_id)
+
                 out.push_str("        for appearance in appearances {\n")
                 out.push_str("            jobs.append(\n")
                 out.push_str("                ScreenRenderJob(\n")
@@ -4505,33 +4786,83 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                 out.push_str("                    deviceProfile: device,\n")
                 out.push_str("                    appearance: appearance,\n")
                 out.push_str("                    dynamicTypePreset: textSize,\n")
-                out.push_str("                    settleDelaySeconds: 0.08,\n")
+                out.push_str("                    settleDelaySeconds: ")
+                out.push_str(settle_delay)
+                out.push_str(",\n")
                 out.push_str("                    captureReferencePng: true,\n")
                 out.push_str("                    nativeOnly: true,\n")
                 out.push_str("                    viewBuilder: {\n")
                 out.push_str("                        AnyView(\n")
-                out.push_str("                            ")
-                out.push_str(swift_ident("${sf.name}Host"))
-                out.push_byte(40u8)
-                let first_arg = true
-                for fp in sf.params {
-                    if !first_arg { out.push_str(", ") }
-                    first_arg = false
-                    out.push_str(swift_ident(fp.name))
-                    out.push_str(": ")
-                    out.push_str(resolve_sample_param_swift_expr(program, seed_name, fp.type_name))
+                if alert_presenters.lookup(sf.name) is .Some(pres_pair) {
+                    let (parent_name, parent_state) = pres_pair
+                    if flow_by_name.lookup(parent_name) is .Some(parent_sf) {
+                        let parent_needs: Vec<str> = []
+                        for pair in flow_needs_all {
+                            let (fname, needs) = pair
+                            if fname == parent_name { parent_needs = needs.clone() }
+                        }
+                        let modal_buf = std.bytes.Bytes.new()
+                        modal_buf.push_byte(46u8)
+                        modal_buf.push_str(swift_ident(lower_camel(sf.name)))
+                        if !sf.params.is_empty() {
+                            modal_buf.push_byte(40u8)
+                            let fpi: u64 = 0u64
+                            while fpi < sf.params.len() {
+                                if fpi > 0u64 { modal_buf.push_str(", ") }
+                                let fp = sf.params[fpi]
+                                modal_buf.push_str(swift_ident(fp.name))
+                                modal_buf.push_str(": ")
+                                modal_buf.push_str(resolve_sample_param_swift_expr(program, seed_name, fp.type_name))
+                                fpi = fpi + 1u64
+                            }
+                            modal_buf.push_byte(41u8)
+                        }
+                        let modal_expr = modal_buf.to_str() ?? ""
+                        if pushed_flows.contains(parent_name) {
+                            out.push_str("                            StebePreviewNavStack { nav in\n                                ")
+                            emit_host_call_expr(
+                                program,
+                                parent_sf,
+                                parent_needs,
+                                seed_name,
+                                parent_state,
+                                false,
+                                .Some("nav"),
+                                .Some(modal_expr),
+                                .Some((sf.name.clone(), st.name.clone())),
+                                mut out,
+                            )
+                            out.push_str("\n                            }\n")
+                        } else {
+                            out.push_str("                            ")
+                            emit_host_call_expr(
+                                program,
+                                parent_sf,
+                                parent_needs,
+                                seed_name,
+                                parent_state,
+                                false,
+                                .None,
+                                .Some(modal_expr),
+                                .Some((sf.name.clone(), st.name.clone())),
+                                mut out,
+                            )
+                            out.push_byte(10u8)
+                        }
+                    } else {
+                        out.push_str("                            ")
+                        emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .None, .None, .None, mut out)
+                        out.push_byte(10u8)
+                    }
+                } else if pushed_flows.contains(sf.name) {
+                    out.push_str("                            StebePreviewNavStack { nav in\n                                ")
+                    emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .Some("nav"), .None, .None, mut out)
+                    out.push_str("\n                            }\n")
+                } else {
+                    out.push_str("                            ")
+                    emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .None, .None, .None, mut out)
+                    out.push_byte(10u8)
                 }
-                for iface in sf_needs {
-                    if !first_arg { out.push_str(", ") }
-                    first_arg = false
-                    out.push_str(lower_camel(iface))
-                    out.push_str(": ")
-                    out.push_str(lower_camel(iface))
-                }
-                if !first_arg { out.push_str(", ") }
-                out.push_str("initialPhase: .")
-                out.push_str(swift_ident(st.name))
-                out.push_str(", skipOnEnter: true)\n")
                 out.push_str("                        )\n")
                 out.push_str("                    }\n")
                 out.push_str("                )\n")

@@ -707,13 +707,16 @@ priv fn count_unstyled_row_buttons(nodes: [ViewExpr]) -> u64 {
     let count: u64 = 0u64
     for node in nodes {
         match node {
-            ViewExpr.Control { name, children, modifiers, .. } => {
+            ViewExpr.Control { name, children, extra_closures, modifiers, .. } => {
                 if name == "Button" {
                     if !button_has_explicit_row_style(modifiers) {
                         count = count + 1u64
                     }
                 } else {
                     count = count + count_unstyled_row_buttons(children)
+                    for ec in extra_closures {
+                        count = count + count_unstyled_row_buttons(ec.children)
+                    }
                 }
             },
             ViewExpr.If { then_branch, else_branch, .. } => {
@@ -738,7 +741,7 @@ priv fn count_unstyled_row_buttons(nodes: [ViewExpr]) -> u64 {
 priv fn check_list_row_buttons(nodes: [ViewExpr], in_list: bool, view_name: str, spans: SpanTable, mut sink: DiagnosticSink) {
     for node in nodes {
         match node {
-            ViewExpr.Control { name, children, modifiers, span, .. } => {
+            ViewExpr.Control { name, children, extra_closures, modifiers, span, .. } => {
                 let is_list_container = in_list || name == "List" || name == "Form"
                 if in_list && (name == "HStack" || name == "VStack" || name == "ZStack") {
                     if count_unstyled_row_buttons(children) > 1u64 {
@@ -755,6 +758,9 @@ priv fn check_list_row_buttons(nodes: [ViewExpr], in_list: bool, view_name: str,
                     }
                 }
                 check_list_row_buttons(children, is_list_container, view_name, spans, mut sink)
+                for ec in extra_closures {
+                    check_list_row_buttons(ec.children, is_list_container, view_name, spans, mut sink)
+                }
             },
             ViewExpr.ForEach { body, span, .. } => {
                 let has_single_stack = body.len() == 1u64
@@ -1046,7 +1052,7 @@ priv fn check_view_expr_node(
                 check_view_expr_list(c.body, is_drawing, in_dead_branch, syms, var_types, spans, mut sink)
             }
         },
-        ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, modifiers, span, .. } => {
+        ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, extra_closures, modifiers, span, .. } => {
             if in_dead_branch && emits_event is .Some(ev) {
                 sink.push(
                     DiagnosticCode.DeadControl,
@@ -1260,6 +1266,9 @@ priv fn check_view_expr_node(
             }
 
             check_view_expr_list(children, child_drawing, in_dead_branch, syms, var_types, spans, mut sink)
+            for ec in extra_closures {
+                check_view_expr_list(ec.children, child_drawing, in_dead_branch, syms, var_types, spans, mut sink)
+            }
         },
     }
 }
@@ -2182,7 +2191,7 @@ fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
     b.push_u64(nodes.len())
     for node in nodes {
         match node {
-            ViewExpr.Control { name, args, emits_event, children, modifiers, .. } => {
+            ViewExpr.Control { name, args, emits_event, children, extra_closures, modifiers, .. } => {
                 b.push_u64(1u64)
                 b.push_str(name)
                 b.push_str(emits_event ?? "")
@@ -2194,6 +2203,11 @@ fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
                     hash_view_nodes(m.children, mut b)
                 }
                 hash_view_nodes(children, mut b)
+                b.push_u64(extra_closures.len())
+                for ec in extra_closures {
+                    b.push_str(ec.label)
+                    hash_view_nodes(ec.children, mut b)
+                }
             },
             ViewExpr.If { binding_name, condition, then_branch, else_branch, .. } => {
                 b.push_u64(2u64)
