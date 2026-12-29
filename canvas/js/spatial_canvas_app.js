@@ -190,6 +190,10 @@ function draw() {
   $('#stage').classList.toggle('commentMode', state.mode === 'comments')
   $('#stage').classList.toggle('copyMode', state.mode === 'copy')
   $('#context').hidden = $('#world').hidden = false
+  if (!state.statesInitialized) {
+    for (const s of model.screens) if (s.states.length) state.expanded.add(s)
+    state.statesInitialized = true
+  }
   if (state.fit || state.branch || state.component || state.journey) {
     for (const s of model.screens) if (s.states.length) state.expanded.add(s)
   }

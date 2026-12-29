@@ -168,9 +168,23 @@ pub fn format_program_map(program: Program) -> str {
                         TransitionEffect.Pop => out.push_str("pop"),
                         TransitionEffect.ResetToRoot => out.push_str("resetToRoot"),
                         TransitionEffect.Return { .. } => out.push_str("return"),
-                        TransitionEffect.Present { child_flow, .. } => { out.push_str("present "); out.push_str(child_flow) },
-                        TransitionEffect.Call { store_name, operation_name, .. } => {
+                        TransitionEffect.Present { child_flow, ok_outcome, .. } => {
+                            out.push_str("present "); out.push_str(child_flow)
+                            if !(ok_outcome is CallOutcomeTarget.Stay) {
+                                out.push_str(" { Ok -> ")
+                                push_outcome_label(ok_outcome, mut out)
+                                out.push_str(" }")
+                            }
+                        },
+                        TransitionEffect.Call { store_name, operation_name, ok_target, err_arms, .. } => {
                             out.push_str("call "); out.push_str(store_name); out.push_byte(46u8); out.push_str(operation_name)
+                            out.push_str(" { Ok -> ")
+                            push_outcome_label(ok_target, mut out)
+                            for arm in err_arms {
+                                out.push_str("; Err(."); out.push_str(arm.case_name); out.push_str(") -> ")
+                                push_outcome_label(arm.target, mut out)
+                            }
+                            out.push_str(" }")
                         },
                         TransitionEffect.Notify { child_flow } => { out.push_str("notify "); out.push_str(child_flow) },
                         TransitionEffect.DiscardDraft { draft_name, .. } => { out.push_str("discard "); out.push_str(draft_name) },
@@ -238,42 +252,602 @@ pub fn format_program_sig(program: Program) -> str {
     out.to_str() ?? ""
 }
 
-/// Compute reverse-dependency blast radius for any view, screenflow, or datastore symbol (`stebe impact`).
-pub fn format_symbol_impact(program: Program, symbol: str) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("impact ")
-    out.push_str(symbol)
-    out.push_byte(10u8)
-    let callers: u64 = 0u64
-    for m in program.modules {
-        for sf in m.screenflows {
-            let hit = sf.needs_interfaces.contains(symbol)
-            for st in sf.states {
-                if st.rendered_view is .Some(rv) {
-                    if rv == symbol { hit = true }
-                }
-                for tr in st.transitions {
-                    match tr.effect {
-                        TransitionEffect.Push { child_flow } => { if child_flow == symbol { hit = true } },
-                        TransitionEffect.Present { child_flow, .. } => { if child_flow == symbol { hit = true } },
-                        TransitionEffect.Call { store_name, .. } => { if store_name == symbol { hit = true } },
-                        TransitionEffect.Update { store_name, .. } => { if store_name == symbol { hit = true } },
-                        _ => {},
-                    }
-                }
+/// Structured blast-radius models (single owner shared by CLI `stebe impact` and MCP `stebe_impact`).
+@derive(std.Json)
+pub struct ImpactViewHit {
+    pub module: str
+    pub view: str
+}
+
+@derive(std.Json)
+pub struct ImpactScreenflowHit {
+    pub module: str
+    pub screenflow: str
+    pub states: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ImpactGuaranteeHit {
+    pub module: str
+    pub guarantee: str
+    pub obligation: str
+    pub scope_flow: str
+    pub scope_state: Option<str>
+    pub subject: str
+}
+
+@derive(std.Json)
+pub struct ImpactCopyDependent {
+    pub deck: str
+    pub entry: str
+    pub template: str
+    pub used_by_views: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ImpactTokenDependent {
+    pub design_system: str
+    pub token: str
+    pub category: str
+    pub value: str
+    pub used_by_views: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ImpactReport {
+    pub symbol: str
+    pub affected_views: Vec<ImpactViewHit>
+    pub affected_screenflows: Vec<ImpactScreenflowHit>
+    pub affected_guarantees: Vec<ImpactGuaranteeHit>
+    pub copy_dependents: Vec<ImpactCopyDependent>
+    pub token_dependents: Vec<ImpactTokenDependent>
+    pub injection_payload: str
+}
+
+priv struct ImpactViewInfo {
+    module_name: str
+    view_name: str
+    refs: Vec<str>
+}
+
+priv fn push_outcome_label(target: CallOutcomeTarget, mut out: std.bytes.Bytes) {
+    match target {
+        CallOutcomeTarget.Stay => out.push_str("stay"),
+        CallOutcomeTarget.Become { target_state } => { out.push_str("become "); out.push_str(target_state) },
+        CallOutcomeTarget.Return => out.push_str("return"),
+        CallOutcomeTarget.Pop => out.push_str("pop"),
+        CallOutcomeTarget.ResetToRoot => out.push_str("resetToRoot"),
+        CallOutcomeTarget.DiscardDraft { draft_name, next_state } => {
+            out.push_str("discard "); out.push_str(draft_name)
+            if next_state is .Some(ns) { out.push_str(", become "); out.push_str(ns) } else { out.push_str(", return") }
+        },
+    }
+}
+
+priv fn impact_append_value_refs(value: ViewValueExpr, mut out: Vec<str>) {
+    match value {
+        ViewValueExpr.Ident { name, .. } => { out.push(name.clone()) },
+        ViewValueExpr.MemberPath { segments, .. } => { out.push(std.text.join(segments, ".")) },
+        ViewValueExpr.DotShorthand { name, .. } => { out.push(name.clone()) },
+        ViewValueExpr.BindingPath { segments, .. } => { out.push(std.text.join(segments, ".")) },
+        ViewValueExpr.Call { callee, args, .. } => {
+            out.push(std.text.join(callee, "."))
+            for arg in args { impact_append_value_refs(arg.value, mut out) }
+        },
+        ViewValueExpr.Unary { operands, .. } => {
+            for op in operands { impact_append_value_refs(op, mut out) }
+        },
+        ViewValueExpr.Binary { operands, .. } => {
+            for op in operands { impact_append_value_refs(op, mut out) }
+        },
+        ViewValueExpr.Ternary { parts, .. } => {
+            for pt in parts { impact_append_value_refs(pt, mut out) }
+        },
+        ViewValueExpr.PostfixCall { base, args, .. } => {
+            for b in base { impact_append_value_refs(b, mut out) }
+            for arg in args { impact_append_value_refs(arg.value, mut out) }
+        },
+        ViewValueExpr.ArrayLit { elements, .. } => {
+            for el in elements { impact_append_value_refs(el, mut out) }
+        },
+        _ => {},
+    }
+}
+
+priv fn impact_append_node_refs(node: ViewExpr, mut out: Vec<str>) {
+    match node {
+        ViewExpr.Control { name, args, event_forwards, modifiers, .. } => {
+            out.push(name.clone())
+            for arg in args { impact_append_value_refs(arg.value, mut out) }
+            for ef in event_forwards {
+                if ef.parent_arg is .Some(pa) { impact_append_value_refs(pa, mut out) }
             }
-            if hit {
-                callers = callers + 1u64
-                out.push_str("  affected screenflow ")
-                out.push_str(m.name)
-                out.push_byte(46u8)
-                out.push_str(sf.name)
-                out.push_byte(10u8)
+            for modifier in modifiers {
+                for arg in modifier.args { impact_append_value_refs(arg.value, mut out) }
+            }
+        },
+        ViewExpr.If { condition, .. } => { impact_append_value_refs(condition, mut out) },
+        ViewExpr.Switch { subject, .. } => { impact_append_value_refs(subject, mut out) },
+        ViewExpr.ForEach { collection, id_keypath, .. } => {
+            impact_append_value_refs(collection, mut out)
+            if id_keypath is .Some(kp) { impact_append_value_refs(kp, mut out) }
+        },
+        ViewExpr.Hole { .. } => {},
+    }
+}
+
+priv fn impact_collect_view_refs(view: ViewDecl) -> Vec<str> {
+    let refs: Vec<str> = []
+    for node in view.body {
+        walk_view_expr(node, |n| { impact_append_node_refs(n, mut refs) })
+    }
+    refs
+}
+
+priv fn impact_ref_matches(candidate: str, symbol: str) -> bool {
+    if symbol.is_empty() { return false }
+    if candidate == symbol { return true }
+    if candidate.ends_with(".${symbol}") { return true }
+    if symbol.ends_with(".${candidate}") { return true }
+    if candidate.starts_with("${symbol}.") { return true }
+    if symbol.starts_with("${candidate}.") { return true }
+    false
+}
+
+priv fn impact_symbol_matches_decl(module_name: str, decl_name: str, symbol: str) -> bool {
+    if symbol.is_empty() { return false }
+    if symbol == decl_name { return true }
+    if symbol == "${module_name}.${decl_name}" { return true }
+    if symbol.ends_with(".${decl_name}") { return true }
+    if decl_name.ends_with(".${symbol}") { return true }
+    if decl_name.starts_with("${symbol}.") { return true }
+    false
+}
+
+priv fn impact_list_contains_match(items: Vec<str>, symbol: str) -> bool {
+    for item in items {
+        if impact_ref_matches(item, symbol) { return true }
+    }
+    false
+}
+
+priv fn impact_token_category_label(category: TokenCategory) -> str {
+    match category {
+        TokenCategory.Color => "color",
+        TokenCategory.Surface => "surface",
+        TokenCategory.TypeStyle => "type",
+        TokenCategory.Space => "space",
+        TokenCategory.Radius => "radius",
+        TokenCategory.Stroke => "stroke",
+        TokenCategory.HitTarget => "hitTarget",
+        TokenCategory.Motion => "motion",
+        TokenCategory.Icon => "icon",
+    }
+}
+
+priv fn impact_obligation_label(kind: GuaranteeKind) -> str {
+    match kind {
+        GuaranteeKind.Offers => "offers",
+        GuaranteeKind.Shows => "shows",
+        GuaranteeKind.Preserves => "preserves",
+        GuaranteeKind.Enters => "enters",
+    }
+}
+
+priv fn impact_view_uses_ref(info: ImpactViewInfo, target: str) -> bool {
+    for r in info.refs {
+        if impact_ref_matches(r, target) { return true }
+    }
+    false
+}
+
+priv fn impact_transition_effects_flow(effect: TransitionEffect, flows: Set<str>) -> bool {
+    match effect {
+        TransitionEffect.Push { child_flow, .. } => flows.contains(child_flow),
+        TransitionEffect.Present { child_flow, .. } => flows.contains(child_flow),
+        TransitionEffect.Notify { child_flow } => flows.contains(child_flow),
+        _ => false,
+    }
+}
+
+priv fn impact_transition_matches_symbol(effect: TransitionEffect, symbol: str) -> bool {
+    match effect {
+        TransitionEffect.Push { child_flow, .. } => impact_ref_matches(child_flow, symbol),
+        TransitionEffect.Present { child_flow, .. } => impact_ref_matches(child_flow, symbol),
+        TransitionEffect.Notify { child_flow } => impact_ref_matches(child_flow, symbol),
+        TransitionEffect.Become { target_state } => impact_ref_matches(target_state, symbol),
+        TransitionEffect.Call { store_name, operation_name, ok_target, .. } => {
+            let ok_match = match ok_target {
+                CallOutcomeTarget.Become { target_state } => impact_ref_matches(target_state, symbol),
+                CallOutcomeTarget.DiscardDraft { draft_name, next_state } => {
+                    impact_ref_matches(draft_name, symbol)
+                        || (if next_state is .Some(ns) { impact_ref_matches(ns, symbol) } else { false })
+                },
+                _ => false,
+            }
+            impact_ref_matches(store_name, symbol)
+                || impact_ref_matches(operation_name, symbol)
+                || impact_ref_matches("${store_name}.${operation_name}", symbol)
+                || ok_match
+        },
+        TransitionEffect.DiscardDraft { draft_name, next_state } => {
+            impact_ref_matches(draft_name, symbol)
+                || (if next_state is .Some(ns) { impact_ref_matches(ns, symbol) } else { false })
+        },
+        TransitionEffect.Update { target_local, store_name, operation_name, .. } => {
+            impact_ref_matches(target_local, symbol)
+                || impact_ref_matches(store_name, symbol)
+                || impact_ref_matches(operation_name, symbol)
+                || impact_ref_matches("${store_name}.${operation_name}", symbol)
+        },
+        _ => false,
+    }
+}
+
+/// Check whether a symbol matches any declaration anywhere in the compiled program.
+pub fn symbol_exists_in_program(program: Program, symbol: str) -> bool {
+    for m in program.modules {
+        for v in m.views {
+            if impact_symbol_matches_decl(m.name, v.name, symbol) { return true }
+        }
+        for sf in m.screenflows {
+            if impact_symbol_matches_decl(m.name, sf.name, symbol) { return true }
+            if impact_list_contains_match(sf.needs_interfaces, symbol) { return true }
+        }
+        for ds in m.data_stores {
+            if impact_symbol_matches_decl(m.name, ds.name, symbol) { return true }
+            for mem in ds.members {
+                if impact_symbol_matches_decl(m.name, "${ds.name}.${mem.name}", symbol) { return true }
+            }
+        }
+        for cap in m.capabilities {
+            if impact_symbol_matches_decl(m.name, cap.name, symbol) { return true }
+        }
+        for design in m.design_systems {
+            if impact_symbol_matches_decl(m.name, design.name, symbol) { return true }
+            for entry in design.entries {
+                if impact_symbol_matches_decl(m.name, "${design.name}.${entry.name}", symbol) { return true }
+            }
+        }
+        for vs in m.view_styles {
+            if impact_symbol_matches_decl(m.name, vs.name, symbol) { return true }
+        }
+        for cd in m.copy_decks {
+            if impact_symbol_matches_decl(m.name, cd.name, symbol) { return true }
+            for entry in cd.entries {
+                if impact_symbol_matches_decl(m.name, "${cd.name}.${entry.key}", symbol) { return true }
+            }
+        }
+        for f in m.failures {
+            if impact_symbol_matches_decl(m.name, f.name, symbol) { return true }
+        }
+        for g in m.guarantees {
+            if impact_symbol_matches_decl(m.name, g.name, symbol) { return true }
+        }
+        for app in m.applications {
+            if impact_symbol_matches_decl(m.name, app.name, symbol) { return true }
+        }
+    }
+    false
+}
+
+priv fn impact_append_csv(mut out: std.bytes.Bytes, items: Vec<str>) {
+    let idx: u64 = 0u64
+    while idx < items.len() {
+        if idx > 0u64 { out.push_str(", ") }
+        out.push_str(items[idx])
+        idx = idx + 1u64
+    }
+}
+
+priv fn impact_build_injection_payload(
+    symbol: str,
+    views: Vec<ImpactViewHit>,
+    flows: Vec<ImpactScreenflowHit>,
+    guarantees: Vec<ImpactGuaranteeHit>,
+    copies: Vec<ImpactCopyDependent>,
+    tokens: Vec<ImpactTokenDependent>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Blast radius for `${symbol}`\n")
+    out.push_str("Inject before editing `${symbol}`; re-run stebe_check afterwards.\n")
+    out.push_str("affected_views: ")
+    out.push_u64(views.len())
+    out.push_byte(10u8)
+    for hit in views {
+        out.push_str("- ${hit.module}.${hit.view}\n")
+    }
+    out.push_str("affected_screenflows: ")
+    out.push_u64(flows.len())
+    out.push_byte(10u8)
+    for hit in flows {
+        out.push_str("- ${hit.module}.${hit.screenflow}")
+        if !hit.states.is_empty() {
+            out.push_str(" [states: ")
+            impact_append_csv(mut out, hit.states)
+            out.push_byte(93u8)
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("affected_guarantees: ")
+    out.push_u64(guarantees.len())
+    out.push_byte(10u8)
+    for hit in guarantees {
+        out.push_str("- ${hit.module}.${hit.guarantee}: ${hit.obligation} ${hit.subject} in ${hit.scope_flow}")
+        if hit.scope_state is .Some(st) {
+            out.push_str(".${st}")
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("copy_dependents: ")
+    out.push_u64(copies.len())
+    out.push_byte(10u8)
+    for hit in copies {
+        out.push_str("- ${hit.deck}.${hit.entry} = \"${hit.template}\"")
+        if !hit.used_by_views.is_empty() {
+            out.push_str(" used_by [")
+            impact_append_csv(mut out, hit.used_by_views)
+            out.push_byte(93u8)
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("token_dependents: ")
+    out.push_u64(tokens.len())
+    out.push_byte(10u8)
+    for hit in tokens {
+        out.push_str("- ${hit.design_system}.${hit.token} (${hit.category} ${hit.value})")
+        if !hit.used_by_views.is_empty() {
+            out.push_str(" used_by [")
+            impact_append_csv(mut out, hit.used_by_views)
+            out.push_byte(93u8)
+        }
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+/// Single compiler-owned blast-radius computation for CLI `stebe impact` and MCP `stebe_impact`.
+pub fn compute_symbol_impact(program: Program, symbol: str) -> ImpactReport {
+    let all_views: Vec<ImpactViewInfo> = []
+    for m in program.modules {
+        for v in m.views {
+            all_views.push(ImpactViewInfo {
+                module_name: m.name.clone(),
+                view_name: v.name.clone(),
+                refs: impact_collect_view_refs(v),
+            })
+        }
+    }
+
+    let affected_view_names = Set.new<str>()
+    let affected_views: Vec<ImpactViewHit> = []
+    for info in all_views {
+        let direct = impact_symbol_matches_decl(info.module_name, info.view_name, symbol)
+        let ref_hit = false
+        for r in info.refs {
+            if impact_ref_matches(r, symbol) { ref_hit = true }
+        }
+        if direct || ref_hit {
+            let _ = affected_view_names.insert(info.view_name.clone())
+            affected_views.push(ImpactViewHit {
+                module: info.module_name.clone(),
+                view: info.view_name.clone(),
+            })
+        }
+    }
+
+    // Propagate reusable child component edits transitively to parent Views!
+    let view_changed = true
+    while view_changed {
+        view_changed = false
+        for info in all_views {
+            if affected_view_names.contains(info.view_name) { continue }
+            let uses_affected = false
+            for r in info.refs {
+                if affected_view_names.contains(r) { uses_affected = true }
+            }
+            if uses_affected {
+                let _ = affected_view_names.insert(info.view_name.clone())
+                affected_views.push(ImpactViewHit {
+                    module: info.module_name.clone(),
+                    view: info.view_name.clone(),
+                })
+                view_changed = true
             }
         }
     }
+
+    let affected_flow_names = Set.new<str>()
+    let flow_states = Map.new<str, Vec<str>>()
+    for m in program.modules {
+        for sf in m.screenflows {
+            let direct_flow = impact_symbol_matches_decl(m.name, sf.name, symbol)
+            let needs_hit = impact_list_contains_match(sf.needs_interfaces, symbol)
+            let hit_states: Vec<str> = []
+            let flow_hit = direct_flow || needs_hit
+            for st in sf.states {
+                let rv_hit = if st.rendered_view is .Some(rv) {
+                    affected_view_names.contains(rv) || impact_ref_matches(rv, symbol)
+                } else {
+                    false
+                }
+                let tr_hit = false
+                for tr in st.transitions {
+                    if impact_transition_matches_symbol(tr.effect, symbol) { tr_hit = true }
+                }
+                if direct_flow || needs_hit || rv_hit || tr_hit {
+                    flow_hit = true
+                    hit_states.push(st.name.clone())
+                }
+            }
+            if flow_hit {
+                let _ = affected_flow_names.insert(sf.name.clone())
+                flow_states.insert(sf.name.clone(), hit_states)
+            }
+        }
+    }
+
+    let changed = true
+    while changed {
+        changed = false
+        for m in program.modules {
+            for sf in m.screenflows {
+                if affected_flow_names.contains(sf.name) { continue }
+                let hit_states: Vec<str> = []
+                for st in sf.states {
+                    let edge_hit = false
+                    for tr in st.transitions {
+                        if impact_transition_effects_flow(tr.effect, affected_flow_names) { edge_hit = true }
+                    }
+                    if edge_hit { hit_states.push(st.name.clone()) }
+                }
+                if !hit_states.is_empty() {
+                    let _ = affected_flow_names.insert(sf.name.clone())
+                    flow_states.insert(sf.name.clone(), hit_states)
+                    changed = true
+                }
+            }
+        }
+    }
+
+    let affected_screenflows: Vec<ImpactScreenflowHit> = []
+    for m in program.modules {
+        for sf in m.screenflows {
+            if affected_flow_names.contains(sf.name) {
+                let states = flow_states.lookup(sf.name) ?? []
+                affected_screenflows.push(ImpactScreenflowHit {
+                    module: m.name.clone(),
+                    screenflow: sf.name.clone(),
+                    states: states,
+                })
+            }
+        }
+    }
+
+    let affected_guarantees: Vec<ImpactGuaranteeHit> = []
+    for m in program.modules {
+        for g in m.guarantees {
+            let direct_guarantee = impact_symbol_matches_decl(m.name, g.name, symbol)
+            for clause in g.clauses {
+                let clause_hit = direct_guarantee
+                    || impact_ref_matches(clause.subject, symbol)
+                    || affected_flow_names.contains(clause.scope_flow)
+                    || impact_symbol_matches_decl(m.name, clause.scope_flow, symbol)
+                if clause_hit {
+                    affected_guarantees.push(ImpactGuaranteeHit {
+                        module: m.name.clone(),
+                        guarantee: g.name.clone(),
+                        obligation: impact_obligation_label(clause.kind),
+                        scope_flow: clause.scope_flow.clone(),
+                        scope_state: clause.scope_state.clone(),
+                        subject: clause.subject.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    let copy_dependents: Vec<ImpactCopyDependent> = []
+    for m in program.modules {
+        for cd in m.copy_decks {
+            for entry in cd.entries {
+                let full_ref = "${cd.name}.${entry.key}"
+                let used_by: Vec<str> = []
+                for info in all_views {
+                    if affected_view_names.contains(info.view_name) && impact_view_uses_ref(info, full_ref) {
+                        if !used_by.contains(info.view_name) {
+                            used_by.push(info.view_name.clone())
+                        }
+                    }
+                }
+                if impact_symbol_matches_decl(m.name, full_ref, symbol) || !used_by.is_empty() {
+                    copy_dependents.push(ImpactCopyDependent {
+                        deck: cd.name.clone(),
+                        entry: entry.key.clone(),
+                        template: entry.template.clone(),
+                        used_by_views: used_by,
+                    })
+                }
+            }
+        }
+    }
+
+    let token_dependents: Vec<ImpactTokenDependent> = []
+    for m in program.modules {
+        for design in m.design_systems {
+            for entry in design.entries {
+                let full_ref = "${design.name}.${entry.name}"
+                let used_by: Vec<str> = []
+                for info in all_views {
+                    if affected_view_names.contains(info.view_name) && impact_view_uses_ref(info, full_ref) {
+                        if !used_by.contains(info.view_name) {
+                            used_by.push(info.view_name.clone())
+                        }
+                    }
+                }
+                if impact_symbol_matches_decl(m.name, full_ref, symbol) || !used_by.is_empty() {
+                    token_dependents.push(ImpactTokenDependent {
+                        design_system: design.name.clone(),
+                        token: entry.name.clone(),
+                        category: impact_token_category_label(entry.category).clone(),
+                        value: entry.primary_value.clone(),
+                        used_by_views: used_by,
+                    })
+                }
+            }
+        }
+    }
+
+    let injection_payload = impact_build_injection_payload(
+        symbol,
+        affected_views,
+        affected_screenflows,
+        affected_guarantees,
+        copy_dependents,
+        token_dependents,
+    )
+    ImpactReport {
+        symbol: symbol.clone(),
+        affected_views: affected_views,
+        affected_screenflows: affected_screenflows,
+        affected_guarantees: affected_guarantees,
+        copy_dependents: copy_dependents,
+        token_dependents: token_dependents,
+        injection_payload: injection_payload,
+    }
+}
+
+/// Format reverse-dependency blast radius for CLI `stebe impact` directly from `compute_symbol_impact`.
+pub fn format_symbol_impact(program: Program, symbol: str) -> str {
+    let report = compute_symbol_impact(program, symbol)
+    let out = std.bytes.Bytes.new()
+    out.push_str("impact ")
+    out.push_str(report.symbol)
+    out.push_byte(10u8)
+    for vh in report.affected_views {
+        out.push_str("  affected view ")
+        out.push_str(vh.module)
+        out.push_byte(46u8)
+        out.push_str(vh.view)
+        out.push_byte(10u8)
+    }
+    for sfh in report.affected_screenflows {
+        out.push_str("  affected screenflow ")
+        out.push_str(sfh.module)
+        out.push_byte(46u8)
+        out.push_str(sfh.screenflow)
+        out.push_byte(10u8)
+    }
+    for gh in report.affected_guarantees {
+        out.push_str("  affected guarantee ")
+        out.push_str(gh.module)
+        out.push_byte(46u8)
+        out.push_str(gh.guarantee)
+        out.push_byte(10u8)
+    }
+    let total = report.affected_views.len() + report.affected_screenflows.len() + report.affected_guarantees.len()
     out.push_str("total_affected: ")
-    out.push_u64(callers)
+    out.push_u64(total)
     out.push_byte(10u8)
     out.to_str() ?? ""
 }

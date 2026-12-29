@@ -307,17 +307,9 @@ fn choose_canvas_entry_site(program: stebe.core.Program, fallback: str) -> str {
         for sf in m.screenflows {
             if sf.name != root_flow { continue }
             for st in sf.states {
-                if !st.is_initial { continue }
-                for tr in st.transitions {
-                    if tr.trigger_event == "enter" {
-                        if tr.effect is stebe.core.TransitionEffect.Call { ok_target, .. } {
-                            if ok_target is stebe.core.CallOutcomeTarget.Become { target_state } {
-                                return "${sf.name}.${target_state}"
-                            }
-                        }
-                    }
+                if st.is_initial {
+                    return "${sf.name}.${st.name}"
                 }
-                return "${sf.name}.${st.name}"
             }
         }
     }
@@ -384,33 +376,80 @@ pub fn build_canvas_bundle_graph(
         screen_token_map.insert(sc.screen_site_id.clone(), sc.used_design_tokens.clone())
     }
 
-    // Build transition edges keyed by exact `<Flow>.<State>` site IDs directly from Program HIR
-    // (including both Ok/Push/Present targets AND Err recovery targets so every reachable screen is wired in the tree!).
-    let flow_entry = Map.new<str, str>()
+    // Build transition edges keyed by exact `<Flow>.<State>` site IDs directly from Program HIR:
+    // - Honest HIR direction (loading -> ready, never reversed!)
+    // - Explicit return/exit back-edges from pushed/presented sheets & alerts back to their callers
+    // - Compiler-derived reusable component inventory and per-screen component usage
+    // - Honest per-site coverage derived from `stebe.verify.derive_reachable_witnesses` + rendered captures
+    let flow_initial = Map.new<str, str>()
+    let flow_return_callers = Map.new<str, Vec<str>>()
     for m in program.modules {
         for sf in m.screenflows {
             for st in sf.states {
-                if !st.is_initial { continue }
-                let chosen = "${sf.name}.${st.name}"
+                if st.is_initial {
+                    flow_initial.insert(sf.name.clone(), "${sf.name}.${st.name}")
+                }
+                let src_site = "${sf.name}.${st.name}"
                 for tr in st.transitions {
-                    if tr.trigger_event == "enter" {
-                        if tr.effect is stebe.core.TransitionEffect.Call { ok_target, .. } {
-                            if ok_target is stebe.core.CallOutcomeTarget.Become { target_state } {
-                                chosen = "${sf.name}.${target_state}"
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Push { child_flow, .. }
+                        | stebe.core.TransitionEffect.Present { child_flow, .. } => {
+                            let existing = flow_return_callers.lookup(child_flow.clone()) ?? []
+                            if !existing.contains(src_site) {
+                                existing.push(src_site.clone())
+                                flow_return_callers.insert(child_flow.clone(), existing)
                             }
-                        }
+                        },
+                        _ => {},
                     }
                 }
-                flow_entry.insert(sf.name.clone(), chosen)
             }
         }
     }
+
+    let declared_views = Set.new<str>()
+    for m in program.modules {
+        for v in m.views {
+            let _ = declared_views.insert(v.name.clone())
+        }
+    }
+    let view_used_components = Map.new<str, Vec<str>>()
+    let reusable_set = Set.new<str>()
+    let reusable_components: Vec<str> = []
+    for m in program.modules {
+        for v in m.views {
+            let sum = stebe.core.summarize_view_body(v.body)
+            let used: Vec<str> = []
+            for cname in sum.control_names {
+                if cname != v.name && declared_views.contains(cname) {
+                    if !used.contains(cname) { used.push(cname.clone()) }
+                    if reusable_set.insert(cname.clone()) { reusable_components.push(cname.clone()) }
+                }
+            }
+            view_used_components.insert(v.name.clone(), used)
+        }
+    }
+    reusable_components.sort()
+
+    // Honest coverage from `stebe.verify.derive_reachable_witnesses` + rendered captures
+    let reachable_witness_sites = Set.new<str>()
+    for w in stebe.verify.derive_reachable_witnesses(program) {
+        let _ = reachable_witness_sites.insert("${w.flow_name}.${w.state_name}")
+    }
+    let captured_sites = Set.new<str>()
+    for rf in rendered_fragments {
+        if !rf.reference_png_path.is_empty() {
+            let _ = captured_sites.insert(rf.screen_site_id.clone())
+        }
+    }
+    let has_captures = !rendered_fragments.is_empty()
+
     let edges: Vec<CanvasTransitionEdge> = []
     let seen_edges = Set.new<str>()
     let edge_seq: u64 = 0u64
     for m in program.modules {
         for sf in m.screenflows {
-            let entry_for_flow = flow_entry.lookup(sf.name.clone()) ?? ""
+            let return_callers = flow_return_callers.lookup(sf.name.clone()) ?? []
             for st in sf.states {
                 let src_site = "${sf.name}.${st.name}"
                 for tr in st.transitions {
@@ -425,13 +464,13 @@ pub fn build_canvas_bundle_graph(
                             targets.push(("${sf.name}.${target_state}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
                         },
                         stebe.core.TransitionEffect.Push { child_flow, .. } => {
-                            let tgt = flow_entry.lookup(child_flow.clone()) ?? ""
+                            let tgt = flow_initial.lookup(child_flow.clone()) ?? ""
                             if !tgt.is_empty() {
                                 targets.push((tgt, "NAVIGATION_TRANSITION_KIND_PUSH", label.clone(), false))
                             }
                         },
                         stebe.core.TransitionEffect.Present { child_flow, style, .. } => {
-                            let tgt = flow_entry.lookup(child_flow.clone()) ?? ""
+                            let tgt = flow_initial.lookup(child_flow.clone()) ?? ""
                             let tk = if style == stebe.core.PresentationStyle.Popover {
                                 "NAVIGATION_TRANSITION_KIND_POPOVER"
                             } else {
@@ -441,45 +480,52 @@ pub fn build_canvas_bundle_graph(
                                 targets.push((tgt, tk, label.clone(), false))
                             }
                         },
-                        stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
-                            if ok_target is stebe.core.CallOutcomeTarget.Become { target_state } {
-                                // If initial transient state auto-advances into entry_for_flow, connect entry_for_flow -> transient state as a state edge instead of making transient state a detached root!
-                                if src_site != entry_for_flow && "${sf.name}.${target_state}" == entry_for_flow {
-                                    let rev_dedup = "${entry_for_flow}|transient|${src_site}"
-                                    if seen_edges.insert(rev_dedup) {
-                                        edge_seq = edge_seq + 1u64
-                                        edges.push(CanvasTransitionEdge {
-                                            edge_id: "e-${edge_seq}",
-                                            source_screen_site_id: entry_for_flow.clone(),
-                                            source_state_id: primary_scenario.clone(),
-                                            trigger_node_id: "loading",
-                                            target_screen_site_id: src_site.clone(),
-                                            target_state_id: primary_scenario.clone(),
-                                            action_name: "loading",
-                                            human_label: "Loading state",
-                                            transition_kind: "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE",
-                                            is_cycle_back_edge: false,
-                                            coverage_status: "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED",
-                                            verification_source: "stebe_torsm",
-                                            scenario_id: primary_scenario.clone(),
-                                            unavailable_in_sample: false,
-                                        })
-                                    }
-                                } else {
-                                    targets.push(("${sf.name}.${target_state}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
+                        stebe.core.TransitionEffect.Pop
+                        | stebe.core.TransitionEffect.Return { .. } => {
+                            for caller in return_callers {
+                                targets.push((caller.clone(), "NAVIGATION_TRANSITION_KIND_DISMISS", label.clone(), true))
+                            }
+                        },
+                        stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
+                            if next_state is .Some(ns) {
+                                targets.push(("${sf.name}.${ns}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
+                            } else {
+                                for caller in return_callers {
+                                    targets.push((caller.clone(), "NAVIGATION_TRANSITION_KIND_DISMISS", label.clone(), true))
                                 }
+                            }
+                        },
+                        stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            match ok_target {
+                                stebe.core.CallOutcomeTarget.Become { target_state } => {
+                                    targets.push(("${sf.name}.${target_state}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
+                                },
+                                stebe.core.CallOutcomeTarget.Return | stebe.core.CallOutcomeTarget.Pop => {
+                                    for caller in return_callers {
+                                        targets.push((caller.clone(), "NAVIGATION_TRANSITION_KIND_DISMISS", label.clone(), true))
+                                    }
+                                },
+                                stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => {
+                                    if next_state is .Some(ns) {
+                                        targets.push(("${sf.name}.${ns}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
+                                    } else {
+                                        for caller in return_callers {
+                                            targets.push((caller.clone(), "NAVIGATION_TRANSITION_KIND_DISMISS", label.clone(), true))
+                                        }
+                                    }
+                                },
+                                _ => {},
                             }
                             for arm in err_arms {
                                 if arm.target is stebe.core.CallOutcomeTarget.Become { target_state } {
                                     let err_lbl = "${label} (${split_camel_title(arm.case_name)})"
-                                    let err_src = if src_site != entry_for_flow && !entry_for_flow.is_empty() { entry_for_flow.clone() } else { src_site.clone() }
                                     let err_tgt = "${sf.name}.${target_state}"
-                                    let dedup_e = "${err_src}|err_${arm.case_name}|${err_tgt}"
-                                    if err_tgt != err_src && seen_edges.insert(dedup_e) {
+                                    let dedup_e = "${src_site}|err_${arm.case_name}|${err_tgt}"
+                                    if err_tgt != src_site && seen_edges.insert(dedup_e) {
                                         edge_seq = edge_seq + 1u64
                                         edges.push(CanvasTransitionEdge {
                                             edge_id: "e-${edge_seq}",
-                                            source_screen_site_id: err_src,
+                                            source_screen_site_id: src_site.clone(),
                                             source_state_id: primary_scenario.clone(),
                                             trigger_node_id: tr.trigger_event.clone(),
                                             target_screen_site_id: err_tgt,
@@ -528,6 +574,7 @@ pub fn build_canvas_bundle_graph(
     }
 
     let screen_sites: Vec<CanvasScreenSite> = []
+    let unverified_all: Vec<str> = []
     for st in base.stacked_states {
         if st.rendered_view.is_none() { continue }
         let site_id = "${st.flow_name}.${st.state_name}"
@@ -536,7 +583,7 @@ pub fn build_canvas_bundle_graph(
         let title = clean_screen_title(st.flow_name, st.state_name, st.rendered_view)
         let callers: Vec<str> = []
         for e in edges {
-            if e.target_screen_site_id == site_id {
+            if e.target_screen_site_id == site_id && !e.is_cycle_back_edge {
                 if !callers.contains(e.source_screen_site_id) {
                     callers.push(e.source_screen_site_id.clone())
                 }
@@ -545,6 +592,21 @@ pub fn build_canvas_bundle_graph(
         let used_copy = screen_copy_map.lookup(st.screen_site_id.clone()) ?? []
         let used_tokens = screen_token_map.lookup(st.screen_site_id.clone()) ?? []
         let swift_name = if st.rendered_view is .Some(rv) { rv.clone() } else { st.flow_name.clone() }
+        let used_comps = view_used_components.lookup(swift_name.clone()) ?? []
+        let is_reachable = reachable_witness_sites.contains(site_id)
+        let is_captured = !has_captures || captured_sites.contains(site_id)
+        let site_cov = if is_reachable && is_captured {
+            "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED"
+        } else if is_reachable {
+            "GRAPH_COVERAGE_STATUS_PARTIAL"
+        } else {
+            "GRAPH_COVERAGE_STATUS_UNVERIFIED"
+        }
+        let site_unverified: Vec<str> = []
+        if !is_reachable || !is_captured {
+            site_unverified.push(site_id.clone())
+            if !unverified_all.contains(site_id) { unverified_all.push(site_id.clone()) }
+        }
         screen_sites.push(CanvasScreenSite {
             screen_site_id: site_id,
             display_title: title,
@@ -562,11 +624,11 @@ pub fn build_canvas_bundle_graph(
                 scenario_id: primary_scenario.clone(),
                 model_state_summary: "${st.flow_name}.${st.state_name}",
             }],
-            used_component_names: [],
+            used_component_names: used_comps,
             used_copy_symbols: used_copy,
             used_design_token_names: used_tokens,
-            coverage_status: "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED",
-            unverified_sites: [],
+            coverage_status: site_cov,
+            unverified_sites: site_unverified,
             unresolved_symbol_references: [],
         })
     }
@@ -607,6 +669,12 @@ pub fn build_canvas_bundle_graph(
         })
     }
 
+    let overall_cov = if unverified_all.is_empty() {
+        "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED"
+    } else {
+        "GRAPH_COVERAGE_STATUS_PARTIAL"
+    }
+
     CanvasBundleGraph {
         schema_version: 1u64,
         app_identifier: base.app_identifier.clone(),
@@ -614,7 +682,7 @@ pub fn build_canvas_bundle_graph(
         build_id: build_id.clone(),
         source_tree_hash: base.semantic_digest.clone(),
         render_backend: "mac-catalyst",
-        overall_coverage_status: "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED",
+        overall_coverage_status: overall_cov,
         device_profiles: devices,
         dynamic_type_presets: [CanvasDynamicTypePreset { preset_id: "default", display_name: "Default" }],
         regions: [CanvasRegion {
@@ -626,12 +694,12 @@ pub fn build_canvas_bundle_graph(
         screen_sites: screen_sites,
         transition_edges: edges,
         named_flows: [],
-        reusable_components: [],
+        reusable_components: reusable_components,
         copy_symbols: copy_symbols,
         design_tokens: design_tokens,
         available_scenario_ids: scenarios,
         rendered_fragments: rendered_fragments,
-        unverified_sites: [],
+        unverified_sites: unverified_all,
         journeys: [],
         layout_audit_json_path: if has_layout_audit { "layout_audit.json" } else { "" },
         entry_screen_site_id: entry_site,

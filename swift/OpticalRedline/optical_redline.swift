@@ -1243,8 +1243,24 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
     // deliberately wrapped by its role. Keep this as a design suggestion.
     for tb in bodyTexts where (tb.font_size_pt ?? 0) > 0 && !isNativeBarButtonChrome(tb.swift_component_name) {
         let txt = (tb.rendered_text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let fs = max(9.0, tb.font_size_pt ?? 13.0)
-        if txt.count >= 4 && txt.count <= 16 && tb.frame_pt.width < 96 && tb.frame_pt.height > fs * 2.0 {
+        let fs = tb.font_size_pt ?? 13.0
+        // Anomaly layout_lint-inspired advisory craft check: sub-11pt text violates Apple HIG legibility floor.
+        if !txt.isEmpty && fs > 0.1 && fs < 11.0 {
+            findings.append(OpticalFinding(
+                severity: .warn,
+                code: "TINY_TEXT",
+                rect: tb.frame_pt,
+                affectedNodeId: tb.node_id,
+                affectedComponentName: tb.swift_component_name ?? "",
+                detail: "text \"\(String(txt.prefix(32)))\" rendered at \(String(format: "%.1f", fs))pt (< 11pt Apple HIG legibility floor)",
+                measuredValue: "\(String(format: "%.1f", fs))pt",
+                expectedValue: ">= 11pt",
+                fix: "use a Dynamic Type token at caption2 (11pt) or larger",
+                scrollStepIndex: tb.step
+            ))
+        }
+        let clampedFs = max(9.0, fs)
+        if txt.count >= 4 && txt.count <= 16 && tb.frame_pt.width < 96 && tb.frame_pt.height > clampedFs * 2.0 {
             findings.append(OpticalFinding(
                 severity: .warn,
                 code: "WRAPPED_BADGE",
@@ -1253,7 +1269,7 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
                 affectedComponentName: tb.swift_component_name ?? "",
                 detail: "compact label \"\(txt)\" wrapped into \(Int(tb.frame_pt.width))x\(Int(tb.frame_pt.height))pt box",
                 measuredValue: "\(Int(tb.frame_pt.width))x\(Int(tb.frame_pt.height))pt",
-                expectedValue: "single-line height <= \(Int(fs * 2.0))pt",
+                expectedValue: "single-line height <= \(Int(clampedFs * 2.0))pt",
                 fix: "if this is a single-line badge, give it more room or move it below the title",
                 scrollStepIndex: 0
             ))

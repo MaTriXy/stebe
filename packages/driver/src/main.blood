@@ -355,7 +355,63 @@ fn locate_repo_tool(rel_path: str) -> str needs { std.sys.Fs } {
     rel_path.clone()
 }
 
-priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool, do_render: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+@derive(Copy, std.Json)
+priv struct LayoutAuditSummaryJson {
+    total_screens: u64
+    error_count: u64
+    warning_count: u64
+    incomplete_count: u64
+}
+
+@derive(std.Json)
+priv struct MotionTokenAuditEntry {
+    design_system: str
+    token: str
+    primary_curve: str
+    reduced_fallback: str
+    has_reduced_fallback: bool
+}
+
+@derive(std.Json)
+priv struct MotionAuditReport {
+    schema_version: u64
+    build_id: str
+    total_motion_tokens: u64
+    missing_reduced_count: u64
+    tokens: Vec<MotionTokenAuditEntry>
+}
+
+priv fn build_motion_audit(program: stebe.core.Program, build_id: str) -> MotionAuditReport {
+    let entries: Vec<MotionTokenAuditEntry> = []
+    let missing: u64 = 0u64
+    for m in program.modules {
+        for ds in m.design_systems {
+            for te in ds.entries {
+                if te.category == stebe.core.TokenCategory.Motion {
+                    let has_red = te.reduced_motion.is_some()
+                    if !has_red { missing = missing + 1u64 }
+                    let red_fb = if te.reduced_motion is .Some(rm) { rm.clone() } else { "" }
+                    entries.push(MotionTokenAuditEntry {
+                        design_system: ds.name.clone(),
+                        token: te.name.clone(),
+                        primary_curve: te.primary_value.clone(),
+                        reduced_fallback: red_fb,
+                        has_reduced_fallback: has_red,
+                    })
+                }
+            }
+        }
+    }
+    MotionAuditReport {
+        schema_version: 1u64,
+        build_id: build_id.clone(),
+        total_motion_tokens: entries.len(),
+        missing_reduced_count: missing,
+        tokens: entries,
+    }
+}
+
+priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool, do_render: bool, allow_layout_errors: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let sources = load_stebe_sources(dir)?
     let out = compile_dir_with_contracts(dir, sources)?
     let (verified, vsink) = stebe.verify.verify_program(out.program)
@@ -458,6 +514,10 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
 
     let render_manifest_json = ""
     let has_layout_audit = false
+    let layout_error_count: u64 = 0u64
+    let layout_incomplete_count: u64 = 0u64
+    let motion_audit = build_motion_audit(out.program, build_id)
+    std.sys.write_text(std.path.join(out_dir, "motion_audit.json"), std.json.encode(motion_audit))?
     if do_render && !emitted.storyboard_host_swift.is_empty() {
         let exporter_script = locate_repo_tool("swift/StebeLayerExporter/run_stebe_storyboard.sh")
         let storyboard_host = std.path.join(out_dir, "StebeStoryboardHost.swift")
@@ -478,7 +538,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             // Run optical redline over captured screens (precompile once into cached binary for speed).
             let redline_src = locate_repo_tool("swift/OpticalRedline/optical_redline.swift")
             if file_exists_bool(redline_src) {
-                let cache_bin = "/tmp/stebe-optical-redline-v1"
+                let cache_bin = "/tmp/stebe-optical-redline-v2"
                 let bin_ready = file_exists_bool(cache_bin)
                 if !bin_ready {
                     let compiled = stebe.swift.compile_optical_redline(redline_src, cache_bin)
@@ -493,13 +553,20 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
                         report_json_path: std.path.join(out_dir, "layout_audit.json"),
                         build_id: build_id.clone(),
                         expected_screens_path: "",
-                        expected_appearances: "light",
+                        expected_appearances: "light,dark",
                         timeout_ms: 120000u64,
                     }
                     let red_res = stebe.swift.run_optical_redline(red_req)
                     std.sys.write_text(std.path.join(out_dir, "layout.txt"), red_res.stdout)?
-                    if file_exists_bool(std.path.join(out_dir, "layout_audit.json")) {
+                    let audit_path = std.path.join(out_dir, "layout_audit.json")
+                    if file_exists_bool(audit_path) {
                         has_layout_audit = true
+                        let audit_raw = std.sys.Fs.read_text(audit_path)?
+                        let parsed_audit: Option<LayoutAuditSummaryJson> = try std.json.decode<LayoutAuditSummaryJson>(audit_raw)
+                        if parsed_audit is .Some(summary) {
+                            layout_error_count = summary.error_count
+                            layout_incomplete_count = summary.incomplete_count
+                        }
                     }
                 }
             }
@@ -509,6 +576,11 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
 
     let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, render_manifest_json, has_layout_audit)
     std.sys.write_text(std.path.join(out_dir, "canvas_graph.json"), std.json.encode(canvas_graph))?
+    if (layout_error_count > 0u64 || layout_incomplete_count > 0u64) && !allow_layout_errors {
+        let layout_txt_path = std.path.join(out_dir, "layout.txt")
+        std.sys.Stdio.eprintln("error: optical layout gate failed (${layout_error_count} error(s), ${layout_incomplete_count} incomplete screen(s)); see ${layout_txt_path} or pass --allow-layout-errors to inspect.")
+        return 1u8
+    }
     0u8
 }
 
@@ -689,7 +761,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
             if artifacts_dir.is_empty() {
                 artifacts_dir = std.path.join(project_dir, ".stebe-build")
                 if !file_exists_bool(std.path.join(artifacts_dir, "canvas_graph.json")) {
-                    let build_rc = run_build(project_dir, artifacts_dir, false, false, true)?
+                    let build_rc = run_build(project_dir, artifacts_dir, false, false, true, true)?
                     if build_rc != 0u8 { return build_rc }
                 }
             }
@@ -760,6 +832,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
             let do_typecheck_only = false
             let do_app = true
             let do_render = true
+            let allow_layout_errors = false
             let i: u64 = 1u64
             while i < args.len() {
                 if args[i] == "--out" && i + 1u64 < args.len() {
@@ -777,12 +850,15 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
                 } else if args[i] == "--no-render" {
                     do_render = false
                     i = i + 1u64
+                } else if args[i] == "--allow-layout-errors" {
+                    allow_layout_errors = true
+                    i = i + 1u64
                 } else {
                     dir = args[i]
                     i = i + 1u64
                 }
             }
-            return run_build(dir, out_dir, do_typecheck_only, do_app, do_render)?
+            return run_build(dir, out_dir, do_typecheck_only, do_app, do_render, allow_layout_errors)?
         }
         if verb == "lift" {
             let swift_dir = "."
