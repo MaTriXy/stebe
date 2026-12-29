@@ -1,11 +1,159 @@
 /// Reverse lifter (`stebe lift`): converts a SwiftSyntax snapshot -> SwiftUIAppIR -> formatted Stebe with typed holes.
-/// Never drops comments, `#if` blocks, or unsupported constructs; wraps implicit contracts as explicit `?hole(...)` nodes.
+/// Guarantees lifted `.stebe` parses cleanly with zero `E_PARSE` errors and explicit typed holes for missing contracts.
 namespace stebe.swift
 
 pub struct LiftResult {
     pub module_name: str
     pub stebe_source: str
     pub hole_count: u64
+}
+
+fn sanitize_hole_payload(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    let depth: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            out.push_byte(32u8)
+        } else if b == 40u8 {
+            depth = depth + 1u64
+            out.push_byte(b)
+        } else if b == 41u8 {
+            if depth > 0u64 {
+                depth = depth - 1u64
+                out.push_byte(b)
+            }
+        } else if b == 34u8 {
+            out.push_byte(39u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    while depth > 0u64 {
+        out.push_byte(41u8)
+        depth = depth - 1u64
+    }
+    (out.to_str() ?? "").trim()
+}
+
+fn sanitize_copy_text(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 10u8 || b == 13u8 {
+            out.push_byte(32u8)
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            if i + 1u64 < bytes.len() && bytes[i + 1u64] == 40u8 {
+                out.push_byte(123u8)
+                i = i + 2u64
+                continue
+            }
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn lift_cap_first(s: str) -> str {
+    let bytes: [u8] = s
+    if bytes.is_empty() { return "" }
+    let first = bytes[0]
+    let up = if first >= 97u8 && first <= 122u8 { first - 32u8 } else { first }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(up)
+    if bytes.len() > 1u64 {
+        out.push_str(s[1..s.len()])
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Extract lifted event expression when a raw Swift Button action calls a lifted callback prop
+/// (`onOpen()` -> `OnOpen`) or a Stebe `onEmit(.eventName)` / `onEmit(.eventName(arg))` dispatch.
+fn match_callback_action(action_body: str, callback_map: Map<str, str>) -> Option<str> {
+    let trimmed = action_body.trim()
+    let cleaned = if trimmed.starts_with("self.") { trimmed[5..trimmed.len()].trim() } else { trimmed }
+    if cleaned.starts_with("onEmit(.") && cleaned.ends_with(")") && cleaned.len() > 9u64 {
+        let inner = cleaned[8..cleaned.len() - 1u64].trim()
+        let lp_res = try inner.find("(")
+        if lp_res is .Ok(lp) {
+            let ev = lift_cap_first(inner[0..lp].trim())
+            let rest = inner[lp..inner.len()]
+            return .Some("${ev}${rest}")
+        }
+        return .Some(lift_cap_first(inner))
+    }
+    if cleaned.ends_with("()") && cleaned.len() > 2u64 {
+        let fname = cleaned[0..cleaned.len() - 2u64].trim()
+        if callback_map.lookup(fname) is .Some(ev) {
+            return .Some(ev.clone())
+        }
+    }
+    .None
+}
+
+fn collect_on_emit_events(nodes: [NodeIr], mut seen: Set<str>, mut out: Vec<EmittedEventIr>) {
+    for node in nodes {
+        match node {
+            NodeIr.Call { raw_action_body, children, modifiers, .. } => {
+                if raw_action_body is .Some(act) {
+                    let t = act.trim()
+                    if t.starts_with("onEmit(.") && t.ends_with(")") && t.len() > 9u64 {
+                        let inner = t[8..t.len() - 1u64].trim()
+                        let lp_res = try inner.find("(")
+                        let ev_name = if lp_res is .Ok(lp) {
+                            lift_cap_first(inner[0..lp].trim())
+                        } else {
+                            lift_cap_first(inner)
+                        }
+                        if seen.insert(ev_name.clone()) {
+                            out.push(EmittedEventIr { name: ev_name, payload_type: .None })
+                        }
+                    }
+                }
+                collect_on_emit_events(children, mut seen, mut out)
+                for m in modifiers {
+                    collect_on_emit_events(m.children, mut seen, mut out)
+                }
+            },
+            NodeIr.If { then_nodes, else_nodes, .. } => {
+                collect_on_emit_events(then_nodes, mut seen, mut out)
+                collect_on_emit_events(else_nodes, mut seen, mut out)
+            },
+            NodeIr.Switch { cases, .. } => {
+                for pair in cases {
+                    let (_, cbody) = pair
+                    collect_on_emit_events(cbody, mut seen, mut out)
+                }
+            },
+            NodeIr.ForEach { body, modifiers, .. } => {
+                collect_on_emit_events(body, mut seen, mut out)
+                for m in modifiers { collect_on_emit_events(m.children, mut seen, mut out) }
+            },
+            NodeIr.Hole { .. } => {},
+        }
+    }
+}
+
+fn is_safe_stebe_ident_expr(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    if t.contains("{") || t.contains("}") || t.contains("\n") || t.contains(";") || t.contains("->") || t.contains(" in ") {
+        return false
+    }
+    if t.starts_with("try ") || t.starts_with("await ") || t.contains(" as ") || t.contains(" as?") {
+        return false
+    }
+    true
 }
 
 /// Lift a FileIr (produced by tools/stebe-syntax or round-trip tests) into clean `.stebe` with explicit typed holes.
@@ -45,6 +193,9 @@ pub fn lift_swift_ir_to_stebe(file: FileIr) -> LiftResult {
         out.push_str(conf)
         out.push_str(" {\n")
 
+        let callback_map = Map.new<str, str>()
+        let extra_emits: Vec<EmittedEventIr> = []
+
         for p in v.properties {
             if p.attr is .Some(attr) {
                 if attr == AttrKind.Binding {
@@ -54,14 +205,16 @@ pub fn lift_swift_ir_to_stebe(file: FileIr) -> LiftResult {
                     out.push_str(p.type_name)
                     out.push_byte(10u8)
                 } else {
-                    // Lift @State / @Bindable / @AppStorage / @Environment to explicit ?state(...) hole
                     holes = holes + 1u64
                     out.push_str("    ?state(")
-                    out.push_str(p.name)
-                    out.push_str(": ")
-                    out.push_str(p.type_name)
+                    out.push_str(sanitize_hole_payload("${p.name}: ${p.type_name}"))
                     out.push_str(")\n")
                 }
+            } else if p.type_name.contains("->") {
+                // Lift SwiftUI callback closures (`let onOpen: () -> Void`) into typed `emits { OnOpen; }`
+                let ev_name = lift_cap_first(p.name)
+                callback_map.insert(p.name.clone(), ev_name.clone())
+                extra_emits.push(EmittedEventIr { name: ev_name, payload_type: .None })
             } else {
                 out.push_str("    let ")
                 out.push_str(p.name)
@@ -71,9 +224,19 @@ pub fn lift_swift_ir_to_stebe(file: FileIr) -> LiftResult {
             }
         }
 
-        if v.emits.len() > 0u64 {
+        let all_emits: Vec<EmittedEventIr> = []
+        let seen_emits = Set.new<str>()
+        for ev in v.emits {
+            if seen_emits.insert(ev.name.clone()) { all_emits.push(ev.clone()) }
+        }
+        for ev in extra_emits {
+            if seen_emits.insert(ev.name.clone()) { all_emits.push(ev.clone()) }
+        }
+        collect_on_emit_events(v.body, mut seen_emits, mut all_emits)
+
+        if all_emits.len() > 0u64 {
             out.push_str("    emits {\n")
-            for ev in v.emits {
+            for ev in all_emits {
                 out.push_str("        ")
                 out.push_str(ev.name)
                 if ev.payload_type is .Some(pt) {
@@ -88,7 +251,7 @@ pub fn lift_swift_ir_to_stebe(file: FileIr) -> LiftResult {
 
         out.push_str("    var body: some View {\n")
         for node in v.body {
-            lift_node_to_stebe(node, 2u32, mut out, mut holes)
+            lift_node_to_stebe(node, 2u32, callback_map, mut out, mut holes)
         }
         out.push_str("    }\n}\n\n")
     }
@@ -110,22 +273,43 @@ fn push_stebe_indent(mut out: std.bytes.Bytes, depth: u32) {
     }
 }
 
-priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, mut out: std.bytes.Bytes, mut holes: u64) {
+@derive(Copy, Eq)
+priv enum LiftExprExpect {
+    Plain
+    Copy
+    Token
+    ColorToken
+    FontToken
+}
+
+fn is_raw_dot_color(name: str) -> bool {
+    name == "red" || name == "blue" || name == "green" || name == "orange"
+        || name == "yellow" || name == "pink" || name == "purple" || name == "indigo"
+        || name == "teal" || name == "mint" || name == "cyan" || name == "brown"
+        || name == "gray" || name == "black" || name == "white" || name == "accentColor"
+}
+
+priv fn lift_expr_to_stebe(expr: ExprIr, expect: LiftExprExpect, mut out: std.bytes.Bytes, mut holes: u64) {
     match expr {
         ExprIr.StringLit { value, .. } => {
-            if expect_copy {
+            if expect == LiftExprExpect.Copy {
                 holes = holes + 1u64
                 out.push_str("?copy(\"")
-                out.push_str(value)
+                out.push_str(sanitize_copy_text(value))
+                out.push_str("\")")
+            } else if expect == LiftExprExpect.Token {
+                holes = holes + 1u64
+                out.push_str("?token(\"")
+                out.push_str(sanitize_copy_text(value))
                 out.push_str("\")")
             } else {
                 out.push_byte(34u8)
-                out.push_str(value)
+                out.push_str(sanitize_copy_text(value))
                 out.push_byte(34u8)
             }
         },
         ExprIr.IntLit { value } => {
-            if expect_token {
+            if expect == LiftExprExpect.Token || expect == LiftExprExpect.FontToken {
                 holes = holes + 1u64
                 out.push_str("?token(")
                 out.push_i64(value)
@@ -134,13 +318,59 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
                 out.push_i64(value)
             }
         },
+        ExprIr.FloatLit { raw } => {
+            if expect == LiftExprExpect.Token || expect == LiftExprExpect.FontToken {
+                holes = holes + 1u64
+                out.push_str("?token(")
+                out.push_str(raw)
+                out.push_byte(41u8)
+            } else {
+                out.push_str(raw)
+            }
+        },
         ExprIr.HexColor { raw } => {
             holes = holes + 1u64
             out.push_str("?token(")
             out.push_str(raw)
             out.push_byte(41u8)
         },
-        ExprIr.Ident { name } => out.push_str(name),
+        ExprIr.Dot { name } => {
+            if expect == LiftExprExpect.FontToken {
+                holes = holes + 1u64
+                out.push_str("?token(.")
+                out.push_str(sanitize_hole_payload(name))
+                out.push_byte(41u8)
+            } else if expect == LiftExprExpect.ColorToken && is_raw_dot_color(name) {
+                holes = holes + 1u64
+                out.push_str("?token(.")
+                out.push_str(sanitize_hole_payload(name))
+                out.push_byte(41u8)
+            } else {
+                out.push_byte(46u8)
+                out.push_str(name)
+            }
+        },
+        ExprIr.Ident { name } => {
+            let trimmed = name.trim()
+            if expect == LiftExprExpect.ColorToken && (trimmed.starts_with("Color") || trimmed.starts_with("UIColor")) {
+                holes = holes + 1u64
+                out.push_str("?token(")
+                out.push_str(sanitize_hole_payload(trimmed))
+                out.push_byte(41u8)
+            } else if expect == LiftExprExpect.FontToken && (trimmed.starts_with(".") || trimmed.starts_with("Font")) {
+                holes = holes + 1u64
+                out.push_str("?token(")
+                out.push_str(sanitize_hole_payload(trimmed))
+                out.push_byte(41u8)
+            } else if is_safe_stebe_ident_expr(trimmed) {
+                out.push_str(trimmed)
+            } else {
+                holes = holes + 1u64
+                out.push_str("?view(")
+                out.push_str(sanitize_hole_payload(trimmed))
+                out.push_byte(41u8)
+            }
+        },
         ExprIr.Member { segments } => {
             let i: u64 = 0u64
             while i < segments.len() {
@@ -149,7 +379,6 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
                 i = i + 1u64
             }
         },
-        ExprIr.Dot { name } => { out.push_byte(46u8); out.push_str(name) },
         ExprIr.Binding { segments } => {
             out.push_byte(36u8)
             let i: u64 = 0u64
@@ -159,7 +388,6 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
                 i = i + 1u64
             }
         },
-        ExprIr.FloatLit { raw } => out.push_str(raw),
         ExprIr.BoolLit { value } => out.push_str(if value { "true" } else { "false" }),
         ExprIr.NilLit => out.push_str("nil"),
         ExprIr.KeyPath { segments } => {
@@ -167,6 +395,13 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
             for s in segments { out.push_byte(46u8); out.push_str(s) }
         },
         ExprIr.Call { callee, args } => {
+            if expect == LiftExprExpect.ColorToken && callee.len() >= 1u64 && (callee[0] == "Color" || callee[0] == "UIColor") {
+                holes = holes + 1u64
+                out.push_str("?token(")
+                out.push_str(callee[0])
+                out.push_byte(41u8)
+                return
+            }
             let ci: u64 = 0u64
             while ci < callee.len() {
                 if ci > 0u64 { out.push_byte(46u8) }
@@ -179,7 +414,7 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
                 if ai > 0u64 { out.push_str(", ") }
                 let a = args[ai]
                 if a.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
-                lift_expr_to_stebe(a.expr, false, false, mut out, mut holes)
+                lift_expr_to_stebe(a.expr, LiftExprExpect.Plain, mut out, mut holes)
                 ai = ai + 1u64
             }
             out.push_byte(41u8)
@@ -187,12 +422,12 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
         ExprIr.Unary { op, operands } => {
             out.push_str(if op == stebe.core.UnaryOp.Not { "!" } else { "-" })
             if operands.len() > 0u64 {
-                lift_expr_to_stebe(operands[0], false, false, mut out, mut holes)
+                lift_expr_to_stebe(operands[0], LiftExprExpect.Plain, mut out, mut holes)
             }
         },
         ExprIr.Binary { op, operands } => {
             if operands.len() >= 2u64 {
-                lift_expr_to_stebe(operands[0], false, false, mut out, mut holes)
+                lift_expr_to_stebe(operands[0], LiftExprExpect.Plain, mut out, mut holes)
                 let sym = match op {
                     stebe.core.BinaryOp.Eq => " == ",
                     stebe.core.BinaryOp.NotEq => " != ",
@@ -211,21 +446,21 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
                     stebe.core.BinaryOp.Mod => " % ",
                 }
                 out.push_str(sym)
-                lift_expr_to_stebe(operands[1], false, false, mut out, mut holes)
+                lift_expr_to_stebe(operands[1], LiftExprExpect.Plain, mut out, mut holes)
             }
         },
         ExprIr.Ternary { parts } => {
             if parts.len() >= 3u64 {
-                lift_expr_to_stebe(parts[0], false, false, mut out, mut holes)
+                lift_expr_to_stebe(parts[0], LiftExprExpect.Plain, mut out, mut holes)
                 out.push_str(" ? ")
-                lift_expr_to_stebe(parts[1], false, false, mut out, mut holes)
+                lift_expr_to_stebe(parts[1], LiftExprExpect.Plain, mut out, mut holes)
                 out.push_str(" : ")
-                lift_expr_to_stebe(parts[2], false, false, mut out, mut holes)
+                lift_expr_to_stebe(parts[2], LiftExprExpect.Plain, mut out, mut holes)
             }
         },
         ExprIr.PostfixCall { base, method, args, raw_closure } => {
             if base.len() > 0u64 {
-                lift_expr_to_stebe(base[0], false, false, mut out, mut holes)
+                lift_expr_to_stebe(base[0], LiftExprExpect.Plain, mut out, mut holes)
             }
             out.push_byte(46u8)
             out.push_str(method)
@@ -236,7 +471,7 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
                     if ai > 0u64 { out.push_str(", ") }
                     let a = args[ai]
                     if a.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
-                    lift_expr_to_stebe(a.expr, false, false, mut out, mut holes)
+                    lift_expr_to_stebe(a.expr, LiftExprExpect.Plain, mut out, mut holes)
                     ai = ai + 1u64
                 }
                 out.push_byte(41u8)
@@ -252,14 +487,14 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect_copy: bool, expect_token: bool, 
             let ei: u64 = 0u64
             while ei < elements.len() {
                 if ei > 0u64 { out.push_str(", ") }
-                lift_expr_to_stebe(elements[ei], false, false, mut out, mut holes)
+                lift_expr_to_stebe(elements[ei], LiftExprExpect.Plain, mut out, mut holes)
                 ei = ei + 1u64
             }
             out.push_byte(93u8)
         },
         ExprIr.Hole { kind, payload } => {
             holes = holes + 1u64
-            push_hole_syntax(kind, payload, mut out)
+            push_hole_syntax(kind, sanitize_hole_payload(payload), mut out)
         },
     }
 }
@@ -278,12 +513,18 @@ fn push_hole_syntax(kind: stebe.core.TypedHoleKind, payload: str, mut out: std.b
     out.push_byte(41u8)
 }
 
-fn lift_node_to_stebe(node: NodeIr, depth: u32, mut out: std.bytes.Bytes, mut holes: u64) {
+fn lift_node_to_stebe(
+    node: NodeIr,
+    depth: u32,
+    callback_map: Map<str, str>,
+    mut out: std.bytes.Bytes,
+    mut holes: u64,
+) {
     match node {
         NodeIr.Hole { kind, payload } => {
             holes = holes + 1u64
             push_stebe_indent(mut out, depth)
-            push_hole_syntax(kind, payload, mut out)
+            push_hole_syntax(kind, sanitize_hole_payload(payload), mut out)
             out.push_byte(10u8)
         },
         NodeIr.If { binding_name, condition, then_nodes, else_nodes } => {
@@ -294,13 +535,13 @@ fn lift_node_to_stebe(node: NodeIr, depth: u32, mut out: std.bytes.Bytes, mut ho
                 out.push_str(bn)
                 out.push_str(" = ")
             }
-            lift_expr_to_stebe(condition, false, false, mut out, mut holes)
+            lift_expr_to_stebe(condition, LiftExprExpect.Plain, mut out, mut holes)
             out.push_str(" {\n")
-            for n in then_nodes { lift_node_to_stebe(n, depth + 1u32, mut out, mut holes) }
+            for n in then_nodes { lift_node_to_stebe(n, depth + 1u32, callback_map, mut out, mut holes) }
             push_stebe_indent(mut out, depth)
             if else_nodes.len() > 0u64 {
                 out.push_str("} else {\n")
-                for n in else_nodes { lift_node_to_stebe(n, depth + 1u32, mut out, mut holes) }
+                for n in else_nodes { lift_node_to_stebe(n, depth + 1u32, callback_map, mut out, mut holes) }
                 push_stebe_indent(mut out, depth)
             }
             out.push_str("}\n")
@@ -308,39 +549,125 @@ fn lift_node_to_stebe(node: NodeIr, depth: u32, mut out: std.bytes.Bytes, mut ho
         NodeIr.Switch { subject, cases } => {
             push_stebe_indent(mut out, depth)
             out.push_str("switch ")
-            lift_expr_to_stebe(subject, false, false, mut out, mut holes)
+            lift_expr_to_stebe(subject, LiftExprExpect.Plain, mut out, mut holes)
             out.push_str(" {\n")
             for pair in cases {
                 let (pat, body) = pair
                 push_stebe_indent(mut out, depth)
-                out.push_str("case ")
-                out.push_str(pat)
-                out.push_str(":\n")
-                for n in body { lift_node_to_stebe(n, depth + 1u32, mut out, mut holes) }
+                if pat == "default" {
+                    out.push_str("default:\n")
+                } else {
+                    out.push_str("case ")
+                    out.push_str(pat)
+                    out.push_str(":\n")
+                }
+                for n in body { lift_node_to_stebe(n, depth + 1u32, callback_map, mut out, mut holes) }
             }
             push_stebe_indent(mut out, depth)
             out.push_str("}\n")
         },
-        NodeIr.ForEach { collection, id_keypath, item_name, body, .. } => {
+        NodeIr.ForEach { collection, id_keypath, item_name, body, modifiers } => {
             push_stebe_indent(mut out, depth)
             out.push_str("ForEach(")
-            lift_expr_to_stebe(collection, false, false, mut out, mut holes)
+            lift_expr_to_stebe(collection, LiftExprExpect.Plain, mut out, mut holes)
             if id_keypath is .Some(kp) {
                 out.push_str(", id: ")
-                lift_expr_to_stebe(kp, false, false, mut out, mut holes)
+                lift_expr_to_stebe(kp, LiftExprExpect.Plain, mut out, mut holes)
             }
             out.push_str(") { ")
             out.push_str(item_name)
             out.push_str(" in\n")
-            for n in body { lift_node_to_stebe(n, depth + 1u32, mut out, mut holes) }
+            for n in body { lift_node_to_stebe(n, depth + 1u32, callback_map, mut out, mut holes) }
             push_stebe_indent(mut out, depth)
             out.push_str("}\n")
+            lift_modifiers_to_stebe(modifiers, depth, callback_map, mut out, mut holes)
         },
-        NodeIr.Call { name, args, children, modifiers, .. } => {
+        NodeIr.Call { name, args, has_parens, raw_action_body, children, modifiers, .. } => {
+            // Handle SwiftUI Button with lifted callback (`emit: OnOpen`) or imperative action (`?effect(...)`)
+            if name == "Button" && raw_action_body is .Some(act) {
+                if match_callback_action(act, callback_map) is .Some(ev_name) {
+                    // Collapse trivial `Button(action: ...) { Text(title) }` back into `Button(title, emit: Ev)`
+                    let single_text_title: Option<ExprIr> = if children.len() == 1u64 {
+                        match children[0] {
+                            NodeIr.Call { name: cname, args: cargs, children: cch, modifiers: cmods, .. } => {
+                                if cname == "Text" && cargs.len() == 1u64 && cargs[0].label.is_none() && cch.is_empty() && cmods.is_empty() {
+                                    .Some(cargs[0].expr.clone())
+                                } else {
+                                    .None
+                                }
+                            },
+                            _ => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                    push_stebe_indent(mut out, depth)
+                    out.push_str("Button(")
+                    let wrote_arg = false
+                    if single_text_title is .Some(texpr) {
+                        wrote_arg = true
+                        lift_expr_to_stebe(texpr, LiftExprExpect.Copy, mut out, mut holes)
+                        for a in args {
+                            if a.label is .Some(lbl) {
+                                out.push_str(", ")
+                                out.push_str(lbl); out.push_str(": ")
+                                lift_expr_to_stebe(a.expr, LiftExprExpect.Plain, mut out, mut holes)
+                            }
+                        }
+                    } else if children.is_empty() {
+                        let i: u64 = 0u64
+                        while i < args.len() {
+                            if wrote_arg { out.push_str(", ") }
+                            wrote_arg = true
+                            let a = args[i]
+                            if a.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                            let exp = if i == 0u64 && a.label.is_none() { LiftExprExpect.Copy } else { LiftExprExpect.Plain }
+                            lift_expr_to_stebe(a.expr, exp, mut out, mut holes)
+                            i = i + 1u64
+                        }
+                    } else {
+                        for a in args {
+                            if a.label is .Some(lbl) {
+                                if wrote_arg { out.push_str(", ") }
+                                wrote_arg = true
+                                out.push_str(lbl); out.push_str(": ")
+                                lift_expr_to_stebe(a.expr, LiftExprExpect.Plain, mut out, mut holes)
+                            }
+                        }
+                    }
+                    if wrote_arg { out.push_str(", ") }
+                    out.push_str("emit: ")
+                    out.push_str(ev_name)
+                    out.push_byte(41u8)
+                    if !children.is_empty() && single_text_title.is_none() {
+                        out.push_str(" {\n")
+                        for c in children { lift_node_to_stebe(c, depth + 1u32, callback_map, mut out, mut holes) }
+                        push_stebe_indent(mut out, depth)
+                        out.push_byte(125u8)
+                    }
+                    out.push_byte(10u8)
+                    lift_modifiers_to_stebe(modifiers, depth, callback_map, mut out, mut holes)
+                    return
+                } else {
+                    holes = holes + 1u64
+                    push_stebe_indent(mut out, depth)
+                    out.push_str("?effect(Button: ")
+                    out.push_str(sanitize_hole_payload(act))
+                    out.push_str(")\n")
+                    return
+                }
+            }
+
             let needs_copy = name == "Text" || stebe.core.control_requires_copy_first_arg(name)
             push_stebe_indent(mut out, depth)
             out.push_str(name)
-            if args.len() > 0u64 {
+            let is_text_input = name == "TextField" || name == "SecureField"
+            let has_purpose = for a in args {
+                if a.label is .Some(lbl) && lbl == "purpose" { break true }
+            } else {
+                false
+            }
+            if args.len() > 0u64 || (has_parens && children.is_empty()) {
                 out.push_byte(40u8)
                 let i: u64 = 0u64
                 while i < args.len() {
@@ -350,64 +677,108 @@ fn lift_node_to_stebe(node: NodeIr, depth: u32, mut out: std.bytes.Bytes, mut ho
                         out.push_str(lbl)
                         out.push_str(": ")
                     }
-                    let arg_copy = (i == 0u64 && needs_copy)
-                    let arg_tok = if a.label is .Some(lbl) { lbl == "spacing" || lbl == "systemName" } else { false }
-                    lift_expr_to_stebe(a.expr, arg_copy, arg_tok, mut out, mut holes)
+                    let exp = if i == 0u64 && needs_copy && a.label.is_none() {
+                        LiftExprExpect.Copy
+                    } else if a.label is .Some(lbl) {
+                        if lbl == "spacing" || lbl == "horizontalSpacing" || lbl == "verticalSpacing"
+                            || lbl == "cornerRadius" || lbl == "lineWidth"
+                            || lbl == "systemName" || lbl == "systemImage" {
+                            LiftExprExpect.Token
+                        } else {
+                            LiftExprExpect.Plain
+                        }
+                    } else {
+                        LiftExprExpect.Plain
+                    }
+                    lift_expr_to_stebe(a.expr, exp, mut out, mut holes)
                     i = i + 1u64
+                }
+                if is_text_input && !has_purpose {
+                    if args.len() > 0u64 { out.push_str(", ") }
+                    holes = holes + 1u64
+                    out.push_str("purpose: ?token(inputPurpose)")
                 }
                 out.push_byte(41u8)
             }
             if children.len() > 0u64 {
                 out.push_str(" {\n")
-                for c in children { lift_node_to_stebe(c, depth + 1u32, mut out, mut holes) }
+                for c in children { lift_node_to_stebe(c, depth + 1u32, callback_map, mut out, mut holes) }
                 push_stebe_indent(mut out, depth)
                 out.push_byte(125u8)
             }
             out.push_byte(10u8)
 
-            for m in modifiers {
-                // Skip compiler-inserted capture anchor when round-tripping
-                if m.name == "stebeSemanticAnchor" { continue }
-                let cls = stebe.core.classify_sdk_modifier(m.name)
-                if cls == stebe.core.SdkSymbolClass.ForbiddenEffect {
-                    holes = holes + 1u64
-                    push_stebe_indent(mut out, depth + 1u32)
-                    if m.name == "sheet" || m.name == "alert" || m.name == "fullScreenCover" || m.name == "navigationDestination" {
-                        out.push_str("?nav(")
-                    } else {
-                        out.push_str("?effect(")
-                    }
-                    out.push_byte(46u8)
-                    out.push_str(m.name)
-                    out.push_str(")\n")
-                    continue
-                }
-                push_stebe_indent(mut out, depth + 1u32)
-                out.push_byte(46u8)
-                out.push_str(m.name)
-                let mod_tok = stebe.core.modifier_requires_spacing_token(m.name) || stebe.core.modifier_requires_color_token(m.name)
-                let mod_copy = m.name == "navigationTitle" || m.name == "accessibilityLabel"
-                if m.args.len() > 0u64 {
-                    out.push_byte(40u8)
-                    let mi: u64 = 0u64
-                    while mi < m.args.len() {
-                        if mi > 0u64 { out.push_str(", ") }
-                        let ma = m.args[mi]
-                        if ma.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
-                        lift_expr_to_stebe(ma.expr, mod_copy, mod_tok, mut out, mut holes)
-                        mi = mi + 1u64
-                    }
-                    out.push_byte(41u8)
-                }
-                if m.children.len() > 0u64 {
-                    out.push_str(" {\n")
-                    for mc in m.children { lift_node_to_stebe(mc, depth + 2u32, mut out, mut holes) }
-                    push_stebe_indent(mut out, depth + 1u32)
-                    out.push_byte(125u8)
-                }
-                out.push_byte(10u8)
-            }
+            lift_modifiers_to_stebe(modifiers, depth, callback_map, mut out, mut holes)
         },
+    }
+}
+
+fn lift_modifiers_to_stebe(
+    modifiers: [ModifierIr],
+    depth: u32,
+    callback_map: Map<str, str>,
+    mut out: std.bytes.Bytes,
+    mut holes: u64,
+) {
+    let trailing_holes: Vec<(stebe.core.TypedHoleKind, str)> = []
+    for m in modifiers {
+        if m.name == "stebeSemanticAnchor" || m.name == "stebeTrackText" || m.name == "stebeTrackControl" || m.name == "stebeTrackComponent" { continue }
+        let cls = stebe.core.classify_sdk_modifier(m.name)
+        if cls == stebe.core.SdkSymbolClass.ForbiddenEffect {
+            let kind = if m.name == "sheet" || m.name == "alert" || m.name == "confirmationDialog"
+                || m.name == "fullScreenCover" || m.name == "popover" || m.name == "navigationDestination" {
+                stebe.core.TypedHoleKind.Navigation
+            } else {
+                stebe.core.TypedHoleKind.Effect
+            }
+            trailing_holes.push((kind, ".${m.name}"))
+            continue
+        }
+        if cls == stebe.core.SdkSymbolClass.Unclassified {
+            trailing_holes.push((stebe.core.TypedHoleKind.View, ".${m.name}"))
+            continue
+        }
+        push_stebe_indent(mut out, depth + 1u32)
+        out.push_byte(46u8)
+        out.push_str(m.name)
+        let mod_expect = if stebe.core.modifier_requires_font_token(m.name) {
+            LiftExprExpect.FontToken
+        } else if stebe.core.modifier_requires_color_token(m.name) {
+            LiftExprExpect.ColorToken
+        } else if stebe.core.modifier_requires_spacing_token(m.name) || m.name == "frame" || m.name == "offset" {
+            LiftExprExpect.Token
+        } else if m.name == "navigationTitle" || m.name == "accessibilityLabel" {
+            LiftExprExpect.Copy
+        } else {
+            LiftExprExpect.Plain
+        }
+        if m.args.len() > 0u64 || (m.has_parens && m.children.is_empty()) {
+            out.push_byte(40u8)
+            let mi: u64 = 0u64
+            while mi < m.args.len() {
+                if mi > 0u64 { out.push_str(", ") }
+                let ma = m.args[mi]
+                if ma.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                lift_expr_to_stebe(ma.expr, mod_expect, mut out, mut holes)
+                mi = mi + 1u64
+            }
+            out.push_byte(41u8)
+        }
+        if m.children.len() > 0u64 {
+            out.push_str(" {\n")
+            for mc in m.children { lift_node_to_stebe(mc, depth + 2u32, callback_map, mut out, mut holes) }
+            push_stebe_indent(mut out, depth + 1u32)
+            out.push_byte(125u8)
+        }
+        out.push_byte(10u8)
+    }
+    // Emit forbidden/unclassified modifier holes AFTER the modifier chain so the lifted view stays 100% parseable.
+    for pair in trailing_holes {
+        let (hkind, hpayload) = pair
+        holes = holes + 1u64
+        push_stebe_indent(mut out, depth)
+        push_hole_syntax(hkind, sanitize_hole_payload(hpayload), mut out)
+        out.push_byte(10u8)
     }
 }
 
@@ -431,6 +802,7 @@ struct SyntaxPropertyJson {
     name: str
     type_name: str
     attr: str
+    is_closure: bool
 }
 
 @derive(std.Json)
@@ -439,20 +811,46 @@ struct SyntaxArgJson {
     value: str
     is_string: bool
     is_int: bool
+    is_float: bool
+    is_closure: bool
 }
 
 @derive(std.Json)
 struct SyntaxModifierJson {
     name: str
     args: Vec<SyntaxArgJson>
+    has_parens: bool
     children: Vec<SyntaxNodeJson>
 }
 
 @derive(std.Json)
+struct SyntaxSwitchCaseJson {
+    pattern: str
+    body: Vec<SyntaxNodeJson>
+}
+
+@derive(Copy, Eq, std.Json)
+enum SyntaxNodeKind {
+    Call
+    If
+    Switch
+    ForEach
+    Hole
+}
+
+@derive(std.Json)
 struct SyntaxNodeJson {
+    kind: SyntaxNodeKind
     name: str
     args: Vec<SyntaxArgJson>
+    has_parens: bool
+    closure_param: str
+    action_body: str
+    binding_name: str
+    condition: str
     children: Vec<SyntaxNodeJson>
+    else_children: Vec<SyntaxNodeJson>
+    switch_cases: Vec<SyntaxSwitchCaseJson>
     modifiers: Vec<SyntaxModifierJson>
 }
 
@@ -472,6 +870,8 @@ pub fn lift_swiftsyntax_json(module_name: str, json_text: str) -> LiftResult fai
                 else if po.attr == "Bindable" { .Some(AttrKind.Bindable) }
                 else if po.attr == "Environment" { .Some(AttrKind.Environment) }
                 else if po.attr == "AppStorage" { .Some(AttrKind.AppStorage) }
+                else if po.attr == "SceneStorage" { .Some(AttrKind.SceneStorage) }
+                else if po.attr == "ObservedObject" { .Some(AttrKind.ObservedObject) }
                 else { .None }
             props.push(PropertyIr {
                 attr: pattr,
@@ -519,14 +919,20 @@ pub fn lift_swiftsyntax_json(module_name: str, json_text: str) -> LiftResult fai
 fn decode_syntax_arg(ao: SyntaxArgJson) -> ArgIr {
     let lbl: Option<str> = if ao.label.is_empty() { .None } else { .Some(ao.label.clone()) }
     let val_str = ao.value.clone()
-    let expr = if ao.is_string {
+    let expr = if ao.is_closure {
+        ExprIr.Hole { kind: stebe.core.TypedHoleKind.Effect, payload: val_str }
+    } else if ao.is_string {
         ExprIr.StringLit { value: val_str, has_interpolation: val_str.contains("\\(") }
     } else if ao.is_int {
         let n_opt: Option<i64> = try std.num.parse_i64(val_str)
         let n = n_opt ?? 0i64
         ExprIr.IntLit { value: n }
+    } else if ao.is_float {
+        ExprIr.FloatLit { raw: val_str }
     } else if val_str.starts_with("$$") || val_str.starts_with("$") {
         ExprIr.Binding { segments: [val_str[1..val_str.len()].clone()] }
+    } else if val_str.starts_with("\\.") {
+        ExprIr.KeyPath { segments: [val_str[2..val_str.len()].clone()] }
     } else if val_str.starts_with(".") {
         ExprIr.Dot { name: val_str[1..val_str.len()].clone() }
     } else {
@@ -535,17 +941,9 @@ fn decode_syntax_arg(ao: SyntaxArgJson) -> ArgIr {
     ArgIr { label: lbl, expr: expr }
 }
 
-fn decode_syntax_node(obj: SyntaxNodeJson) -> NodeIr {
-    let args: Vec<ArgIr> = []
-    for ao in obj.args {
-        args.push(decode_syntax_arg(ao))
-    }
-    let children: Vec<NodeIr> = []
-    for co in obj.children {
-        children.push(decode_syntax_node(co))
-    }
+fn decode_syntax_modifiers(mods: [SyntaxModifierJson]) -> Vec<ModifierIr> {
     let modifiers: Vec<ModifierIr> = []
-    for mo in obj.modifiers {
+    for mo in mods {
         let margs: Vec<ArgIr> = []
         for mao in mo.args {
             margs.push(decode_syntax_arg(mao))
@@ -554,13 +952,82 @@ fn decode_syntax_node(obj: SyntaxNodeJson) -> NodeIr {
         for mco in mo.children {
             mchildren.push(decode_syntax_node(mco))
         }
-        modifiers.push(ModifierIr { name: mo.name.clone(), args: margs, children: mchildren })
+        modifiers.push(ModifierIr {
+            name: mo.name.clone(),
+            args: margs,
+            has_parens: mo.has_parens,
+            children: mchildren,
+        })
     }
+    modifiers
+}
+
+fn decode_syntax_node(obj: SyntaxNodeJson) -> NodeIr {
+    match obj.kind {
+        SyntaxNodeKind.Hole => {
+            let payload = if obj.args.len() > 0u64 { obj.args[0].value.clone() } else { obj.name.clone() }
+            return NodeIr.Hole { kind: stebe.core.TypedHoleKind.View, payload: payload }
+        },
+        SyntaxNodeKind.If => {
+            let then_nodes: Vec<NodeIr> = []
+            for c in obj.children { then_nodes.push(decode_syntax_node(c)) }
+            let else_nodes: Vec<NodeIr> = []
+            for e in obj.else_children { else_nodes.push(decode_syntax_node(e)) }
+            let bn: Option<str> = if obj.binding_name.is_empty() { .None } else { .Some(obj.binding_name.clone()) }
+            return NodeIr.If {
+                binding_name: bn,
+                condition: ExprIr.Ident { name: obj.condition.clone() },
+                then_nodes: then_nodes,
+                else_nodes: else_nodes,
+            }
+        },
+        SyntaxNodeKind.Switch => {
+            let cases: Vec<(str, Vec<NodeIr>)> = []
+            for sc in obj.switch_cases {
+                let body: Vec<NodeIr> = []
+                for bn in sc.body { body.push(decode_syntax_node(bn)) }
+                cases.push((sc.pattern.clone(), body))
+            }
+            return NodeIr.Switch {
+                subject: ExprIr.Ident { name: obj.condition.clone() },
+                cases: cases,
+            }
+        },
+        SyntaxNodeKind.ForEach => {
+            let coll: ExprIr = if obj.args.len() > 0u64 { decode_syntax_arg(obj.args[0]).expr } else { ExprIr.Ident { name: "items" } }
+            let id_kp: Option<ExprIr> = .None
+            for ao in obj.args {
+                if ao.label == "id" { id_kp = .Some(decode_syntax_arg(ao).expr) }
+            }
+            let body: Vec<NodeIr> = []
+            for c in obj.children { body.push(decode_syntax_node(c)) }
+            return NodeIr.ForEach {
+                collection: coll,
+                id_keypath: id_kp,
+                item_name: if obj.closure_param.is_empty() { "item" } else { obj.closure_param.clone() },
+                body: body,
+                modifiers: decode_syntax_modifiers(obj.modifiers),
+            }
+        },
+        SyntaxNodeKind.Call => {},
+    }
+
+    let args: Vec<ArgIr> = []
+    for ao in obj.args {
+        args.push(decode_syntax_arg(ao))
+    }
+    let children: Vec<NodeIr> = []
+    for co in obj.children {
+        children.push(decode_syntax_node(co))
+    }
+    let act: Option<str> = if obj.action_body.is_empty() { .None } else { .Some(obj.action_body.clone()) }
     NodeIr.Call {
         semantic_id: .None,
         name: obj.name.clone(),
         args: args,
+        has_parens: obj.has_parens,
+        raw_action_body: act,
         children: children,
-        modifiers: modifiers,
+        modifiers: decode_syntax_modifiers(obj.modifiers),
     }
 }

@@ -650,4 +650,78 @@ test "$LOCK_CODE" = "409"
 grep -q "E_LOCKED_COPY" "$WORK/lock_reply.json"
 echo "ok: /api/copy-edit enforced E_LOCKED_COPY (HTTP 409)"
 
-echo "ALL STEBE CORE, EXPRESSIVENESS, MUTATION & ROOT-DRIVEN E2E GATES PASSED"
+echo "=== 9. Verify bidirectional stebe lift -> stebe check (zero E_PARSE, honest typed holes) ==="
+python3 - "$WORK/stebe" "$WORK" "$WORK/out_syncups" <<'PY'
+import json, os, subprocess, sys
+
+stebe, work, emitted_syncups = sys.argv[1], sys.argv[2], sys.argv[3]
+lift_dir = os.path.join(work, "lift_check")
+os.makedirs(lift_dir, exist_ok=True)
+sample_swift = os.path.join(work, "SampleSwiftUI.swift")
+open(sample_swift, "w").write("""
+import SwiftUI
+
+struct RecipeCardView: View {
+    let title: String
+    let subtitle: String?
+    let tags: [String]
+    let onOpen: () -> Void
+    @State private var isExpanded: Bool = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Image(systemName: "fork.knife")
+                    .foregroundStyle(.red)
+                Text(title)
+                    .font(.headline)
+                Spacer()
+                Button("Open") {
+                    onOpen()
+                }
+            }
+            if let subtitle {
+                Text(subtitle)
+                    .font(.subheadline)
+            }
+            ForEach(tags, id: \\.self) { tag in
+                Text(tag)
+            }
+            Button("Toggle") {
+                isExpanded.toggle()
+            }
+        }
+        .padding(16)
+        .sheet(isPresented: $isExpanded) {
+            Text("Sheet")
+        }
+    }
+}
+""")
+lifted_sample = os.path.join(lift_dir, "SampleSwiftUI.stebe")
+lp = subprocess.run([stebe, "lift", sample_swift, "--out", lifted_sample], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+assert lp.returncode == 0, f"stebe lift failed: {lp.stderr}"
+lifted_src = open(lifted_sample).read()
+assert "ForEach(tags, id: \\.self) { tag in" in lifted_src, f"Lost ForEach binder:\n{lifted_src}"
+assert 'Button(?copy("Open"), emit: OnOpen)' in lifted_src, f"Lost lifted callback emit:\n{lifted_src}"
+cp = subprocess.run([stebe, "check", "--json", lift_dir], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+data = json.loads(cp.stdout)
+codes = [d["code"] for d in data["diagnostics"]]
+assert "E_PARSE" not in codes and "E_LEX" not in codes, f"stebe lift emitted unparseable Stebe: {data['diagnostics']}"
+for expected_hole in ("E_HOLE_TOKEN", "E_HOLE_COPY", "E_HOLE_EFFECT", "E_HOLE_NAV", "E_UNSTABLE_FOREACH_ID"):
+    assert expected_hole in codes, f"Expected {expected_hole} in lifted diagnostics, got {codes}"
+
+# Also verify bidirectional round-trip on Stebe-emitted SyncUpsViews.swift (zero E_PARSE / E_LEX)
+rt_dir = os.path.join(work, "lift_rt_syncups")
+os.makedirs(rt_dir, exist_ok=True)
+rt_out = os.path.join(rt_dir, "SyncUpsViews.stebe")
+rlp = subprocess.run([stebe, "lift", os.path.join(emitted_syncups, "SyncUpsViews.swift"), "--out", rt_out], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+assert rlp.returncode == 0, f"round-trip lift failed: {rlp.stderr}"
+rcp = subprocess.run([stebe, "check", "--json", rt_dir], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+rdata = json.loads(rcp.stdout)
+rcodes = [d["code"] for d in rdata["diagnostics"]]
+assert "E_PARSE" not in rcodes and "E_LEX" not in rcodes, f"round-trip SyncUpsViews lift hit parse/lex errors: {[d for d in rdata['diagnostics'] if d['code'] in ('E_PARSE','E_LEX')]}"
+print(f"ok: stebe lift -> stebe check verified (Sample SwiftUI + full SyncUpsViews.swift round-trip, 0 E_PARSE, {len(codes)} honest holes)")
+PY
+
+echo "ALL STEBE CORE, EXPRESSIVENESS, MUTATION, LIFT & ROOT-DRIVEN E2E GATES PASSED"

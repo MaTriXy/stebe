@@ -19,6 +19,7 @@ struct SyntaxPropertyJson: Encodable {
     let name: String
     let type_name: String
     let attr: String
+    let is_closure: Bool
 }
 
 struct SyntaxArgJson: Encodable {
@@ -26,19 +27,52 @@ struct SyntaxArgJson: Encodable {
     let value: String
     let is_string: Bool
     let is_int: Bool
+    let is_float: Bool
+    let is_closure: Bool
 }
 
 struct SyntaxModifierJson: Encodable {
     let name: String
     let args: [SyntaxArgJson]
+    let has_parens: Bool
     let children: [SyntaxNodeJson]
 }
 
+struct SyntaxSwitchCaseJson: Encodable {
+    let pattern: String
+    let body: [SyntaxNodeJson]
+}
+
 struct SyntaxNodeJson: Encodable {
+    let kind: String
     let name: String
     let args: [SyntaxArgJson]
+    let has_parens: Bool
+    let closure_param: String
+    let action_body: String
+    let binding_name: String
+    let condition: String
     let children: [SyntaxNodeJson]
+    let else_children: [SyntaxNodeJson]
+    let switch_cases: [SyntaxSwitchCaseJson]
     let modifiers: [SyntaxModifierJson]
+}
+
+func makeHoleNode(_ holeName: String, _ payload: String) -> SyntaxNodeJson {
+    SyntaxNodeJson(
+        kind: "Hole",
+        name: holeName,
+        args: [SyntaxArgJson(label: "", value: payload, is_string: true, is_int: false, is_float: false, is_closure: false)],
+        has_parens: false,
+        closure_param: "",
+        action_body: "",
+        binding_name: "",
+        condition: "",
+        children: [],
+        else_children: [],
+        switch_cases: [],
+        modifiers: []
+    )
 }
 
 func extractLeadingComments(from trivia: Trivia) -> [String] {
@@ -57,23 +91,138 @@ func extractLeadingComments(from trivia: Trivia) -> [String] {
     return out
 }
 
+func extractClosureFirstParam(_ closure: ClosureExprSyntax) -> String {
+    guard let sig = closure.signature, let clause = sig.parameterClause else { return "" }
+    switch clause {
+    case .simpleInput(let list):
+        return list.first?.name.text ?? ""
+    case .parameterClause(let params):
+        if let first = params.parameters.first {
+            return first.secondName?.text ?? first.firstName.text
+        }
+        return ""
+    }
+}
+
 func decodeExprArg(label: String?, expr: ExprSyntax) -> SyntaxArgJson {
     if let strLit = expr.as(StringLiteralExprSyntax.self) {
         let raw = strLit.segments.trimmedDescription
-        return SyntaxArgJson(label: label ?? "", value: raw, is_string: true, is_int: false)
+        return SyntaxArgJson(label: label ?? "", value: raw, is_string: true, is_int: false, is_float: false, is_closure: false)
     }
     if let intLit = expr.as(IntegerLiteralExprSyntax.self) {
-        return SyntaxArgJson(label: label ?? "", value: intLit.literal.text, is_string: false, is_int: true)
+        return SyntaxArgJson(label: label ?? "", value: intLit.literal.text, is_string: false, is_int: true, is_float: false, is_closure: false)
+    }
+    if let floatLit = expr.as(FloatLiteralExprSyntax.self) {
+        return SyntaxArgJson(label: label ?? "", value: floatLit.literal.text, is_string: false, is_int: false, is_float: true, is_closure: false)
+    }
+    if let closure = expr.as(ClosureExprSyntax.self) {
+        return SyntaxArgJson(
+            label: label ?? "",
+            value: closure.statements.trimmedDescription,
+            is_string: false,
+            is_int: false,
+            is_float: false,
+            is_closure: true
+        )
     }
     return SyntaxArgJson(
         label: label ?? "",
         value: expr.trimmedDescription,
         is_string: false,
-        is_int: false
+        is_int: false,
+        is_float: false,
+        is_closure: false
+    )
+}
+
+func parseIfExpr(_ ifExpr: IfExprSyntax) -> SyntaxNodeJson {
+    var bindingName = ""
+    var condStr = ""
+    if let firstCond = ifExpr.conditions.first {
+        switch firstCond.condition {
+        case .optionalBinding(let ob):
+            bindingName = ob.pattern.trimmedDescription
+            if let initClause = ob.initializer {
+                condStr = initClause.value.trimmedDescription
+            } else {
+                condStr = bindingName
+            }
+        case .expression(let e):
+            condStr = e.trimmedDescription
+        default:
+            condStr = ifExpr.conditions.trimmedDescription
+        }
+        if ifExpr.conditions.count > 1 {
+            bindingName = ""
+            condStr = ifExpr.conditions.trimmedDescription
+        }
+    }
+    let thenNodes = parseCodeBlockItems(ifExpr.body.statements)
+    var elseNodes: [SyntaxNodeJson] = []
+    if let elseBody = ifExpr.elseBody {
+        switch elseBody {
+        case .codeBlock(let cb):
+            elseNodes = parseCodeBlockItems(cb.statements)
+        case .ifExpr(let nestedIf):
+            elseNodes = [parseIfExpr(nestedIf)]
+        }
+    }
+    return SyntaxNodeJson(
+        kind: "If",
+        name: "if",
+        args: [],
+        has_parens: false,
+        closure_param: "",
+        action_body: "",
+        binding_name: bindingName,
+        condition: condStr,
+        children: thenNodes,
+        else_children: elseNodes,
+        switch_cases: [],
+        modifiers: []
+    )
+}
+
+func parseSwitchExpr(_ sw: SwitchExprSyntax) -> SyntaxNodeJson {
+    let subj = sw.subject.trimmedDescription
+    var cases: [SyntaxSwitchCaseJson] = []
+    for item in sw.cases {
+        if let sc = item.as(SwitchCaseSyntax.self) {
+            let pat: String
+            switch sc.label {
+            case .case(let label):
+                pat = label.caseItems.trimmedDescription
+            case .default:
+                pat = "default"
+            }
+            let body = parseCodeBlockItems(sc.statements)
+            cases.append(SyntaxSwitchCaseJson(pattern: pat, body: body))
+        }
+    }
+    return SyntaxNodeJson(
+        kind: "Switch",
+        name: "switch",
+        args: [],
+        has_parens: false,
+        closure_param: "",
+        action_body: "",
+        binding_name: "",
+        condition: subj,
+        children: [],
+        else_children: [],
+        switch_cases: cases,
+        modifiers: []
     )
 }
 
 func parseViewExpr(_ expr: ExprSyntax) -> SyntaxNodeJson {
+    if let ifExpr = expr.as(IfExprSyntax.self) {
+        return parseIfExpr(ifExpr)
+    }
+    if let swExpr = expr.as(SwitchExprSyntax.self) {
+        return parseSwitchExpr(swExpr)
+    }
+
     // Unwrap modifier chain `base.mod1(a).mod2(b)` from outside in
     var modifiers: [SyntaxModifierJson] = []
     var current = expr
@@ -87,6 +236,7 @@ func parseViewExpr(_ expr: ExprSyntax) -> SyntaxNodeJson {
             let margs = call.arguments.map { arg in
                 decodeExprArg(label: arg.label?.text, expr: arg.expression)
             }
+            let hasParens = call.leftParen != nil
             var mchildren: [SyntaxNodeJson] = []
             if let trailing = call.trailingClosure {
                 mchildren.append(contentsOf: parseCodeBlockItems(trailing.statements))
@@ -94,7 +244,7 @@ func parseViewExpr(_ expr: ExprSyntax) -> SyntaxNodeJson {
             for extra in call.additionalTrailingClosures {
                 mchildren.append(contentsOf: parseCodeBlockItems(extra.closure.statements))
             }
-            modifiers.append(SyntaxModifierJson(name: mname, args: margs, children: mchildren))
+            modifiers.append(SyntaxModifierJson(name: mname, args: margs, has_parens: hasParens, children: mchildren))
             current = base
             continue
         }
@@ -102,27 +252,128 @@ func parseViewExpr(_ expr: ExprSyntax) -> SyntaxNodeJson {
     }
     modifiers.reverse()
 
+    if let ifExpr = current.as(IfExprSyntax.self) {
+        let baseNode = parseIfExpr(ifExpr)
+        if modifiers.isEmpty { return baseNode }
+        return SyntaxNodeJson(
+            kind: "Call",
+            name: "Group",
+            args: [],
+            has_parens: false,
+            closure_param: "",
+            action_body: "",
+            binding_name: "",
+            condition: "",
+            children: [baseNode],
+            else_children: [],
+            switch_cases: [],
+            modifiers: modifiers
+        )
+    }
+
     if let call = current.as(FunctionCallExprSyntax.self) {
         let name = call.calledExpression.trimmedDescription
-        let args = call.arguments.map { arg in
+        let hasParens = call.leftParen != nil
+        var args = call.arguments.map { arg in
             decodeExprArg(label: arg.label?.text, expr: arg.expression)
         }
+
+        if name == "ForEach" {
+            let param = call.trailingClosure.map(extractClosureFirstParam) ?? ""
+            let body = call.trailingClosure.map { parseCodeBlockItems($0.statements) } ?? []
+            return SyntaxNodeJson(
+                kind: "ForEach",
+                name: "ForEach",
+                args: args,
+                has_parens: hasParens,
+                closure_param: param.isEmpty ? "item" : param,
+                action_body: "",
+                binding_name: "",
+                condition: "",
+                children: body,
+                else_children: [],
+                switch_cases: [],
+                modifiers: modifiers
+            )
+        }
+
+        if name == "Button" {
+            var actionBody = ""
+            var children: [SyntaxNodeJson] = []
+            var cleanedArgs: [SyntaxArgJson] = []
+            for a in args {
+                if a.label == "action" {
+                    actionBody = a.value
+                } else {
+                    cleanedArgs.append(a)
+                }
+            }
+            args = cleanedArgs
+
+            // Handle Button(action: { ... }) { Label } vs Button("Title") { action } vs Button { action } label: { Label }
+            if !call.additionalTrailingClosures.isEmpty {
+                if let firstClosure = call.trailingClosure {
+                    actionBody = firstClosure.statements.trimmedDescription
+                }
+                for extra in call.additionalTrailingClosures {
+                    if extra.label.text == "label" {
+                        children.append(contentsOf: parseCodeBlockItems(extra.closure.statements))
+                    }
+                }
+            } else if let trailing = call.trailingClosure {
+                if !actionBody.isEmpty {
+                    // Button(action: ...) { Label }
+                    children.append(contentsOf: parseCodeBlockItems(trailing.statements))
+                } else if !args.isEmpty {
+                    // Button("Title") { action }
+                    actionBody = trailing.statements.trimmedDescription
+                } else {
+                    // Button { action }
+                    actionBody = trailing.statements.trimmedDescription
+                }
+            }
+
+            return SyntaxNodeJson(
+                kind: "Call",
+                name: "Button",
+                args: args,
+                has_parens: hasParens,
+                closure_param: "",
+                action_body: actionBody,
+                binding_name: "",
+                condition: "",
+                children: children,
+                else_children: [],
+                switch_cases: [],
+                modifiers: modifiers
+            )
+        }
+
         var children: [SyntaxNodeJson] = []
+        let param = call.trailingClosure.map(extractClosureFirstParam) ?? ""
         if let trailing = call.trailingClosure {
             children.append(contentsOf: parseCodeBlockItems(trailing.statements))
         }
         for extra in call.additionalTrailingClosures {
             children.append(contentsOf: parseCodeBlockItems(extra.closure.statements))
         }
-        return SyntaxNodeJson(name: name, args: args, children: children, modifiers: modifiers)
+        return SyntaxNodeJson(
+            kind: "Call",
+            name: name,
+            args: args,
+            has_parens: hasParens,
+            closure_param: param,
+            action_body: "",
+            binding_name: "",
+            condition: "",
+            children: children,
+            else_children: [],
+            switch_cases: [],
+            modifiers: modifiers
+        )
     }
 
-    return SyntaxNodeJson(
-        name: current.trimmedDescription,
-        args: [],
-        children: [],
-        modifiers: modifiers
-    )
+    return makeHoleNode("?view", current.trimmedDescription)
 }
 
 func parseCodeBlockItems(_ items: CodeBlockItemListSyntax) -> [SyntaxNodeJson] {
@@ -135,21 +386,13 @@ func parseCodeBlockItems(_ items: CodeBlockItemListSyntax) -> [SyntaxNodeJson] {
             if let exprStmt = stmt.as(ExpressionStmtSyntax.self) {
                 nodes.append(parseViewExpr(exprStmt.expression))
             } else {
-                nodes.append(SyntaxNodeJson(
-                    name: "?view",
-                    args: [SyntaxArgJson(label: "", value: stmt.trimmedDescription, is_string: true, is_int: false)],
-                    children: [],
-                    modifiers: []
-                ))
+                nodes.append(makeHoleNode("?view", stmt.trimmedDescription))
             }
         case .decl(let decl):
             if let ifCfg = decl.as(IfConfigDeclSyntax.self) {
-                nodes.append(SyntaxNodeJson(
-                    name: "?view",
-                    args: [SyntaxArgJson(label: "", value: ifCfg.trimmedDescription, is_string: true, is_int: false)],
-                    children: [],
-                    modifiers: []
-                ))
+                nodes.append(makeHoleNode("?view", ifCfg.trimmedDescription))
+            } else {
+                nodes.append(makeHoleNode("?view", decl.trimmedDescription))
             }
         }
     }
@@ -200,7 +443,14 @@ func extractStructView(_ decl: StructDeclSyntax) -> SyntaxViewJson? {
                 continue
             }
             let typeName = binding.typeAnnotation?.type.trimmedDescription ?? "Any"
-            props.append(SyntaxPropertyJson(name: pname, type_name: typeName, attr: attrName))
+            let isClosure = binding.typeAnnotation?.type.as(FunctionTypeSyntax.self) != nil
+                || typeName.contains("->")
+            props.append(SyntaxPropertyJson(
+                name: pname,
+                type_name: typeName,
+                attr: attrName,
+                is_closure: isClosure
+            ))
         }
     }
 
@@ -210,6 +460,18 @@ func extractStructView(_ decl: StructDeclSyntax) -> SyntaxViewJson? {
         properties: props,
         body: bodyNodes
     )
+}
+
+func collectViews(from decl: DeclSyntax, into views: inout [SyntaxViewJson]) {
+    if let structDecl = decl.as(StructDeclSyntax.self) {
+        if let view = extractStructView(structDecl) {
+            views.append(view)
+        }
+    } else if let extDecl = decl.as(ExtensionDeclSyntax.self) {
+        for member in extDecl.memberBlock.members {
+            collectViews(from: member.decl, into: &views)
+        }
+    }
 }
 
 func main() {
@@ -236,11 +498,8 @@ func main() {
         for c in extractLeadingComments(from: stmt.leadingTrivia) where seenComments.insert(c).inserted {
             comments.append(c)
         }
-        if case .decl(let decl) = stmt.item,
-           let structDecl = decl.as(StructDeclSyntax.self),
-           let view = extractStructView(structDecl)
-        {
-            views.append(view)
+        if case .decl(let decl) = stmt.item {
+            collectViews(from: decl, into: &views)
         }
     }
 
