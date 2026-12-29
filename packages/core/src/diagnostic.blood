@@ -33,7 +33,6 @@ pub enum DiagnosticCode {
     RawIconLiteral
     StringProseAssembly
     ViewSideEffectForbidden
-    UnknownSdkModifier
     UnclassifiedSdkModifier
     DeprecatedSdkModifier
     TypeHierarchyViolation
@@ -45,9 +44,7 @@ pub enum DiagnosticCode {
     UnwiredViewEvent
     DeadControl
     UnwiredBinding
-    CopyOverflow
     MissingInputPurpose
-    SecretLeakage
     ContrastBelowWcag
     HitTargetBelowMinimum
     MissingReducedMotion
@@ -66,9 +63,7 @@ pub enum DiagnosticCode {
     DeadlockState
     NavigationCycle
     DraftNotDischarged
-    StaleRequestReply
     GuaranteeViolated
-    VerificationBounded
     // Interfaces, worlds, and schemas
     MissingPreviewWorld
     LiveWorldUsesPreviewProvider
@@ -119,7 +114,6 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.RawIconLiteral,
         DiagnosticCode.StringProseAssembly,
         DiagnosticCode.ViewSideEffectForbidden,
-        DiagnosticCode.UnknownSdkModifier,
         DiagnosticCode.UnclassifiedSdkModifier,
         DiagnosticCode.DeprecatedSdkModifier,
         DiagnosticCode.TypeHierarchyViolation,
@@ -131,9 +125,7 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.UnwiredViewEvent,
         DiagnosticCode.DeadControl,
         DiagnosticCode.UnwiredBinding,
-        DiagnosticCode.CopyOverflow,
         DiagnosticCode.MissingInputPurpose,
-        DiagnosticCode.SecretLeakage,
         DiagnosticCode.ContrastBelowWcag,
         DiagnosticCode.HitTargetBelowMinimum,
         DiagnosticCode.MissingReducedMotion,
@@ -151,9 +143,7 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.DeadlockState,
         DiagnosticCode.NavigationCycle,
         DiagnosticCode.DraftNotDischarged,
-        DiagnosticCode.StaleRequestReply,
         DiagnosticCode.GuaranteeViolated,
-        DiagnosticCode.VerificationBounded,
         DiagnosticCode.MissingPreviewWorld,
         DiagnosticCode.LiveWorldUsesPreviewProvider,
         DiagnosticCode.MissingCapabilityProvider,
@@ -269,11 +259,6 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             summary: "Imperative side effect, ambient storage, or capability call inside a pure `View`.",
             default_fix: "Emit a typed event from the view and handle the effect in its owning `screenflow`.",
         },
-        DiagnosticCode.UnknownSdkModifier => DiagnosticMeta {
-            code: code, id: "E_UNKNOWN_SDK_MODIFIER", severity: Severity.Error,
-            summary: "SwiftUI modifier does not exist in the installed iOS SDK symbol graph.",
-            default_fix: "Check the spelling against the iOS SDK (`stebe catalog`).",
-        },
         DiagnosticCode.UnclassifiedSdkModifier => DiagnosticMeta {
             code: code, id: "E_UNCLASSIFIED_SDK_MODIFIER", severity: Severity.Error,
             summary: "SDK modifier exists but has no semantic purity classification yet (fail-closed).",
@@ -329,20 +314,10 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             summary: "View declares a `@Binding` input that is never bound to any control in `var body`.",
             default_fix: "Bind the `@Binding` to an input control in `var body` or remove the unused binding.",
         },
-        DiagnosticCode.CopyOverflow => DiagnosticMeta {
-            code: code, id: "E_COPY_OVERFLOW", severity: Severity.Error,
-            summary: "Button label copy exceeds the maximum concise action length (32 characters).",
-            default_fix: "Shorten the button copy in the `copydeck` to a concise verb phrase.",
-        },
         DiagnosticCode.MissingInputPurpose => DiagnosticMeta {
             code: code, id: "E_MISSING_INPUT_PURPOSE", severity: Severity.Error,
             summary: "Editable text input omits an explicit closed `purpose:` domain or uses an unknown case.",
             default_fix: "Pass `purpose:` using a closed `InputPurpose` case (`.freeText`, `.shortTitle`, `.personName`, `.contactEmail`, `.username`, `.currentPassword`, `.newPassword`, `.oneTimeCode`, `.decimal`, `.integer`, `.url`, `.phone`, `.search`).",
-        },
-        DiagnosticCode.SecretLeakage => DiagnosticMeta {
-            code: code, id: "E_SECRET_LEAKAGE", severity: Severity.Error,
-            summary: "`Secret<T>` value passed to ordinary text, copy, or trace output.",
-            default_fix: "Keep `Secret<T>` confined to secure fields and typed authentication commands.",
         },
         DiagnosticCode.ContrastBelowWcag => DiagnosticMeta {
             code: code, id: "E_CONTRAST_WCAG", severity: Severity.Error,
@@ -429,20 +404,10 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             summary: "Exit path drops an owned `Draft<T>` without committing or explicit user `discard`.",
             default_fix: "Commit the draft or confirm discard on cancel/back/reset paths.",
         },
-        DiagnosticCode.StaleRequestReply => DiagnosticMeta {
-            code: code, id: "E_STALE_REQUEST_REPLY", severity: Severity.Error,
-            summary: "Request re-entry inside the same frame lacks active ticket fencing.",
-            default_fix: "Gate concurrent requests via the frame's `(FrameId, RequestId)` pending ticket.",
-        },
         DiagnosticCode.GuaranteeViolated => DiagnosticMeta {
             code: code, id: "E_GUARANTEE_VIOLATED", severity: Severity.Error,
-            summary: "Declared `guarantee` (`offers`, `shows`, `preserves`) failed in a reachable context.",
+            summary: "Declared `guarantee` (`offers`, `shows`, `preserves`, `enters`) failed in a reachable context.",
             default_fix: "Expose the required control/fact in every matching context or update the guarantee.",
-        },
-        DiagnosticCode.VerificationBounded => DiagnosticMeta {
-            code: code, id: "W_VERIFICATION_BOUNDED", severity: Severity.Warning,
-            summary: "State exploration stopped at a budget cap (`Bounded`, not `Proved`).",
-            default_fix: "Tighten finite abstractions or increase exploration budget if full proof is required.",
         },
         DiagnosticCode.MissingPreviewWorld => DiagnosticMeta {
             code: code, id: "E_MISSING_PREVIEW_WORLD", severity: Severity.Error,

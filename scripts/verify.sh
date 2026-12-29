@@ -571,6 +571,28 @@ run_check_expect("wcag_4_5_contrast_floor", "examples/syncups",
         "color secondary #4F5B6B #B8C2D1;",
         "color secondary #888888 #777777;"),
     "E_CONTRAST_WCAG", also_check_build=True)
+
+run_check_expect("fake_vstack_alert_view", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "        AlertDialog(title: SyncUpCopy.deleteConfirmTitle, message: SyncUpCopy.deleteConfirmMessage) {\n            Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteConfirmed)\n            Button(SyncUpCopy.cancelAction, role: .cancel, emit: DeleteCancelled)\n        }",
+        "        VStack {\n            Text(SyncUpCopy.deleteConfirmTitle)\n            Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteConfirmed)\n            Button(SyncUpCopy.cancelAction, role: .cancel, emit: DeleteCancelled)\n        }"),
+    "E_PARSE", also_check_build=True)
+
+run_check_expect("direct_guarantee_hidden_in_context_menu", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "                Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteSyncUp)",
+        "                Text(SyncUpCopy.deleteAction)\n                .contextMenu {\n                    Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteSyncUp)\n                }"),
+    "E_GUARANTEE_VIOLATED", also_check_build=True)
+
+# Verify stebe check --json reports real per-flow ProofVerdicts + semantic_digest
+chk_json = subprocess.run([stebe, "check", "--json", "examples/syncups"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+assert chk_json.returncode == 0, f"SyncUps check --json failed: {chk_json.stderr}"
+chk_data = json.loads(chk_json.stdout)
+assert chk_data["ok"] is True and chk_data.get("semantic_digest"), f"Missing semantic_digest: {chk_data}"
+proofs = chk_data.get("proofs", [])
+assert len(proofs) >= 6, f"Expected >= 6 flow proofs, got {proofs}"
+assert all(p["reachability"] == "Proved" and p["atl_recovery"] == "Proved" and p["modal_safety"] == "Proved" for p in proofs), f"Unexpected proof verdicts: {proofs}"
+print(f"ok: stebe check --json emitted real Proved verdicts for {len(proofs)} SyncUps screenflows")
 PY
 
 echo "=== 8. Verify native stdio MCP server & Ring 4 JSON APIs ==="

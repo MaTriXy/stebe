@@ -1,134 +1,219 @@
-/// Blood pkg/verify proofs, ATL recovery verification, and mandatory verify.breaks mutation gates.
+/// Blood pkg/verify proofs driving REAL compiled Stebe HIR screenflows (`compile_program` + `verify_program`),
+/// ATL recovery verification, modal I/O guarantees, and mandatory `verify.breaks` mutation gates.
 namespace stebe.verify
 
-/// Finite TORSM model checked exhaustively by Blood's pkg/verify.
 @derive(Copy, Eq, Hash, Show)
-struct TorsmSlotState {
-    phase: u8           // 0 = ready, 1 = loading, 2 = failed
-    modal_open: bool
-    active_ticket: u8   // fences stale replies inside the same frame
+struct CompiledFlowState {
+    phase_idx: u64
+    draft_alive: bool
+    did_return: bool
+    modal_depth: u8
 }
 
 @derive(Copy, Eq, Show)
-enum TorsmOp {
-    StartLoad
-    LoadOk { ticket: u8 }
-    LoadFail { ticket: u8 }
-    UserCancel
-    UserRetry
-    OpenModal
-    CloseModal
+enum CompiledFlowOp {
+    Transition { trans_idx: u64, err_arm_idx: Option<u64> }
+    DismissModal
 }
 
-@derive(Copy, Eq)
-struct TorsmSpecModel {
-    allow_broken_modal_collision: bool
+struct CompiledFlowModel {
+    sf: stebe.core.ScreenflowDecl
+    state_idx: Map<str, u64>
+    init_idx: u64
+    has_draft: bool
 }
 
-impl verify.Model<TorsmSlotState, TorsmOp> for TorsmSpecModel {
-    fn init(m: TorsmSpecModel, mut out: Vec<TorsmSlotState>) {
-        let _ = m
-        out.push(TorsmSlotState { phase: 0u8, modal_open: false, active_ticket: 0u8 })
+fn build_compiled_flow_model(src: str) -> (CompiledFlowModel, stebe.core.DiagnosticSink, stebe.core.DiagnosticSink) {
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "VerifiedFlow.stebe", source: src.clone() }])
+    let (verified, vsink) = verify_program(compiled.program)
+    for v in move verified { v.release() }
+    let sf = compiled.program.modules[0].screenflows[0].clone()
+    let state_idx = Map.new<str, u64>()
+    let init_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sf.states.len() {
+        state_idx.insert(sf.states[i].name.clone(), i)
+        if sf.states[i].is_initial { init_idx = i }
+        i = i + 1u64
+    }
+    let has_draft = for loc in sf.locals { if loc.is_draft { break true } } else { false }
+    (
+        CompiledFlowModel { sf: sf, state_idx: state_idx, init_idx: init_idx, has_draft: has_draft },
+        compiled.diagnostics,
+        vsink,
+    )
+}
+
+fn apply_outcome_to_state(
+    target: stebe.core.CallOutcomeTarget,
+    s: CompiledFlowState,
+    commits_draft: bool,
+    state_idx: Map<str, u64>,
+) -> CompiledFlowState {
+    match target {
+        stebe.core.CallOutcomeTarget.Stay => s,
+        stebe.core.CallOutcomeTarget.Become { target_state } => {
+            let next_p = state_idx.lookup(target_state) ?? s.phase_idx
+            CompiledFlowState { phase_idx: next_p, draft_alive: s.draft_alive, did_return: false, modal_depth: s.modal_depth }
+        },
+        stebe.core.CallOutcomeTarget.Return | stebe.core.CallOutcomeTarget.Pop | stebe.core.CallOutcomeTarget.ResetToRoot => {
+            let next_draft = if commits_draft { false } else { s.draft_alive }
+            CompiledFlowState { phase_idx: s.phase_idx, draft_alive: next_draft, did_return: true, modal_depth: 0u8 }
+        },
+        stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => {
+            if next_state is .Some(ns) {
+                let next_p = state_idx.lookup(ns) ?? s.phase_idx
+                CompiledFlowState { phase_idx: next_p, draft_alive: false, did_return: false, modal_depth: s.modal_depth }
+            } else {
+                CompiledFlowState { phase_idx: s.phase_idx, draft_alive: false, did_return: true, modal_depth: 0u8 }
+            }
+        },
+    }
+}
+
+impl verify.Model<CompiledFlowState, CompiledFlowOp> for CompiledFlowModel {
+    fn init(m: CompiledFlowModel, mut out: Vec<CompiledFlowState>) {
+        out.push(CompiledFlowState {
+            phase_idx: m.init_idx,
+            draft_alive: m.has_draft,
+            did_return: false,
+            modal_depth: 0u8,
+        })
     }
 
-    fn actions(m: TorsmSpecModel, s: TorsmSlotState, mut out: Vec<TorsmOp>) {
-        if s.modal_open {
-            out.push(TorsmOp.CloseModal)
-            if m.allow_broken_modal_collision {
-                out.push(TorsmOp.OpenModal)
-            }
+    fn actions(m: CompiledFlowModel, s: CompiledFlowState, mut out: Vec<CompiledFlowOp>) {
+        if s.did_return { return }
+        if s.modal_depth > 0u8 {
+            out.push(CompiledFlowOp.DismissModal)
             return
         }
-        if s.phase == 0u8 {
-            out.push(TorsmOp.StartLoad)
-            out.push(TorsmOp.OpenModal)
-        } else if s.phase == 1u8 {
-            out.push(TorsmOp.LoadOk { ticket: s.active_ticket })
-            out.push(TorsmOp.LoadFail { ticket: s.active_ticket })
-            out.push(TorsmOp.UserCancel)
-        } else {
-            out.push(TorsmOp.UserRetry)
+        if s.phase_idx >= m.sf.states.len() { return }
+        let st = m.sf.states[s.phase_idx]
+        let ti: u64 = 0u64
+        while ti < st.transitions.len() {
+            let tr = st.transitions[ti]
+            if tr.effect is stebe.core.TransitionEffect.Call { err_arms, .. } {
+                out.push(CompiledFlowOp.Transition { trans_idx: ti, err_arm_idx: .None })
+                let ei: u64 = 0u64
+                while ei < err_arms.len() {
+                    out.push(CompiledFlowOp.Transition { trans_idx: ti, err_arm_idx: .Some(ei) })
+                    ei = ei + 1u64
+                }
+            } else {
+                out.push(CompiledFlowOp.Transition { trans_idx: ti, err_arm_idx: .None })
+            }
+            ti = ti + 1u64
         }
     }
 
-    fn step(m: TorsmSpecModel, s: TorsmSlotState, op: TorsmOp) -> Option<TorsmSlotState> {
+    fn step(m: CompiledFlowModel, s: CompiledFlowState, op: CompiledFlowOp) -> Option<CompiledFlowState> {
         match op {
-            TorsmOp.StartLoad => .Some(TorsmSlotState {
-                phase: 1u8,
-                modal_open: false,
-                active_ticket: (s.active_ticket + 1u8) % 4u8,
-            }),
-            TorsmOp.LoadOk { ticket } => {
-                if s.phase == 1u8 && ticket == s.active_ticket {
-                    .Some(TorsmSlotState { phase: 0u8, modal_open: false, active_ticket: s.active_ticket })
-                } else {
-                    .Some(s)
+            CompiledFlowOp.DismissModal => {
+                .Some(CompiledFlowState {
+                    phase_idx: s.phase_idx,
+                    draft_alive: s.draft_alive,
+                    did_return: s.did_return,
+                    modal_depth: 0u8,
+                })
+            },
+            CompiledFlowOp.Transition { trans_idx, err_arm_idx } => {
+                let st = m.sf.states[s.phase_idx]
+                let tr = st.transitions[trans_idx]
+                match tr.effect {
+                    stebe.core.TransitionEffect.Stay | stebe.core.TransitionEffect.Update { .. } | stebe.core.TransitionEffect.Push { .. } | stebe.core.TransitionEffect.Notify { .. } => .Some(s),
+                    stebe.core.TransitionEffect.Become { target_state } => {
+                        let next_p = m.state_idx.lookup(target_state) ?? s.phase_idx
+                        .Some(CompiledFlowState { phase_idx: next_p, draft_alive: s.draft_alive, did_return: false, modal_depth: s.modal_depth })
+                    },
+                    stebe.core.TransitionEffect.Return { .. } | stebe.core.TransitionEffect.Pop | stebe.core.TransitionEffect.ResetToRoot => {
+                        .Some(CompiledFlowState { phase_idx: s.phase_idx, draft_alive: s.draft_alive, did_return: true, modal_depth: 0u8 })
+                    },
+                    stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
+                        if next_state is .Some(ns) {
+                            let next_p = m.state_idx.lookup(ns) ?? s.phase_idx
+                            .Some(CompiledFlowState { phase_idx: next_p, draft_alive: false, did_return: false, modal_depth: s.modal_depth })
+                        } else {
+                            .Some(CompiledFlowState { phase_idx: s.phase_idx, draft_alive: false, did_return: true, modal_depth: 0u8 })
+                        }
+                    },
+                    stebe.core.TransitionEffect.Present { .. } => {
+                        .Some(CompiledFlowState { phase_idx: s.phase_idx, draft_alive: s.draft_alive, did_return: false, modal_depth: s.modal_depth + 1u8 })
+                    },
+                    stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                        if err_arm_idx is .Some(ei) {
+                            .Some(apply_outcome_to_state(err_arms[ei].target, s, false, m.state_idx))
+                        } else {
+                            .Some(apply_outcome_to_state(ok_target, s, true, m.state_idx))
+                        }
+                    },
                 }
             },
-            TorsmOp.LoadFail { ticket } => {
-                if s.phase == 1u8 && ticket == s.active_ticket {
-                    .Some(TorsmSlotState { phase: 2u8, modal_open: false, active_ticket: s.active_ticket })
-                } else {
-                    .Some(s)
-                }
-            },
-            TorsmOp.UserCancel => .Some(TorsmSlotState {
-                phase: 2u8,
-                modal_open: false,
-                active_ticket: (s.active_ticket + 1u8) % 4u8,
-            }),
-            TorsmOp.UserRetry => .Some(TorsmSlotState {
-                phase: 1u8,
-                modal_open: false,
-                active_ticket: (s.active_ticket + 1u8) % 4u8,
-            }),
-            TorsmOp.OpenModal => {
-                if s.modal_open && !m.allow_broken_modal_collision {
-                    return .None
-                }
-                .Some(TorsmSlotState { phase: s.phase, modal_open: true, active_ticket: s.active_ticket })
-            },
-            TorsmOp.CloseModal => .Some(TorsmSlotState { phase: s.phase, modal_open: false, active_ticket: s.active_ticket }),
         }
     }
 
-    fn check(m: TorsmSpecModel, s: TorsmSlotState, mut broken: Vec<verify.FailureId>) {
-        if s.phase > 2u8 {
-            broken.push(verify.FailureId.invariant("phase", verify.FailureKind.Custom("invalid_phase")))
+    fn check(m: CompiledFlowModel, s: CompiledFlowState, mut broken: Vec<verify.FailureId>) {
+        if s.phase_idx >= m.sf.states.len() {
+            broken.push(verify.FailureId.invariant("phase_bounds", verify.FailureKind.Custom("invalid_compiled_phase")))
         }
-        if m.allow_broken_modal_collision && s.modal_open {
-            broken.push(verify.FailureId.invariant("modal", verify.FailureKind.Custom("modal_collision_mutant")))
+        if s.modal_depth > 1u8 {
+            broken.push(verify.FailureId.invariant("modal_slot", verify.FailureKind.Custom("modal_collision")))
+        }
+        if s.did_return && s.draft_alive {
+            broken.push(verify.FailureId.invariant("affine_draft", verify.FailureKind.Custom("leaked_draft_on_return")))
         }
     }
 }
 
-impl verify.Named<TorsmOp> for TorsmSpecModel {
-    fn action_name(m: TorsmSpecModel, op: TorsmOp) -> str {
+impl verify.Named<CompiledFlowOp> for CompiledFlowModel {
+    fn action_name(m: CompiledFlowModel, op: CompiledFlowOp) -> str {
         let _ = m
         match op {
-            TorsmOp.StartLoad => "start_load",
-            TorsmOp.LoadOk { .. } => "load_ok",
-            TorsmOp.LoadFail { .. } => "load_fail",
-            TorsmOp.UserCancel => "user_cancel",
-            TorsmOp.UserRetry => "user_retry",
-            TorsmOp.OpenModal => "open_modal",
-            TorsmOp.CloseModal => "close_modal",
+            CompiledFlowOp.DismissModal => "dismiss_modal",
+            CompiledFlowOp.Transition { trans_idx, err_arm_idx } => {
+                if err_arm_idx is .Some(ei) { "tr_${trans_idx}_err_${ei}" } else { "tr_${trans_idx}" }
+            },
         }
     }
 }
 
-test "TORSM finite model is exhaustively Proved by Blood pkg/verify and catches modal mutant via verify.breaks" {
-    let good = TorsmSpecModel { allow_broken_modal_collision: false }
-    let sp_good = verify.spec<TorsmSpecModel, TorsmSlotState, TorsmOp>(move good)
-    let explored = sp_good.try_explore(.{})
-    // Never use assert_ok() for a compiler proof; require exact Proved!
-    explored.verdict.assert_proved()
+test "Real compiled Stebe ScreenflowDecl is exhaustively Proved by Blood pkg/verify and catches leaked draft mutant via verify.breaks" {
+    let good_src = std.text.join([
+        "module DraftFlowProof;",
+        "export copydeck C { save = \"Save\"; cancel = \"Cancel\"; retry = \"Retry\"; }",
+        "export datastore ItemStore { command save(commit draft: Draft<String>) fails { offline }; }",
+        "export struct EditView: View { emits { Save; Cancel; } var body: some View { VStack { Button(C.save, emit: Save) Button(C.cancel, emit: Cancel) } } }",
+        "export struct ErrView: View { emits { Retry; Cancel; } var body: some View { VStack { Button(C.retry, emit: Retry) Button(C.cancel, emit: Cancel) } } }",
+        "export screenflow EditorFlow() needs { ItemStore } {",
+        "    local draft: Draft<String>;",
+        "    initial state editing;",
+        "    state saveFailed;",
+        "    at editing {",
+        "        show EditView() {",
+        "            Save -> call ItemStore.save(draft: draft) { Ok -> return; Err(.offline) -> become saveFailed; };",
+        "            Cancel -> discard draft, return;",
+        "        }",
+        "    }",
+        "    at saveFailed {",
+        "        show ErrView() {",
+        "            Retry -> call ItemStore.save(draft: draft) { Ok -> return; Err(.offline) -> stay; };",
+        "            Cancel -> discard draft, return;",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let (good_model, good_csink, good_vsink) = build_compiled_flow_model(good_src)
+    assert !good_csink.has_errors()
+    assert !good_vsink.has_errors()
+    let sp_good = verify.spec<CompiledFlowModel, CompiledFlowState, CompiledFlowOp>(move good_model)
+    sp_good.try_explore(.{}).verdict.assert_proved()
 
-    // Mandatory verify.breaks mutation gate: mutant MUST return Violated
-    let mutant = TorsmSpecModel { allow_broken_modal_collision: true }
-    let sp_bad = verify.spec<TorsmSpecModel, TorsmSlotState, TorsmOp>(move mutant)
-    let bad_explored = sp_bad.try_explore(.{})
-    verify.breaks("modal_collision_allowed", bad_explored.verdict, .{}).assert_caught()
+    // Real mutated `.stebe` program: Cancel returns WITHOUT discharging draft -> caught BOTH by Stebe compiler AND pkg/verify!
+    let bad_src = good_src.replace("Cancel -> discard draft, return;", "Cancel -> return;")
+    let (bad_model, bad_csink, _) = build_compiled_flow_model(bad_src)
+    assert bad_csink.contains_code(stebe.core.DiagnosticCode.DraftNotDischarged)
+    let sp_bad = verify.spec<CompiledFlowModel, CompiledFlowState, CompiledFlowOp>(move bad_model)
+    verify.breaks("leaked_draft_on_return", sp_bad.try_explore(.{}).verdict, .{}).assert_caught()
 }
 
 test "ATL recovery catches hostile-server trap and approves user-controlled escape" {
@@ -295,4 +380,88 @@ test "ATL rejects pure Stay dead-end state and inter-flow push cycles, and witne
     assert saw_ready_preview
     assert saw_err_honest_uncovered
     assert saw_orphan_uncovered
+}
+
+test "Guarantee direct, enters, preserves, DiscardDraft next_state reachability, and tabs cycles are enforced" {
+    // 1. Direct access mode rejects an action hidden inside .contextMenu
+    let hidden_direct_src = std.text.join([
+        "module DirectCheck;",
+        "export copydeck C { title = \"Item\"; del = \"Delete\"; }",
+        "export struct ItemView: View {",
+        "    emits { DeleteItem; }",
+        "    var body: some View {",
+        "        Text(C.title)",
+        "        .contextMenu {",
+        "            Button(C.del, emit: DeleteItem)",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow ItemFlow() {",
+        "    initial state ready;",
+        "    at ready { show ItemView() { DeleteItem -> return; } }",
+        "}",
+        "export guarantee ItemContracts {",
+        "    at ItemFlow.ready offers ItemView.DeleteItem direct;",
+        "}",
+        "",
+    ], "\n")
+    let c_dir = stebe.core.compile_program([stebe.core.SourceFileInput { path: "DirectCheck.stebe", source: hidden_direct_src }])
+    let (v_dir, s_dir) = verify_program(c_dir.program)
+    assert s_dir.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
+    for v in move v_dir { v.release() }
+
+    // 2. Guarantee `enters` rejects an unreachable declared state
+    let unreach_enters_src = std.text.join([
+        "module EntersCheck;",
+        "export copydeck C { ok = \"OK\"; }",
+        "export struct V: View { emits { Done; } var body: some View { Button(C.ok, emit: Done) } }",
+        "export screenflow Flow() {",
+        "    initial state start;",
+        "    state unreachableGoal;",
+        "    at start { show V() { Done -> return; } }",
+        "    at unreachableGoal { show V() { Done -> return; } }",
+        "}",
+        "export guarantee Contracts { at Flow.start enters unreachableGoal; }",
+        "",
+    ], "\n")
+    let c_ent = stebe.core.compile_program([stebe.core.SourceFileInput { path: "EntersCheck.stebe", source: unreach_enters_src }])
+    let (v_ent, s_ent) = verify_program(c_ent.program)
+    assert s_ent.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
+    for v in move v_ent { v.release() }
+
+    // 3. Guarantee `preserves` rejects an in-flow transition that discards the preserved local
+    let clobber_src = std.text.join([
+        "module PreservesCheck;",
+        "export copydeck C { drop = \"Drop\"; done = \"Done\"; }",
+        "export struct V: View { emits { DropIt; Done; } var body: some View { VStack { Button(C.drop, emit: DropIt) Button(C.done, emit: Done) } } }",
+        "export screenflow EditFlow() {",
+        "    local draft: Draft<String>;",
+        "    initial state editing;",
+        "    state cleared;",
+        "    at editing { show V() { DropIt -> discard draft, become cleared; Done -> discard draft, return; } }",
+        "    at cleared { show V() { DropIt -> return; Done -> return; } }",
+        "}",
+        "export guarantee Contracts { at EditFlow.editing preserves draft; }",
+        "",
+    ], "\n")
+    let c_pres = stebe.core.compile_program([stebe.core.SourceFileInput { path: "PreservesCheck.stebe", source: clobber_src }])
+    let (v_pres, s_pres) = verify_program(c_pres.program)
+    assert s_pres.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
+    // Also verify `cleared` IS reachable via `discard draft, become cleared` (no false E_UNREACHABLE_STATE!)
+    assert !s_pres.contains_code(stebe.core.DiagnosticCode.UnreachableState)
+    for v in move v_pres { v.release() }
+
+    // 4. Tabs cycle detection: TabRoot -> tab A -> push TabRoot
+    let tab_cycle_src = std.text.join([
+        "module TabCycle;",
+        "export copydeck C { tabA = \"A\"; go = \"Go\"; }",
+        "export struct V: View { emits { Go; } var body: some View { Button(C.go, emit: Go) } }",
+        "export screenflow TabChild() { initial state ready; at ready { show V() { Go -> push TabRoot(); } } }",
+        "export screenflow TabRoot() { tabs { Home(title: C.tabA) -> TabChild(); } }",
+        "",
+    ], "\n")
+    let c_tab = stebe.core.compile_program([stebe.core.SourceFileInput { path: "TabCycle.stebe", source: tab_cycle_src }])
+    let (v_tab, s_tab) = verify_program(c_tab.program)
+    assert s_tab.contains_code(stebe.core.DiagnosticCode.NavigationCycle)
+    for v in move v_tab { v.release() }
 }

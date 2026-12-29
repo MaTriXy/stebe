@@ -26,14 +26,28 @@ pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, 
 
     // Collect view map for modal I/O checks and root application flows for ATL resting-state analysis
     let views = Map.new<str, stebe.core.ViewDecl>()
+    let flows_by_name = Map.new<str, stebe.core.ScreenflowDecl>()
     let root_flows = Set.new<str>()
+    let root_flow_list: Vec<str> = []
     for m in program.modules {
         for v in m.views {
             views.insert(v.name.clone(), v.clone())
         }
+        for sf in m.screenflows {
+            flows_by_name.insert(sf.name.clone(), sf.clone())
+        }
         for app in m.applications {
             if !app.root_flow.is_empty() {
                 let _ = root_flows.insert(app.root_flow.clone())
+                root_flow_list.push(app.root_flow.clone())
+            }
+        }
+    }
+    // Tab children of a root tabbed screenflow are also persistent root tabs.
+    for rf in root_flow_list {
+        if flows_by_name.lookup(rf) is .Some(sf) {
+            for tb in sf.tab_decls {
+                let _ = root_flows.insert(tb.child_flow.clone())
             }
         }
     }
@@ -65,6 +79,9 @@ fn check_interflow_navigation_cycles(program: stebe.core.Program, mut sink: steb
         for sf in m.screenflows {
             flow_names.push(sf.name.clone())
             let edges: Vec<(str, stebe.core.SpanId)> = []
+            for tb in sf.tab_decls {
+                edges.push((tb.child_flow.clone(), tb.span))
+            }
             for st in sf.states {
                 for tr in st.transitions {
                     if tr.effect is stebe.core.TransitionEffect.Push { child_flow, .. } {
@@ -195,6 +212,16 @@ pub fn verify_screenflow_with_role(
                         if !reachable[v] {
                             reachable[v] = true
                             queue.push(v)
+                        }
+                    }
+                },
+                stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
+                    if next_state is .Some(ns) {
+                        if state_idx.lookup(ns) is .Some(v) {
+                            if !reachable[v] {
+                                reachable[v] = true
+                                queue.push(v)
+                            }
                         }
                     }
                 },
@@ -527,6 +554,7 @@ fn verify_guarantee(
             }
 
             if clause.kind == stebe.core.GuaranteeKind.Offers {
+                let require_direct = clause.access_mode == stebe.core.AccessMode.Direct
                 let satisfied = false
                 for st in sf.states {
                     let state_matches = if clause.scope_state is .Some(sn) { st.name == sn } else { true }
@@ -534,7 +562,8 @@ fn verify_guarantee(
                     if st.rendered_view is .Some(rv) {
                         if views.lookup(rv) is .Some(vdecl) {
                             let sum = stebe.core.summarize_view_body(vdecl.body)
-                            for ev in sum.emitted_events {
+                            let ev_pool = if require_direct { sum.direct_emitted_events } else { sum.emitted_events }
+                            for ev in ev_pool {
                                 if clause.subject == ev || clause.subject == "${rv}.${ev}" {
                                     // Require a non-no-op transition handler (pure `stay` cannot satisfy a guaranteed action)
                                     let active_handler = for tr in st.transitions {
@@ -556,10 +585,11 @@ fn verify_guarantee(
                     }
                 }
                 if !satisfied {
+                    let mode_msg = if require_direct { "direct (not hidden in `.contextMenu`/`.swipeActions`)" } else { "active" }
                     sink.push(
                         stebe.core.DiagnosticCode.GuaranteeViolated,
                         program.spans.get(clause.span),
-                        "Guarantee `${g.name}` requires active control `${clause.subject}` in `${clause.scope_flow}`, but no rendered control offers a non-no-op handler.",
+                        "Guarantee `${g.name}` requires ${mode_msg} control `${clause.subject}` in `${clause.scope_flow}`, but no rendered control satisfies it.",
                     )
                 }
             } else if clause.kind == stebe.core.GuaranteeKind.Shows {
@@ -589,37 +619,129 @@ fn verify_guarantee(
                     )
                 }
             } else if clause.kind == stebe.core.GuaranteeKind.Preserves {
-                let satisfied = false
+                let bare_subject = if clause.subject.starts_with("${sf.name}.") {
+                    clause.subject[sf.name.len() + 1u64..clause.subject.len()].clone()
+                } else {
+                    clause.subject.clone()
+                }
+                let declared = false
                 for loc in sf.locals {
-                    if loc.name == clause.subject || "${sf.name}.${loc.name}" == clause.subject {
-                        satisfied = true
-                    }
+                    if loc.name == bare_subject { declared = true }
                 }
                 for p in sf.params {
-                    if p.name == clause.subject || "${sf.name}.${p.name}" == clause.subject {
-                        satisfied = true
-                    }
+                    if p.name == bare_subject { declared = true }
                 }
-                if !satisfied {
+                if !declared {
                     sink.push(
                         stebe.core.DiagnosticCode.GuaranteeViolated,
                         program.spans.get(clause.span),
                         "Guarantee `${g.name}` requires `${clause.scope_flow}` to preserve `${clause.subject}`, which is not declared on that flow.",
                     )
+                } else {
+                    // Verify no in-flow error/cancel/update transition clobbers or discards the preserved local.
+                    let clobbered = false
+                    for st in sf.states {
+                        let state_matches = if clause.scope_state is .Some(sn) { st.name == sn } else { true }
+                        if !state_matches { continue }
+                        for tr in st.transitions {
+                            match tr.effect {
+                                stebe.core.TransitionEffect.DiscardDraft { draft_name, next_state } => {
+                                    if draft_name == bare_subject && next_state.is_some() { clobbered = true }
+                                },
+                                stebe.core.TransitionEffect.Call { err_arms, .. } => {
+                                    for arm in err_arms {
+                                        if arm.target is stebe.core.CallOutcomeTarget.DiscardDraft { draft_name, .. } {
+                                            if draft_name == bare_subject { clobbered = true }
+                                        }
+                                    }
+                                },
+                                stebe.core.TransitionEffect.Update { clear_local, .. } => {
+                                    if clear_local is .Some(cl) && cl == bare_subject { clobbered = true }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    if clobbered {
+                        sink.push(
+                            stebe.core.DiagnosticCode.GuaranteeViolated,
+                            program.spans.get(clause.span),
+                            "Guarantee `${g.name}` requires `${clause.scope_flow}` to preserve `${clause.subject}`, but a transition discards or clears it.",
+                        )
+                    }
                 }
             } else if clause.kind == stebe.core.GuaranteeKind.Enters {
-                let satisfied = for st in sf.states {
-                    if st.name == clause.subject || "${sf.name}.${st.name}" == clause.subject {
-                        break true
-                    }
+                let target_name = if clause.subject.starts_with("${sf.name}.") {
+                    clause.subject[sf.name.len() + 1u64..clause.subject.len()].clone()
                 } else {
-                    false
+                    clause.subject.clone()
                 }
-                if !satisfied {
+                let n = sf.states.len()
+                let state_idx = Map.new<str, u64>()
+                let start_idx: Option<u64> = .None
+                let si: u64 = 0u64
+                while si < n {
+                    state_idx.insert(sf.states[si].name.clone(), si)
+                    if clause.scope_state is .Some(sn) {
+                        if sf.states[si].name == sn { start_idx = .Some(si) }
+                    } else if sf.states[si].is_initial {
+                        start_idx = .Some(si)
+                    }
+                    si = si + 1u64
+                }
+                let target_reachable = false
+                if start_idx is .Some(s0) && state_idx.lookup(target_name) is .Some(t_idx) {
+                    let seen = Vec.filled<bool>(n, false)
+                    let q: Vec<u64> = [s0]
+                    seen[s0] = true
+                    let qi: u64 = 0u64
+                    while qi < q.len() {
+                        let u = q[qi]
+                        qi = qi + 1u64
+                        for tr in sf.states[u].transitions {
+                            match tr.effect {
+                                stebe.core.TransitionEffect.Become { target_state } => {
+                                    if state_idx.lookup(target_state) is .Some(v) && !seen[v] {
+                                        seen[v] = true; q.push(v)
+                                    }
+                                },
+                                stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
+                                    if next_state is .Some(ns) {
+                                        if state_idx.lookup(ns) is .Some(v) && !seen[v] {
+                                            seen[v] = true; q.push(v)
+                                        }
+                                    }
+                                },
+                                stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                                    if outcome_target_state(ok_target) is .Some(ts) {
+                                        if state_idx.lookup(ts) is .Some(v) && !seen[v] {
+                                            seen[v] = true; q.push(v)
+                                        }
+                                    }
+                                    for arm in err_arms {
+                                        if outcome_target_state(arm.target) is .Some(ets) {
+                                            if state_idx.lookup(ets) is .Some(v) && !seen[v] {
+                                                seen[v] = true; q.push(v)
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        if sf.states[u].after_target is .Some(atgt) {
+                            if state_idx.lookup(atgt) is .Some(v) && !seen[v] {
+                                seen[v] = true; q.push(v)
+                            }
+                        }
+                    }
+                    target_reachable = seen[t_idx]
+                }
+                if !target_reachable {
                     sink.push(
                         stebe.core.DiagnosticCode.GuaranteeViolated,
                         program.spans.get(clause.span),
-                        "Guarantee `${g.name}` requires `${clause.scope_flow}` to enter unknown state `${clause.subject}`.",
+                        "Guarantee `${g.name}` requires `${clause.scope_flow}` to enter `${clause.subject}`, which is unreachable.",
                     )
                 }
             }
@@ -691,6 +813,13 @@ pub fn derive_reachable_witnesses(program: stebe.core.Program) -> Vec<ReachableW
                                 if !reach_happy[v] { reach_happy[v] = true; q_happy.push(v) }
                             }
                         },
+                        stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
+                            if next_state is .Some(ns) {
+                                if state_idx.lookup(ns) is .Some(v) {
+                                    if !reach_happy[v] { reach_happy[v] = true; q_happy.push(v) }
+                                }
+                            }
+                        },
                         stebe.core.TransitionEffect.Call { ok_target, .. } => {
                             if outcome_target_state(ok_target) is .Some(ts) {
                                 if state_idx.lookup(ts) is .Some(v) {
@@ -719,6 +848,13 @@ pub fn derive_reachable_witnesses(program: stebe.core.Program) -> Vec<ReachableW
                         stebe.core.TransitionEffect.Become { target_state } => {
                             if state_idx.lookup(target_state) is .Some(v) {
                                 if !reach_any[v] { reach_any[v] = true; q_all.push(v) }
+                            }
+                        },
+                        stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
+                            if next_state is .Some(ns) {
+                                if state_idx.lookup(ns) is .Some(v) {
+                                    if !reach_any[v] { reach_any[v] = true; q_all.push(v) }
+                                }
                             }
                         },
                         stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {

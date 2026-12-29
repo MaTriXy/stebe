@@ -427,22 +427,11 @@ export struct SyncUpsEndMeetingConfirmView: View {
         ResumeMeeting;
     }
     var body: some View {
-        VStack(spacing: SyncUpDesign.m) {
-            Text(SyncUpCopy.endMeetingConfirmTitle)
-            .viewstyle(SyncUpScreenTitleStyle)
-            Text(SyncUpCopy.endMeetingConfirmMessage)
-            .viewstyle(SyncUpRowMetaStyle)
+        AlertDialog(title: SyncUpCopy.endMeetingConfirmTitle, message: SyncUpCopy.endMeetingConfirmMessage) {
             Button(SyncUpCopy.saveAndEndAction, emit: SaveAndEnd)
-            .frame(minHeight: SyncUpDesign.tap)
-            .contentShape(Rectangle())
             Button(SyncUpCopy.discardMeetingAction, role: .destructive, emit: DiscardMeeting)
-            .frame(minHeight: SyncUpDesign.tap)
-            .contentShape(Rectangle())
             Button(SyncUpCopy.resumeMeetingAction, role: .cancel, emit: ResumeMeeting)
-            .frame(minHeight: SyncUpDesign.tap)
-            .contentShape(Rectangle())
         }
-        .padding(SyncUpDesign.m)
     }
 }
 
@@ -564,22 +553,16 @@ export struct SyncUpsSavingView: View {
     }
 }
 
-/// Recovery view when saving a meeting fails with a retryable persistence error.
+/// Recovery alert when saving a meeting fails with a retryable persistence error.
 export struct SyncUpsUnsavedView: View {
     emits {
         RetrySave;
         DiscardRecording;
     }
     var body: some View {
-        ContentUnavailableView {
-            Label(SyncUpCopy.unsavedMeetingTitle, systemImage: SyncUpDesign.errorOctagon)
-        } actions: {
+        AlertDialog(title: SyncUpCopy.unsavedMeetingTitle) {
             Button(SyncUpCopy.retryAction, emit: RetrySave)
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
             Button(SyncUpCopy.discardAction, role: .destructive, emit: DiscardRecording)
-            .buttonStyle(.bordered)
-            .controlSize(.large)
         }
     }
 }
@@ -596,6 +579,18 @@ export struct SyncUpsOrphanedView: View {
             Button(SyncUpCopy.discardAction, emit: DiscardRecording)
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
+        }
+    }
+}
+
+/// Recovery alert shown inside end-meeting confirmation when the parent sync-up was removed.
+export struct SyncUpsOrphanedAlertView: View {
+    emits {
+        DiscardRecording;
+    }
+    var body: some View {
+        AlertDialog(title: SyncUpCopy.orphanedMeetingTitle) {
+            Button(SyncUpCopy.discardAction, role: .destructive, emit: DiscardRecording)
         }
     }
 }
@@ -627,19 +622,10 @@ export struct SyncUpsDeleteConfirmView: View {
         DeleteCancelled;
     }
     var body: some View {
-        VStack(spacing: SyncUpDesign.m) {
-            Text(SyncUpCopy.deleteConfirmTitle)
-            .viewstyle(SyncUpScreenTitleStyle)
-            Text(SyncUpCopy.deleteConfirmMessage)
-            .viewstyle(SyncUpRowMetaStyle)
+        AlertDialog(title: SyncUpCopy.deleteConfirmTitle, message: SyncUpCopy.deleteConfirmMessage) {
             Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteConfirmed)
-            .frame(minHeight: SyncUpDesign.tap)
-            .contentShape(Rectangle())
             Button(SyncUpCopy.cancelAction, role: .cancel, emit: DeleteCancelled)
-            .frame(minHeight: SyncUpDesign.tap)
-            .contentShape(Rectangle())
         }
-        .padding(SyncUpDesign.m)
     }
 }
 
@@ -649,14 +635,9 @@ export struct SyncUpsDeleteErrorView: View {
         DismissDeleteError;
     }
     var body: some View {
-        VStack(spacing: SyncUpDesign.m) {
-            Text(SyncUpCopy.cannotDeleteTitle)
-            .viewstyle(SyncUpScreenTitleStyle)
-            Button(SyncUpCopy.cancelAction, emit: DismissDeleteError)
-            .frame(minHeight: SyncUpDesign.tap)
-            .contentShape(Rectangle())
+        AlertDialog(title: SyncUpCopy.cannotDeleteTitle) {
+            Button(SyncUpCopy.cancelAction, role: .cancel, emit: DismissDeleteError)
         }
-        .padding(SyncUpDesign.m)
     }
 }
 
@@ -667,18 +648,9 @@ export struct SyncUpsDeleteMeetingConfirmView: View {
         DeleteMeetingCancelled;
     }
     var body: some View {
-        VStack(spacing: SyncUpDesign.m) {
-            Text(SyncUpCopy.deleteMeetingConfirmTitle)
-            .viewstyle(SyncUpScreenTitleStyle)
-            Text(SyncUpCopy.deleteMeetingConfirmMessage)
-            .viewstyle(SyncUpRowMetaStyle)
+        AlertDialog(title: SyncUpCopy.deleteMeetingConfirmTitle, message: SyncUpCopy.deleteMeetingConfirmMessage) {
             Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteMeetingConfirmed)
-            .frame(minHeight: SyncUpDesign.tap)
-            .contentShape(Rectangle())
             Button(SyncUpCopy.cancelAction, role: .cancel, emit: DeleteMeetingCancelled)
-            .frame(minHeight: SyncUpDesign.tap)
-            .contentShape(Rectangle())
         }
-        .padding(SyncUpDesign.m)
     }
 }

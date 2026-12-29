@@ -1353,6 +1353,29 @@ private struct StebeInputPurposeModifier: ViewModifier {
     }
 }
 
+public struct AlertDialog<Actions: View>: View {
+    public let title: String
+    public let message: String?
+    private let actions: Actions
+
+    public init(title: String, message: String? = nil, @ViewBuilder actions: () -> Actions) {
+        self.title = title
+        self.message = message
+        self.actions = actions()
+    }
+
+    public var body: some View {
+        VStack(spacing: 12) {
+            Text(title).font(.headline)
+            if let message, !message.isEmpty {
+                Text(message).font(.subheadline).foregroundStyle(.secondary)
+            }
+            actions
+        }
+        .padding()
+    }
+}
+
 public extension Binding where Value == String {
     func stebeMaxLength(_ limit: Int) -> Binding<String> {
         Binding<String>(
@@ -2663,13 +2686,18 @@ fn find_flow_alert_spec(file: FileIr, flow_name: str) -> Option<FlowAlertSpecIr>
 fn extract_alert_elements(nodes: [stebe.core.ViewExpr], mut title_out: Option<ExprIr>, mut message_out: Option<ExprIr>, mut buttons: Vec<AlertButtonSpecIr>) {
     for node in nodes {
         match node {
-            stebe.core.ViewExpr.Control { name, args, emits_event, children, extra_closures, .. } => {
-                if (name == "Text" || name == "Label") && args.len() > 0u64 && args[0].label.is_none() {
-                    if title_out.is_none() {
-                        title_out = .Some(lower_value_expr(args[0].value))
-                    } else if name == "Text" && message_out.is_none() {
-                        message_out = .Some(lower_value_expr(args[0].value))
+            stebe.core.ViewExpr.Control { name, args, emits_event, children, .. } => {
+                if name == "AlertDialog" {
+                    for a in args {
+                        if a.label is .Some(lbl) {
+                            if lbl == "title" {
+                                title_out = .Some(lower_value_expr(a.value))
+                            } else if lbl == "message" {
+                                message_out = .Some(lower_value_expr(a.value))
+                            }
+                        }
                     }
+                    extract_alert_elements(children, mut title_out, mut message_out, mut buttons)
                 } else if name == "Button" && emits_event is .Some(ev) {
                     let btn_title: Option<ExprIr> = .None
                     let is_destr = false
@@ -2694,10 +2722,6 @@ fn extract_alert_elements(nodes: [stebe.core.ViewExpr], mut title_out: Option<Ex
                             is_cancel: is_canc,
                         })
                     }
-                }
-                extract_alert_elements(children, mut title_out, mut message_out, mut buttons)
-                for ec in extra_closures {
-                    extract_alert_elements(ec.children, mut title_out, mut message_out, mut buttons)
                 }
             },
             stebe.core.ViewExpr.If { then_branch, else_branch, .. } => {
@@ -3907,11 +3931,17 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 }
                 out.push_str("    }\n")
                 for amd in alert_or_dialog_modals {
-                    out.push_str("    public func hideAlertPresentation_")
+                    out.push_str("    public func handleAlertSystemDismiss_")
                     out.push_str(swift_ident(amd.child_flow))
-                    out.push_str("() { isAlertPresented_")
+                    out.push_str("() {\n")
+                    out.push_str("        isAlertPresented_")
                     out.push_str(swift_ident(amd.child_flow))
-                    out.push_str(" = false }\n")
+                    out.push_str(" = false\n")
+                    out.push_str("        if let childRt = activeAlertRuntime_")
+                    out.push_str(swift_ident(amd.child_flow))
+                    out.push_str(", !childRt.machine.isCallInFlight {\n")
+                    out.push_str("            dismissModal(confirmed: false)\n")
+                    out.push_str("        }\n    }\n")
                 }
             }
             out.push_str("    public func dismissModal(confirmed: Bool = false) {\n")
@@ -4532,7 +4562,7 @@ fn render_native_alert_or_dialog(file: FileIr, child_flow: str, is_dialog: bool,
     out.push_str(swift_ident(child_flow))
     out.push_str("(), isPresented: Binding(get: {\n            runtime.isAlertPresented_")
     out.push_str(swift_ident(child_flow))
-    out.push_str("\n        }, set: { presented in if !presented { runtime.hideAlertPresentation_")
+    out.push_str("\n        }, set: { presented in if !presented { runtime.handleAlertSystemDismiss_")
     out.push_str(swift_ident(child_flow))
     out.push_str("() } })")
     if is_dialog {

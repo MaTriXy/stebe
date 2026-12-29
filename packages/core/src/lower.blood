@@ -509,6 +509,90 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             check_application_soundness(app, flows, stores, spans, mut sink)
         }
     }
+    check_alert_flow_views(modules, views, spans, mut sink)
+}
+
+fn check_alert_dialog_children(nodes: [ViewExpr], spans: SpanTable, mut sink: DiagnosticSink) {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { name, args, emits_event, children, span, .. } => {
+                if name != "Button" {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(span),
+                        "`AlertDialog` only accepts `Button(<copy>, [role: ...], emit: <Event>)` actions; native alerts cannot render `${name}`.",
+                    )
+                } else if emits_event.is_none() {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(span),
+                        "`AlertDialog` `Button` must declare `emit: <Event>`.",
+                    )
+                } else if !children.is_empty() || args.is_empty() || args[0].label.is_some() {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(span),
+                        "`AlertDialog` `Button` must pass a typed `copydeck` title as its first positional argument (no custom label closure).",
+                    )
+                }
+            },
+            ViewExpr.If { then_branch, else_branch, .. } => {
+                check_alert_dialog_children(then_branch, spans, mut sink)
+                check_alert_dialog_children(else_branch, spans, mut sink)
+            },
+            _ => {
+                sink.push(
+                    DiagnosticCode.ParseError,
+                    SourceSpan { file: FileId { raw: 0u32 }, start: 0u32, end: 0u32 },
+                    "`AlertDialog` only accepts declarative `Button` actions.",
+                )
+            },
+        }
+    }
+}
+
+fn check_alert_flow_views(
+    modules: [ModuleHir],
+    views: Map<str, ViewDecl>,
+    spans: SpanTable,
+    mut sink: DiagnosticSink,
+) {
+    let alert_flows = Set.new<str>()
+    for m in modules {
+        for sf in m.screenflows {
+            for st in sf.states {
+                for tr in st.transitions {
+                    if tr.effect is TransitionEffect.Present { style, child_flow, .. } {
+                        if style == PresentationStyle.Alert || style == PresentationStyle.Dialog {
+                            let _ = alert_flows.insert(child_flow.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for m in modules {
+        for sf in m.screenflows {
+            if !alert_flows.contains(sf.name) { continue }
+            for st in sf.states {
+                if st.rendered_view is .Some(rv) {
+                    if views.lookup(rv) is .Some(vdecl) {
+                        let valid_root = vdecl.body.len() == 1u64 && match vdecl.body[0] {
+                            ViewExpr.Control { name, .. } => name == "AlertDialog",
+                            _ => false,
+                        }
+                        if !valid_root {
+                            sink.push(
+                                DiagnosticCode.ParseError,
+                                spans.get(vdecl.span),
+                                "View `${rv}` is presented as a native alert/dialog by `${sf.name}.${st.name}` and must use declarative `AlertDialog(title: ..., [message: ...]) { Button(...) ... }` instead of layout views.",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn find_token_entry(design_systems: Map<str, DesignSystemDecl>, token_name: str) -> Option<DesignTokenEntry> {
@@ -1208,6 +1292,58 @@ priv fn check_view_expr_node(
                         )
                     }
                 }
+            }
+            if name == "AlertDialog" {
+                let has_title = false
+                for a in args {
+                    if a.label is .Some(lbl) {
+                        if lbl == "title" { has_title = true }
+                        if lbl == "title" || lbl == "message" {
+                            if a.value is ViewValueExpr.StringLit { has_interpolation, span: vspan, .. } {
+                                if has_interpolation {
+                                    sink.push(
+                                        DiagnosticCode.StringProseAssembly,
+                                        spans.get(vspan),
+                                        "Assembled string interpolation in `AlertDialog(${lbl}:)`; use a parameterised `copydeck` template.",
+                                    )
+                                } else {
+                                    sink.push(
+                                        DiagnosticCode.RawCopyLiteral,
+                                        spans.get(vspan),
+                                        "Raw string literal in `AlertDialog(${lbl}:)`; move user-facing text into a `copydeck`.",
+                                    )
+                                }
+                            }
+                        } else {
+                            sink.push(
+                                DiagnosticCode.ParseError,
+                                spans.get(span),
+                                "`AlertDialog` only accepts `title:` and optional `message:` arguments (found `${lbl}:`).",
+                            )
+                        }
+                    } else {
+                        sink.push(
+                            DiagnosticCode.ParseError,
+                            spans.get(span),
+                            "`AlertDialog` arguments must be labelled `title:` and optional `message:`.",
+                        )
+                    }
+                }
+                if !has_title {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(span),
+                        "`AlertDialog` requires a `title:` argument from a `copydeck`.",
+                    )
+                }
+                if children.is_empty() {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(span),
+                        "`AlertDialog` must declare at least one `Button(..., emit: ...)` action.",
+                    )
+                }
+                check_alert_dialog_children(children, spans, mut sink)
             }
             if raw_closure_body is .Some(raw_body) {
                 let sp = spans.get(span)

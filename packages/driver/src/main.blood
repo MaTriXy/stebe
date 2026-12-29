@@ -141,6 +141,11 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
     for d in vsink.items { all.items.push(d.clone()) }
     for d in rules_sink.items { all.items.push(d.clone()) }
 
+    let proof_reports: Vec<stebe.verify.ScreenflowProofReport> = []
+    for vf in verified {
+        proof_reports.push(vf.report_snapshot())
+    }
+
     let swift_err: Option<str> = .None
     if !all.has_errors() && !skip_swift {
         let emitted = stebe.swift.emit_verified_program(out.program, move verified)
@@ -179,7 +184,7 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
     }
 
     if as_json {
-        let js = stebe.core.format_diagnostics_json(all, out.program.file_paths, out.program.line_indices)
+        let js = format_check_json_with_proofs(all, out.program.file_paths, out.program.line_indices, out.program.semantic_digest.to_hex(), proof_reports)
         std.sys.Stdio.write_out(js)?
     } else if all.items.is_empty() {
         std.sys.Stdio.write_out("ok: ${sources.len()} module(s) checked, 0 errors, 0 warnings (${out.program.semantic_digest.to_hex()})\n")?
@@ -189,6 +194,53 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
     }
     let _ = swift_err
     if all.has_errors() { 1u8 } else { 0u8 }
+}
+
+fn verdict_label(v: stebe.verify.ProofVerdict) -> str {
+    match v {
+        stebe.verify.ProofVerdict.Unrepresentable => "Unrepresentable",
+        stebe.verify.ProofVerdict.Proved { .. } => "Proved",
+        stebe.verify.ProofVerdict.Bounded { .. } => "Bounded",
+        stebe.verify.ProofVerdict.Sampled { .. } => "Sampled",
+        stebe.verify.ProofVerdict.Observed => "Observed",
+        stebe.verify.ProofVerdict.Violated => "Violated",
+        stebe.verify.ProofVerdict.Unknown => "Unknown",
+    }
+}
+
+fn format_check_json_with_proofs(
+    sink: stebe.core.DiagnosticSink,
+    file_paths: [str],
+    indices: [stebe.core.LineIndex],
+    digest_hex: str,
+    proofs: [stebe.verify.ScreenflowProofReport],
+) -> str {
+    let base = stebe.core.format_diagnostics_json(sink, file_paths, indices).trim()
+    let prefix = if base.ends_with("}") { base[0..base.len() - 1u64].clone() } else { base }
+    let out = std.bytes.Bytes.new()
+    out.push_str(prefix)
+    out.push_str(",\"semantic_digest\":\"")
+    out.push_str(digest_hex)
+    out.push_str("\",\"proofs\":[")
+    let i: u64 = 0u64
+    while i < proofs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let p = proofs[i]
+        out.push_str("{\"flow\":\"")
+        out.push_str(p.flow_name)
+        out.push_str("\",\"reachable_states\":")
+        out.push_u64(p.reachable_state_count)
+        out.push_str(",\"reachability\":\"")
+        out.push_str(verdict_label(p.reachability))
+        out.push_str("\",\"atl_recovery\":\"")
+        out.push_str(verdict_label(p.atl_recovery))
+        out.push_str("\",\"modal_safety\":\"")
+        out.push_str(verdict_label(p.modal_safety))
+        out.push_str("\"}")
+        i = i + 1u64
+    }
+    out.push_str("]}\n")
+    out.to_str() ?? "{}\n"
 }
 
 fn file_exists_bool(path: str) -> bool needs { std.sys.Fs } {
