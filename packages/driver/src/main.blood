@@ -363,55 +363,7 @@ priv struct LayoutAuditSummaryJson {
     incomplete_count: u64
 }
 
-@derive(std.Json)
-priv struct MotionTokenAuditEntry {
-    design_system: str
-    token: str
-    primary_curve: str
-    reduced_fallback: str
-    has_reduced_fallback: bool
-}
-
-@derive(std.Json)
-priv struct MotionAuditReport {
-    schema_version: u64
-    build_id: str
-    total_motion_tokens: u64
-    missing_reduced_count: u64
-    tokens: Vec<MotionTokenAuditEntry>
-}
-
-priv fn build_motion_audit(program: stebe.core.Program, build_id: str) -> MotionAuditReport {
-    let entries: Vec<MotionTokenAuditEntry> = []
-    let missing: u64 = 0u64
-    for m in program.modules {
-        for ds in m.design_systems {
-            for te in ds.entries {
-                if te.category == stebe.core.TokenCategory.Motion {
-                    let has_red = te.reduced_motion.is_some()
-                    if !has_red { missing = missing + 1u64 }
-                    let red_fb = if te.reduced_motion is .Some(rm) { rm.clone() } else { "" }
-                    entries.push(MotionTokenAuditEntry {
-                        design_system: ds.name.clone(),
-                        token: te.name.clone(),
-                        primary_curve: te.primary_value.clone(),
-                        reduced_fallback: red_fb,
-                        has_reduced_fallback: has_red,
-                    })
-                }
-            }
-        }
-    }
-    MotionAuditReport {
-        schema_version: 1u64,
-        build_id: build_id.clone(),
-        total_motion_tokens: entries.len(),
-        missing_reduced_count: missing,
-        tokens: entries,
-    }
-}
-
-priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool, do_render: bool, allow_layout_errors: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool, do_render: bool, allow_layout_errors: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let sources = load_stebe_sources(dir)?
     let out = compile_dir_with_contracts(dir, sources)?
     let (verified, vsink) = stebe.verify.verify_program(out.program)
@@ -516,19 +468,17 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     let has_layout_audit = false
     let layout_error_count: u64 = 0u64
     let layout_incomplete_count: u64 = 0u64
-    let motion_audit = build_motion_audit(out.program, build_id)
-    std.sys.write_text(std.path.join(out_dir, "motion_audit.json"), std.json.encode(motion_audit))?
     if do_render && !emitted.storyboard_host_swift.is_empty() {
-        let exporter_script = locate_repo_tool("swift/StebeLayerExporter/run_stebe_storyboard.sh")
+        let exporter_dir = locate_repo_tool("swift/StebeLayerExporter")
         let storyboard_host = std.path.join(out_dir, "StebeStoryboardHost.swift")
-        if file_exists_bool(exporter_script) {
-            let cmd = std.sys.command(exporter_script)
-            std.sys.arg(mut cmd, swift_dir)
-            std.sys.arg(mut cmd, storyboard_host)
-            std.sys.arg(mut cmd, out_dir)
-            let res = std.sys.Process.run_status(cmd)?
-            if !(res.status is .Code { code: 0 }) {
-                std.sys.Stdio.eprintln("error: native storyboard capture failed:\n${res.stdout}\n${res.stderr}")
+        if file_exists_bool(std.path.join(exporter_dir, "StebeExporterHarnessMain.swift")) {
+            let captured = run_catalyst_storyboard(StoryboardCaptureRequest {
+                swift_dir: swift_dir.clone(),
+                storyboard_host: storyboard_host,
+                out_dir: out_dir.clone(),
+                exporter_dir: exporter_dir,
+            })?
+            if !captured {
                 return 1u8
             }
             let manifest_path = std.path.join(std.path.join(out_dir, "renders"), "render_manifest.json")

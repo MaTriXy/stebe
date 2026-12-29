@@ -1,9 +1,12 @@
-/// Blood-native repository invariant verifier (zero regexes, zero shell hacks).
+/// Blood-native repository invariant verifier (zero regexes, zero non-Blood scripts).
 /// Enforces:
 /// 1. Zero stringly-typed IR discriminator fields (`kind/type/status/role/op: str`) outside decode/.
 /// 2. Zero raw `"E_*"` / `"W_*"` diagnostic literals outside packages/core/src/diagnostic.blood.
-/// 3. Zero prefix-guessed providers (`Preview*`/`Mock*`) or `run_${` magic parameters.
-/// 4. Zero drift between generated docs (docs/ERROR_CODES.md, skills/stebe/SKILL.md) and stebe.core.
+/// 3. Zero prefix-guessed providers (`Preview*`/`Mock*`), `run_${` magic parameters, or fail-open stubs.
+/// 4. Strict Blood + Apple Swift toolchain purity: zero `.py`/`.ts`/`.mjs`/`.cjs`/`.rb`/`.pl` files,
+///    zero `.js` outside browser-only `canvas/`, zero python/node/jq/perl/ruby invocations, and
+///    shell wrappers strictly capped to <= 40 lines with zero embedded script heredocs.
+/// 5. Zero drift between generated docs (docs/ERROR_CODES.md, skills/stebe/SKILL.md) and stebe.core.
 namespace stebe.repo_check
 
 struct RepoViolation {
@@ -12,17 +15,67 @@ struct RepoViolation {
     detail: str
 }
 
+fn contains_forbidden_shell_tool(line: str) -> Option<str> {
+    let banned = [
+        "python3",
+        "python ",
+        "nix-ephemeral",
+        "nodejs",
+        "node ",
+        "node\t",
+        "perl ",
+        "ruby ",
+        "pkgs.jq",
+        " jq ",
+        "| jq",
+        "<<'PY'",
+        "<<\"PY\"",
+        "<<'JS'",
+        "<<\"JS\"",
+        "<<'NODE'",
+        "<<'STEBE'",
+        "<<'PROTO'",
+    ]
+    for needle in banned {
+        if line.contains(needle) {
+            return .Some(needle.clone())
+        }
+    }
+    .None
+}
+
+fn contains_forbidden_blood_tool(line: str) -> Option<str> {
+    let banned = [
+        "\"python3\"",
+        "\"python\"",
+        "\"nodejs\"",
+        "\"node\"",
+        "\"nix-ephemeral\"",
+        "\"perl\"",
+        "\"ruby\"",
+        "\"jq\"",
+        "python3 ",
+        "nix-ephemeral",
+    ]
+    for needle in banned {
+        if line.contains(needle) {
+            return .Some(needle.clone())
+        }
+    }
+    .None
+}
+
 fn check_blood_file(path: str, content: str, mut violations: Vec<RepoViolation>) {
     let is_diagnostic_owner = path.ends_with("packages/core/src/diagnostic.blood")
     let is_decoder = path.contains("/decode/")
     let is_test = path.ends_with("_tests.blood")
+    let is_repo_check = path.contains("tools/repo-check/")
     let lines = content.lines()
     let ln: u64 = 1u64
 
     for raw in lines {
         let trimmed = raw.trim()
         if !trimmed.starts_with("//") {
-            // 1. Ban stringly discriminator fields outside decode/
             if !is_decoder && !is_test {
                 if trimmed.ends_with("kind: str") || trimmed.ends_with("type: str")
                     || trimmed.ends_with("status: str") || trimmed.ends_with("role: str")
@@ -34,8 +87,7 @@ fn check_blood_file(path: str, content: str, mut violations: Vec<RepoViolation>)
                     })
                 }
             }
-            // 2. Ban raw E_* / W_* diagnostic strings outside diagnostic.blood
-            if !is_diagnostic_owner && !is_test {
+            if !is_diagnostic_owner && !is_test && !is_repo_check {
                 if trimmed.contains("\"E_") || trimmed.contains("\"W_") {
                     violations.push(RepoViolation {
                         path: path.clone(),
@@ -44,8 +96,7 @@ fn check_blood_file(path: str, content: str, mut violations: Vec<RepoViolation>)
                     })
                 }
             }
-            // 3. Ban prefix-guessed providers, hidden run_<req> conventions, and fail-open stub/heuristic shortcuts
-            if !is_test {
+            if !is_test && !is_repo_check {
                 if trimmed.contains("starts_with(\"Preview") || trimmed.contains("starts_with(\"Mock")
                     || trimmed.contains("run_$${")
                     || trimmed.contains("STEBE_HOST_PROVIDERS")
@@ -65,24 +116,93 @@ fn check_blood_file(path: str, content: str, mut violations: Vec<RepoViolation>)
                         detail: "Forbidden stub, fail-open fallback, or stringly heuristic detected by repo-check.",
                     })
                 }
+                if contains_forbidden_blood_tool(trimmed) is .Some(tool) {
+                    violations.push(RepoViolation {
+                        path: path.clone(),
+                        line: ln,
+                        detail: "Non-Blood tool invocation `${tool}` is forbidden; implement natively in Blood.",
+                    })
+                }
             }
         }
         ln = ln + 1u64
     }
 }
 
-fn scan_blood_dir(dir: str, mut violations: Vec<RepoViolation>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn check_shell_script(path: str, content: str, mut violations: Vec<RepoViolation>) {
+    let lines = content.lines()
+    let ln: u64 = 0u64
+    for raw in lines {
+        ln = ln + 1u64
+        let trimmed = raw.trim()
+        if trimmed.starts_with("#") { continue }
+        if contains_forbidden_shell_tool(raw) is .Some(tool) {
+            violations.push(RepoViolation {
+                path: path.clone(),
+                line: ln,
+                detail: "Shell script invokes forbidden non-Blood tool `${tool}`; move logic into Blood.",
+            })
+        }
+    }
+    if ln > 40u64 {
+        violations.push(RepoViolation {
+            path: path.clone(),
+            line: 1u64,
+            detail: "Shell wrapper has ${ln} lines (limit is 40); keep tests and tooling in Blood, not bash.",
+        })
+    }
+}
+
+fn is_forbidden_script_ext(name: str) -> bool {
+    name.ends_with(".py") || name.ends_with(".mjs") || name.ends_with(".cjs")
+        || name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".rb")
+        || name.ends_with(".pl")
+}
+
+fn scan_repo_tree(dir: str, mut violations: Vec<RepoViolation>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if !std.sys.Fs.exists(dir)? { return }
     let entries = std.sys.Fs.list(dir)?
     for e in entries {
-        let full = std.path.join(dir, e.name)
+        if e.name.starts_with(".") || e.name == "target" || e.name == "dist" || e.name == "node_modules" {
+            continue
+        }
+        let full = if dir == "." { e.name.clone() } else { std.path.join(dir, e.name) }
+        let is_browser_canvas = full == "canvas" || full.starts_with("canvas/")
+        if is_forbidden_script_ext(e.name) {
+            violations.push(RepoViolation {
+                path: full.clone(),
+                line: 1u64,
+                detail: "Non-Blood script file `${full}` is forbidden; implement in Blood.",
+            })
+            continue
+        }
+        if e.name.ends_with(".js") && !is_browser_canvas {
+            violations.push(RepoViolation {
+                path: full.clone(),
+                line: 1u64,
+                detail: "JavaScript file `${full}` outside browser-only `canvas/` is forbidden.",
+            })
+            continue
+        }
         if e.name.ends_with(".blood") {
             let text = std.sys.Fs.read_text(full)?
             check_blood_file(full, text, mut violations)
-        } else if !e.name.starts_with(".") && e.name != "target" {
+        } else if e.name.ends_with(".sh") {
+            let text = std.sys.Fs.read_text(full)?
+            check_shell_script(full, text, mut violations)
+        } else if full == "devenv.nix" {
+            let text = std.sys.Fs.read_text(full)?
+            if contains_forbidden_shell_tool(text) is .Some(tool) {
+                violations.push(RepoViolation {
+                    path: full.clone(),
+                    line: 1u64,
+                    detail: "`devenv.nix` includes forbidden non-Blood tool `${tool}`.",
+                })
+            }
+        } else {
             let sub = try std.sys.Fs.list(full)
             if sub is .Ok(_) {
-                scan_blood_dir(full, mut violations)?
+                scan_repo_tree(full, mut violations)?
             }
         }
     }
@@ -91,7 +211,7 @@ fn scan_blood_dir(dir: str, mut violations: Vec<RepoViolation>) needs { std.sys.
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let violations: Vec<RepoViolation> = []
-        scan_blood_dir("packages", mut violations)?
+        scan_repo_tree(".", mut violations)?
 
         // Drift checks for generated documentation
         let expected_errors = stebe.core.generate_error_codes_markdown()
@@ -131,7 +251,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         }
 
         if violations.is_empty() {
-            std.sys.Stdio.write_out("ok: stebe repo-check passed (0 stringly violations, 0 doc drift)\n")?
+            std.sys.Stdio.write_out("ok: stebe repo-check passed (0 stringly violations, 0 non-Blood scripts, 0 doc drift)\n")?
             return 0u8
         }
 

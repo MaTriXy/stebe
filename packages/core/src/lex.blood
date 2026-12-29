@@ -498,6 +498,14 @@ pub fn lex_source(file: FileId, source: str, mut sink: DiagnosticSink) -> Vec<To
             continue
         }
 
+        // Valid UTF-8 multibyte sequence (comments, strings, and lifted hole payloads)
+        if b >= 128u8 {
+            let step: u64 = if b >= 240u8 { 4u64 } else if b >= 224u8 { 3u64 } else if b >= 192u8 { 2u64 } else { 1u64 }
+            if i + step <= len { i = i + step } else { i = len }
+            tokens.push(Token { kind: TokenKind.Ident, start: start.to_u32(), end: i.to_u32() })
+            continue
+        }
+
         // Single-character punctuation
         i = i + 1u64
         let single = if b == 123u8 { TokenKind.LBrace }

@@ -64,7 +64,7 @@ public final class FileReminderPersistence: ReminderPersistence {
 
     public func loadCatalog() -> RemindersCatalog {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return RemindersCatalog()
+            return StebeSampleData.defaultReminders
         }
         guard let data = try? Data(contentsOf: fileURL),
               let decoded = try? JSONDecoder().decode(RemindersCatalog.self, from: data) else {

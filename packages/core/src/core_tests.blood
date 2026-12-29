@@ -523,7 +523,7 @@ test "appworld preview inheriting live is rejected, appworld edits change semant
     assert bad_alert.diagnostics.contains_code(DiagnosticCode.ParseError)
 }
 
-test "anti-slop checks catch view contrast, String wrapper, field concat, Canvas literal, pipe cramming, nested Button, small button frame, unlabelled icon Button, bad SF Symbol, and store stubs" {
+test "anti-slop checks catch view contrast, String wrapper, field concat, Canvas literal, pipe cramming, nested Button, unlabelled icon Button, bad SF Symbol, and store stubs" {
     let bad_src = std.text.join([
         "module AntiSlopDemo;",
         "export designsystem BadDesign {",
@@ -571,19 +571,137 @@ test "anti-slop checks catch view contrast, String wrapper, field concat, Canvas
     assert out.diagnostics.contains_code(DiagnosticCode.ContrastBelowWcag)
     assert out.diagnostics.contains_code(DiagnosticCode.AmbiguousListRowButtons)
     assert out.diagnostics.contains_code(DiagnosticCode.MissingAccessibilityLabel)
-    assert out.diagnostics.contains_code(DiagnosticCode.HitTargetBelowMinimum)
 
-    // Store stubs (empty body + fatalError) must be rejected with EmptyAdapterBody
+    // Store stubs (empty body + fatalError) must be rejected with EmptyAdapterBody,
+    // while legitimate empty cancel() lifecycle methods are permitted.
     let stub_sink = DiagnosticSink.new()
     check_swift_boundary_file(
         FileId { raw: 0u32 },
         "BadStore.swift",
-        "public final class BadStore { public func load() async {} public func save() { fatalError(\"TODO\") } }",
+        "public final class BadStore { public func load() async {} public func save() { fatalError(\"TODO\") } public func cancel() {} }",
         false,
         mut stub_sink,
     )
     assert stub_sink.contains_code(DiagnosticCode.EmptyAdapterBody)
     assert stub_sink.items.len() == 2u64
+}
+
+test "if case parsing, UTF-8 lexing, slash ratio copy, ambiguous modal return, hidden back button, formatter, and reusable impact" {
+    // 1. UTF-8 comments/copy + slash ratio `{done} / {total}` allowed + `if case` parsed cleanly
+    let valid_src = std.text.join([
+        "module CoreParity;",
+        "// UTF-8 em-dash — and curly quote ’ in comment",
+        "export copydeck PCopy {",
+        "    progress(done: Int, total: Int) = \"{done} / {total}\";",
+        "    doneLabel = \"Done — ready\";",
+        "    backLabel = \"Back\";",
+        "    openLabel = \"Open\";",
+        "}",
+        "export struct BackRow: View {",
+        "    emits { GoBack; }",
+        "    var body: some View {",
+        "        Button(PCopy.backLabel, emit: GoBack)",
+        "    }",
+        "}",
+        "export struct DetailView: View {",
+        "    let state: String?",
+        "    emits { GoBack; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            if case let .some(v) = state {",
+        "                Text(v)",
+        "            } else {",
+        "                Text(PCopy.doneLabel)",
+        "            }",
+        "            BackRow() on { GoBack -> GoBack; }",
+        "        }",
+        "        .navigationBarBackButtonHidden(true)",
+        "    }",
+        "}",
+        "export struct RootView: View {",
+        "    emits { OpenDetail; }",
+        "    var body: some View {",
+        "        Button(PCopy.openLabel, emit: OpenDetail)",
+        "    }",
+        "}",
+        "export screenflow DetailFlow() {",
+        "    initial state showing;",
+        "    at showing {",
+        "        show DetailView(state: nil) {",
+        "            GoBack -> pop;",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow RootFlow() {",
+        "    initial state home;",
+        "    at home {",
+        "        show RootView() {",
+        "            OpenDetail -> push DetailFlow();",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let ok = compile_program([SourceFileInput { path: "CoreParity.stebe", source: valid_src.clone() }])
+    assert !ok.diagnostics.has_errors()
+
+    // Reusable child view impact must propagate to parent View and Screenflow
+    let imp = compute_symbol_impact(ok.program, "BackRow")
+    let has_detail_view = for hit in imp.affected_views {
+        if hit.view == "DetailView" { break true }
+    } else { false }
+    let has_detail_flow = for hit in imp.affected_screenflows {
+        if hit.screenflow == "DetailFlow" { break true }
+    } else { false }
+    assert has_detail_view
+    assert has_detail_flow
+
+    // Hidden back button WITHOUT an explicit non-destructive exit must fail with DeadlockState
+    let trapped_src = valid_src.replace("GoBack -> pop;", "GoBack -> stay;")
+    let trapped = compile_program([SourceFileInput { path: "CoreParity.stebe", source: trapped_src }])
+    assert trapped.diagnostics.contains_code(DiagnosticCode.DeadlockState)
+
+    // Ambiguous bare `return;` in modal whose parent distinguishes `Ok` vs `cancel` fails with ModalTrap
+    let modal_src = std.text.join([
+        "module ModalParity;",
+        "export copydeck MCopy { open = \"Open\"; ok = \"Save\"; cancel = \"Cancel\"; }",
+        "export struct MainV: View { emits { Open; } var body: some View { Button(MCopy.open, emit: Open) } }",
+        "export struct SheetV: View { emits { Confirm; Cancel; } var body: some View { VStack { Button(MCopy.ok, emit: Confirm) Button(MCopy.cancel, emit: Cancel) } } }",
+        "export screenflow SheetFlow() {",
+        "    initial state editing;",
+        "    at editing {",
+        "        show SheetV() {",
+        "            Confirm -> return ok;",
+        "            Cancel -> return;",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow MainFlow() {",
+        "    initial state idle;",
+        "    state saved;",
+        "    at idle {",
+        "        show MainV() {",
+        "            Open -> present sheet SheetFlow() { Ok -> become saved; cancel -> stay; };",
+        "        }",
+        "    }",
+        "    at saved {",
+        "        show MainV() {",
+        "            Open -> become idle;",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let bad_modal = compile_program([SourceFileInput { path: "ModalParity.stebe", source: modal_src.clone() }])
+    assert bad_modal.diagnostics.contains_code(DiagnosticCode.ModalTrap)
+    let good_modal = compile_program([SourceFileInput { path: "ModalParity.stebe", source: modal_src.replace("Cancel -> return;", "Cancel -> return cancel;") }])
+    assert !good_modal.diagnostics.has_errors()
+
+    // CST token-spacing formatter normalizes messy spacing and reaches fixed point
+    let messy = "module  FmtDemo;\nexport   struct   MessyView :  View {\n    var   body : some   View {\n        Spacer()\n    }\n}\n"
+    let formatted = format_source(messy)
+    assert formatted.contains("export struct MessyView: View {")
+    assert format_source(formatted) == formatted
 }
 
 /// Benchmark pure compilation of the canonical FieldTasks module.

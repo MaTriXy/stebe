@@ -528,3 +528,41 @@ test "HTTP server routes graph, copy edit, locks, comments, health, and static c
         assert response_body_text(http.call(http.Method.Get, "/api/comments")) == "[]"
     }
 }
+
+test "build_canvas_bundle_graph emits CanvasReusableComponent objects and transition edges matching canvas JS schema" {
+    let src = std.text.join([
+        "module CanvasSchema;",
+        "export copydeck C { title = \"Home\"; detail = \"Detail\"; row = \"Row\"; back = \"Back\"; }",
+        "export struct RowTile: View {",
+        "    emits { Select; }",
+        "    var body: some View { Button(C.row, emit: Select) }",
+        "}",
+        "export struct HomeView: View {",
+        "    emits { OpenDetail; }",
+        "    var body: some View { VStack { Text(C.title) RowTile() on { Select -> OpenDetail; } } }",
+        "}",
+        "export struct DetailView: View {",
+        "    emits { GoBack; }",
+        "    var body: some View { VStack { Text(C.detail) RowTile() on { Select -> GoBack; } } }",
+        "}",
+        "export screenflow DetailFlow() {",
+        "    initial state ready;",
+        "    at ready { show DetailView() { GoBack -> pop; } }",
+        "}",
+        "export screenflow RootFlow() {",
+        "    initial state ready;",
+        "    at ready { show HomeView() { OpenDetail -> push DetailFlow(); } }",
+        "}",
+        "",
+    ], "\n")
+    let out = stebe.core.compile_program([stebe.core.SourceFileInput { path: "CanvasSchema.stebe", source: src }])
+    assert !out.diagnostics.has_errors()
+    let bundle = build_canvas_bundle_graph(out.program, "b-test", "", false)
+    assert bundle.reusable_components.len() == 1u64
+    assert bundle.reusable_components[0].component_name == "RowTile"
+    assert bundle.reusable_components[0].used_in_screen_site_ids.len() == 2u64
+    let encoded = std.json.encode(bundle)
+    assert encoded.contains("\"componentName\":\"RowTile\"")
+    assert encoded.contains("\"usedInScreenSiteIds\":[")
+    assert bundle.transition_edges.len() >= 2u64
+}

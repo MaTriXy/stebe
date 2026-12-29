@@ -1,100 +1,18 @@
 #!/usr/bin/env bash
-# Builds the static multi-app Stebe storyboard demo bundle (Apple Reminders, Flighty, Point-Free SyncUps)
-# ready to serve locally or deploy to S3/CloudFront (e.g. stebe-demo.jjpcodes.com).
-#
-# Usage: scripts/build_demo_site.sh <outDir> [remindersBuildDir] [flightyBuildDir] [syncupsBuildDir]
-
+# Build static multi-app Stebe storyboard site (Apple Reminders, Flighty, SyncUps).
 set -euo pipefail
-
-if [[ $# -lt 1 ]]; then
-    echo "Usage: $0 <outDir> [remindersDir] [flightyDir] [syncupsDir]" >&2
-    exit 2
-fi
-
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="$1"
-REM_DIR="${2:-}"
-FLT_DIR="${3:-}"
-SYN_DIR="${4:-}"
-
-STEBE_BIN="${STEBE_BIN:-}"
-if [[ -z "$REM_DIR" || -z "$FLT_DIR" || -z "$SYN_DIR" ]]; then
-    WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stebe-demo-builds.XXXXXX")"
-    if [[ -z "$STEBE_BIN" ]]; then
-        "$REPO_ROOT/scripts/build.sh" "$WORK_TMP/package"
-        STEBE_BIN="$WORK_TMP/package/stebe"
-    fi
-    trap '[[ -n "$WORK_TMP" && -d "$WORK_TMP" ]] && rm -r "$WORK_TMP"' EXIT
-fi
-
-if [[ -z "$REM_DIR" ]]; then
-    REM_DIR="$WORK_TMP/reminders"
-    "$STEBE_BIN" build "$REPO_ROOT/examples/apple_reminders" --out "$REM_DIR"
-fi
-if [[ -z "$FLT_DIR" ]]; then
-    FLT_DIR="$WORK_TMP/flighty"
-    "$STEBE_BIN" build "$REPO_ROOT/examples/flighty" --out "$FLT_DIR"
-fi
-if [[ -z "$SYN_DIR" ]]; then
-    SYN_DIR="$WORK_TMP/syncups"
-    "$STEBE_BIN" build "$REPO_ROOT/examples/syncups" --out "$SYN_DIR"
-fi
-
-STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stebe-demo-stage.XXXXXX")"
-cp -R "$REPO_ROOT/canvas/." "$STAGE_DIR/"
-cp "$REPO_ROOT/llms.txt" "$STAGE_DIR/llms.txt"
-
-copy_app_artifacts() {
-    local src="$1"
-    local dst="$2"
-    mkdir -p "$dst/renders"
-    for f in canvas_graph.json layout_audit.json motion_audit.json copy_catalog.json application_screen_graph.json sample_data_scenarios.json layout.png layout.txt app.sig map.txt; do
-        if [[ -f "$src/$f" ]]; then
-            cp "$src/$f" "$dst/$f"
-        fi
-    done
-    if [[ -d "$src/renders" ]]; then
-        for f in "$src/renders"/*.png "$src/renders"/*.pb "$src/renders"/*.json; do
-            if [[ -f "$f" ]]; then
-                cp "$f" "$dst/renders/"
-            fi
-        done
-    fi
-}
-
-copy_app_artifacts "$REM_DIR" "$STAGE_DIR/apps/reminders"
-copy_app_artifacts "$FLT_DIR" "$STAGE_DIR/apps/flighty"
-copy_app_artifacts "$SYN_DIR" "$STAGE_DIR/apps/syncups"
-
-cat > "$STAGE_DIR/apps.json" <<'EOF'
-{
-  "defaultAppId": "reminders",
-  "apps": [
-    {
-      "id": "reminders",
-      "name": "Apple Reminders",
-      "subtitle": "14 screens · Light & Dark · 0 SwiftUI",
-      "basePath": "./apps/reminders"
-    },
-    {
-      "id": "flighty",
-      "name": "Flighty",
-      "subtitle": "16 screens · 3 tabs · OLED Dark",
-      "basePath": "./apps/flighty"
-    },
-    {
-      "id": "syncups",
-      "name": "SyncUps",
-      "subtitle": "Point-Free OSS · 14 screens · Light & Dark",
-      "basePath": "./apps/syncups"
-    }
-  ]
-}
-EOF
-
+OUT_DIR="${1:?Usage: $0 <outDir>}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/stebe-demo.XXXXXX")"
+trap 'rm -r "$WORK"' EXIT
+"$ROOT/scripts/blood.sh" build --release stebe.driver.main -o "$WORK/stebe"
+STAGE="$WORK/site"
+mkdir -p "$STAGE/apps"
+cp -R "$ROOT/canvas/." "$STAGE/"
+"$WORK/stebe" build "$ROOT/examples/apple_reminders" --out "$STAGE/apps/reminders"
+"$WORK/stebe" build "$ROOT/examples/flighty" --out "$STAGE/apps/flighty"
+"$WORK/stebe" build "$ROOT/examples/syncups" --out "$STAGE/apps/syncups"
+printf '{"defaultAppId":"reminders","apps":[{"id":"reminders","name":"Apple Reminders","basePath":"./apps/reminders"},{"id":"flighty","name":"Flighty","basePath":"./apps/flighty"},{"id":"syncups","name":"SyncUps","basePath":"./apps/syncups"}]}\n' > "$STAGE/apps.json"
 mkdir -p "$(dirname "$OUT_DIR")"
-if [[ -d "$OUT_DIR" ]]; then
-    rm -r "$OUT_DIR"
-fi
-mv "$STAGE_DIR" "$OUT_DIR"
-echo "Built static multi-app Stebe demo site at $OUT_DIR"
+[ ! -d "$OUT_DIR" ] || rm -r "$OUT_DIR"
+mv "$STAGE" "$OUT_DIR"

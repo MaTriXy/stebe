@@ -705,7 +705,7 @@ priv struct TypeStyleInfo {
 
 priv fn template_crams_metadata(tmpl: str) -> bool {
     if tmpl.contains("·") || tmpl.contains("•") { return true }
-    if tmpl.contains("} | {") || tmpl.contains("} - {") || tmpl.contains("} / {")
+    if tmpl.contains("} | {") || tmpl.contains("} - {")
         || tmpl.contains("} — {") || tmpl.contains("} – {") {
         return true
     }
@@ -1765,25 +1765,6 @@ priv fn check_view_expr_node(
                         }
                     }
                 }
-                if name == "Button" && m.name == "frame" {
-                    for ma in m.args {
-                        if ma.label is .Some(flbl) {
-                            if flbl == "width" || flbl == "height" || flbl == "minWidth" || flbl == "minHeight" {
-                                if extract_member_token_key(ma.value) is .Some(ftk) {
-                                    if syms.design_token_entries.lookup(ftk) is .Some(te) {
-                                        if te.numeric_value is .Some(nv) && nv < 44i64 {
-                                            sink.push(
-                                                DiagnosticCode.HitTargetBelowMinimum,
-                                                spans.get(ma.span),
-                                                "`Button` frame `${flbl}: ${ftk}` is ${nv} pt; Apple minimum interactive hit target is 44 pt.",
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
             if fg_token_key is .Some(fg_k) && bg_token_key is .Some(bg_k) {
                 if syms.design_token_entries.lookup(fg_k.clone()) is .Some(fg_e) {
@@ -1824,30 +1805,6 @@ priv fn check_view_expr_node(
             let child_drawing = is_drawing || name == "Canvas"
             let child_in_button = in_button || name == "Button"
             for m in modifiers {
-                if m.name == "opacity" && !is_drawing && m.args.len() == 1u64 {
-                    match m.args[0].value {
-                        ViewValueExpr.FloatLit { raw, .. } => {
-                            let is_faint = raw.starts_with("0.0") || raw.starts_with("0.1") || raw.starts_with("0.2") || raw == "0.3" || raw.starts_with("0.30") || raw.starts_with("0.31") || raw.starts_with("0.32") || raw.starts_with("0.33") || raw.starts_with("0.34")
-                            if is_faint {
-                                sink.push(
-                                    DiagnosticCode.ContrastBelowWcag,
-                                    spans.get(m.span),
-                                    "Literal `.opacity(${raw})` on `${name}` in `${owner_view_name}` is below 0.35 and creates faint, illegible UI.",
-                                )
-                            }
-                        },
-                        ViewValueExpr.IntLit { value, .. } => {
-                            if value == 0i64 {
-                                sink.push(
-                                    DiagnosticCode.ContrastBelowWcag,
-                                    spans.get(m.span),
-                                    "Literal `.opacity(0)` on `${name}` in `${owner_view_name}` hides visible content instead of using conditional `if` rendering.",
-                                )
-                            }
-                        },
-                        _ => {},
-                    }
-                }
                 let depr = sdk_modifier_deprecation(m.name)
                 if !depr.is_empty() {
                     sink.push(

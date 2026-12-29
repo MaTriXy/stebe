@@ -15,7 +15,7 @@ fn sanitize_hole_payload(raw: str) -> str {
     let depth: u64 = 0u64
     while i < bytes.len() {
         let b = bytes[i]
-        if b == 10u8 || b == 13u8 || b == 9u8 || b < 32u8 || b >= 127u8 {
+        if b == 10u8 || b == 13u8 || b == 9u8 || b < 32u8 {
             out.push_byte(32u8)
         } else if b == 40u8 {
             depth = depth + 1u64
@@ -221,6 +221,16 @@ pub fn lift_swift_ir_to_stebe(file: FileIr) -> LiftResult {
                     out.push_str(": ")
                     out.push_str(p.type_name)
                     out.push_byte(10u8)
+                } else if attr == AttrKind.UnconvertedFunc {
+                    holes = holes + 1u64
+                    out.push_str("    ?effect(")
+                    out.push_str(sanitize_hole_payload("${p.name}: ${p.type_name}"))
+                    out.push_str(")\n")
+                } else if attr == AttrKind.UnconvertedProp {
+                    holes = holes + 1u64
+                    out.push_str("    ?view(")
+                    out.push_str(sanitize_hole_payload("${p.name}: ${p.type_name}"))
+                    out.push_str(")\n")
                 } else {
                     holes = holes + 1u64
                     out.push_str("    ?state(")
@@ -554,10 +564,14 @@ fn lift_node_to_stebe(
             push_hole_syntax(kind, sanitize_hole_payload(payload), mut out)
             out.push_byte(10u8)
         },
-        NodeIr.If { binding_name, condition, then_nodes, else_nodes } => {
+        NodeIr.If { binding_name, case_pattern, condition, then_nodes, else_nodes } => {
             push_stebe_indent(mut out, depth)
             out.push_str("if ")
-            if binding_name is .Some(bn) {
+            if case_pattern is .Some(cp) {
+                out.push_str("case ")
+                out.push_str(cp)
+                out.push_str(" = ")
+            } else if binding_name is .Some(bn) {
                 out.push_str("let ")
                 out.push_str(bn)
                 out.push_str(" = ")
@@ -1009,6 +1023,8 @@ pub fn lift_swiftsyntax_json(module_name: str, json_text: str) -> LiftResult fai
                 else if po.attr == "AppStorage" { .Some(AttrKind.AppStorage) }
                 else if po.attr == "SceneStorage" { .Some(AttrKind.SceneStorage) }
                 else if po.attr == "ObservedObject" { .Some(AttrKind.ObservedObject) }
+                else if po.attr == "UnconvertedFunc" { .Some(AttrKind.UnconvertedFunc) }
+                else if po.attr == "UnconvertedProp" { .Some(AttrKind.UnconvertedProp) }
                 else { .None }
             props.push(PropertyIr {
                 attr: pattr,

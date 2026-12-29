@@ -1,0 +1,317 @@
+/// Pure-Blood native Mac Catalyst storyboard capture, Mach-O retagging, and content-addressed caching.
+/// Replaces all bash/Python storyboard helper scripts with zero non-Blood tooling.
+namespace stebe.driver
+
+fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+fn write_u32_le(mut data: Vec<u8>, off: u64, value: u32) {
+    data[off] = (value & 255u32).to_u8()
+    data[off + 1u64] = ((value >> 8u32) & 255u32).to_u8()
+    data[off + 2u64] = ((value >> 16u32) & 255u32).to_u8()
+    data[off + 3u64] = ((value >> 24u32) & 255u32).to_u8()
+}
+
+fn hex_nibble_char(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+fn blake3_hex_prefix(mut hasher: std.hash.Blake3, chars: u64) -> str {
+    let raw = hasher.finish()
+    let out = std.bytes.Bytes.with_capacity(chars)
+    let i: u64 = 0u64
+    let pairs = chars / 2u64
+    while i < pairs && i < 32u64 {
+        let b = raw[i]
+        out.push_byte(hex_nibble_char(b >> 4u8))
+        out.push_byte(hex_nibble_char(b & 15u8))
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn hash_file_list(tag: str, paths: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = std.hash.Blake3.derive_key("stebe.storyboard.cache.v4")
+    h.update(tag)
+    for p in paths {
+        h.update(p)
+        h.update("\0")
+        if std.sys.Fs.exists(p)? {
+            let bytes = std.sys.Fs.read(p)?
+            h.update(bytes)
+        }
+        h.update("\0")
+    }
+    blake3_hex_prefix(mut h, 20u64)
+}
+
+fn run_checked_cmd(cmd: std.sys.Command, label: str) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let res = std.sys.Process.run_status(cmd)?
+    if res.status is .Code { code: 0 } {
+        return true
+    }
+    std.sys.Stdio.eprintln("error: ${label} failed:\n${res.stdout}\n${res.stderr}")
+    false
+}
+
+/// Retag a 64-bit little-endian arm64 iOS Mach-O binary/dylib to Mac Catalyst (platform 6)
+/// and ad-hoc codesign it cleanly in pure Blood.
+pub fn retag_ios_macho_to_catalyst(src_path: str, dst_path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(src_path)?
+    if data.len() < 32u64 {
+        std.sys.Stdio.eprintln("error: Mach-O too small: ${src_path}")
+        return false
+    }
+    let magic = read_u32_le(data, 0u64)
+    if magic != 4277009103u32 {
+        std.sys.Stdio.eprintln("error: expected 64-bit little-endian Mach-O in ${src_path}")
+        return false
+    }
+    let ncmds = read_u32_le(data, 16u64).to_u64()
+    let offset: u64 = 32u64
+    let patched = false
+    let idx: u64 = 0u64
+    while idx < ncmds && offset + 12u64 <= data.len() {
+        let cmd = read_u32_le(data, offset)
+        let cmdsize = read_u32_le(data, offset + 4u64).to_u64()
+        if cmd == 50u32 {
+            write_u32_le(mut data, offset + 8u64, 6u32)
+            patched = true
+            break
+        }
+        if cmdsize == 0u64 { break }
+        offset = offset + cmdsize
+        idx = idx + 1u64
+    }
+    if !patched {
+        std.sys.Stdio.eprintln("error: LC_BUILD_VERSION not found in ${src_path}")
+        return false
+    }
+    std.sys.Fs.write(dst_path, data)?
+
+    let ch = std.sys.command("/bin/chmod")
+    std.sys.arg(mut ch, "755")
+    std.sys.arg(mut ch, dst_path)
+    if !run_checked_cmd(ch, "chmod ${dst_path}")? { return false }
+
+    let cs = std.sys.command("/usr/bin/codesign")
+    std.sys.arg(mut cs, "-s")
+    std.sys.arg(mut cs, "-")
+    std.sys.arg(mut cs, "--force")
+    std.sys.arg(mut cs, dst_path)
+    run_checked_cmd(cs, "codesign ${dst_path}")?
+}
+
+fn xcrun_stdout(args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/xcrun")
+    for a in args { std.sys.arg(mut cmd, a) }
+    let res = std.sys.Process.run_status(cmd)?
+    res.stdout.trim().clone()
+}
+
+fn copy_dir_contents(src_dir: str, dst_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst_dir)?
+    let entries = std.sys.Fs.list(src_dir)?
+    for e in entries {
+        if e.name == ".complete" { continue }
+        let sp = std.path.join(src_dir, e.name)
+        let dp = std.path.join(dst_dir, e.name)
+        let bytes = std.sys.Fs.read(sp)?
+        std.sys.Fs.write(dp, bytes)?
+    }
+    true
+}
+
+/// Typed capture request preventing transposed path arguments.
+pub struct StoryboardCaptureRequest {
+    pub swift_dir: str
+    pub storyboard_host: str
+    pub out_dir: str
+    pub exporter_dir: str
+}
+
+/// Compile, cache, and run the headless Mac Catalyst storyboard capture host in pure Blood.
+pub fn run_catalyst_storyboard(
+    req: StoryboardCaptureRequest,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let swift_dir = req.swift_dir
+    let storyboard_host = req.storyboard_host
+    let out_dir = req.out_dir
+    let exporter_dir = req.exporter_dir
+    let renders_dir = std.path.join(out_dir, "renders")
+    std.sys.Fs.make_dir_all(renders_dir)?
+
+    let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let cache_root = std.path.join(tmp_root, "stebe-storyboard-cache-v4")
+    let dylib_cache = std.path.join(cache_root, "dylib")
+    let core_cache = std.path.join(cache_root, "core")
+    let host_cache = std.path.join(cache_root, "hosts")
+    let render_cache = std.path.join(cache_root, "renders")
+    std.sys.Fs.make_dir_all(dylib_cache)?
+    std.sys.Fs.make_dir_all(core_cache)?
+    std.sys.Fs.make_dir_all(host_cache)?
+    std.sys.Fs.make_dir_all(render_cache)?
+
+    let sdk_path = xcrun_stdout(["--sdk", "iphoneos", "--show-sdk-path"])?
+    let sdk_ver = std.sys.Env.var("STEBE_IOS_SDK_VERSION") ?? ""
+    if sdk_ver.is_empty() {
+        sdk_ver = xcrun_stdout(["--sdk", "iphoneos", "--show-sdk-version"])?
+    }
+    let target_triple = "arm64-apple-ios${sdk_ver}"
+
+    let exp_files: Vec<str> = [
+        std.path.join(exporter_dir, "InvisibleCatalystHost.swift"),
+        std.path.join(exporter_dir, "IphoneSystemColourPalette.swift"),
+        std.path.join(exporter_dir, "RenderDynamicTypePreset.swift"),
+        std.path.join(exporter_dir, "ScrollObservation.swift"),
+        std.path.join(exporter_dir, "LiveLayerToHtmlFragmentExporter.swift"),
+        std.path.join(exporter_dir, "StebeExporterHarnessMain.swift"),
+    ]
+    let dylib_src = std.path.join(exporter_dir, "IosCoreTextDynamicTypeInterposer.c")
+    let bridge_swift = std.path.join(exporter_dir, "StebeComponentBoundsBridge.swift")
+    let info_plist = std.path.join(exporter_dir, "Info.plist")
+
+    let app_inputs: Vec<str> = []
+    let swift_entries = std.sys.Fs.list(swift_dir)?
+    for e in swift_entries {
+        if e.name.ends_with(".swift") && e.name != "Application.swift" {
+            app_inputs.push(std.path.join(swift_dir, e.name))
+        }
+    }
+    app_inputs.push(bridge_swift)
+    app_inputs.push(storyboard_host.clone())
+
+    let host_hash_inputs = app_inputs.clone()
+    host_hash_inputs.push(info_plist.clone())
+
+    let dylib_hash = hash_file_list("storyboard-dylib-v4:${sdk_ver}:", [dylib_src.clone()])?
+    let core_hash = hash_file_list("storyboard-core-v4:${sdk_ver}:", exp_files)?
+    let host_hash = hash_file_list("storyboard-host-v4:${sdk_ver}:${dylib_hash}:${core_hash}:", host_hash_inputs)?
+
+    let dylib_path = std.path.join(dylib_cache, "DynamicTypeAndCoreText-${dylib_hash}.dylib")
+    let core_dir = std.path.join(core_cache, core_hash)
+    let core_obj = std.path.join(core_dir, "StebeLayerExporterCore.o")
+    let host_dir = std.path.join(host_cache, host_hash)
+    let app_bundle = std.path.join(host_dir, "StebeStoryboardHost.app")
+    let host_bin = std.path.join(std.path.join(std.path.join(app_bundle, "Contents"), "MacOS"), "StebeLayerExporterHost")
+
+    // 1. Build & cache DynamicType + CoreText Catalyst interposer dylib
+    if !std.sys.Fs.exists(dylib_path)? {
+        let raw_dylib = "${dylib_path}.raw"
+        let cc = std.sys.command("/usr/bin/xcrun")
+        for a in [
+            "--sdk", "iphoneos", "clang",
+            "-isysroot", sdk_path.clone(),
+            "-target", target_triple.clone(),
+            "-dynamiclib", dylib_src.clone(),
+            "-framework", "CoreText",
+            "-framework", "CoreGraphics",
+            "-framework", "CoreFoundation",
+            "-Wl,-undefined,dynamic_lookup",
+            "-o", raw_dylib.clone(),
+        ] { std.sys.arg(mut cc, a) }
+        if !run_checked_cmd(cc, "catalyst interposer clang")? { return false }
+        let ok = retag_ios_macho_to_catalyst(raw_dylib, dylib_path)?
+        if std.sys.Fs.exists(raw_dylib)? { std.sys.Fs.remove(raw_dylib)? }
+        if !ok { return false }
+    }
+
+    // 2. Precompile & cache StebeLayerExporterCore.o + .swiftmodule
+    if !std.sys.Fs.exists(core_obj)? {
+        std.sys.Fs.make_dir_all(core_dir)?
+        let sc = std.sys.command("/usr/bin/xcrun")
+        for a in [
+            "--sdk", "iphoneos", "swiftc",
+            "-sdk", sdk_path.clone(),
+            "-target", target_triple.clone(),
+            "-swift-version", "6",
+            "-parse-as-library",
+            "-whole-module-optimization",
+            "-Onone",
+            "-D", "STEBE_EXPORT_HOST",
+            "-D", "STEBE_NATIVE_STORYBOARD_ONLY",
+            "-module-name", "StebeLayerExporterCore",
+            "-emit-module",
+            "-emit-module-path", std.path.join(core_dir, "StebeLayerExporterCore.swiftmodule"),
+            "-emit-object",
+        ] { std.sys.arg(mut sc, a) }
+        for ef in exp_files { std.sys.arg(mut sc, ef) }
+        std.sys.arg(mut sc, "-o")
+        std.sys.arg(mut sc, core_obj)
+        if !run_checked_cmd(sc, "StebeLayerExporterCore swiftc")? { return false }
+    }
+
+    // 3. Compile & cache app Swift + StebeStoryboardHost against core_obj
+    if !std.sys.Fs.exists(host_bin)? {
+        let contents_dir = std.path.join(app_bundle, "Contents")
+        let macos_dir = std.path.join(contents_dir, "MacOS")
+        let res_dir = std.path.join(contents_dir, "Resources")
+        std.sys.Fs.make_dir_all(macos_dir)?
+        std.sys.Fs.make_dir_all(res_dir)?
+        let plist_bytes = std.sys.Fs.read(info_plist)?
+        std.sys.Fs.write(std.path.join(contents_dir, "Info.plist"), plist_bytes)?
+
+        let raw_bin = std.path.join(host_dir, "StebeLayerExporterHostRaw")
+        let hs = std.sys.command("/usr/bin/xcrun")
+        for a in [
+            "--sdk", "iphoneos", "swiftc",
+            "-sdk", sdk_path.clone(),
+            "-target", target_triple.clone(),
+            "-swift-version", "6",
+            "-parse-as-library",
+            "-Onone",
+            "-I", core_dir.clone(),
+            "-D", "STEBE_EXPORT_HOST",
+            "-D", "STEBE_NATIVE_STORYBOARD_ONLY",
+            "-Xlinker", "-stack_size", "-Xlinker", "0x2000000",
+            "-module-name", "StebeStoryboardHost",
+        ] { std.sys.arg(mut hs, a) }
+        for ai in app_inputs { std.sys.arg(mut hs, ai) }
+        std.sys.arg(mut hs, core_obj)
+        std.sys.arg(mut hs, "-o")
+        std.sys.arg(mut hs, raw_bin)
+        if !run_checked_cmd(hs, "StebeStoryboardHost swiftc")? { return false }
+        let ok = retag_ios_macho_to_catalyst(raw_bin, host_bin)?
+        if std.sys.Fs.exists(raw_bin)? { std.sys.Fs.remove(raw_bin)? }
+        if !ok { return false }
+
+        let cs = std.sys.command("/usr/bin/codesign")
+        std.sys.arg(mut cs, "-s")
+        std.sys.arg(mut cs, "-")
+        std.sys.arg(mut cs, "--force")
+        std.sys.arg(mut cs, app_bundle)
+        if !run_checked_cmd(cs, "codesign StebeStoryboardHost.app")? { return false }
+    }
+
+    // 4. Content-addressed render cache
+    let dev_env = std.sys.Env.var("STEBE_STORYBOARD_DEVICE") ?? ""
+    let app_env = std.sys.Env.var("STEBE_STORYBOARD_APPEARANCES") ?? ""
+    let dt_env = std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
+    let no_cache = (std.sys.Env.var("STEBE_NO_RENDER_CACHE") ?? "0") == "1"
+    let rh = std.hash.Blake3.derive_key("stebe.storyboard.renders.v4")
+    rh.update("${host_hash}:${dev_env}:${app_env}:${dt_env}")
+    let render_key = blake3_hex_prefix(mut rh, 24u64)
+    let cached_renders = std.path.join(render_cache, render_key)
+    let complete_marker = std.path.join(cached_renders, ".complete")
+    if !no_cache && std.sys.Fs.exists(complete_marker)? && std.sys.Fs.exists(std.path.join(cached_renders, "render_manifest.json"))? {
+        return copy_dir_contents(cached_renders, renders_dir)?
+    }
+
+    // 5. Run headless Mac Catalyst storyboard host directly
+    let run = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut run, "STEBE_EXPORT_OUTPUT_DIR=${renders_dir}")
+    std.sys.arg(mut run, "DYLD_INSERT_LIBRARIES=${dylib_path}")
+    std.sys.arg(mut run, host_bin)
+    if !run_checked_cmd(run, "native storyboard capture")? { return false }
+
+    if !no_cache && std.sys.Fs.exists(std.path.join(renders_dir, "render_manifest.json"))? {
+        if copy_dir_contents(renders_dir, cached_renders)? {
+            std.sys.write_text(complete_marker, "ok")?
+        }
+    }
+    true
+}

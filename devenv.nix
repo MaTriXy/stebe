@@ -15,7 +15,6 @@ in
 {
   packages = [
     blood
-    pkgs.jq
   ];
   # Keep Apple's native Xcode / iOS SDK toolchain untouched on macOS.
   stdenv = pkgs.stdenvNoCC;

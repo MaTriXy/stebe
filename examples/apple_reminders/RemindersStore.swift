@@ -347,12 +347,7 @@ public final class LiveRemindersStore: RemindersStore {
 
     public func refresh() async throws(RemindersStoreRefreshFailure) {
         if isOffline { throw .offline }
-        let loaded = persistence.loadCatalog()
-        if loaded.lists.isEmpty && loaded.items.isEmpty {
-            catalog = StebeSampleData.defaultReminders
-        } else {
-            catalog = loaded
-        }
+        catalog = persistence.loadCatalog()
     }
 
     public func sync() async throws(ReminderMutationFailure) {

@@ -141,9 +141,10 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
             hole_count = hole_count + 1u64
             NodeIr.Hole { kind: hole.kind, payload: hole.payload.clone() }
         },
-        stebe.core.ViewExpr.If { binding_name, condition, then_branch, else_branch, .. } => {
+        stebe.core.ViewExpr.If { binding_name, case_pattern, condition, then_branch, else_branch, .. } => {
             NodeIr.If {
                 binding_name: binding_name.clone(),
+                case_pattern: case_pattern.clone(),
                 condition: lower_value_expr(condition),
                 then_nodes: lower_view_nodes(view_name, then_branch, locs, mut hole_count),
                 else_nodes: lower_view_nodes(view_name, else_branch, locs, mut hole_count),
@@ -1495,8 +1496,6 @@ public struct AlertDialog<Actions: View>: View {
                 Text(message).font(.subheadline).foregroundStyle(.secondary)
             }
             actions
-                .buttonStyle(.bordered)
-                .controlSize(.large)
         }
         .padding()
     }
@@ -1903,10 +1902,14 @@ fn render_swift_node(
             out.push_str(payload)
             out.push_str(" */\n")
         },
-        NodeIr.If { binding_name, condition, then_nodes, else_nodes } => {
+        NodeIr.If { binding_name, case_pattern, condition, then_nodes, else_nodes } => {
             push_swift_indent(mut out, depth)
             out.push_str("if ")
-            if binding_name is .Some(bn) {
+            if case_pattern is .Some(cp) {
+                out.push_str("case ")
+                out.push_str(cp)
+                out.push_str(" = ")
+            } else if binding_name is .Some(bn) {
                 out.push_str("let ")
                 out.push_str(swift_ident(bn))
                 out.push_str(" = ")
@@ -5257,9 +5260,23 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                             if ok_target is stebe.core.CallOutcomeTarget.Become { target_state } {
                                 let _ = normal_entered.insert("${sf.name}.${target_state}")
                             }
+                            if ok_target is stebe.core.CallOutcomeTarget.Present { style, child_flow, .. } {
+                                if style == stebe.core.PresentationStyle.Alert || style == stebe.core.PresentationStyle.Dialog {
+                                    if !alert_presenters.contains(child_flow) {
+                                        alert_presenters.insert(child_flow.clone(), (sf.name.clone(), st.name.clone()))
+                                    }
+                                }
+                            }
                             for arm in err_arms {
                                 if arm.target is stebe.core.CallOutcomeTarget.Become { target_state } {
                                     let _ = err_entered.insert("${sf.name}.${target_state}")
+                                }
+                                if arm.target is stebe.core.CallOutcomeTarget.Present { style, child_flow, .. } {
+                                    if style == stebe.core.PresentationStyle.Alert || style == stebe.core.PresentationStyle.Dialog {
+                                        if !alert_presenters.contains(child_flow) {
+                                            alert_presenters.insert(child_flow.clone(), (sf.name.clone(), st.name.clone()))
+                                        }
+                                    }
                                 }
                             }
                         },

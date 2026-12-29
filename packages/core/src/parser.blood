@@ -232,7 +232,8 @@ fn Parser.parse_type_text(mut p: Parser) -> str {
                 || tok.kind == TokenKind.Arrow || tok.kind == TokenKind.KwEmits
                 || tok.kind == TokenKind.KwVar || tok.kind == TokenKind.KwLet
                 || tok.kind == TokenKind.KwFunc || tok.kind == TokenKind.KwPrivate
-                || tok.kind == TokenKind.At || (tok.kind == TokenKind.Question && out.len() == 0u64) {
+                || tok.kind == TokenKind.At
+                || (tok.kind == TokenKind.Question && (out.len() == 0u64 || (p.peek_raw(1u64).kind == TokenKind.Ident && p.peek_raw(1u64).start == tok.end))) {
                 break
             }
         }
@@ -660,10 +661,11 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         }
     }
 
-    // SwiftUI `if` / `if let x = expr` / `if let x {` / `if case ... = expr {`
+    // SwiftUI `if` / `if let x = expr` / `if let x {` / `if case <pattern> = expr {`
     if tok.kind == TokenKind.KwIf {
         let it = p.bump()
         let bname: Option<str> = .None
+        let cpat: Option<str> = .None
         let cond = if p.eat(TokenKind.KwLet) {
             let (bn, btok) = p.expect_ident_like(mut sink)
             if !bn.is_empty() { bname = .Some(bn.clone()) }
@@ -680,7 +682,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
                 cend = pt.end
             }
             if cend > cstart {
-                bname = .Some("case ${p.source[cstart.to_u64()..cend.to_u64()].trim()}")
+                cpat = .Some(p.source[cstart.to_u64()..cend.to_u64()].trim())
             }
             if p.eat(TokenKind.Eq) {
                 p.parse_view_value_expr(mut spans, mut sink)
@@ -702,6 +704,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         return ViewExpr.If {
             id: p.alloc_node_id(),
             binding_name: bname,
+            case_pattern: cpat,
             condition: cond,
             then_branch: then_b,
             else_branch: else_b,

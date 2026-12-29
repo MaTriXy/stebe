@@ -24,6 +24,5 @@ cp Info.plist InvisibleCatalystHost.swift IphoneSystemColourPalette.swift \
     IosCoreTextDynamicTypeInterposer.c RenderDynamicTypePreset.swift ScrollObservation.swift \
     LiveLayerToHtmlFragmentExporter.swift \
     StebeComponentBoundsBridge.swift StebeExporterHarnessMain.swift \
-    retag_ios_macho_to_catalyst.sh run_stebe_storyboard.sh run_stebe_sim_storyboard.sh \
     "$dest/swift/StebeLayerExporter/"
 printf 'Built %s/stebe and %s/stebe-syntax\n' "$dest" "$dest"
