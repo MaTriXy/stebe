@@ -105,6 +105,7 @@ struct CopyEntryLookup {
     deck_name: str,
     entry_key: str,
     template: str,
+    is_plural: bool,
     span: stebe.core.SourceSpan,
     file_path: str,
     line: u64,
@@ -199,6 +200,7 @@ fn lookup_copy_entry(program: stebe.core.Program, copy_key: str) -> Option<CopyE
                         deck_name: cd.name.clone(),
                         entry_key: entry.key.clone(),
                         template: entry.template.clone(),
+                        is_plural: entry.plural_one.is_some() || entry.plural_other.is_some(),
                         span: span,
                         file_path: file_path,
                         line: lc.line.to_u64(),
@@ -259,7 +261,7 @@ fn rewrite_entry_span(entry_bytes: [u8], escaped: str) -> Option<str> {
     let found = false
     while i < entry_bytes.len() {
         let b = entry_bytes[i]
-        if b == 34u8 {
+        if !found && b == 34u8 {
             let j = i + 1u64
             while j < entry_bytes.len() {
                 let c = entry_bytes[j]
@@ -355,6 +357,15 @@ pub fn plan_copy_edit(
             diagnostic: .None,
             rewritten_source: .None,
             file_path: .None,
+        }
+    }
+    if lookup.is_plural {
+        return CopyEditOutcome {
+            status: CopyEditStatus.InvalidSource,
+            entry: .None,
+            diagnostic: .None,
+            rewritten_source: .None,
+            file_path: .Some(lookup.file_path.clone()),
         }
     }
     let lock_opt = is_locked_key(locks, copy_key)

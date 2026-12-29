@@ -1,5 +1,6 @@
-/// Canonical idempotent formatter operating directly on the lossless CST token stream.
-/// Preserves every comment, doc comment, and string literal verbatim while normalising indentation.
+/// Canonical idempotent formatter operating directly on the lossless lexer token stream.
+/// Preserves every comment, doc comment, and string literal verbatim while normalising
+/// both block indentation and intra-line token spacing (`export   struct   X :  View` -> `export struct X: View`).
 namespace stebe.core
 
 fn push_indent(mut out: std.bytes.Bytes, depth: u32) {
@@ -8,6 +9,66 @@ fn push_indent(mut out: std.bytes.Bytes, depth: u32) {
         out.push_str("    ")
         i = i + 1u32
     }
+}
+
+/// Normalise intra-line whitespace outside string literals and comments using the real lexer.
+fn format_line_tokens(trimmed: str) -> str {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return trimmed.clone()
+    }
+    let sink = DiagnosticSink.new()
+    let toks = lex_source(FileId { raw: 0u32 }, trimmed, mut sink)
+    if sink.has_errors() {
+        return trimmed.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_end: u32 = 0u32
+    let prev_kind = TokenKind.Eof
+    let has_prev = false
+
+    for tok in toks {
+        if tok.kind == TokenKind.Eof || tok.kind == TokenKind.Whitespace || tok.kind == TokenKind.Newline {
+            continue
+        }
+        let had_gap = has_prev && tok.start > prev_end
+        if has_prev {
+            let is_ternary_colon = tok.kind == TokenKind.Colon && had_gap && trimmed[0..tok.start.to_u64()].contains(" ? ")
+            let no_space_before = tok.kind == TokenKind.Comma
+                || tok.kind == TokenKind.Semicolon
+                || tok.kind == TokenKind.RParen
+                || tok.kind == TokenKind.RBracket
+                || (tok.kind == TokenKind.Colon && !is_ternary_colon)
+            let no_space_after = prev_kind == TokenKind.LParen
+                || prev_kind == TokenKind.LBracket
+                || prev_kind == TokenKind.At
+                || prev_kind == TokenKind.Dollar
+                || prev_kind == TokenKind.Backslash
+                || prev_kind == TokenKind.Dot
+                || (prev_kind == TokenKind.Question && !had_gap)
+                || (prev_kind == TokenKind.Bang && !had_gap)
+
+            if tok.kind == TokenKind.LineComment || tok.kind == TokenKind.BlockComment || tok.kind == TokenKind.DocComment {
+                out.push_byte(32u8)
+            } else if is_ternary_colon {
+                out.push_byte(32u8)
+            } else if no_space_before || no_space_after {
+                // Tightly bound punctuation
+            } else if tok.kind == TokenKind.LParen && !had_gap {
+                // Preserve tight call `Text(` / `func foo(`
+            } else if tok.kind == TokenKind.LBrace {
+                out.push_byte(32u8)
+            } else if prev_kind == TokenKind.Colon || prev_kind == TokenKind.Comma {
+                out.push_byte(32u8)
+            } else if had_gap {
+                out.push_byte(32u8)
+            }
+        }
+        out.push_str(trimmed[tok.start.to_u64()..tok.end.to_u64()])
+        prev_end = tok.end
+        prev_kind = tok.kind
+        has_prev = true
+    }
+    out.to_str() ?? trimmed.clone()
 }
 
 /// Format one Stebe source string canonically (fixed point: format_source(format_source(s)) == format_source(s)).
@@ -33,18 +94,19 @@ pub fn format_source(source: str) -> str {
         }
         blank_run = 0u32
 
-        let lead_close = trimmed.starts_with("}")
+        let canonical_line = format_line_tokens(trimmed)
+        let lead_close = canonical_line.starts_with("}")
         if lead_close && depth > 0u32 {
             depth = depth - 1u32
         }
 
         push_indent(mut out, depth)
-        out.push_str(trimmed)
+        out.push_str(canonical_line)
         out.push_byte(10u8)
 
         // Update brace balance outside strings and line comments using the real lexer
         let line_sink = DiagnosticSink.new()
-        let ltoks = lex_source(FileId { raw: 0u32 }, trimmed, mut line_sink)
+        let ltoks = lex_source(FileId { raw: 0u32 }, canonical_line, mut line_sink)
         let first_tok = true
         for lt in ltoks {
             if lt.kind == TokenKind.Eof || lt.kind.is_trivia() { continue }

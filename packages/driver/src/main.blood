@@ -548,12 +548,24 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
             let before_dir = ""
             let app_name = ""
             let before_name = ""
+            let bind_addr = "127.0.0.1"
+            let write_token = ""
+            let read_only = false
             let port = 8080u64
             let i: u64 = 1u64
             while i < args.len() {
                 if args[i] == "--port" && i + 1u64 < args.len() {
                     let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
                     port = parsed ?? 8080u64
+                    i = i + 2u64
+                } else if args[i] == "--host" && i + 1u64 < args.len() {
+                    bind_addr = args[i + 1u64].clone()
+                    i = i + 2u64
+                } else if args[i] == "--read-only" {
+                    read_only = true
+                    i = i + 1u64
+                } else if args[i] == "--write-token-file" && i + 1u64 < args.len() {
+                    write_token = std.sys.Fs.read_text(args[i + 1u64])?.trim().clone()
                     i = i + 2u64
                 } else if args[i] == "--canvas" && i + 1u64 < args.len() {
                     canvas_dir = args[i + 1u64].clone()
@@ -590,6 +602,9 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
                 before_dir: before_dir,
                 app_name: app_name,
                 before_name: before_name,
+                bind_addr: bind_addr,
+                write_token: write_token,
+                read_only: read_only,
             }, bounded_port)?
         }
         if verb == "comments" {

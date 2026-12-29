@@ -467,6 +467,26 @@ pub struct ServeConfig {
     pub before_dir: str,
     pub app_name: str,
     pub before_name: str,
+    pub bind_addr: str = "127.0.0.1",
+    pub write_token: str = "",
+    pub read_only: bool = false,
+}
+
+fn authorize_write(req: http.Request, config: ServeConfig) -> Option<http.Response> {
+    if config.read_only {
+        return .Some(json_error(403u16, "viewer server is running in read-only mode"))
+    }
+    if config.bind_addr == "0.0.0.0" && config.write_token.is_empty() {
+        return .Some(json_error(403u16, "remote bind refuses unauthenticated writes; configure --write-token-file or bind to 127.0.0.1"))
+    }
+    if !config.write_token.is_empty() {
+        let expected = "Bearer ${config.write_token}"
+        let given = req.header("authorization") ?? ""
+        if given != expected {
+            return .Some(json_error(401u16, "missing or invalid Authorization: Bearer token"))
+        }
+    }
+    .None
 }
 
 /// Dispatch one routed HTTP request against the viewer APIs, bundle artifacts, or canvas static tree.
@@ -477,7 +497,13 @@ pub fn handle_viewer_request_with_config(
     if http.unmatched_response(req) is .Some(answer) {
         return answer
     }
-    match req.route_id() {
+    let rid = req.route_id()
+    if rid == 13u32 || rid == 14u32 || rid == 15u32 || rid == 17u32 || rid == 18u32 || rid == 20u32 {
+        if authorize_write(req, config) is .Some(denied) {
+            return denied
+        }
+    }
+    match rid {
         10u32 => handle_health(config.project_dir),
         11u32 => handle_graph(config.project_dir),
         12u32 => handle_comments_get(config.project_dir),
@@ -539,16 +565,28 @@ pub layer SpatialCanvasServer(config: ServeConfig): http.App needs { std.sys.Fs,
     }
 }
 
-/// Serve the spatial canvas UI, rendered screen bundles (with optional Before comparison), and live review APIs on `0.0.0.0:port`.
+/// Serve the spatial canvas UI, rendered screen bundles (with optional Before comparison), and live review APIs.
+/// Defaults to `127.0.0.1:port` (loopback). Remote `0.0.0.0` binds require `--write-token-file` or `--read-only` for mutations.
 pub fn serve_workspace(
     config: ServeConfig,
     port: u16,
 ) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
-    std.sys.Stdio.eprintln("Stebe spatial canvas listening on http://0.0.0.0:${port} (project ${config.project_dir}, artifacts ${config.artifacts_dir}, before ${config.before_dir}, canvas ${config.canvas_dir})")
+    let bind_ip = if config.bind_addr == "0.0.0.0" { http.ANY_ADDR } else { http.LOOPBACK }
+    let shown_host = if config.bind_addr == "0.0.0.0" { "0.0.0.0" } else { "127.0.0.1" }
+    let auth_mode = if config.read_only {
+        "read-only"
+    } else if !config.write_token.is_empty() {
+        "bearer-auth"
+    } else if config.bind_addr == "0.0.0.0" {
+        "remote-writes-blocked"
+    } else {
+        "loopback"
+    }
+    std.sys.Stdio.eprintln("Stebe spatial canvas listening on http://${shown_host}:${port} [${auth_mode}] (project ${config.project_dir}, artifacts ${config.artifacts_dir}, before ${config.before_dir}, canvas ${config.canvas_dir})")
     provide { SpatialCanvasServer(config.clone()) } {
         http.serve_with(
             port,
-            http.ServeOptions { addr: http.ANY_ADDR },
+            http.ServeOptions { addr: bind_ip },
             |_ms: u64| -> http.TickAction { http.TickAction.Continue },
         )?
     }

@@ -4,7 +4,7 @@
 
 Stebe compiles `.stebe` UI modules and `.proto` data contracts directly into native iOS 27 SwiftUI (`@Observable`, `NavigationStack`, Swift 6 typed throws) with zero third-party runtime dependencies.
 
-macOS on Apple Silicon (`arm64`) · Xcode (iPhoneOS 27 SDK) · [Anomaly Blood 0.0.25](https://github.com/anomalyco/blood) · MIT licence
+macOS on Apple Silicon (`arm64`) · Xcode (iPhoneOS 27 SDK) · [Anomaly Blood 0.0.26](https://github.com/anomalyco/blood) (pinned in repo-local `devenv.nix`) · MIT licence
 
 ## Architecture
 
@@ -12,7 +12,7 @@ Stebe is structured as an onion with a strict one-way dependency:
 
 1. **Core language and compiler (`packages/core`, `packages/verify`, `packages/rules`, `packages/swift`)** — Pure Blood (`caps: []`) parser, canonical formatter, `.proto` / `.textproto` schema and fixture validator, Apple iPhoneOS 27 SDK purity model, Swift boundary verifier, state-machine verifier, and SwiftUI code emitter + bidirectional `stebe lift`.
 2. **Driver and agent tooling (`packages/driver`, `packages/mcp`)** — Unified CLI (`fmt`, `check`, `build`, `lift`, `map`, `sig`, `impact`, `guide`, `catalog`, `serve`, `mcp`) and native stdio JSON-RPC 2.0 MCP server sharing one compiler-derived `FacetStore`.
-3. **Spatial visualisation backend (`packages/viewer`)** — Compiler-derived screen graph, span-based copy editing with lock enforcement, and spatial review comment store. *(Note: the browser frontend under `canvas/` is being updated from the legacy protobuf bundle format to the current JSON `/api/graph` backend after core sign-off.)*
+3. **Spatial visualisation product (`packages/viewer`, `canvas/`)** — Single-command `stebe build` produces the signed Swift 6 `.app` bundle, Mac Catalyst storyboard screenshots, optical redline audit, and compiler-derived `canvas_graph.json`; `stebe serve` serves the live spatial canvas (defaulting to loopback `127.0.0.1`, with `--host`, `--write-token-file`, and `--read-only` for remote viewing), span-based copy editing with lock enforcement, and spatial review comments.
 
 ## Failure classes shifted left to compile time
 
@@ -25,7 +25,7 @@ Stebe is structured as an onion with a strict one-way dependency:
 | Double-firing `List` row taps | Multiple unstyled `Button`s inside a `List`/`Form` row fail at compile time (`E_AMBIGUOUS_LIST_ROW_BUTTONS`) |
 | Dead buttons and unwired view events | Every event in `emits { ... }` must be emitted by a reachable enabled control and handled by every hosting state (`E_UNWIRED_EVENT`) |
 | UI, ambient OS state, or preview doubles leaking into production | Pure Blood Swift boundary verifier rejects `SwiftUI`/`UIKit` and ambient `Date.now`/`UUID()`/`FileManager.default` in stores (`E_SWIFT_BOUNDARY`, `E_AMBIENT_SIDE_EFFECT`, `E_EMPTY_ADAPTER_BODY`), and `appworld live` cannot reuse preview/test providers (`E_LIVE_PROVIDER_CONFLICT`) |
-| Design drift, broken contrast, and raw literals | Design tokens, WCAG Light/Dark contrast, explicit-rank typography hierarchy, Reduce Motion fallbacks, exhaustive `.proto` enum palettes, and copy decks fail before Swift compiles (`E_RAW_COLOR`, `E_RAW_SPACING`, `E_RAW_FONT`, `E_RAW_COPY`, `E_CONTRAST`, `E_TYPE_HIERARCHY`, `E_INCOMPLETE_PALETTE`, `E_METADATA_CRAMMING`, `E_COPY_OVERFLOW`) |
+| Design drift, broken contrast, and raw literals | Category-typed design tokens, WCAG 4.5:1 Light/Dark contrast across all surfaces, explicit-rank typography hierarchy, Reduce Motion fallbacks, exhaustive `.proto` enum palettes, and copy decks fail before Swift compiles (`E_RAW_COLOR`, `E_RAW_SPACING`, `E_RAW_FONT`, `E_RAW_COPY`, `E_CONTRAST_WCAG`, `E_TYPE_HIERARCHY`, `E_INCOMPLETE_PALETTE`, `E_METADATA_CRAMMING`) |
 | Broken sample fixtures and invalid field bounds | Pure Blood `.proto` / `.textproto` validator enforces required fields, min/max lengths (propagated to Swift bindings via `.stebeMaxLength`), and nominal ID references (`E_PROTO_CONTRACT`, `E_DANGLING_SAMPLE_REF`) |
 
 ## SwiftUI expressiveness without escape hatches
@@ -39,18 +39,18 @@ Stebe views use near-identical SwiftUI syntax (`struct X: View`, `Shape`, `Canva
 | **Point-Free SyncUps** | Multi-module standup timer with coloured theme cards, live `TimelineView` + custom `MeetingArcShape`, theme picker, attendee editing, speech permission flows, native delete & end-meeting alerts, and disk persistence | [examples/syncups/](examples/syncups/) |
 | **Apple Reminders** | Multi-module smart-list overview grid with real per-list counts, custom lists, composer/add-list/inspector sheets, offline delete recovery, and disk persistence | [examples/apple_reminders/](examples/apple_reminders/) |
 | **Field Tasks** | Compact single-module offline-capable task list | [examples/field_tasks/](examples/field_tasks/) |
-| **Flighty-inspired Demo** | Multi-tab flight tracker demo | [examples/flighty/](examples/flighty/) |
+| **Flighty-inspired Demo** | Compact flight tracker demo with offline/rate-limit radar recovery and typed guarantees | [examples/flighty/](examples/flighty/) |
 
 ## Quick start
 
-Requires macOS on Apple Silicon (`arm64`), Xcode with the iPhoneOS 27 SDK, and [Blood 0.0.25](https://github.com/anomalyco/blood).
+Requires macOS on Apple Silicon (`arm64`), Xcode with the iPhoneOS 27 SDK, and [Blood 0.0.26](https://github.com/anomalyco/blood) (pinned automatically via `devenv.nix` and `./scripts/blood.sh`).
 
 ```bash
-# Run the full compiler, iOS 27 typecheck, mutation, MCP, and end-to-end verification suite
+# Run the full compiler, iOS 27 typecheck, mutation, lift, MCP, and end-to-end verification suite
 ./scripts/verify.sh
 
 # Build the stebe CLI
-blood build --release stebe.driver.main -o dist/stebe
+./scripts/blood.sh build --release stebe.driver.main -o dist/stebe
 
 # Core CLI commands
 stebe fmt examples/syncups

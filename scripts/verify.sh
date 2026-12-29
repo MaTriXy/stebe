@@ -237,7 +237,7 @@ python3 - "$WORK/app_syncups" <<'PY'
 import glob, json, os, sys
 out = sys.argv[1]
 pngs = glob.glob(os.path.join(out, "renders", "*.reference.png"))
-assert len(pngs) >= 15, f"expected >= 15 rendered PNGs, got {len(pngs)}"
+assert len(pngs) >= 30, f"expected >= 30 Light+Dark rendered PNGs, got {len(pngs)}"
 audit = json.load(open(os.path.join(out, "layout_audit.json")))
 assert audit["error_count"] == 0, f"optical redline reported errors: {audit}"
 assert audit["warning_count"] == 0, f"optical redline reported warnings: {audit}"
@@ -245,7 +245,7 @@ incomplete = [s["screen_site_id"] for s in audit.get("screens", []) if s.get("co
 assert not incomplete, f"optical redline reported incomplete screens: {incomplete}"
 graph = json.load(open(os.path.join(out, "canvas_graph.json")))
 assert len(graph["screenSites"]) >= 15 and len(graph["transitionEdges"]) >= 15
-print(f"ok: full stebe build produced signed .app with Info.plist, {len(pngs)} Mac Catalyst PNGs (19/19 complete, 0 errors, 0 warnings), and {len(graph['transitionEdges'])} canvas edges")
+print(f"ok: full stebe build produced signed .app with Info.plist, {len(pngs)} Mac Catalyst Light+Dark PNGs (all complete, 0 errors, 0 warnings), and {len(graph['transitionEdges'])} canvas edges")
 PY
 "$WORK/stebe" build examples/apple_reminders --out "$WORK/app_reminders" --no-render
 test -x "$WORK/app_reminders/RemindersApplication.app/RemindersApplication"
@@ -613,8 +613,11 @@ print(f"ok: live stdio MCP verified (SyncUps check ok, SyncUpCopy impact -> {n_v
 SERVE_DIR="$WORK/serve_syncups"
 cp -R examples/syncups "$SERVE_DIR"
 cp "$WORK/out_syncups/copy_catalog.json" "$SERVE_DIR/copy_catalog.json"
+TOKEN_FILE="$WORK/serve.token"
+printf 'stebe-test-bearer-token-99\n' > "$TOKEN_FILE"
+chmod 600 "$TOKEN_FILE"
 PORT=18089
-"$WORK/stebe" serve "$SERVE_DIR" --artifacts "$WORK/app_syncups" --port "$PORT" --canvas "$ROOT/canvas" > "$WORK/serve.log" 2>&1 &
+"$WORK/stebe" serve "$SERVE_DIR" --artifacts "$WORK/app_syncups" --port "$PORT" --canvas "$ROOT/canvas" --write-token-file "$TOKEN_FILE" > "$WORK/serve.log" 2>&1 &
 SERVER_PID=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     if curl -sf "http://127.0.0.1:${PORT}/api/health" > /dev/null; then
@@ -625,15 +628,28 @@ done
 curl -sf "http://127.0.0.1:${PORT}/api/health" | grep -q '"healthy":true'
 curl -sf "http://127.0.0.1:${PORT}/apps.json" | grep -q '"live":true'
 curl -sf "http://127.0.0.1:${PORT}/artifacts/canvas_graph.json" | grep -q '"screenSites"'
+UNAUTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:${PORT}/api/comments" \
+    -H "Content-Type: application/json" \
+    -d '{"screenSiteId":"SyncUpsRootFlow.ready","stateId":"preview","xPt":100,"yPt":200,"body":"Should fail 401"}')
+test "$UNAUTH_CODE" = "401"
+echo "ok: viewer rejected unauthenticated POST write (HTTP 401)"
 curl -sf -X POST "http://127.0.0.1:${PORT}/api/comments" \
+    -H "Authorization: Bearer stebe-test-bearer-token-99" \
     -H "Content-Type: application/json" \
     -d '{"screenSiteId":"SyncUpsRootFlow.ready","stateId":"preview","xPt":100,"yPt":200,"body":"Check button hierarchy"}' \
     | grep -q '"screenSiteId":"SyncUpsRootFlow.ready"'
 "$WORK/stebe" comments "$SERVE_DIR" | grep -q "Check button hierarchy"
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stebe_comments","arguments":{}}}\n' \
     | "$WORK/stebe" mcp "$SERVE_DIR" | grep -q "Check button hierarchy"
-echo "ok: spatial canvas comment -> stebe comments CLI -> stebe_comments MCP verified"
+echo "ok: authenticated spatial canvas comment -> stebe comments CLI -> stebe_comments MCP verified"
+PLURAL_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:${PORT}/api/copy-edit" \
+    -H "Authorization: Bearer stebe-test-bearer-token-99" \
+    -H "Content-Type: application/json" \
+    -d '{"copyKey":"SyncUpCopy.attendeeProgress","text":"Corrupted","lock":false}')
+test "$PLURAL_CODE" = "400"
+echo "ok: /api/copy-edit blocked plural entry corruption (HTTP 400)"
 curl -sf -X POST "http://127.0.0.1:${PORT}/api/copy-edit" \
+    -H "Authorization: Bearer stebe-test-bearer-token-99" \
     -H "Content-Type: application/json" \
     -d '{"copyKey":"SyncUpCopy.screenTitle","text":"Team Sync-ups","lock":true}' \
     | python3 -c '
@@ -644,11 +660,22 @@ print("ok: /api/copy-edit wrote .stebe span, locked copy, and hot-patched copy_c
 '
 grep -q "Team Sync-ups" "$SERVE_DIR/copy_catalog.json"
 LOCK_CODE=$(curl -s -o "$WORK/lock_reply.json" -w "%{http_code}" -X POST "http://127.0.0.1:${PORT}/api/copy-edit" \
+    -H "Authorization: Bearer stebe-test-bearer-token-99" \
     -H "Content-Type: application/json" \
     -d '{"copyKey":"SyncUpCopy.screenTitle","text":"Blocked Edit","lock":false}')
 test "$LOCK_CODE" = "409"
 grep -q "E_LOCKED_COPY" "$WORK/lock_reply.json"
 echo "ok: /api/copy-edit enforced E_LOCKED_COPY (HTTP 409)"
+
+# Verify CST token-spacing formatter catches messy intra-line spacing and normalizes canonically
+FMT_DIR="$WORK/fmt_check"
+mkdir -p "$FMT_DIR"
+printf 'module  FmtDemo;\nexport   struct   MessyView :  View {\n    var   body : some   View {\n        Spacer()\n    }\n}\n' > "$FMT_DIR/FmtDemo.stebe"
+! "$WORK/stebe" fmt --check "$FMT_DIR" > /dev/null 2>&1
+"$WORK/stebe" fmt "$FMT_DIR"
+grep -q '^export struct MessyView: View {$' "$FMT_DIR/FmtDemo.stebe"
+"$WORK/stebe" fmt --check "$FMT_DIR"
+echo "ok: CST token-spacing formatter normalized intra-line spacing and reached fixed point"
 
 echo "=== 9. Verify bidirectional stebe lift -> stebe check (zero E_PARSE, honest typed holes) ==="
 python3 - "$WORK/stebe" "$WORK" "$WORK/out_syncups" <<'PY'
