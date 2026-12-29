@@ -15,7 +15,7 @@ fn sanitize_hole_payload(raw: str) -> str {
     let depth: u64 = 0u64
     while i < bytes.len() {
         let b = bytes[i]
-        if b == 10u8 || b == 13u8 || b == 9u8 {
+        if b == 10u8 || b == 13u8 || b == 9u8 || b < 32u8 || b >= 127u8 {
             out.push_byte(32u8)
         } else if b == 40u8 {
             depth = depth + 1u64
@@ -25,7 +25,7 @@ fn sanitize_hole_payload(raw: str) -> str {
                 depth = depth - 1u64
                 out.push_byte(b)
             }
-        } else if b == 34u8 || b == 39u8 || b == 96u8 || b == 92u8 {
+        } else if b == 34u8 || b == 39u8 || b == 96u8 || b == 92u8 || b == 126u8 || b == 94u8 || b == 64u8 || b == 36u8 {
             out.push_byte(32u8)
         } else if b == 35u8 {
             // Avoid `#` lexing as hex color when followed by letters inside hole payload
@@ -459,6 +459,7 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect: LiftExprExpect, mut out: std.by
                     stebe.core.BinaryOp.GtEq => " >= ",
                     stebe.core.BinaryOp.And => " && ",
                     stebe.core.BinaryOp.Or => " || ",
+                    stebe.core.BinaryOp.NilCoalesce => " ?? ",
                     stebe.core.BinaryOp.ClosedRange => "...",
                     stebe.core.BinaryOp.HalfOpenRange => "..<",
                     stebe.core.BinaryOp.Add => " + ",
@@ -480,13 +481,17 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect: LiftExprExpect, mut out: std.by
                 lift_expr_to_stebe(parts[2], LiftExprExpect.Plain, mut out, mut holes)
             }
         },
-        ExprIr.PostfixCall { base, method, args, raw_closure } => {
+        ExprIr.PostfixCall { base, method, args, raw_closure, optional_chain, is_call } => {
             if base.len() > 0u64 {
                 lift_expr_to_stebe(base[0], LiftExprExpect.Plain, mut out, mut holes)
             }
-            out.push_byte(46u8)
+            if optional_chain {
+                out.push_str("?.")
+            } else {
+                out.push_byte(46u8)
+            }
             out.push_str(method)
-            if args.len() > 0u64 || raw_closure.is_none() {
+            if is_call && (args.len() > 0u64 || raw_closure.is_none()) {
                 out.push_byte(40u8)
                 let ai: u64 = 0u64
                 while ai < args.len() {

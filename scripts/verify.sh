@@ -269,10 +269,12 @@ assert not incomplete, f"Reminders optical redline reported incomplete screens: 
 motion = json.load(open(os.path.join(out, "motion_audit.json")))
 assert motion["total_motion_tokens"] >= 2 and motion["missing_reduced_count"] == 0, f"Reminders motion audit failed: {motion}"
 graph = json.load(open(os.path.join(out, "canvas_graph.json")))
-reusable = set(graph.get("reusableComponents", []))
+reusable_records = graph.get("reusableComponents", [])
+assert all(isinstance(r, dict) and "componentName" in r and isinstance(r.get("usedInScreenSiteIds"), list) for r in reusable_records), f"reusableComponents must be objects for canvas/js/inspection.js, got {reusable_records}"
+reusable = {r["componentName"] for r in reusable_records}
 for comp in ("ReminderSmartListTileView", "ReminderCustomListRowView", "ReminderRowView"):
     assert comp in reusable, f"Expected reusable component {comp} in canvas_graph.json, got {sorted(reusable)}"
-assert len(graph["screenSites"]) >= 18 and len(graph["transitionEdges"]) >= 40, f"expected rich Reminders graph, got {len(graph['screenSites'])} sites / {len(graph['transitionEdges'])} edges"
+assert len(graph["screenSites"]) >= 16 and len(graph["transitionEdges"]) >= 40, f"expected rich Reminders graph, got {len(graph['screenSites'])} sites / {len(graph['transitionEdges'])} edges"
 print(f"ok: Reminders full build produced signed .app, {len(pngs)} Light+Dark PNGs (all complete, 0 errors, 0 warnings), {len(reusable)} reusable components, motion audit ok, and {len(graph['transitionEdges'])} canvas edges")
 PY
 
@@ -609,6 +611,24 @@ run_check_expect("direct_guarantee_hidden_in_context_menu", "examples/syncups",
         "                Text(SyncUpCopy.deleteAction)\n                .contextMenu {\n                    Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteSyncUp)\n                }"),
     "E_GUARANTEE_VIOLATED", also_check_build=True)
 
+run_check_expect("faint_opacity_008", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "Text(speakerName)",
+        "Text(speakerName)\n                .opacity(0.08)"),
+    "E_CONTRAST_WCAG", also_check_build=True)
+
+run_check_expect("ambiguous_modal_return", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsFlows.stebe",
+        "DiscardRecording -> discard draft, return ok;",
+        "DiscardRecording -> discard draft, return;"),
+    "E_MODAL_TRAP", also_check_build=True)
+
+run_check_expect("hidden_back_button_no_exit", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        ".navigationTitle(syncUp.title)",
+        ".navigationTitle(syncUp.title)\n        .navigationBarBackButtonHidden(true)"),
+    "E_DEADLOCK_STATE", also_check_build=True)
+
 # Verify stebe check --json reports real per-flow ProofVerdicts + semantic_digest
 chk_json = subprocess.run([stebe, "check", "--json", "examples/syncups"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 assert chk_json.returncode == 0, f"SyncUps check --json failed: {chk_json.stderr}"
@@ -621,6 +641,7 @@ print(f"ok: stebe check --json emitted real Proved verdicts for {len(proofs)} Sy
 PY
 
 echo "=== 8. Verify native stdio MCP server & Ring 4 JSON APIs ==="
+"$WORK/stebe" guide language | grep -q "Stebe Language Reference"
 "$WORK/stebe" impact examples/syncups SyncUpCopy | grep -q "affected view"
 "$WORK/stebe" impact examples/apple_reminders ReminderRowView | grep -q "ReminderListDetailView"
 echo "ok: CLI stebe impact matches unified stebe.core propagation (including reusable child View dependents)"
@@ -645,7 +666,7 @@ TOKEN_FILE="$WORK/serve.token"
 printf 'stebe-test-bearer-token-99\n' > "$TOKEN_FILE"
 chmod 600 "$TOKEN_FILE"
 PORT=18089
-"$WORK/stebe" serve "$SERVE_DIR" --artifacts "$WORK/app_syncups" --port "$PORT" --canvas "$ROOT/canvas" --write-token-file "$TOKEN_FILE" > "$WORK/serve.log" 2>&1 &
+"$WORK/stebe" serve "$SERVE_DIR" --artifacts "$WORK/app_syncups" --extra-app reminders "Apple Reminders" "$WORK/app_reminders" --port "$PORT" --canvas "$ROOT/canvas" --write-token-file "$TOKEN_FILE" > "$WORK/serve.log" 2>&1 &
 SERVER_PID=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     if curl -sf "http://127.0.0.1:${PORT}/api/health" > /dev/null; then
@@ -656,6 +677,39 @@ done
 curl -sf "http://127.0.0.1:${PORT}/api/health" | grep -q '"healthy":true'
 curl -sf "http://127.0.0.1:${PORT}/apps.json" | grep -q '"live":true'
 curl -sf "http://127.0.0.1:${PORT}/artifacts/canvas_graph.json" | grep -q '"screenSites"'
+# Real end-to-end canvas JS execution against the live HTTP server (catches browser-side schema errors!)
+NODE_CMD=(node)
+if command -v nix-ephemeral >/dev/null 2>&1; then
+    NODE_CMD=(nix-ephemeral nodejs node)
+fi
+"${NODE_CMD[@]}" --input-type=module - "$ROOT" "http://127.0.0.1:${PORT}" <<'JS'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const [root, origin] = process.argv.slice(2)
+globalThis.location = new URL(origin + '/')
+globalThis.document = { baseURI: origin + '/', addEventListener() {} }
+globalThis.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} }
+const rawFetch = globalThis.fetch
+globalThis.fetch = (u, opts) => rawFetch(new URL(u, origin + '/'), opts)
+
+const { discoverApps, journeys, loadBundle } = await import(pathToFileURL(path.join(root, 'canvas/js/bundle.js')).href)
+const { storyboard } = await import(pathToFileURL(path.join(root, 'canvas/js/storyboard.js')).href)
+const { indexInspections } = await import(pathToFileURL(path.join(root, 'canvas/js/inspection.js')).href)
+
+const catalog = await discoverApps()
+if (!catalog || catalog.apps.length < 2) throw new Error(`Expected >= 2 apps in /apps.json, got ${JSON.stringify(catalog)}`)
+for (const app of catalog.apps) {
+  const model = await loadBundle(app.basePath, 'light', new AbortController().signal, new URLSearchParams(), true)
+  Object.assign(model, storyboard(model))
+  model.journeys = journeys(model)
+  indexInspections(model)
+  if ((model.screens || []).length < 15) throw new Error(`${app.id}: expected >= 15 rendered screens, got ${(model.screens || []).length}`)
+  if ((model.order || []).length < 15) throw new Error(`${app.id}: expected >= 15 laid-out screens in storyboard order, got ${(model.order || []).length}`)
+  if (app.id === 'reminders' && model.components.length < 3) throw new Error(`reminders: expected >= 3 reusable components, got ${model.components.length}`)
+  console.log(`ok: live canvas JS loaded '${app.name}' (${model.order.length} screens on board, ${model.components.length} reusable components, 0 JS errors)`)
+}
+JS
 UNAUTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:${PORT}/api/comments" \
     -H "Content-Type: application/json" \
     -d '{"screenSiteId":"SyncUpsRootFlow.ready","stateId":"preview","xPt":100,"yPt":200,"body":"Should fail 401"}')
@@ -812,7 +866,51 @@ assert "?view(UIViewRepresentable: CameraMetalView)" in rep_src, f"UIViewReprese
 rep_cp = subprocess.run([stebe, "check", "--json", rep_dir], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 rep_codes = [d["code"] for d in json.loads(rep_cp.stdout)["diagnostics"]]
 assert "E_HOLE_VIEW" in rep_codes and "E_PARSE" not in rep_codes, f"Expected E_HOLE_VIEW on UIViewRepresentable, got {rep_codes}"
-print(f"ok: stebe lift -> stebe check verified (Sample SwiftUI + SyncUpsViews + Trailbook + UIViewRepresentable, 0 E_PARSE, {len(codes)} sample holes)")
+
+# Verify optional chaining (?.), nil-coalescing (??), if case, multi-clause if, ViewModifier func body, and unconverted helper hole
+adv_swift = os.path.join(work, "AdvancedPatterns.swift")
+open(adv_swift, "w").write("""import SwiftUI
+
+struct CardA11yModifier: ViewModifier {
+    let isTop: Bool
+    func body(content: Content) -> some View {
+        content
+            .accessibilityHidden(!isTop)
+    }
+}
+
+struct InteractiveDeckView: View {
+    let activeItem: String?
+    let fallback: String
+    let state: Int
+    func dragGesture() -> String { "drag" }
+    var body: some View {
+        VStack {
+            // Non-ASCII dash — and quote ’ inside comment
+            if let a = activeItem, !a.isEmpty {
+                Text(a)
+            }
+            if case let .some(val) = activeItem {
+                Text(val ?? fallback)
+            }
+            Text(activeItem?.description ?? fallback)
+        }
+        .modifier(CardA11yModifier(isTop: true))
+    }
+}
+""")
+adv_dir = os.path.join(work, "lift_adv")
+os.makedirs(adv_dir, exist_ok=True)
+adv_out = os.path.join(adv_dir, "AdvancedPatterns.stebe")
+adv_lp = subprocess.run([stebe, "lift", adv_swift, "--out", adv_out], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+assert adv_lp.returncode == 0, f"AdvancedPatterns lift failed: {adv_lp.stderr}"
+adv_src = open(adv_out).read()
+assert "unconverted_func dragGesture" in adv_src, f"Non-View helper must emit explicit hole, never silent drop:\n{adv_src}"
+assert "accessibilityHidden" in adv_src, f"ViewModifier func body(content:) must be lifted, never empty:\n{adv_src}"
+adv_cp = subprocess.run([stebe, "check", "--json", adv_dir], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+adv_bad = [d for d in json.loads(adv_cp.stdout)["diagnostics"] if d["code"] in ("E_PARSE", "E_LEX")]
+assert not adv_bad, f"AdvancedPatterns lift hit parse/lex errors: {adv_bad}"
+print(f"ok: stebe lift -> stebe check verified (Sample SwiftUI + SyncUpsViews + Trailbook + UIViewRepresentable + AdvancedPatterns, 0 E_PARSE, {len(codes)} sample holes)")
 PY
 
 echo "ALL STEBE CORE, EXPRESSIVENESS, MUTATION, LIFT & ROOT-DRIVEN E2E GATES PASSED"

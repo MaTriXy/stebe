@@ -29,15 +29,15 @@ fi
 
 if [[ -z "$REM_DIR" ]]; then
     REM_DIR="$WORK_TMP/reminders"
-    STEBE_STORYBOARD_APPEARANCES=light,dark "$STEBE_BIN" build "$REPO_ROOT/lang/examples/apple_reminders" --out "$REM_DIR"
+    "$STEBE_BIN" build "$REPO_ROOT/examples/apple_reminders" --out "$REM_DIR"
 fi
 if [[ -z "$FLT_DIR" ]]; then
     FLT_DIR="$WORK_TMP/flighty"
-    STEBE_STORYBOARD_APPEARANCES=dark "$STEBE_BIN" build "$REPO_ROOT/lang/examples/flighty" --out "$FLT_DIR"
+    "$STEBE_BIN" build "$REPO_ROOT/examples/flighty" --out "$FLT_DIR"
 fi
 if [[ -z "$SYN_DIR" ]]; then
     SYN_DIR="$WORK_TMP/syncups"
-    STEBE_STORYBOARD_APPEARANCES=light,dark "$STEBE_BIN" build "$REPO_ROOT/lang/examples/syncups" --out "$SYN_DIR"
+    "$STEBE_BIN" build "$REPO_ROOT/examples/syncups" --out "$SYN_DIR"
 fi
 
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stebe-demo-stage.XXXXXX")"
@@ -48,7 +48,7 @@ copy_app_artifacts() {
     local src="$1"
     local dst="$2"
     mkdir -p "$dst/renders"
-    for f in application_screen_graph.pb application_screen_graph.json sample_data_scenarios.pb sample_data_scenarios.json layout.png layout.txt layout_audit.pb app.sig map.txt; do
+    for f in canvas_graph.json layout_audit.json motion_audit.json copy_catalog.json application_screen_graph.json sample_data_scenarios.json layout.png layout.txt app.sig map.txt; do
         if [[ -f "$src/$f" ]]; then
             cp "$src/$f" "$dst/$f"
         fi

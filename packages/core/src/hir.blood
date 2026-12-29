@@ -297,6 +297,7 @@ pub enum BinaryOp {
     GtEq
     And
     Or
+    NilCoalesce
     ClosedRange
     HalfOpenRange
     Add
@@ -323,7 +324,7 @@ pub enum ViewValueExpr {
     Unary { op: UnaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
     Binary { op: BinaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
     Ternary { parts: Vec<ViewValueExpr>, span: SpanId }
-    PostfixCall { base: Vec<ViewValueExpr>, method: str, args: Vec<ViewCallArg>, raw_closure: Option<str> = .None, span: SpanId }
+    PostfixCall { base: Vec<ViewValueExpr>, method: str, args: Vec<ViewCallArg>, raw_closure: Option<str> = .None, optional_chain: bool = false, is_call: bool = true, span: SpanId }
     ArrayLit { elements: Vec<ViewValueExpr>, span: SpanId }
     Hole { hole: TypedHole }
     Unknown { span: SpanId }
@@ -462,19 +463,31 @@ pub struct FlowStateDecl {
     pub span: SpanId
 }
 
+/// Closed modal return outcome distinguishing confirmed (`return ok`) from cancelled (`return cancel`).
+@derive(Copy, Eq, Show)
+pub enum ReturnOutcome {
+    Confirmed
+    Cancelled
+    Implicit
+}
+
 /// Closed outcome target for `call Store.op(...)` Ok and Err arms (zero stringly targets!).
-@derive(Eq, Show)
 pub enum CallOutcomeTarget {
     Stay
     Become { target_state: str }
-    Return
+    Return { outcome: ReturnOutcome = ReturnOutcome.Implicit }
     Pop
     ResetToRoot
-    DiscardDraft { draft_name: str, next_state: Option<str> }
+    DiscardDraft { draft_name: str, next_state: Option<str>, return_outcome: ReturnOutcome = ReturnOutcome.Cancelled }
+    Present {
+        style: PresentationStyle
+        child_flow: str
+        args: Vec<ViewCallArg>
+        has_cancel_arm: bool
+    }
 }
 
 /// One typed error handling arm on a `call Store.op(...)` transition.
-@derive(Eq, Show)
 pub struct CallErrArm {
     pub case_name: str
     pub target: CallOutcomeTarget
@@ -487,7 +500,7 @@ pub enum TransitionEffect {
     Push { child_flow: str, args: Vec<ViewCallArg> }
     Pop
     ResetToRoot
-    Return { value: Option<str> }
+    Return { outcome: ReturnOutcome = ReturnOutcome.Implicit }
     Present {
         style: PresentationStyle
         child_flow: str
@@ -504,7 +517,7 @@ pub enum TransitionEffect {
         has_wildcard_err: bool
     }
     Notify { child_flow: str }
-    DiscardDraft { draft_name: str, next_state: Option<str> }
+    DiscardDraft { draft_name: str, next_state: Option<str>, return_outcome: ReturnOutcome = ReturnOutcome.Cancelled }
     Update {
         target_local: str
         store_name: str

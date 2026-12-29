@@ -218,6 +218,47 @@ struct SyncUpsEndToEndRunner {
         failRec.dispatch(.cancelSpeech)
         expect(failDetail.machine.navigationPath.isEmpty, "Expected cancelSpeech to pop back to .detail")
 
+        // 9. Explicit `return ok` on Discard after failed meeting save actually exits recording!
+        @MainActor
+        final class WriteFailPersistence: Persistence {
+            let seed: SyncUpsData
+            init(seed: SyncUpsData) { self.seed = seed }
+            func loadCatalog() async throws(SyncUpLoadFailure) -> SyncUpsData { seed }
+            func saveCatalog(data: SyncUpsData) async throws(SyncUpWriteFailure) { throw .writeFailed }
+        }
+        let writeFailStore = LiveSyncUpsStore(
+            persistence: WriteFailPersistence(seed: StebeSampleData.defaultSyncUps),
+            clock: FixedMeetingClock(seconds: 1_800_000_000),
+            speech: ScriptedSpeechRecognizer()
+        )
+        let wfRoot = SyncUpsRootFlowRuntime(syncUpsStore: writeFailStore, meetingClock: clock)
+        await wfRoot.runOnEnter()
+        wfRoot.dispatch(.openSyncUp(engId))
+        guard let wfDetailRoute = wfRoot.machine.navigationPath.last,
+              case .syncUpsDetailFlow(let wfDetail) = wfRoot.makeChildRuntime(for: wfDetailRoute) else {
+            fail("Expected detail route on writeFailStore")
+        }
+        wfDetail.dispatch(.startMeeting)
+        guard let wfRecRoute = wfDetail.machine.navigationPath.last,
+              case .syncUpsRecordingFlow(let wfRec) = wfDetail.makeChildRuntime(for: wfRecRoute) else {
+            fail("Expected recording route on writeFailStore")
+        }
+        await wfRec.runOnEnter()
+        await wfRec.runOnEnter()
+        expect(wfRec.machine.phase == .recording, "Expected .recording on writeFailStore")
+        wfRec.dispatch(.endMeeting)
+        guard let wfEndModal = wfRec.machine.activeModal,
+              case .syncUpsEndMeetingAlertFlow(let wfEndAlert) = wfRec.makeModalRuntime(for: wfEndModal) else {
+            fail("Expected end-meeting alert modal on writeFailStore")
+        }
+        wfEndAlert.dispatch(.saveAndEnd)
+        await wfEndAlert.waitForIdle()
+        expect(wfEndAlert.machine.phase == .unsaved, "Expected .unsaved when appendMeeting fails with .writeFailed")
+        wfEndAlert.dispatch(.discardRecording)
+        expect(wfEndAlert.machine.didConfirmReturn, "Expected DiscardRecording (`discard draft, return ok`) to set didConfirmReturn == true")
+        expect(wfRec.machine.didReturn, "Expected DiscardRecording confirmation to pop SyncUpsRecordingFlow")
+        expect(wfDetail.machine.navigationPath.isEmpty, "Expected DiscardRecording to pop back to detail screen")
+
         print("PASS: SyncUps root-driven end-to-end execution verified")
     }
 }

@@ -165,8 +165,34 @@ func parseIfExpr(_ ifExpr: IfExprSyntax) -> SyntaxNodeJson {
             condStr = ifExpr.conditions.trimmedDescription
         }
         if ifExpr.conditions.count > 1 {
-            bindingName = ""
-            condStr = ifExpr.conditions.trimmedDescription
+            let condText = ifExpr.conditions.trimmedDescription
+            var allNodes: [SyntaxNodeJson] = [makeHoleNode("?view", "multi_if: \(condText)")]
+            allNodes.append(contentsOf: parseCodeBlockItems(ifExpr.body.statements))
+            if let elseBody = ifExpr.elseBody {
+                switch elseBody {
+                case .codeBlock(let cb):
+                    allNodes.append(contentsOf: parseCodeBlockItems(cb.statements))
+                case .ifExpr(let nestedIf):
+                    allNodes.append(parseIfExpr(nestedIf))
+                }
+            }
+            return SyntaxNodeJson(
+                kind: "Call",
+                name: "Group",
+                args: [],
+                has_parens: false,
+                closure_param: "",
+                closure_params: [],
+                action_body: "",
+                binding_name: "",
+                condition: "",
+                leading_comments: extractLeadingComments(from: ifExpr.leadingTrivia),
+                children: allNodes,
+                else_children: [],
+                extra_closures: [],
+                switch_cases: [],
+                modifiers: []
+            )
         }
     }
     let thenNodes = parseCodeBlockItems(ifExpr.body.statements)
@@ -406,7 +432,28 @@ func parseViewExpr(_ expr: ExprSyntax, leadingComments: [String] = []) -> Syntax
         )
     }
 
-    return makeHoleNode("?view", current.trimmedDescription, comments: leadingComments)
+    let baseText = current.trimmedDescription
+    if baseText == "content" || baseText == "configuration.label" {
+        return SyntaxNodeJson(
+            kind: "Call",
+            name: baseText,
+            args: [],
+            has_parens: false,
+            closure_param: "",
+            closure_params: [],
+            action_body: "",
+            binding_name: "",
+            condition: "",
+            leading_comments: leadingComments,
+            children: [],
+            else_children: [],
+            extra_closures: [],
+            switch_cases: [],
+            modifiers: modifiers
+        )
+    }
+
+    return makeHoleNode("?view", expr.trimmedDescription, comments: leadingComments)
 }
 
 func parseCodeBlockItems(_ items: CodeBlockItemListSyntax) -> [SyntaxNodeJson] {
@@ -516,7 +563,16 @@ func extractStructViews(_ decl: StructDeclSyntax) -> [SyntaxViewJson] {
 
     for member in decl.memberBlock.members {
         if let funcDecl = member.decl.as(FunctionDeclSyntax.self) {
+            let fname = funcDecl.name.text
             let retStr = funcDecl.signature.returnClause?.type.trimmedDescription ?? ""
+            if conformance == "ViewModifier" && fname == "body", let body = funcDecl.body {
+                bodyNodes.append(contentsOf: parseCodeBlockItems(body.statements))
+                continue
+            }
+            if conformance == "ButtonStyle" && fname == "makeBody", let body = funcDecl.body {
+                bodyNodes.append(contentsOf: parseCodeBlockItems(body.statements))
+                continue
+            }
             if (hasViewBuilderAttr(funcDecl.attributes) || retStr == "some View"),
                let body = funcDecl.body
             {
@@ -533,11 +589,14 @@ func extractStructViews(_ decl: StructDeclSyntax) -> [SyntaxViewJson] {
                     ))
                 }
                 helperViews.append(SyntaxViewJson(
-                    name: "\(decl.name.text)_\(funcDecl.name.text)",
+                    name: "\(decl.name.text)_\(fname)",
                     conformance: "View",
                     properties: hprops,
                     body: hnodes
                 ))
+            } else {
+                let sig = "\(fname)\(funcDecl.signature.trimmedDescription)"
+                bodyNodes.append(makeHoleNode("?effect", "unconverted_func \(sig)"))
             }
             continue
         }
@@ -587,6 +646,8 @@ func extractStructViews(_ decl: StructDeclSyntax) -> [SyntaxViewJson] {
                         properties: [],
                         body: hnodes
                     ))
+                } else if !isStatic {
+                    bodyNodes.append(makeHoleNode("?view", "unconverted_prop \(pname): \(typeName)"))
                 }
                 continue
             }

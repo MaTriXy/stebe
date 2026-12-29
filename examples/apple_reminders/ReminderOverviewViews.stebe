@@ -217,7 +217,7 @@ export struct ReminderListDetailView: View {
     }
     var body: some View {
         List {
-            Section(list.name) {
+            Section {
                 if isEmpty {
                     ContentUnavailableView(ReminderCopy.emptyAllTitle, systemImage: ReminderDesign.inbox, description: Text(ReminderCopy.emptyAllHint))
                 } else {
@@ -233,9 +233,14 @@ export struct ReminderListDetailView: View {
                 Section(ReminderCopy.completedTitle) {
                     ForEach(completedReminders, id: \.id) { done in
                         Button(emit: OpenInspector(done.id)) {
-                            Text(done.title)
-                            .viewstyle(ReminderCompletedTitleStyle)
-                            .strikethrough(true)
+                            HStack(alignment: .center, spacing: ReminderDesign.s) {
+                                Image(systemName: ReminderDesign.check)
+                                .foregroundStyle(ReminderDesign.completed)
+                                Text(done.title)
+                                .viewstyle(ReminderCompletedTitleStyle)
+                                .strikethrough(true)
+                                Spacer()
+                            }
                             .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap, alignment: .leading)
                             .contentShape(Rectangle())
                         }
@@ -290,9 +295,14 @@ export struct ReminderCompletedView: View {
             }
         }
         .navigationTitle(ReminderCopy.completedTitle)
+        .navigationBarBackButtonHidden(true)
         .toolbar {
-            Button(ReminderCopy.backToList, emit: BackToList)
-            Button(ReminderCopy.refreshAction, emit: RefreshReminders)
+            ToolbarItem(placement: .cancellationAction) {
+                Button(ReminderCopy.backToList, emit: BackToList)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button(ReminderCopy.refreshAction, emit: RefreshReminders)
+            }
         }
     }
 }

@@ -43,7 +43,7 @@ pub enum ExprIr {
     Unary { op: stebe.core.UnaryOp, operands: Vec<ExprIr> }
     Binary { op: stebe.core.BinaryOp, operands: Vec<ExprIr> }
     Ternary { parts: Vec<ExprIr> }
-    PostfixCall { base: Vec<ExprIr>, method: str, args: Vec<ArgIr>, raw_closure: Option<str> = .None }
+    PostfixCall { base: Vec<ExprIr>, method: str, args: Vec<ArgIr>, raw_closure: Option<str> = .None, optional_chain: bool = false, is_call: bool = true }
     ArrayLit { elements: Vec<ExprIr> }
     Hole { kind: stebe.core.TypedHoleKind, payload: str }
 }
@@ -131,7 +131,6 @@ pub struct ViewStructIr {
     pub body: Vec<NodeIr>
 }
 
-@derive(Eq, Show)
 pub struct CallErrArmIr {
     pub case_name: str
     pub target: stebe.core.CallOutcomeTarget
@@ -143,7 +142,7 @@ pub enum MachineEffectIr {
     Push { child_flow: str, args: Vec<ArgIr> }
     Pop
     ResetToRoot
-    Return
+    Return { outcome: stebe.core.ReturnOutcome = stebe.core.ReturnOutcome.Implicit }
     Present {
         style: stebe.core.PresentationStyle
         child_flow: str
@@ -158,7 +157,7 @@ pub enum MachineEffectIr {
         err_arms: Vec<CallErrArmIr>
     }
     Notify { child_flow: str }
-    DiscardDraft { draft_name: str, next_state: Option<str> }
+    DiscardDraft { draft_name: str, next_state: Option<str>, return_outcome: stebe.core.ReturnOutcome = stebe.core.ReturnOutcome.Cancelled }
     Update {
         target_local: str
         store_name: str

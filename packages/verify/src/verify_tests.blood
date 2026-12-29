@@ -56,10 +56,11 @@ fn apply_outcome_to_state(
             let next_p = state_idx.lookup(target_state) ?? s.phase_idx
             CompiledFlowState { phase_idx: next_p, draft_alive: s.draft_alive, did_return: false, modal_depth: s.modal_depth }
         },
-        stebe.core.CallOutcomeTarget.Return | stebe.core.CallOutcomeTarget.Pop | stebe.core.CallOutcomeTarget.ResetToRoot => {
+        stebe.core.CallOutcomeTarget.Return { .. } | stebe.core.CallOutcomeTarget.Pop | stebe.core.CallOutcomeTarget.ResetToRoot => {
             let next_draft = if commits_draft { false } else { s.draft_alive }
             CompiledFlowState { phase_idx: s.phase_idx, draft_alive: next_draft, did_return: true, modal_depth: 0u8 }
         },
+        stebe.core.CallOutcomeTarget.Present { .. } => s,
         stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => {
             if next_state is .Some(ns) {
                 let next_p = state_idx.lookup(ns) ?? s.phase_idx
@@ -610,4 +611,71 @@ test "Guarantee direct, enters, preserves, DiscardDraft next_state reachability,
     let (v_tab, s_tab) = verify_program(c_tab.program)
     assert s_tab.contains_code(stebe.core.DiagnosticCode.NavigationCycle)
     for v in move v_tab { v.release() }
+}
+
+test "ordinary tab screenflow with store actions and offline Dismiss passes ATL while missing Dismiss fails" {
+    let good_tab = std.text.join([
+        "module GoodTab;",
+        "export copydeck C { tabA = \"Shortlist\"; vote = \"Vote\"; dismiss = \"Dismiss\"; }",
+        "export datastore DeckStore { request vote() fails { offline }; }",
+        "export struct DeckView: View { emits { Vote; } var body: some View { Button(C.vote, emit: Vote) } }",
+        "export struct OfflineView: View { emits { Dismiss; } var body: some View { Button(C.dismiss, emit: Dismiss) } }",
+        "export screenflow ShortlistTab() needs { DeckStore } {",
+        "    initial state ready;",
+        "    state offline;",
+        "    at ready {",
+        "        show DeckView() {",
+        "            Vote -> call DeckStore.vote() {",
+        "                Ok -> stay;",
+        "                Err(.offline) -> become offline;",
+        "            };",
+        "        }",
+        "    }",
+        "    at offline {",
+        "        show OfflineView() {",
+        "            Dismiss -> become ready;",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow TabsRoot() { tabs { Home(title: C.tabA) -> ShortlistTab(); } }",
+        "",
+    ], "\n")
+    let c_good = stebe.core.compile_program([stebe.core.SourceFileInput { path: "GoodTab.stebe", source: good_tab }])
+    let (v_good, s_good) = verify_program(c_good.program)
+    assert !s_good.contains_code(stebe.core.DiagnosticCode.DeadlockState)
+    for v in move v_good { v.release() }
+
+    let bad_tab = std.text.join([
+        "module BadTab;",
+        "export copydeck C { tabA = \"Shortlist\"; vote = \"Vote\"; retry = \"Retry\"; }",
+        "export datastore DeckStore { request vote() fails { offline }; }",
+        "export struct DeckView: View { emits { Vote; } var body: some View { Button(C.vote, emit: Vote) } }",
+        "export struct OfflineView: View { emits { Retry; } var body: some View { Button(C.retry, emit: Retry) } }",
+        "export screenflow ShortlistTab() needs { DeckStore } {",
+        "    initial state ready;",
+        "    state offline;",
+        "    at ready {",
+        "        show DeckView() {",
+        "            Vote -> call DeckStore.vote() {",
+        "                Ok -> stay;",
+        "                Err(.offline) -> become offline;",
+        "            };",
+        "        }",
+        "    }",
+        "    at offline {",
+        "        show OfflineView() {",
+        "            Retry -> call DeckStore.vote() {",
+        "                Ok -> become ready;",
+        "                Err(.offline) -> stay;",
+        "            };",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow TabsRoot() { tabs { Home(title: C.tabA) -> ShortlistTab(); } }",
+        "",
+    ], "\n")
+    let c_bad = stebe.core.compile_program([stebe.core.SourceFileInput { path: "BadTab.stebe", source: bad_tab }])
+    let (v_bad, s_bad) = verify_program(c_bad.program)
+    assert s_bad.contains_code(stebe.core.DiagnosticCode.DeadlockState)
+    for v in move v_bad { v.release() }
 }

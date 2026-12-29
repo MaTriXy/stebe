@@ -21,7 +21,7 @@ export struct ReminderInspectorView: View {
     }
     var body: some View {
         Form {
-            Section(ReminderCopy.inspectorTitle) {
+            Section {
                 TextField(ReminderCopy.reminderTitlePrompt, text: $draftTitle, purpose: .shortTitle)
                 if showValidationError {
                     Text(ReminderCopy.invalidTitleHint)
@@ -30,6 +30,15 @@ export struct ReminderInspectorView: View {
                 }
                 TextField(ReminderCopy.reminderNotesPrompt, text: $draftNotes, purpose: .freeText)
                 Toggle(ReminderCopy.flagToggle, isOn: $draftFlagged)
+                Toggle(ReminderCopy.hasDueDateToggle, isOn: $hasDueDate)
+                if hasDueDate {
+                    DatePicker(ReminderCopy.dueDatePicker, selection: $dueDate)
+                } else {
+                    Text(ReminderCopy.dueDateUnset)
+                    .viewstyle(ReminderRowMetaStyle)
+                }
+            }
+            Section(ReminderCopy.priorityPicker) {
                 switch draftPriority {
                     case .none:
                     Text(ReminderCopy.priorityNone)
@@ -44,16 +53,9 @@ export struct ReminderInspectorView: View {
                     Text(ReminderCopy.priorityHigh)
                     .viewstyle(ReminderRowMetaStyle)
                 }
-                Toggle(ReminderCopy.hasDueDateToggle, isOn: $hasDueDate)
-                if hasDueDate {
-                    DatePicker(ReminderCopy.dueDatePicker, selection: $dueDate)
-                } else {
-                    Text(ReminderCopy.dueDateUnset)
-                    .viewstyle(ReminderRowMetaStyle)
-                }
-            }
-            Section(ReminderCopy.priorityPicker) {
                 Button(ReminderCopy.cyclePriorityAction, emit: CyclePriority)
+            }
+            Section {
                 Button(ReminderCopy.deleteReminderAction, role: .destructive, emit: RequestDelete)
                 .foregroundStyle(ReminderDesign.danger)
             }
@@ -94,6 +96,18 @@ export struct ReminderDeleteOfflineView: View {
         AlertDialog(title: ReminderCopy.deleteOfflineTitle, message: ReminderCopy.deleteOfflineHint) {
             Button(ReminderCopy.retryAction, emit: RetryDelete)
             Button(ReminderCopy.cancelAction, role: .cancel, emit: CancelDelete)
+        }
+    }
+}
+
+/// Non-destructive save failure alert keeping the user's open draft intact.
+export struct ReminderSaveErrorAlertView: View {
+    emits {
+        DismissSaveError;
+    }
+    var body: some View {
+        AlertDialog(title: ReminderCopy.saveErrorTitle, message: ReminderCopy.saveErrorHint) {
+            Button(ReminderCopy.dismissErrorAction, role: .cancel, emit: DismissSaveError)
         }
     }
 }

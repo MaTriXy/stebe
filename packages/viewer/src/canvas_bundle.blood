@@ -152,6 +152,13 @@ pub struct CanvasDesignToken {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
+pub struct CanvasReusableComponent {
+    pub component_name: str,
+    pub used_in_screen_site_ids: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 pub struct CanvasBundleGraph {
     pub schema_version: u64,
     pub app_identifier: str,
@@ -166,7 +173,7 @@ pub struct CanvasBundleGraph {
     pub screen_sites: Vec<CanvasScreenSite>,
     pub transition_edges: Vec<CanvasTransitionEdge>,
     pub named_flows: Vec<str>,
-    pub reusable_components: Vec<str>,
+    pub reusable_components: Vec<CanvasReusableComponent>,
     pub copy_symbols: Vec<CanvasCopySymbol>,
     pub design_tokens: Vec<CanvasDesignToken>,
     pub available_scenario_ids: Vec<str>,
@@ -500,7 +507,7 @@ pub fn build_canvas_bundle_graph(
                                 stebe.core.CallOutcomeTarget.Become { target_state } => {
                                     targets.push(("${sf.name}.${target_state}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
                                 },
-                                stebe.core.CallOutcomeTarget.Return | stebe.core.CallOutcomeTarget.Pop => {
+                                stebe.core.CallOutcomeTarget.Return { .. } | stebe.core.CallOutcomeTarget.Pop => {
                                     for caller in return_callers {
                                         targets.push((caller.clone(), "NAVIGATION_TRANSITION_KIND_DISMISS", label.clone(), true))
                                     }
@@ -514,14 +521,40 @@ pub fn build_canvas_bundle_graph(
                                         }
                                     }
                                 },
+                                stebe.core.CallOutcomeTarget.Present { child_flow, style, .. } => {
+                                    let tgt = flow_initial.lookup(child_flow.clone()) ?? ""
+                                    let tk = if style == stebe.core.PresentationStyle.Popover {
+                                        "NAVIGATION_TRANSITION_KIND_POPOVER"
+                                    } else {
+                                        "NAVIGATION_TRANSITION_KIND_SHEET"
+                                    }
+                                    if !tgt.is_empty() {
+                                        targets.push((tgt, tk, label.clone(), false))
+                                    }
+                                },
                                 _ => {},
                             }
                             for arm in err_arms {
-                                if arm.target is stebe.core.CallOutcomeTarget.Become { target_state } {
-                                    let err_lbl = "${label} (${split_camel_title(arm.case_name)})"
-                                    let err_tgt = "${sf.name}.${target_state}"
+                                let err_lbl = "${label} (${split_camel_title(arm.case_name)})"
+                                let err_tgt = ""
+                                let err_kind = "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE"
+                                match arm.target {
+                                    stebe.core.CallOutcomeTarget.Become { target_state } => {
+                                        err_tgt = "${sf.name}.${target_state}"
+                                    },
+                                    stebe.core.CallOutcomeTarget.Present { child_flow, style, .. } => {
+                                        err_tgt = flow_initial.lookup(child_flow.clone()) ?? ""
+                                        err_kind = if style == stebe.core.PresentationStyle.Popover {
+                                            "NAVIGATION_TRANSITION_KIND_POPOVER"
+                                        } else {
+                                            "NAVIGATION_TRANSITION_KIND_SHEET"
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                                if !err_tgt.is_empty() && err_tgt != src_site {
                                     let dedup_e = "${src_site}|err_${arm.case_name}|${err_tgt}"
-                                    if err_tgt != src_site && seen_edges.insert(dedup_e) {
+                                    if seen_edges.insert(dedup_e) {
                                         edge_seq = edge_seq + 1u64
                                         edges.push(CanvasTransitionEdge {
                                             edge_id: "e-${edge_seq}",
@@ -532,7 +565,7 @@ pub fn build_canvas_bundle_graph(
                                             target_state_id: primary_scenario.clone(),
                                             action_name: tr.trigger_event.clone(),
                                             human_label: err_lbl,
-                                            transition_kind: "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE",
+                                            transition_kind: err_kind,
                                             is_cycle_back_edge: false,
                                             coverage_status: "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED",
                                             verification_source: "stebe_torsm",
@@ -669,6 +702,20 @@ pub fn build_canvas_bundle_graph(
         })
     }
 
+    let reusable_component_records: Vec<CanvasReusableComponent> = []
+    for cname in reusable_components {
+        let used_sites: Vec<str> = []
+        for s in screen_sites {
+            if s.used_component_names.contains(cname) {
+                used_sites.push(s.screen_site_id.clone())
+            }
+        }
+        reusable_component_records.push(CanvasReusableComponent {
+            component_name: cname.clone(),
+            used_in_screen_site_ids: used_sites,
+        })
+    }
+
     let overall_cov = if unverified_all.is_empty() {
         "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED"
     } else {
@@ -694,7 +741,7 @@ pub fn build_canvas_bundle_graph(
         screen_sites: screen_sites,
         transition_edges: edges,
         named_flows: [],
-        reusable_components: reusable_components,
+        reusable_components: reusable_component_records,
         copy_symbols: copy_symbols,
         design_tokens: design_tokens,
         available_scenario_ids: scenarios,

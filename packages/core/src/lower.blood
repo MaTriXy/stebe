@@ -591,10 +591,27 @@ fn check_alert_flow_views(
         for sf in m.screenflows {
             for st in sf.states {
                 for tr in st.transitions {
-                    if tr.effect is TransitionEffect.Present { style, child_flow, .. } {
-                        if style == PresentationStyle.Alert || style == PresentationStyle.Dialog {
-                            let _ = alert_flows.insert(child_flow.clone())
-                        }
+                    match tr.effect {
+                        TransitionEffect.Present { style, child_flow, .. } => {
+                            if style == PresentationStyle.Alert || style == PresentationStyle.Dialog {
+                                let _ = alert_flows.insert(child_flow.clone())
+                            }
+                        },
+                        TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            if ok_target is CallOutcomeTarget.Present { style, child_flow, .. } {
+                                if style == PresentationStyle.Alert || style == PresentationStyle.Dialog {
+                                    let _ = alert_flows.insert(child_flow.clone())
+                                }
+                            }
+                            for arm in err_arms {
+                                if arm.target is CallOutcomeTarget.Present { style, child_flow, .. } {
+                                    if style == PresentationStyle.Alert || style == PresentationStyle.Dialog {
+                                        let _ = alert_flows.insert(child_flow.clone())
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
                     }
                 }
             }
@@ -1807,6 +1824,30 @@ priv fn check_view_expr_node(
             let child_drawing = is_drawing || name == "Canvas"
             let child_in_button = in_button || name == "Button"
             for m in modifiers {
+                if m.name == "opacity" && !is_drawing && m.args.len() == 1u64 {
+                    match m.args[0].value {
+                        ViewValueExpr.FloatLit { raw, .. } => {
+                            let is_faint = raw.starts_with("0.0") || raw.starts_with("0.1") || raw.starts_with("0.2") || raw == "0.3" || raw.starts_with("0.30") || raw.starts_with("0.31") || raw.starts_with("0.32") || raw.starts_with("0.33") || raw.starts_with("0.34")
+                            if is_faint {
+                                sink.push(
+                                    DiagnosticCode.ContrastBelowWcag,
+                                    spans.get(m.span),
+                                    "Literal `.opacity(${raw})` on `${name}` in `${owner_view_name}` is below 0.35 and creates faint, illegible UI.",
+                                )
+                            }
+                        },
+                        ViewValueExpr.IntLit { value, .. } => {
+                            if value == 0i64 {
+                                sink.push(
+                                    DiagnosticCode.ContrastBelowWcag,
+                                    spans.get(m.span),
+                                    "Literal `.opacity(0)` on `${name}` in `${owner_view_name}` hides visible content instead of using conditional `if` rendering.",
+                                )
+                            }
+                        },
+                        _ => {},
+                    }
+                }
                 let depr = sdk_modifier_deprecation(m.name)
                 if !depr.is_empty() {
                     sink.push(
@@ -2288,9 +2329,17 @@ priv fn check_call_outcome_target(
     has_draft: bool,
     draft_names: Set<str>,
     state_names: Set<str>,
-    sf_name: str,
+    sf: ScreenflowDecl,
+    current_module: str,
+    access: Map<str, SymbolAccess>,
+    interfaces: Map<str, Vec<StoreMemberDecl>>,
+    flows: Map<str, ScreenflowDecl>,
+    flow_vars: Map<str, str>,
+    tr_vars: Map<str, str>,
+    proto_fields: Map<str, Set<str>>,
     st_name: str,
     op_label: str,
+    spans: SpanTable,
     span: SourceSpan,
     mut sink: DiagnosticSink,
 ) {
@@ -2303,25 +2352,25 @@ priv fn check_call_outcome_target(
                 sink.push(
                     DiagnosticCode.UnknownStateTarget,
                     span,
-                    "Call `${op_label}` in `${sf_name}.${st_name}` targets unknown state `${target_state}`.",
+                    "Call `${op_label}` in `${sf.name}.${st_name}` targets unknown state `${target_state}`.",
                 )
             }
         },
-        CallOutcomeTarget.Return => {
+        CallOutcomeTarget.Return { .. } => {
             if has_draft && (is_err_arm || !commits_draft) {
                 sink.push(
                     DiagnosticCode.DraftNotDischarged,
                     span,
-                    "`call ${op_label}` in `${sf_name}.${st_name}` returns without committing or explicitly discarding its owned `Draft<T>`.",
+                    "`call ${op_label}` in `${sf.name}.${st_name}` returns without committing or explicitly discarding its owned `Draft<T>`.",
                 )
             }
         },
-        CallOutcomeTarget.DiscardDraft { draft_name, next_state } => {
+        CallOutcomeTarget.DiscardDraft { draft_name, next_state, .. } => {
             if !draft_names.contains(draft_name) {
                 sink.push(
                     DiagnosticCode.UnresolvedSymbol,
                     span,
-                    "`discard ${draft_name}` in `${sf_name}.${st_name}` does not name a declared `Draft<T>` local.",
+                    "`discard ${draft_name}` in `${sf.name}.${st_name}` does not name a declared `Draft<T>` local.",
                 )
             }
             if next_state is .Some(ns) {
@@ -2329,12 +2378,100 @@ priv fn check_call_outcome_target(
                     sink.push(
                         DiagnosticCode.UnknownStateTarget,
                         span,
-                        "`discard ${draft_name}, become ${ns}` in `${sf_name}.${st_name}` targets unknown state `${ns}`.",
+                        "`discard ${draft_name}, become ${ns}` in `${sf.name}.${st_name}` targets unknown state `${ns}`.",
                     )
                 }
             }
         },
+        CallOutcomeTarget.Present { child_flow, args, .. } => {
+            check_symbol_visibility(child_flow, current_module, access, span, mut sink)
+            if flows.lookup(child_flow) is .Some(cf) {
+                check_call_arguments("present", child_flow, cf.params, args, span, mut sink)
+                check_nominal_id_args("present", child_flow, cf.params, args, tr_vars, span, mut sink)
+                for a in args {
+                    check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
+                }
+            } else {
+                sink.push(
+                    DiagnosticCode.UnknownStateTarget,
+                    span,
+                    "Present in `${sf.name}.${st_name}` targets unknown screenflow `${child_flow}`.",
+                )
+            }
+        },
     }
+}
+
+priv fn view_nodes_destructive_events(nodes: [ViewExpr], mut out: Set<str>) {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { name, args, emits_event, children, modifiers, .. } => {
+                if name == "Button" {
+                    if emits_event is .Some(ev_name) {
+                        let is_destr = for a in args {
+                            if a.label is .Some("role") {
+                                if a.value is ViewValueExpr.DotShorthand { name: "destructive", .. } {
+                                    break true
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                        if is_destr {
+                            let _ = out.insert(ev_name.clone())
+                        }
+                    }
+                }
+                for m in modifiers { view_nodes_destructive_events(m.children, mut out) }
+                view_nodes_destructive_events(children, mut out)
+            },
+            ViewExpr.If { then_branch, else_branch, .. } => {
+                view_nodes_destructive_events(then_branch, mut out)
+                view_nodes_destructive_events(else_branch, mut out)
+            },
+            ViewExpr.Switch { cases, .. } => {
+                for c in cases { view_nodes_destructive_events(c.body, mut out) }
+            },
+            ViewExpr.ForEach { body, .. } => {
+                view_nodes_destructive_events(body, mut out)
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn view_nodes_hide_back_button(nodes: [ViewExpr]) -> bool {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { children, modifiers, .. } => {
+                for m in modifiers {
+                    if m.name == "navigationBarBackButtonHidden" {
+                        if m.args.is_empty() {
+                            return true
+                        }
+                        if m.args[0].value is ViewValueExpr.BoolLit { value: true, .. } {
+                            return true
+                        }
+                    }
+                    if view_nodes_hide_back_button(m.children) { return true }
+                }
+                if view_nodes_hide_back_button(children) { return true }
+            },
+            ViewExpr.If { then_branch, else_branch, .. } => {
+                if view_nodes_hide_back_button(then_branch) || view_nodes_hide_back_button(else_branch) { return true }
+            },
+            ViewExpr.Switch { cases, .. } => {
+                for c in cases {
+                    if view_nodes_hide_back_button(c.body) { return true }
+                }
+            },
+            ViewExpr.ForEach { body, .. } => {
+                if view_nodes_hide_back_button(body) { return true }
+            },
+            _ => {},
+        }
+    }
+    false
 }
 
 fn check_screenflow_soundness(
@@ -2351,6 +2488,22 @@ fn check_screenflow_soundness(
 ) {
     let init_count: u64 = 0u64
     let state_names = Set.new<str>()
+    let modal_has_ok_parent = false
+    for other_sf in flows.values() {
+        for ost in other_sf.states {
+            for otr in ost.transitions {
+                if otr.effect is TransitionEffect.Present { child_flow, ok_outcome, .. } {
+                    if child_flow == sf.name && !(ok_outcome is CallOutcomeTarget.Stay) {
+                        modal_has_ok_parent = true
+                        break
+                    }
+                }
+            }
+            if modal_has_ok_parent { break }
+        }
+        if modal_has_ok_parent { break }
+    }
+
     for st in sf.states {
         let _ = state_names.insert(st.name.clone())
         if st.is_initial {
@@ -2398,11 +2551,66 @@ fn check_screenflow_soundness(
         }
     }
 
+    let modal_has_ok_parent = false
+    let is_pushed_flow = false
+    for other_sf in flows.values() {
+        for ost in other_sf.states {
+            for otr in ost.transitions {
+                match otr.effect {
+                    TransitionEffect.Present { child_flow, ok_outcome, .. } => {
+                        if child_flow == sf.name && !(ok_outcome is CallOutcomeTarget.Stay) {
+                            modal_has_ok_parent = true
+                        }
+                    },
+                    TransitionEffect.Push { child_flow, .. } => {
+                        if child_flow == sf.name {
+                            is_pushed_flow = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
     for st in sf.states {
         if st.rendered_view is .Some(vname) {
             check_symbol_visibility(vname, current_module, access, spans.get(st.span), mut sink)
             let vopt = views.lookup(vname)
             if vopt is .Some(vdecl) {
+                if is_pushed_flow && view_nodes_hide_back_button(vdecl.body) {
+                    let destr_events = Set.new<str>()
+                    view_nodes_destructive_events(vdecl.body, mut destr_events)
+                    let has_explicit_exit = for tr in st.transitions {
+                        if tr.is_user_controlled && !destr_events.contains(tr.trigger_event) {
+                            let exits = match tr.effect {
+                                TransitionEffect.Pop => true,
+                                TransitionEffect.Return { .. } => true,
+                                TransitionEffect.ResetToRoot => true,
+                                TransitionEffect.DiscardDraft { .. } => true,
+                                TransitionEffect.Become { target_state } => target_state != st.name,
+                                TransitionEffect.Present { ok_outcome, .. } => match ok_outcome {
+                                    CallOutcomeTarget.Pop => true,
+                                    CallOutcomeTarget.Return { .. } => true,
+                                    CallOutcomeTarget.ResetToRoot => true,
+                                    CallOutcomeTarget.DiscardDraft { .. } => true,
+                                    _ => false,
+                                },
+                                _ => false,
+                            }
+                            if exits { break true }
+                        }
+                    } else {
+                        false
+                    }
+                    if !has_explicit_exit {
+                        sink.push(
+                            DiagnosticCode.DeadlockState,
+                            spans.get(st.span),
+                            "View `${vname}` hides the system navigation back button via `.navigationBarBackButtonHidden(true)` in pushed state `${sf.name}.${st.name}` without an explicit back/exit control.",
+                        )
+                    }
+                }
                 check_call_arguments("show", vname, vdecl.inputs, st.rendered_view_args, spans.get(st.span), mut sink)
                 for rarg in st.rendered_view_args {
                     check_flow_value_expr(rarg.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
@@ -2528,10 +2736,11 @@ fn check_screenflow_soundness(
                     }
                     check_call_outcome_target(
                         ok_outcome, false, true, has_draft, draft_names, state_names,
-                        sf.name, st.name, child_flow, spans.get(tr.span), mut sink,
+                        sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
+                        st.name, child_flow, spans, spans.get(tr.span), mut sink,
                     )
                 },
-                TransitionEffect.Return { .. } => {
+                TransitionEffect.Return { outcome } => {
                     if has_draft {
                         sink.push(
                             DiagnosticCode.DraftNotDischarged,
@@ -2539,8 +2748,15 @@ fn check_screenflow_soundness(
                             "`screenflow ${sf.name}` returns on `${tr.trigger_event}` without committing or explicitly discarding its owned `Draft<T>`.",
                         )
                     }
+                    if modal_has_ok_parent && outcome == ReturnOutcome.Implicit {
+                        sink.push(
+                            DiagnosticCode.ModalTrap,
+                            spans.get(tr.span),
+                            "Ambiguous `return` in modal screenflow `${sf.name}.${st.name}` (a parent handles `Ok`); write `return ok` or `return cancel` explicitly.",
+                        )
+                    }
                 },
-                TransitionEffect.DiscardDraft { draft_name, next_state } => {
+                TransitionEffect.DiscardDraft { draft_name, next_state, return_outcome } => {
                     if !draft_names.contains(draft_name) {
                         sink.push(
                             DiagnosticCode.UnresolvedSymbol,
@@ -2556,6 +2772,12 @@ fn check_screenflow_soundness(
                                 "`discard ${draft_name}, become ${ns}` in `${sf.name}.${st.name}` targets unknown state `${ns}`.",
                             )
                         }
+                    } else if modal_has_ok_parent && return_outcome == ReturnOutcome.Implicit {
+                        sink.push(
+                            DiagnosticCode.ModalTrap,
+                            spans.get(tr.span),
+                            "Ambiguous `discard ${draft_name}, return` in modal screenflow `${sf.name}.${st.name}` (a parent handles `Ok`); write `return ok` or `return cancel` explicitly.",
+                        )
                     }
                 },
                 TransitionEffect.Update { target_local, store_name, operation_name, args, clear_local } => {
@@ -2710,12 +2932,14 @@ fn check_screenflow_soundness(
                     let op_label = "${store_name}.${operation_name}"
                     check_call_outcome_target(
                         ok_target, false, commits_draft, has_draft, draft_names, state_names,
-                        sf.name, st.name, op_label, spans.get(tr.span), mut sink,
+                        sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
+                        st.name, op_label, spans, spans.get(tr.span), mut sink,
                     )
                     for arm in err_arms {
                         check_call_outcome_target(
                             arm.target, true, commits_draft, has_draft, draft_names, state_names,
-                            sf.name, st.name, op_label, spans.get(tr.span), mut sink,
+                            sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
+                            st.name, op_label, spans, spans.get(tr.span), mut sink,
                         )
                     }
                 },
@@ -2745,7 +2969,23 @@ fn collect_transitive_required_ifaces(
         for tab in sf.tab_decls {
             collect_transitive_required_ifaces(tab.child_flow, flows, stores, mut visited_flows, mut out)
         }
-        for st in sf.states {
+        let modal_has_ok_parent = false
+    for other_sf in flows.values() {
+        for ost in other_sf.states {
+            for otr in ost.transitions {
+                if otr.effect is TransitionEffect.Present { child_flow, ok_outcome, .. } {
+                    if child_flow == sf.name && !(ok_outcome is CallOutcomeTarget.Stay) {
+                        modal_has_ok_parent = true
+                        break
+                    }
+                }
+            }
+            if modal_has_ok_parent { break }
+        }
+        if modal_has_ok_parent { break }
+    }
+
+    for st in sf.states {
             for tr in st.transitions {
                 match tr.effect {
                     TransitionEffect.Push { child_flow, .. } => {
@@ -3112,11 +3352,18 @@ fn hash_call_outcome(target: CallOutcomeTarget, mut b: DigestBuilder) {
     match target {
         CallOutcomeTarget.Stay => b.push_u64(1u64),
         CallOutcomeTarget.Become { target_state } => { b.push_u64(2u64); b.push_str(target_state) },
-        CallOutcomeTarget.Return => b.push_u64(3u64),
+        CallOutcomeTarget.Return { outcome } => { b.push_u64(3u64); b.push_str("${outcome}") },
         CallOutcomeTarget.Pop => b.push_u64(4u64),
         CallOutcomeTarget.ResetToRoot => b.push_u64(5u64),
-        CallOutcomeTarget.DiscardDraft { draft_name, next_state } => {
-            b.push_u64(6u64); b.push_str(draft_name); b.push_str(next_state ?? "")
+        CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_outcome } => {
+            b.push_u64(6u64); b.push_str(draft_name); b.push_str(next_state ?? ""); b.push_str("${return_outcome}")
+        },
+        CallOutcomeTarget.Present { style, child_flow, args, has_cancel_arm } => {
+            b.push_u64(7u64)
+            b.push_str("${style}")
+            b.push_str(child_flow)
+            b.push_bool(has_cancel_arm)
+            hash_call_args(args, mut b)
         },
     }
 }
@@ -3128,12 +3375,12 @@ fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
         TransitionEffect.Push { child_flow, args } => { b.push_u64(3u64); b.push_str(child_flow); hash_call_args(args, mut b) },
         TransitionEffect.Pop => b.push_u64(4u64),
         TransitionEffect.ResetToRoot => b.push_u64(5u64),
-        TransitionEffect.Return { value } => { b.push_u64(6u64); b.push_str(value ?? "") },
+        TransitionEffect.Return { outcome } => { b.push_u64(6u64); b.push_str("${outcome}") },
         TransitionEffect.Present { style, child_flow, args, ok_outcome, has_cancel_arm } => {
             b.push_u64(7u64)
             b.push_str("${style}")
             b.push_str(child_flow)
-            b.push_str("${ok_outcome}")
+            hash_call_outcome(ok_outcome, mut b)
             b.push_bool(has_cancel_arm)
             hash_call_args(args, mut b)
         },

@@ -392,7 +392,14 @@ fn handle_copy_edit(req: http.Request, project_dir: str) -> http.Response needs 
     json_ok(status, report)
 }
 
-fn handle_apps_manifest(app_name: str, before_dir: str, before_name: str) -> http.Response {
+/// Extra bundled app served alongside the primary app on the spatial canvas.
+pub struct ExtraAppConfig {
+    pub id: str,
+    pub name: str,
+    pub dir: str,
+}
+
+fn handle_apps_manifest(app_name: str, before_dir: str, before_name: str, extra_apps: [ExtraAppConfig]) -> http.Response {
     let entries: Vec<CanvasAppManifestEntry> = [
         CanvasAppManifestEntry {
             id: "current",
@@ -400,6 +407,15 @@ fn handle_apps_manifest(app_name: str, before_dir: str, before_name: str) -> htt
             base_path: "./artifacts",
         },
     ]
+    for ex in extra_apps {
+        if !ex.id.is_empty() && !ex.dir.is_empty() {
+            entries.push(CanvasAppManifestEntry {
+                id: ex.id.clone(),
+                name: if ex.name.is_empty() { ex.id.clone() } else { ex.name.clone() },
+                base_path: "./extra/${ex.id}",
+            })
+        }
+    }
     if !before_dir.is_empty() {
         entries.push(CanvasAppManifestEntry {
             id: "before",
@@ -408,6 +424,21 @@ fn handle_apps_manifest(app_name: str, before_dir: str, before_name: str) -> htt
         })
     }
     json_ok(200u16, CanvasAppsManifest { live: true, apps: entries })
+}
+
+fn handle_extra_asset(req: http.Request, extra_apps: [ExtraAppConfig]) -> http.Response needs { std.sys.Fs } {
+    let path = try {
+        std.bytes.to_str(req.path())?
+    } catch {
+        std.Malformed { at: _ } => "/",
+    }
+    for ex in extra_apps {
+        let prefix = "/extra/${ex.id}"
+        if path == prefix || path.starts_with("${prefix}/") {
+            return handle_prefixed_asset(req, prefix, ex.dir)
+        }
+    }
+    json_error(404u16, "extra app bundle not found")
 }
 
 fn handle_events() -> http.Response {
@@ -467,6 +498,7 @@ pub struct ServeConfig {
     pub before_dir: str,
     pub app_name: str,
     pub before_name: str,
+    pub extra_apps: Vec<ExtraAppConfig> = [],
     pub bind_addr: str = "127.0.0.1",
     pub write_token: str = "",
     pub read_only: bool = false,
@@ -515,10 +547,11 @@ pub fn handle_viewer_request_with_config(
         18u32 => handle_copy_unlock(req, config.project_dir),
         19u32 => handle_copy_locks(config.project_dir),
         20u32 => handle_copy_edit(req, config.project_dir),
-        22u32 => handle_apps_manifest(config.app_name, config.before_dir, config.before_name),
+        22u32 => handle_apps_manifest(config.app_name, config.before_dir, config.before_name, config.extra_apps),
         23u32 => handle_events(),
         24u32 => handle_prefixed_asset(req, "/artifacts", config.artifacts_dir),
         25u32 => handle_prefixed_asset(req, "/before", config.before_dir),
+        26u32 => handle_extra_asset(req, config.extra_apps),
         _ => handle_static_asset(req, config.canvas_dir),
     }
 }
@@ -557,6 +590,7 @@ pub layer SpatialCanvasServer(config: ServeConfig): http.App needs { std.sys.Fs,
         b.add(http.Method.Get, "/api/events", 23u32)?
         b.add(http.Method.Get, "/artifacts/*file", 24u32)?
         b.add(http.Method.Get, "/before/*file", 25u32)?
+        b.add(http.Method.Get, "/extra/*file", 26u32)?
         b.add(http.Method.Get, "/*file", 21u32)?
     }
 

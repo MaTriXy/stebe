@@ -726,9 +726,13 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                         },
                         stebe.core.TransitionEffect.Pop => { kind = TransitionKindRecord.Pop },
                         stebe.core.TransitionEffect.ResetToRoot => { kind = TransitionKindRecord.ResetToRoot },
-                        stebe.core.TransitionEffect.Return { value } => {
+                        stebe.core.TransitionEffect.Return { outcome } => {
                             kind = TransitionKindRecord.Return
-                            return_value = value.clone()
+                            return_value = match outcome {
+                                stebe.core.ReturnOutcome.Confirmed => .Some("ok"),
+                                stebe.core.ReturnOutcome.Cancelled => .Some("cancel"),
+                                stebe.core.ReturnOutcome.Implicit => .None,
+                            }
                         },
                         stebe.core.TransitionEffect.Present { style, child_flow, has_cancel_arm: cancel, .. } => {
                             kind = presentation_kind_record(style)

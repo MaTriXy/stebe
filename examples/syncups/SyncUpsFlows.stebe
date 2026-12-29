@@ -171,31 +171,31 @@ export screenflow SyncUpsEndMeetingAlertFlow(syncUpId: Id<SyncUp>) needs { SyncU
     at confirming {
         show SyncUpsEndMeetingConfirmView() {
             SaveAndEnd -> call SyncUpsStore.appendMeeting(draft: draft) {
-                Ok -> return;
+                Ok -> return ok;
                 Err(.teamRemoved) -> become orphaned;
                 Err(.writeFailed) -> become unsaved;
             };
             DiscardMeeting -> call SyncUpsStore.discardRecording(syncUpId: syncUpId) {
-                Ok -> discard draft, return;
+                Ok -> discard draft, return ok;
                 Err(.teamRemoved) -> become orphaned;
             };
-            ResumeMeeting -> discard draft, return;
+            ResumeMeeting -> discard draft, return cancel;
         }
     }
     at unsaved {
         show SyncUpsUnsavedView() {
             RetrySave -> call SyncUpsStore.appendMeeting(draft: draft) {
-                Ok -> return;
+                Ok -> return ok;
                 Err(.teamRemoved) -> become orphaned;
                 Err(.writeFailed) -> stay;
             };
-            DiscardRecording -> discard draft, return;
-            ResumeMeeting -> discard draft, return;
+            DiscardRecording -> discard draft, return ok;
+            ResumeMeeting -> discard draft, return cancel;
         }
     }
     at orphaned {
         show SyncUpsOrphanedAlertView() {
-            DiscardRecording -> discard draft, return;
+            DiscardRecording -> discard draft, return ok;
         }
     }
 }
@@ -217,16 +217,16 @@ export screenflow SyncUpsDeleteAlertFlow(syncUpId: Id<SyncUp>) needs { SyncUpsSt
     at confirming {
         show SyncUpsDeleteConfirmView() {
             DeleteConfirmed -> call SyncUpsStore.deleteSyncUp(syncUpId) {
-                Ok -> return;
+                Ok -> return ok;
                 Err(.alreadyRemoved) -> become deleteFailed;
                 Err(.writeFailed) -> become deleteFailed;
             };
-            DeleteCancelled -> return;
+            DeleteCancelled -> return cancel;
         }
     }
     at deleteFailed {
         show SyncUpsDeleteErrorView() {
-            DismissDeleteError -> return;
+            DismissDeleteError -> return cancel;
         }
     }
 }

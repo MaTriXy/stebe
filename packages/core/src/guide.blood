@@ -28,6 +28,19 @@ pub fn render_guide_topic(topic: str) -> str {
             "",
         ], "\n")
     }
+    if topic == "language" {
+        return std.text.join([
+            "# Stebe Language Reference",
+            "",
+            "1. Modules: `module Name;`, explicit `import Other;`, `import proto \"file.proto\";`, `export` for public API.",
+            "2. Views: verbatim SwiftUI (`struct X: View`, `Shape`, `Layout`, `ButtonStyle`, `ViewModifier`) with `emits { ... }`, `emit: Event`, reusable child forwarding `Child(...) on { E -> P; }`, and gesture `emit`.",
+            "3. Screenflows: `screenflow Name(...) needs { Store } { local draft: Draft<T>; initial state s; at s { show View(...) { Ev -> ...; } } }`.",
+            "   - Modal returns distinguish `return ok;` (confirmed) from `return cancel;` (cancelled).",
+            "   - `call Store.op(...)` arms support `stay`, `become`, `return`, `pop`, `resetToRoot`, `discard`, and `present alert/sheet`.",
+            "4. Contracts: `designsystem`, `viewstyle`, `copydeck`, `datastore`, `capability`, `failure`, `sampledata`, `guarantee`, `application`.",
+            "",
+        ], "\n")
+    }
     if topic == "keywords" {
         return std.text.join([
             "# Stebe Canonical Keywords (Modem Ripgrep-Clean Lexicon)",
@@ -167,12 +180,27 @@ pub fn format_program_map(program: Program) -> str {
                         TransitionEffect.Push { child_flow } => { out.push_str("push "); out.push_str(child_flow) },
                         TransitionEffect.Pop => out.push_str("pop"),
                         TransitionEffect.ResetToRoot => out.push_str("resetToRoot"),
-                        TransitionEffect.Return { .. } => out.push_str("return"),
-                        TransitionEffect.Present { child_flow, ok_outcome, .. } => {
+                        TransitionEffect.Return { outcome } => {
+                            match outcome {
+                                ReturnOutcome.Confirmed => out.push_str("return ok"),
+                                ReturnOutcome.Cancelled => out.push_str("return cancel"),
+                                ReturnOutcome.Implicit => out.push_str("return"),
+                            }
+                        },
+                        TransitionEffect.Present { child_flow, ok_outcome, has_cancel_arm, .. } => {
                             out.push_str("present "); out.push_str(child_flow)
-                            if !(ok_outcome is CallOutcomeTarget.Stay) {
-                                out.push_str(" { Ok -> ")
-                                push_outcome_label(ok_outcome, mut out)
+                            if !(ok_outcome is CallOutcomeTarget.Stay) || has_cancel_arm {
+                                out.push_str(" { ")
+                                let wrote = false
+                                if !(ok_outcome is CallOutcomeTarget.Stay) {
+                                    out.push_str("Ok -> ")
+                                    push_outcome_label(ok_outcome, mut out)
+                                    wrote = true
+                                }
+                                if has_cancel_arm {
+                                    if wrote { out.push_str("; ") }
+                                    out.push_str("cancel -> stay")
+                                }
                                 out.push_str(" }")
                             }
                         },
@@ -187,7 +215,18 @@ pub fn format_program_map(program: Program) -> str {
                             out.push_str(" }")
                         },
                         TransitionEffect.Notify { child_flow } => { out.push_str("notify "); out.push_str(child_flow) },
-                        TransitionEffect.DiscardDraft { draft_name, .. } => { out.push_str("discard "); out.push_str(draft_name) },
+                        TransitionEffect.DiscardDraft { draft_name, next_state, return_outcome } => {
+                            out.push_str("discard "); out.push_str(draft_name)
+                            if next_state is .Some(ns) {
+                                out.push_str(", become "); out.push_str(ns)
+                            } else {
+                                match return_outcome {
+                                    ReturnOutcome.Confirmed => out.push_str(", return ok"),
+                                    ReturnOutcome.Cancelled => out.push_str(", return cancel"),
+                                    ReturnOutcome.Implicit => out.push_str(", return"),
+                                }
+                            }
+                        },
                         TransitionEffect.Update { target_local, store_name, operation_name, .. } => {
                             out.push_str("update "); out.push_str(target_local); out.push_str(" = "); out.push_str(store_name); out.push_byte(46u8); out.push_str(operation_name)
                         },
@@ -314,12 +353,29 @@ priv fn push_outcome_label(target: CallOutcomeTarget, mut out: std.bytes.Bytes) 
     match target {
         CallOutcomeTarget.Stay => out.push_str("stay"),
         CallOutcomeTarget.Become { target_state } => { out.push_str("become "); out.push_str(target_state) },
-        CallOutcomeTarget.Return => out.push_str("return"),
+        CallOutcomeTarget.Return { outcome } => {
+            match outcome {
+                ReturnOutcome.Confirmed => out.push_str("return ok"),
+                ReturnOutcome.Cancelled => out.push_str("return cancel"),
+                ReturnOutcome.Implicit => out.push_str("return"),
+            }
+        },
         CallOutcomeTarget.Pop => out.push_str("pop"),
         CallOutcomeTarget.ResetToRoot => out.push_str("resetToRoot"),
-        CallOutcomeTarget.DiscardDraft { draft_name, next_state } => {
+        CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_outcome } => {
             out.push_str("discard "); out.push_str(draft_name)
-            if next_state is .Some(ns) { out.push_str(", become "); out.push_str(ns) } else { out.push_str(", return") }
+            if next_state is .Some(ns) {
+                out.push_str(", become "); out.push_str(ns)
+            } else {
+                match return_outcome {
+                    ReturnOutcome.Confirmed => out.push_str(", return ok"),
+                    ReturnOutcome.Cancelled => out.push_str(", return cancel"),
+                    ReturnOutcome.Implicit => out.push_str(", return"),
+                }
+            }
+        },
+        CallOutcomeTarget.Present { child_flow, .. } => {
+            out.push_str("present "); out.push_str(child_flow)
         },
     }
 }

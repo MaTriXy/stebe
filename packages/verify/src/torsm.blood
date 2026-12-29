@@ -43,7 +43,14 @@ pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, 
             }
         }
     }
-    // Tab children of a root tabbed screenflow are also persistent root tabs.
+    // Tab children of ANY tabbed screenflow are also persistent root tabs (even before `application` is declared).
+    for m in program.modules {
+        for sf in m.screenflows {
+            for tb in sf.tab_decls {
+                let _ = root_flows.insert(tb.child_flow.clone())
+            }
+        }
+    }
     for rf in root_flow_list {
         if flows_by_name.lookup(rf) is .Some(sf) {
             for tb in sf.tab_decls {
@@ -139,10 +146,11 @@ fn outcome_target_state(target: stebe.core.CallOutcomeTarget) -> Option<str> {
 
 fn outcome_wins(target: stebe.core.CallOutcomeTarget, state_idx: Map<str, u64>, winning: [bool]) -> bool {
     match target {
-        stebe.core.CallOutcomeTarget.Return => true,
+        stebe.core.CallOutcomeTarget.Return { .. } => true,
         stebe.core.CallOutcomeTarget.Pop => true,
         stebe.core.CallOutcomeTarget.ResetToRoot => true,
         stebe.core.CallOutcomeTarget.Stay => false,
+        stebe.core.CallOutcomeTarget.Present { has_cancel_arm, .. } => has_cancel_arm,
         stebe.core.CallOutcomeTarget.Become { target_state } => {
             if state_idx.lookup(target_state) is .Some(v) { winning[v] } else { false }
         },
@@ -334,11 +342,12 @@ pub fn verify_screenflow_with_role(
                 for arm in err_arms {
                     let is_silent = match arm.target {
                         stebe.core.CallOutcomeTarget.Stay => true,
-                        stebe.core.CallOutcomeTarget.Return => true,
+                        stebe.core.CallOutcomeTarget.Return { .. } => true,
                         stebe.core.CallOutcomeTarget.Pop => true,
                         stebe.core.CallOutcomeTarget.ResetToRoot => true,
                         stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => next_state.is_none(),
                         stebe.core.CallOutcomeTarget.Become { .. } => false,
+                        stebe.core.CallOutcomeTarget.Present { .. } => false,
                     }
                     if is_silent {
                         let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.SilentFailure)
@@ -388,27 +397,48 @@ pub fn verify_screenflow_with_role(
                     }
                 }
             }
-            // For a root flow (which has no parent to `return` to), an interactive hub state that can
-            // reach another distinct state via user `become` and return via user `become` is a valid resting hub.
-            if is_root_flow && !winning[j] && !has_draft {
+            // For a root or tab flow (which has no parent to `return` to), an interactive non-error resting hub
+            // that offers store actions (`call`/`update`) or reaches another state via user `become` and can
+            // return via user `become` is a valid resting hub (error-only states still must recover via Attr_User).
+            if is_root_flow && !winning[j] && !has_draft && !err_target_states.contains(st.name) {
                 for tr in st.transitions {
                     if tr.is_user_controlled {
-                        if tr.effect is stebe.core.TransitionEffect.Become { target_state } {
-                            if state_idx.lookup(target_state) is .Some(v) {
-                                if v != j {
-                                    for rev in sf.states[v].transitions {
-                                        if rev.is_user_controlled {
-                                            if rev.effect is stebe.core.TransitionEffect.Become { target_state: back } {
-                                                if back == st.name {
-                                                    winning[j] = true
-                                                    break
+                        match tr.effect {
+                            stebe.core.TransitionEffect.Call { ok_target, .. } => {
+                                let ok_is_resting = match ok_target {
+                                    stebe.core.CallOutcomeTarget.Stay => true,
+                                    stebe.core.CallOutcomeTarget.Become { target_state } => !err_target_states.contains(target_state),
+                                    stebe.core.CallOutcomeTarget.Present { has_cancel_arm, .. } => has_cancel_arm,
+                                    _ => false,
+                                }
+                                if ok_is_resting {
+                                    winning[j] = true
+                                    break
+                                }
+                            },
+                            stebe.core.TransitionEffect.Update { .. } => {
+                                winning[j] = true
+                                break
+                            },
+                            stebe.core.TransitionEffect.Become { target_state } => {
+                                if state_idx.lookup(target_state) is .Some(v) {
+                                    if v != j {
+                                        for rev in sf.states[v].transitions {
+                                            if rev.is_user_controlled {
+                                                if rev.effect is stebe.core.TransitionEffect.Become { target_state: back } {
+                                                    if back == st.name {
+                                                        winning[j] = true
+                                                        break
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
+                            },
+                            _ => {},
                         }
+                        if winning[j] { break }
                     }
                 }
             }

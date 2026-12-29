@@ -111,11 +111,13 @@ struct RemindersEndToEndRunner {
             fail("Expected composer modal 1")
         }
         // Empty title transitions to .invalidTitle
+        expect(!comp1.machine.draft.isDirty, "Fresh composer draft should start clean")
         comp1.machine.draft.value.title = ""
         comp1.dispatch(.saveReminder)
         await comp1.waitForIdle()
         expect(comp1.machine.phase == .invalidTitle, "Expected empty composer title to transition to .invalidTitle")
         comp1.machine.draft.value.title = "Buy milk"
+        expect(comp1.machine.draft.isDirty, "Editing draft.value.title MUST flip draft.isDirty == true for interactiveDismissDisabled!")
         comp1.machine.draft.value.listId = homeId
         comp1.dispatch(.saveReminder)
         comp1.dispatch(.saveReminder) // double-tap in-flight must be ignored
@@ -183,6 +185,20 @@ struct RemindersEndToEndRunner {
         expect(offlineDel.machine.phase == .deleteOffline, "Expected .deleteOffline on thrown .offline delete")
         offlineDel.dispatch(.cancelDelete)
         expect(offlineDel.machine.didReturn, "Expected cancelDelete to return from .deleteOffline")
+
+        // 6. Save failure presents non-destructive alert inside `call` Err arm while keeping user's draft intact
+        let offlineInsp = ReminderInspectorFlowRuntime(reminderId: plantsId, remindersStore: offlineStore, reminderClock: clock)
+        offlineInsp.machine.draft.value.title = "Unsaved Draft Title"
+        offlineInsp.dispatch(.saveChanges)
+        await offlineInsp.waitForIdle()
+        expect(offlineInsp.machine.activeModal == .reminderSaveErrorAlertFlow, "Expected Err(.offline) to present ReminderSaveErrorAlertFlow alert")
+        expect(offlineInsp.machine.draft.value.title == "Unsaved Draft Title", "Failed save alert must preserve the user's open draft intact")
+        if let errModal = offlineInsp.machine.activeModal,
+           case .reminderSaveErrorAlertFlow(let errAlert) = offlineInsp.makeModalRuntime(for: errModal) {
+            errAlert.dispatch(.dismissSaveError)
+        }
+        expect(offlineInsp.machine.activeModal == nil, "Dismissing save error alert returns cleanly to inspector")
+        expect(offlineInsp.machine.draft.value.title == "Unsaved Draft Title", "Draft must remain intact after dismissing save error alert")
 
         print("PASS: Apple Reminders root-driven end-to-end execution verified")
     }

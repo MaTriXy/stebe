@@ -422,15 +422,24 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
         } else {
             ViewValueExpr.MemberPath { segments: segs, span: p.span_of(first.start, end_b, mut spans) }
         }
-        while p.eat(TokenKind.Dot) {
+        while true {
+            let is_opt = p.peek().kind == TokenKind.Question && p.peek_raw(1u64).kind == TokenKind.Dot
+            if is_opt {
+                let _ = p.bump()
+                let _ = p.bump()
+            } else if !p.eat(TokenKind.Dot) {
+                break
+            }
             let (mname, mt) = p.expect_ident_like(mut sink)
-            let margs: Vec<ViewCallArg> = if p.peek().kind == TokenKind.LParen {
+            let is_call = p.peek().kind == TokenKind.LParen
+            let margs: Vec<ViewCallArg> = if is_call {
                 p.parse_call_args(mut spans, mut sink)
             } else {
                 []
             }
             let rclos: Option<str> = .None
             if p.peek().kind == TokenKind.LBrace {
+                is_call = true
                 let bs = p.peek().start
                 p.skip_balanced_braces()
                 let be = p.last_end
@@ -444,6 +453,8 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
                 method: mname,
                 args: margs,
                 raw_closure: rclos,
+                optional_chain: is_opt,
+                is_call: is_call,
                 span: p.span_of(first.start, pe, mut spans),
             }
         }
@@ -556,6 +567,12 @@ fn Parser.parse_view_value_expr(mut p: Parser, mut spans: SpanTable, mut sink: D
         let rhs = p.parse_view_and_expr(mut spans, mut sink)
         lhs = ViewValueExpr.Binary { op: BinaryOp.Or, operands: [lhs, rhs], span: p.span_of(start_pos, p.peek().start, mut spans) }
     }
+    while p.peek().kind == TokenKind.Question && p.peek_raw(1u64).kind == TokenKind.Question {
+        let _ = p.bump()
+        let _ = p.bump()
+        let rhs = p.parse_view_and_expr(mut spans, mut sink)
+        lhs = ViewValueExpr.Binary { op: BinaryOp.NilCoalesce, operands: [lhs, rhs], span: p.span_of(start_pos, p.peek().start, mut spans) }
+    }
     if p.eat(TokenKind.Question) {
         let then_e = p.parse_view_value_expr(mut spans, mut sink)
         let _ = p.eat(TokenKind.Colon)
@@ -643,7 +660,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         }
     }
 
-    // SwiftUI `if` / `if let x = expr` / Swift 5.7 shorthand `if let x {`
+    // SwiftUI `if` / `if let x = expr` / `if let x {` / `if case ... = expr {`
     if tok.kind == TokenKind.KwIf {
         let it = p.bump()
         let bname: Option<str> = .None
@@ -654,6 +671,21 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
                 p.parse_view_value_expr(mut spans, mut sink)
             } else {
                 ViewValueExpr.Ident { name: bn, span: p.span_of(btok.start, btok.end, mut spans) }
+            }
+        } else if p.eat(TokenKind.KwCase) {
+            let cstart = p.peek().start
+            let cend = cstart
+            while p.peek().kind != TokenKind.Eq && p.peek().kind != TokenKind.LBrace && p.peek().kind != TokenKind.Eof {
+                let pt = p.bump()
+                cend = pt.end
+            }
+            if cend > cstart {
+                bname = .Some("case ${p.source[cstart.to_u64()..cend.to_u64()].trim()}")
+            }
+            if p.eat(TokenKind.Eq) {
+                p.parse_view_value_expr(mut spans, mut sink)
+            } else {
+                ViewValueExpr.BoolLit { value: true, span: p.span_of(cstart, cend, mut spans) }
             }
         } else {
             p.parse_view_value_expr(mut spans, mut sink)
@@ -1647,24 +1679,38 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
     }
     if tok.kind == TokenKind.KwReturn {
         let _ = p.bump()
-        let val: Option<str> = .None
+        let outcome = ReturnOutcome.Implicit
         if p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace {
-            val = .Some(p.parse_type_text())
+            let next_tok = p.bump()
+            let kw = token_text(p.source, next_tok)
+            if kw == "ok" || kw == "Ok" {
+                outcome = ReturnOutcome.Confirmed
+            } else if kw == "cancel" || kw == "Cancel" {
+                outcome = ReturnOutcome.Cancelled
+            } else {
+                sink.push(
+                    DiagnosticCode.ParseError,
+                    SourceSpan { file: p.file, start: next_tok.start, end: next_tok.end },
+                    "Expected `ok` or `cancel` after `return`, found `${kw}`.",
+                )
+            }
         }
-        return TransitionEffect.Return { value: val }
+        return TransitionEffect.Return { outcome: outcome }
     }
     if tok.kind == TokenKind.KwDiscard {
         let _ = p.bump()
         let (dname, _) = p.expect_ident_like(mut sink)
         let next_s: Option<str> = .None
+        let ret_outcome = ReturnOutcome.Implicit
         if p.eat(TokenKind.Comma) {
             let eff = p.parse_transition_effect(mut spans, mut sink)
             match eff {
                 TransitionEffect.Become { target_state } => { next_s = .Some(target_state) },
+                TransitionEffect.Return { outcome } => { ret_outcome = outcome },
                 _ => {},
             }
         }
-        return TransitionEffect.DiscardDraft { draft_name: dname, next_state: next_s }
+        return TransitionEffect.DiscardDraft { draft_name: dname, next_state: next_s, return_outcome: ret_outcome }
     }
     if tok.kind == TokenKind.Ident && token_text(p.source, tok) == "update" {
         let _ = p.bump()
@@ -1848,15 +1894,25 @@ fn effect_to_call_outcome(eff: TransitionEffect, span: SourceSpan, mut sink: Dia
     match eff {
         TransitionEffect.Become { target_state } => CallOutcomeTarget.Become { target_state: target_state.clone() },
         TransitionEffect.Stay => CallOutcomeTarget.Stay,
-        TransitionEffect.Return { .. } => CallOutcomeTarget.Return,
+        TransitionEffect.Return { outcome } => CallOutcomeTarget.Return { outcome: outcome },
         TransitionEffect.Pop => CallOutcomeTarget.Pop,
         TransitionEffect.ResetToRoot => CallOutcomeTarget.ResetToRoot,
-        TransitionEffect.DiscardDraft { draft_name, next_state } => CallOutcomeTarget.DiscardDraft { draft_name: draft_name.clone(), next_state: next_state.clone() },
+        TransitionEffect.DiscardDraft { draft_name, next_state, return_outcome } => CallOutcomeTarget.DiscardDraft {
+            draft_name: draft_name.clone(),
+            next_state: next_state.clone(),
+            return_outcome: return_outcome,
+        },
+        TransitionEffect.Present { style, child_flow, args, has_cancel_arm, .. } => CallOutcomeTarget.Present {
+            style: style,
+            child_flow: child_flow.clone(),
+            args: args.clone(),
+            has_cancel_arm: has_cancel_arm,
+        },
         _ => {
             sink.push(
                 DiagnosticCode.ParseError,
                 span,
-                "Unsupported effect inside `call` outcome arm; use `become`, `stay`, `return`, `pop`, `resetToRoot`, or `discard`.",
+                "Unsupported effect inside `call` outcome arm; use `become`, `stay`, `return`, `pop`, `resetToRoot`, `discard`, or `present`.",
             )
             CallOutcomeTarget.Stay
         },
