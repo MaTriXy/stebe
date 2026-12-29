@@ -7,7 +7,7 @@ Modelled on Blood's `docs/blood-defaults.md` and Modem's rule that grep cannot f
 
 | Area | Default | Cost / Implication | Override / Status |
 |---|---|---|---|
-| **Blood toolchain** | `0.0.25` (`workspace.blood` / `package.blood`) | Uses Blood 0.0.25 `pkg/verify`, `blood lint`, `blood bench`, `blood profile`. | Upgrade intentionally across workspace in one commit. |
+| **Blood toolchain** | `0.0.26` (`workspace.blood` / repo-local `devenv.nix`) | Uses Blood 0.0.26 `pkg/verify`, `blood lint`, `blood bench`, `blood profile` without touching Apple's Xcode SDK. | Upgrade intentionally across workspace in one commit. |
 | **Core capabilities** | `stebe.core` declares `caps: []` | Zero FS, Env, Process, Net, Clock, or FFI inside core compiler passes. | IO lives strictly in `stebe.swift`, `stebe.driver`, `stebe.viewer`. |
 | **Diagnostics output** | Sorted human text with exact span and `fix:` | Deterministic across runs; closed `DiagnosticCode` enum. | `--json` for structured machine output. |
 | **Incremental cache** | Full 256-bit BLAKE3 framed facet store | Span-free semantic hashing; verified equal to `--clean`. | `--clean` bypasses cache and recomputes all facets. |

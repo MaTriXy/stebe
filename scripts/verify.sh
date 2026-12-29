@@ -4,10 +4,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOOD="${BLOOD:-blood}"
+BLOOD="${BLOOD:-$ROOT/scripts/blood.sh}"
 cd "$ROOT"
 
-echo "=== 1. Blood 0.0.25 workspace: check, lint (lexicon: true, allow: []), test, repo-check ==="
+echo "=== 1. Blood 0.0.26 workspace: check, lint (lexicon: true, allow: []), test, repo-check ==="
 "$BLOOD" check --all-errors
 "$BLOOD" lint
 "$BLOOD" test
