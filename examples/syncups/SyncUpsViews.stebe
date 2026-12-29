@@ -210,27 +210,14 @@ export struct SyncUpEditorView: View {
     @Binding var draftTitle: String
     @Binding var draftDurationMinutes: Int
     @Binding var draftTheme: SyncUpTheme
-    @Binding var draftAttendees: [Attendee]
+    let draftAttendees: [Attendee]
     @Binding var newAttendeeName: String
     let showValidationError: Bool
     emits {
+        AddAttendee;
+        RemoveAttendee(Id<Attendee>) from draftAttendees;
         SaveSyncUp;
         CancelEdit;
-    }
-    func addAttendee() {
-        let trimmed = newAttendeeName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var seq = draftAttendees.count + 1
-        var candidate = Id<Attendee>(rawValue: String(seq) + trimmed)
-        while draftAttendees.contains(where: { $0.id == candidate }) {
-            seq += 1
-            candidate = Id<Attendee>(rawValue: String(seq) + trimmed)
-        }
-        draftAttendees.append(Attendee(id: candidate, name: trimmed))
-        newAttendeeName = ""
-    }
-    func removeAttendee(_ attendeeId: Id<Attendee>) {
-        draftAttendees.removeAll { $0.id == attendeeId }
     }
     var body: some View {
         Form {
@@ -255,20 +242,15 @@ export struct SyncUpEditorView: View {
                         Text(attendee.name)
                         .viewstyle(SyncUpRowTitleStyle)
                         Spacer()
-                        Button(SyncUpCopy.removeAction) {
-                            removeAttendee(attendee.id)
-                        }
+                        Button(SyncUpCopy.removeAction, emit: RemoveAttendee(attendee.id))
                         .buttonStyle(.borderless)
                         .frame(minWidth: SyncUpDesign.tap, minHeight: SyncUpDesign.tap)
                         .contentShape(Rectangle())
                     }
                 }
-                .onDelete { offsets in draftAttendees.remove(atOffsets: offsets) }
                 HStack(spacing: SyncUpDesign.s) {
                     TextField(SyncUpCopy.newAttendeePrompt, text: $newAttendeeName, purpose: .personName)
-                    Button(SyncUpCopy.addAttendeeAction) {
-                        addAttendee()
-                    }
+                    Button(SyncUpCopy.addAttendeeAction, emit: AddAttendee)
                     .buttonStyle(.borderless)
                     .frame(minHeight: SyncUpDesign.tap)
                     .contentShape(Rectangle())
@@ -313,6 +295,7 @@ export struct MeetingArcShape: Shape {
 /// Active meeting timer with progress bar, elapsed/remaining header, speaker arc ring with microphone overlay, and footer controls.
 export struct SyncUpsMeetingView: View {
     let syncUp: SyncUp
+    let clockAnchorDate: Date
     let startedEpochSeconds: Int
     let elapsedSeconds: Int
     let remainingSeconds: Int
@@ -341,7 +324,7 @@ export struct SyncUpsMeetingView: View {
         return min(max(Double(liveElapsed(now)) / total, 0.0), 1.0)
     }
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+        TimelineView(.periodic(from: clockAnchorDate, by: 1.0)) { context in
             ZStack {
                 RoundedRectangle(cornerRadius: SyncUpDesign.card)
                 .fill(syncUp.theme.paletteFill)
@@ -350,7 +333,7 @@ export struct SyncUpsMeetingView: View {
                         ZStack {
                             RoundedRectangle(cornerRadius: SyncUpDesign.progressTrack)
                             .fill(syncUp.theme.paletteInk)
-                            .frame(height: 20)
+                            .frame(height: SyncUpDesign.progressBarHeight)
                             ProgressView(value: progressFraction(context.date))
                             .tint(syncUp.theme.paletteFill)
                             .padding(.horizontal, SyncUpDesign.s)

@@ -193,6 +193,7 @@ priv struct SymbolTables {
     copy_decks: Map<str, Set<str>>
     copy_templates: Map<str, str>
     design_tokens: Map<str, Set<str>>
+    design_token_categories: Map<str, TokenCategory>
     view_styles: Set<str>
     proto_fields: Map<str, Set<str>>
     access: Map<str, SymbolAccess>
@@ -367,6 +368,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
     let copy_decks = Map.new<str, Set<str>>()
     let copy_templates = Map.new<str, str>()
     let design_tokens = Map.new<str, Set<str>>()
+    let design_token_categories = Map.new<str, TokenCategory>()
     let design_systems = Map.new<str, DesignSystemDecl>()
     let view_styles = Set.new<str>()
     let proto_fields = build_proto_field_table(schemas)
@@ -391,6 +393,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             let names = Set.new<str>()
             for te in ds.entries {
                 let _ = names.insert(te.name.clone())
+                design_token_categories.insert("${ds.name}.${te.name}", te.category)
             }
             design_tokens.insert(ds.name.clone(), names)
             design_systems.insert(ds.name.clone(), ds.clone())
@@ -437,8 +440,6 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             access.insert(sf.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: sf.is_exported })
         }
     }
-
-    check_palettes(modules, schemas, spans, mut sink)
 
     for m in modules {
         // Proto/sampledata declaration hygiene (content validation runs when proto sources are provided)
@@ -493,6 +494,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             copy_decks: copy_decks.clone(),
             copy_templates: copy_templates.clone(),
             design_tokens: design_tokens.clone(),
+            design_token_categories: design_token_categories.clone(),
             view_styles: view_styles.clone(),
             proto_fields: proto_fields.clone(),
             access: access.clone(),
@@ -532,11 +534,11 @@ fn check_viewstyle_contrast(
                 if find_token_entry(design_systems, bg_name) is .Some(bg) {
                     if fg.primary_value.starts_with("#") && bg.primary_value.starts_with("#") {
                         if wcag_contrast_ratio_x100(fg.primary_value, bg.primary_value) is .Some(rl) {
-                            if rl < 300u64 {
+                            if rl < 450u64 {
                                 sink.push(
                                     DiagnosticCode.ContrastBelowWcag,
                                     spans.get(vs.span),
-                                    "Light `viewstyle ${vs.name}` pairs `${fg_name}` (${fg.primary_value}) on `${bg_name}` (${bg.primary_value}) with contrast below 3.0:1.",
+                                    "Light `viewstyle ${vs.name}` pairs `${fg_name}` (${fg.primary_value}) on `${bg_name}` (${bg.primary_value}) with contrast below 4.5:1.",
                                 )
                             }
                         }
@@ -544,11 +546,11 @@ fn check_viewstyle_contrast(
                     if fg.dark_value is .Some(fg_d) {
                         if bg.dark_value is .Some(bg_d) {
                             if wcag_contrast_ratio_x100(fg_d, bg_d) is .Some(rd) {
-                                if rd < 300u64 {
+                                if rd < 450u64 {
                                     sink.push(
                                         DiagnosticCode.ContrastBelowWcag,
                                         spans.get(vs.span),
-                                        "Dark `viewstyle ${vs.name}` pairs `${fg_name}` (${fg_d}) on `${bg_name}` (${bg_d}) with contrast below 3.0:1.",
+                                        "Dark `viewstyle ${vs.name}` pairs `${fg_name}` (${fg_d}) on `${bg_name}` (${bg_d}) with contrast below 4.5:1.",
                                     )
                                 }
                             }
@@ -574,20 +576,16 @@ priv struct TypeStyleInfo {
 fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: DiagnosticSink) {
     let seen = Set.new<TokenNameKey>()
     let type_infos: Vec<TypeStyleInfo> = []
-    // Locate primary declared surface for real light/dark contrast checking (fallback to #FFFFFF / #000000)
-    let surface_light = "#FFFFFF"
-    let surface_dark = "#000000"
-    let found_surface = false
+    // Collect ALL declared light/dark surfaces for real WCAG AA 4.5:1 contrast checking (fallback to #FFFFFF / #000000)
+    let surfaces: Vec<(str, str, str)> = []
     for e in ds.entries {
-        if e.category == TokenCategory.Surface && !found_surface {
-            if e.primary_value.starts_with("#") {
-                surface_light = e.primary_value.clone()
-                if e.dark_value is .Some(dv) {
-                    surface_dark = dv.clone()
-                }
-                found_surface = true
-            }
+        if e.category == TokenCategory.Surface && e.primary_value.starts_with("#") {
+            let sd = e.dark_value ?? "#000000"
+            surfaces.push((e.name.clone(), e.primary_value.clone(), sd.clone()))
         }
+    }
+    if surfaces.is_empty() {
+        surfaces.push(("default", "#FFFFFF", "#000000"))
     }
 
     for e in ds.entries {
@@ -600,6 +598,12 @@ fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: Diagnost
                 if explicit_type_rank(e.type_rank) is .Some(rk) {
                     type_infos.push(TypeStyleInfo { name: e.name.clone(), rank: rk, pt: pt, span: e.span })
                 }
+            } else {
+                sink.push(
+                    DiagnosticCode.RawFontLiteral,
+                    spans.get(e.span),
+                    "Unknown Apple Dynamic Type style `${e.primary_value}` in `type ${e.name}`; use largeTitle, title, title2, title3, headline, subheadline, body, callout, footnote, caption, or caption2.",
+                )
             }
         }
         if e.category == TokenCategory.HitTarget {
@@ -625,24 +629,25 @@ fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: Diagnost
         if e.category == TokenCategory.Color {
             if e.primary_value.starts_with("#") {
                 if e.dark_value is .Some(dark_hex) {
-                    let ratio_light = wcag_contrast_ratio_x100(e.primary_value, surface_light)
-                    let ratio_dark = wcag_contrast_ratio_x100(dark_hex, surface_dark)
-                    if ratio_light is .Some(rl) {
-                        if rl < 300u64 {
-                            sink.push(
-                                DiagnosticCode.ContrastBelowWcag,
-                                spans.get(e.span),
-                                "Light colour `${e.name}` (${e.primary_value}) has contrast below 3.0:1 against surface ${surface_light}.",
-                            )
+                    for surf in surfaces {
+                        let (sname, sl, sd) = surf
+                        if wcag_contrast_ratio_x100(e.primary_value, sl) is .Some(rl) {
+                            if rl < 450u64 {
+                                sink.push(
+                                    DiagnosticCode.ContrastBelowWcag,
+                                    spans.get(e.span),
+                                    "Light colour `${e.name}` (${e.primary_value}) has contrast below 4.5:1 against surface `${sname}` (${sl}).",
+                                )
+                            }
                         }
-                    }
-                    if ratio_dark is .Some(rd) {
-                        if rd < 300u64 {
-                            sink.push(
-                                DiagnosticCode.ContrastBelowWcag,
-                                spans.get(e.span),
-                                "Dark colour `${e.name}` (${dark_hex}) has contrast below 3.0:1 against surface ${surface_dark}.",
-                            )
+                        if wcag_contrast_ratio_x100(dark_hex, sd) is .Some(rd) {
+                            if rd < 450u64 {
+                                sink.push(
+                                    DiagnosticCode.ContrastBelowWcag,
+                                    spans.get(e.span),
+                                    "Dark colour `${e.name}` (${dark_hex}) has contrast below 4.5:1 against surface `${sname}` (${sd}).",
+                                )
+                            }
                         }
                     }
                 }
@@ -793,18 +798,26 @@ priv fn check_list_row_buttons(nodes: [ViewExpr], in_list: bool, view_name: str,
 
 fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink: DiagnosticSink) {
     let is_drawing = v.conformance == ViewConformance.Shape || v.conformance == ViewConformance.Layout
-    let forbid_strings = v.conformance == ViewConformance.View
-    for rm in v.raw_members {
-        let sp = spans.get(rm.span)
-        check_pure_swift_drawing_snippet(sp.file, sp.start, rm.raw_swift, v.name, forbid_strings, mut sink)
-    }
+    let helper_mode = if v.conformance == ViewConformance.View { SnippetCheckMode.ViewHelper } else { SnippetCheckMode.Drawing }
+    let binding_names = Set.new<str>()
+    let state_names = Set.new<str>()
     let var_types = Map.new<str, str>()
     for inp in v.inputs {
+        if inp.is_binding {
+            let _ = binding_names.insert(inp.name.clone())
+        }
         if !inp.type_name.is_empty() {
             var_types.insert(inp.name.clone(), inp.type_name.clone())
         }
     }
-    check_view_expr_list(v.body, is_drawing, false, syms, var_types, spans, mut sink)
+    for ls in v.local_states {
+        let _ = state_names.insert(ls.name.clone())
+    }
+    for rm in v.raw_members {
+        let sp = spans.get(rm.span)
+        check_pure_swift_drawing_snippet(sp.file, sp.start, rm.raw_swift, v.name, helper_mode, binding_names, state_names, mut sink)
+    }
+    check_view_expr_list(v.body, is_drawing, false, syms, var_types, binding_names, state_names, spans, mut sink)
     check_list_row_buttons(v.body, false, v.name, spans, mut sink)
 
     let sum = summarize_view_body(v.body)
@@ -846,11 +859,95 @@ priv fn check_view_expr_list(
     in_dead_branch: bool,
     syms: SymbolTables,
     var_types: Map<str, str>,
+    binding_names: Set<str>,
+    state_names: Set<str>,
     spans: SpanTable,
     mut sink: DiagnosticSink,
 ) {
     for node in nodes {
-        check_view_expr_node(node, is_drawing, in_dead_branch, syms, var_types, spans, mut sink)
+        check_view_expr_node(node, is_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
+    }
+}
+
+priv fn is_raw_system_color_dot(name: str) -> bool {
+    name == "red" || name == "blue" || name == "green" || name == "orange"
+        || name == "yellow" || name == "pink" || name == "purple" || name == "indigo"
+        || name == "teal" || name == "mint" || name == "cyan" || name == "brown"
+        || name == "gray" || name == "black" || name == "white" || name == "accentColor"
+}
+
+priv fn token_category_name(cat: TokenCategory) -> str {
+    match cat {
+        TokenCategory.Color => "color",
+        TokenCategory.Surface => "surface",
+        TokenCategory.TypeStyle => "type",
+        TokenCategory.Space => "space",
+        TokenCategory.Radius => "radius",
+        TokenCategory.Stroke => "stroke",
+        TokenCategory.HitTarget => "hitTarget",
+        TokenCategory.Motion => "motion",
+        TokenCategory.Icon => "icon",
+    }
+}
+
+priv fn check_token_category(
+    expr: ViewValueExpr,
+    syms: SymbolTables,
+    expected_a: TokenCategory,
+    expected_b: Option<TokenCategory>,
+    site_label: str,
+    code: DiagnosticCode,
+    spans: SpanTable,
+    mut sink: DiagnosticSink,
+) {
+    if expr is ViewValueExpr.MemberPath { segments, span } && segments.len() == 2u64 {
+        let key = "${segments[0]}.${segments[1]}"
+        if syms.design_token_categories.lookup(key) is .Some(actual) {
+            let ok = actual == expected_a || (if expected_b is .Some(eb) { actual == eb } else { false })
+            if !ok {
+                let want = if expected_b is .Some(eb) {
+                    "`${token_category_name(expected_a)}` or `${token_category_name(eb)}`"
+                } else {
+                    "`${token_category_name(expected_a)}`"
+                }
+                sink.push(
+                    code,
+                    spans.get(span),
+                    "Token `${segments[0]}.${segments[1]}` has category `${token_category_name(actual)}` but `${site_label}` requires ${want}.",
+                )
+            }
+        }
+    }
+}
+
+priv fn contains_ambient_now(expr: ViewValueExpr) -> Option<SpanId> {
+    match expr {
+        ViewValueExpr.DotShorthand { name, span } => {
+            if name == "now" { return .Some(span) }
+            .None
+        },
+        ViewValueExpr.MemberPath { segments, span } => {
+            if !segments.is_empty() && segments[segments.len() - 1u64] == "now" {
+                return .Some(span)
+            }
+            .None
+        },
+        ViewValueExpr.Call { args, .. } => {
+            for a in args {
+                if contains_ambient_now(a.value) is .Some(sp) { return .Some(sp) }
+            }
+            .None
+        },
+        ViewValueExpr.PostfixCall { base, args, .. } => {
+            for b in base {
+                if contains_ambient_now(b) is .Some(sp) { return .Some(sp) }
+            }
+            for a in args {
+                if contains_ambient_now(a.value) is .Some(sp) { return .Some(sp) }
+            }
+            .None
+        },
+        _ => .None,
     }
 }
 
@@ -883,6 +980,8 @@ fn check_value_refs(
     val: ViewValueExpr,
     syms: SymbolTables,
     var_types: Map<str, str>,
+    binding_names: Set<str>,
+    state_names: Set<str>,
     spans: SpanTable,
     mut sink: DiagnosticSink,
 ) {
@@ -930,28 +1029,28 @@ fn check_value_refs(
                 }
             }
             for a in args {
-                check_value_refs(a.value, syms, var_types, spans, mut sink)
+                check_value_refs(a.value, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
         ViewValueExpr.Unary { operands, .. } => {
-            for op in operands { check_value_refs(op, syms, var_types, spans, mut sink) }
+            for op in operands { check_value_refs(op, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         ViewValueExpr.Binary { operands, .. } => {
-            for op in operands { check_value_refs(op, syms, var_types, spans, mut sink) }
+            for op in operands { check_value_refs(op, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         ViewValueExpr.Ternary { parts, .. } => {
-            for pt in parts { check_value_refs(pt, syms, var_types, spans, mut sink) }
+            for pt in parts { check_value_refs(pt, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         ViewValueExpr.PostfixCall { base, args, raw_closure, span, .. } => {
-            for b in base { check_value_refs(b, syms, var_types, spans, mut sink) }
-            for a in args { check_value_refs(a.value, syms, var_types, spans, mut sink) }
+            for b in base { check_value_refs(b, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for a in args { check_value_refs(a.value, syms, var_types, binding_names, state_names, spans, mut sink) }
             if raw_closure is .Some(rc) {
                 let sp = spans.get(span)
-                check_pure_swift_drawing_snippet(sp.file, sp.start, rc, "gesture/closure", false, mut sink)
+                check_pure_swift_drawing_snippet(sp.file, sp.start, rc, "gesture/closure", SnippetCheckMode.Drawing, binding_names, state_names, mut sink)
             }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
-            for el in elements { check_value_refs(el, syms, var_types, spans, mut sink) }
+            for el in elements { check_value_refs(el, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         _ => {},
     }
@@ -1006,6 +1105,8 @@ priv fn check_view_expr_node(
     in_dead_branch: bool,
     syms: SymbolTables,
     var_types: Map<str, str>,
+    binding_names: Set<str>,
+    state_names: Set<str>,
     spans: SpanTable,
     mut sink: DiagnosticSink,
 ) {
@@ -1013,7 +1114,7 @@ priv fn check_view_expr_node(
         ViewExpr.Hole { hole, .. } => {
             report_typed_hole(hole, spans, mut sink)
         },
-        ViewExpr.ForEach { collection, id_keypath, item_name, body, span, .. } => {
+        ViewExpr.ForEach { collection, id_keypath, item_name, body, modifiers, span, .. } => {
             if id_keypath is .Some(kp) {
                 match kp {
                     ViewValueExpr.KeyPath { segments, .. } => {
@@ -1034,22 +1135,52 @@ priv fn check_view_expr_node(
                     inner_vars.insert(item_name.clone(), unwrap_proto_element_type(cty))
                 }
             }
-            check_view_expr_list(body, is_drawing, in_dead_branch, syms, inner_vars, spans, mut sink)
+            check_view_expr_list(body, is_drawing, in_dead_branch, syms, inner_vars, binding_names, state_names, spans, mut sink)
+            for m in modifiers {
+                let cls = classify_sdk_modifier(m.name)
+                match cls {
+                    SdkSymbolClass.ForbiddenEffect => {
+                        sink.push(
+                            DiagnosticCode.ViewSideEffectForbidden,
+                            spans.get(m.span),
+                            "Modifier `.${m.name}` is forbidden in pure Views; lift effects and navigation into `screenflow`.",
+                        )
+                    },
+                    SdkSymbolClass.Unclassified => {
+                        sink.push(
+                            DiagnosticCode.UnclassifiedSdkModifier,
+                            spans.get(m.span),
+                            "Modifier `.${m.name}` is not classified in Stebe's SDK purity model (fail-closed).",
+                        )
+                    },
+                    _ => {},
+                }
+                for ma in m.args {
+                    check_value_holes_only(ma.value, spans, mut sink)
+                    check_value_refs(ma.value, syms, var_types, binding_names, state_names, spans, mut sink)
+                }
+                if m.raw_closure is .Some(rc) {
+                    let msp = spans.get(m.span)
+                    let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.Drawing }
+                    check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
+                }
+                check_view_expr_list(m.children, is_drawing, in_dead_branch, syms, inner_vars, binding_names, state_names, spans, mut sink)
+            }
         },
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
             check_value_holes_only(condition, spans, mut sink)
-            check_value_refs(condition, syms, var_types, spans, mut sink)
+            check_value_refs(condition, syms, var_types, binding_names, state_names, spans, mut sink)
             let cb = eval_const_bool(condition)
             let then_dead = in_dead_branch || cb == .Some(false)
             let else_dead = in_dead_branch || cb == .Some(true)
-            check_view_expr_list(then_branch, is_drawing, then_dead, syms, var_types, spans, mut sink)
-            check_view_expr_list(else_branch, is_drawing, else_dead, syms, var_types, spans, mut sink)
+            check_view_expr_list(then_branch, is_drawing, then_dead, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(else_branch, is_drawing, else_dead, syms, var_types, binding_names, state_names, spans, mut sink)
         },
         ViewExpr.Switch { subject, cases, .. } => {
             check_value_holes_only(subject, spans, mut sink)
-            check_value_refs(subject, syms, var_types, spans, mut sink)
+            check_value_refs(subject, syms, var_types, binding_names, state_names, spans, mut sink)
             for c in cases {
-                check_view_expr_list(c.body, is_drawing, in_dead_branch, syms, var_types, spans, mut sink)
+                check_view_expr_list(c.body, is_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
         ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, extra_closures, modifiers, span, .. } => {
@@ -1060,13 +1191,31 @@ priv fn check_view_expr_node(
                     "Control `${name}` emitting `${ev}` is inside a statically unreachable constant branch (`if false` / dead `else`).",
                 )
             }
+            if name == "Button" && !children.is_empty() && !args.is_empty() && args[0].label.is_none() {
+                sink.push(
+                    DiagnosticCode.ParseError,
+                    spans.get(span),
+                    "`Button` with a trailing label closure cannot also pass a positional title argument; move the title into the label closure or remove the closure.",
+                )
+            }
+            if name == "TimelineView" {
+                for a in args {
+                    if contains_ambient_now(a.value) is .Some(nsp) {
+                        sink.push(
+                            DiagnosticCode.AmbientSideEffect,
+                            spans.get(nsp),
+                            "`TimelineView` must not read ambient `.now` / `Date.now`; pass a deterministic anchor `Date` from a store or capability.",
+                        )
+                    }
+                }
+            }
             if raw_closure_body is .Some(raw_body) {
                 let sp = spans.get(span)
-                check_pure_swift_drawing_snippet(sp.file, sp.start, raw_body, name, false, mut sink)
+                check_pure_swift_drawing_snippet(sp.file, sp.start, raw_body, name, SnippetCheckMode.Drawing, binding_names, state_names, mut sink)
             }
             if raw_action_body is .Some(raw_act) {
                 let sp = spans.get(span)
-                check_pure_swift_drawing_snippet(sp.file, sp.start, raw_act, name, true, mut sink)
+                check_pure_swift_drawing_snippet(sp.file, sp.start, raw_act, name, SnippetCheckMode.ViewAction, binding_names, state_names, mut sink)
             }
             // Text overflow is checked honestly against rendered font widths by optical redline and proto `max_len`.
             // Check raw copy / string prose assembly on Text & copy-bearing controls
@@ -1093,10 +1242,10 @@ priv fn check_view_expr_node(
                 }
             }
 
-            // Check raw SF Symbol on Image(systemName: "...") or systemImage: "..."
+            // Check raw SF Symbol on Image(systemName: "...") or systemImage: "..." and typed design tokens on control arguments
             for a in args {
                 check_value_holes_only(a.value, spans, mut sink)
-                check_value_refs(a.value, syms, var_types, spans, mut sink)
+                check_value_refs(a.value, syms, var_types, binding_names, state_names, spans, mut sink)
                 if a.label is .Some(lbl) {
                     if lbl == "systemName" || lbl == "systemImage" {
                         if a.value is ViewValueExpr.StringLit { span: vspan, .. } {
@@ -1106,8 +1255,9 @@ priv fn check_view_expr_node(
                                 "Raw SF Symbol string in `${lbl}:`; declare an icon token in `designsystem`.",
                             )
                         }
+                        check_token_category(a.value, syms, TokenCategory.Icon, .None, "${name}(${lbl}:)", DiagnosticCode.RawIconLiteral, spans, mut sink)
                     }
-                    if !is_drawing && (lbl == "spacing" || lbl == "horizontalSpacing" || lbl == "verticalSpacing" || lbl == "lineWidth") {
+                    if !is_drawing && (lbl == "spacing" || lbl == "horizontalSpacing" || lbl == "verticalSpacing" || lbl == "lineWidth" || lbl == "cornerRadius") {
                         match a.value {
                             ViewValueExpr.IntLit { span: vspan, .. } | ViewValueExpr.FloatLit { span: vspan, .. } => {
                                 sink.push(
@@ -1118,19 +1268,38 @@ priv fn check_view_expr_node(
                             },
                             _ => {},
                         }
+                        if lbl == "cornerRadius" {
+                            check_token_category(a.value, syms, TokenCategory.Radius, .None, "${name}(cornerRadius:)", DiagnosticCode.RawSpacingLiteral, spans, mut sink)
+                        } else if lbl == "lineWidth" {
+                            check_token_category(a.value, syms, TokenCategory.Stroke, .Some(TokenCategory.Space), "${name}(lineWidth:)", DiagnosticCode.RawSpacingLiteral, spans, mut sink)
+                        } else {
+                            check_token_category(a.value, syms, TokenCategory.Space, .None, "${name}(${lbl}:)", DiagnosticCode.RawSpacingLiteral, spans, mut sink)
+                        }
                     }
                 }
             }
 
-            // Check explicit InputPurpose on TextField / SecureField
+            // Check explicit closed InputPurpose on TextField / SecureField
             if name == "TextField" || name == "SecureField" {
-                let has_purpose = false
+                let purpose_val: Option<ViewValueExpr> = .None
                 for a in args {
                     if a.label is .Some(lbl) {
-                        if lbl == "purpose" { has_purpose = true }
+                        if lbl == "purpose" { purpose_val = .Some(a.value.clone()) }
                     }
                 }
-                if !has_purpose {
+                if purpose_val is .Some(pv) {
+                    let valid_purpose = match pv {
+                        ViewValueExpr.DotShorthand { name: pname, .. } => parse_input_purpose(pname).is_some(),
+                        _ => false,
+                    }
+                    if !valid_purpose {
+                        sink.push(
+                            DiagnosticCode.MissingInputPurpose,
+                            spans.get(span),
+                            "Invalid `purpose:` on `${name}`; use a closed `InputPurpose` case (e.g. `.shortTitle`, `.personName`, `.contactEmail`, `.search`).",
+                        )
+                    }
+                } else {
                     sink.push(
                         DiagnosticCode.MissingInputPurpose,
                         spans.get(span),
@@ -1139,7 +1308,7 @@ priv fn check_view_expr_node(
                 }
             }
 
-            // Check modifiers against SDK semantic classifier + iOS 27 deprecations + dual numeric domains
+            // Check modifiers against SDK semantic classifier + iOS 27 deprecations + dual numeric domains + category-typed tokens
             let child_drawing = is_drawing || name == "Canvas"
             for m in modifiers {
                 let depr = sdk_modifier_deprecation(m.name)
@@ -1170,7 +1339,7 @@ priv fn check_view_expr_node(
                 }
                 for ma in m.args {
                     check_value_holes_only(ma.value, spans, mut sink)
-                    check_value_refs(ma.value, syms, var_types, spans, mut sink)
+                    check_value_refs(ma.value, syms, var_types, binding_names, state_names, spans, mut sink)
                     if m.name == "viewstyle" {
                         if ma.value is ViewValueExpr.Ident { name: style_name, span: vspan } {
                             check_symbol_visibility(style_name, syms.current_module, syms.access, spans.get(vspan), mut sink)
@@ -1183,16 +1352,23 @@ priv fn check_view_expr_node(
                             }
                         }
                     }
-                    if !child_drawing && modifier_requires_spacing_token(m.name) {
+                    if !child_drawing && (modifier_requires_spacing_token(m.name) || m.name == "frame" || m.name == "offset") {
                         match ma.value {
                             ViewValueExpr.IntLit { span: vspan, .. } | ViewValueExpr.FloatLit { span: vspan, .. } => {
                                 sink.push(
                                     DiagnosticCode.RawSpacingLiteral,
                                     spans.get(vspan),
-                                    "Raw numeric literal in `.${m.name}(...)`; use a `designsystem` space or radius token.",
+                                    "Raw numeric literal in `.${m.name}(...)`; use a `designsystem` space, radius, or hitTarget token.",
                                 )
                             },
                             _ => {},
+                        }
+                        if m.name == "padding" {
+                            check_token_category(ma.value, syms, TokenCategory.Space, .None, ".padding(...)", DiagnosticCode.RawSpacingLiteral, spans, mut sink)
+                        } else if m.name == "cornerRadius" {
+                            check_token_category(ma.value, syms, TokenCategory.Radius, .None, ".cornerRadius(...)", DiagnosticCode.RawSpacingLiteral, spans, mut sink)
+                        } else if m.name == "frame" || m.name == "offset" {
+                            check_token_category(ma.value, syms, TokenCategory.Space, .Some(TokenCategory.HitTarget), ".${m.name}(...)", DiagnosticCode.RawSpacingLiteral, spans, mut sink)
                         }
                     }
                     if modifier_requires_color_token(m.name) {
@@ -1203,6 +1379,24 @@ priv fn check_view_expr_node(
                                     spans.get(vspan),
                                     "Raw hex colour in `.${m.name}(...)`; declare a colour token in `designsystem`.",
                                 )
+                            },
+                            ViewValueExpr.DotShorthand { name: cname, span: vspan } => {
+                                if is_raw_system_color_dot(cname) {
+                                    sink.push(
+                                        DiagnosticCode.RawColorLiteral,
+                                        spans.get(vspan),
+                                        "Raw system colour `.${cname}` in `.${m.name}(...)`; declare a colour token in `designsystem`.",
+                                    )
+                                }
+                            },
+                            ViewValueExpr.MemberPath { segments, span: vspan } => {
+                                if segments.len() >= 2u64 && (segments[0] == "Color" || segments[0] == "UIColor") && is_raw_system_color_dot(segments[1]) {
+                                    sink.push(
+                                        DiagnosticCode.RawColorLiteral,
+                                        spans.get(vspan),
+                                        "Raw `${segments[0]}.${segments[1]}` in `.${m.name}(...)`; declare a colour token in `designsystem`.",
+                                    )
+                                }
                             },
                             ViewValueExpr.Call { callee, span: vspan, .. } => {
                                 if callee.len() >= 1u64 && (callee[0] == "Color" || callee[0] == "UIColor") {
@@ -1215,6 +1409,7 @@ priv fn check_view_expr_node(
                             },
                             _ => {},
                         }
+                        check_token_category(ma.value, syms, TokenCategory.Color, .Some(TokenCategory.Surface), ".${m.name}(...)", DiagnosticCode.RawColorLiteral, spans, mut sink)
                     }
                     if modifier_requires_font_token(m.name) {
                         match ma.value {
@@ -1230,6 +1425,7 @@ priv fn check_view_expr_node(
                             },
                             _ => {},
                         }
+                        check_token_category(ma.value, syms, TokenCategory.TypeStyle, .None, ".${m.name}(...)", DiagnosticCode.RawFontLiteral, spans, mut sink)
                     }
                     if m.name == "navigationTitle" || m.name == "accessibilityLabel" {
                         if ma.value is ViewValueExpr.StringLit { span: vspan, .. } {
@@ -1260,14 +1456,15 @@ priv fn check_view_expr_node(
                 }
                 if m.raw_closure is .Some(rc) {
                     let msp = spans.get(m.span)
-                    check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, false, mut sink)
+                    let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.Drawing }
+                    check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, child_drawing, in_dead_branch, syms, var_types, spans, mut sink)
+                check_view_expr_list(m.children, child_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
             }
 
-            check_view_expr_list(children, child_drawing, in_dead_branch, syms, var_types, spans, mut sink)
+            check_view_expr_list(children, child_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
             for ec in extra_closures {
-                check_view_expr_list(ec.children, child_drawing, in_dead_branch, syms, var_types, spans, mut sink)
+                check_view_expr_list(ec.children, child_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
     }
@@ -1721,6 +1918,9 @@ fn check_screenflow_soundness(
                                         TransitionEffect.Call { args, .. } => {
                                             for a in args { if flow_expr_references_ident(a.value, pb) { break true } } else { false }
                                         },
+                                        TransitionEffect.Update { args, .. } => {
+                                            for a in args { if flow_expr_references_ident(a.value, pb) { break true } } else { false }
+                                        },
                                         _ => false,
                                     }
                                     if !used {
@@ -1839,6 +2039,69 @@ fn check_screenflow_soundness(
                                 "`discard ${draft_name}, become ${ns}` in `${sf.name}.${st.name}` targets unknown state `${ns}`.",
                             )
                         }
+                    }
+                },
+                TransitionEffect.Update { target_local, store_name, operation_name, args, clear_local } => {
+                    let local_names = Set.new<str>()
+                    for loc in sf.locals { let _ = local_names.insert(loc.name.clone()) }
+                    if !local_names.contains(target_local) {
+                        sink.push(
+                            DiagnosticCode.UnresolvedSymbol,
+                            spans.get(tr.span),
+                            "`update ${target_local} = ...` in `${sf.name}.${st.name}` does not name a declared `local`.",
+                        )
+                    }
+                    if clear_local is .Some(cl) {
+                        if !local_names.contains(cl) {
+                            sink.push(
+                                DiagnosticCode.UnresolvedSymbol,
+                                spans.get(tr.span),
+                                "`clear ${cl}` in `${sf.name}.${st.name}` does not name a declared `local`.",
+                            )
+                        }
+                    }
+                    check_symbol_visibility(store_name, current_module, access, spans.get(tr.span), mut sink)
+                    if !sf.needs_interfaces.contains(store_name) {
+                        sink.push(
+                            DiagnosticCode.MissingCapabilityProvider,
+                            spans.get(tr.span),
+                            "`update ${target_local} = ${store_name}.${operation_name}` in `${sf.name}` requires `needs { ${store_name} }`.",
+                        )
+                    }
+                    if interfaces.lookup(store_name) is .Some(members) {
+                        let found_mem: Option<StoreMemberDecl> = .None
+                        for mem in members {
+                            if mem.name == operation_name {
+                                found_mem = .Some(mem.clone())
+                                break
+                            }
+                        }
+                        if found_mem is .Some(mem) {
+                            if mem.kind != StoreMemberKind.Query {
+                                sink.push(
+                                    DiagnosticCode.ViewSideEffectForbidden,
+                                    spans.get(tr.span),
+                                    "`update ${target_local} = ${store_name}.${operation_name}` requires a synchronous `query`, not an async `command`; use `call` for commands.",
+                                )
+                            }
+                            check_call_arguments("update", "${store_name}.${operation_name}", mem.params, args, spans.get(tr.span), mut sink)
+                            check_nominal_id_args("update", "${store_name}.${operation_name}", mem.params, args, tr_vars, spans.get(tr.span), mut sink)
+                            for a in args {
+                                check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
+                            }
+                        } else {
+                            sink.push(
+                                DiagnosticCode.UnresolvedSymbol,
+                                spans.get(tr.span),
+                                "Interface `${store_name}` has no query `${operation_name}`.",
+                            )
+                        }
+                    } else {
+                        sink.push(
+                            DiagnosticCode.UnresolvedSymbol,
+                            spans.get(tr.span),
+                            "Unknown datastore or capability `${store_name}` in `update ${target_local} = ${store_name}.${operation_name}`.",
+                        )
                     }
                 },
                 TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
@@ -2290,6 +2553,14 @@ fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
         TransitionEffect.Notify { child_flow } => { b.push_u64(9u64); b.push_str(child_flow) },
         TransitionEffect.DiscardDraft { draft_name, next_state } => {
             b.push_u64(10u64); b.push_str(draft_name); b.push_str(next_state ?? "")
+        },
+        TransitionEffect.Update { target_local, store_name, operation_name, args, clear_local } => {
+            b.push_u64(11u64)
+            b.push_str(target_local)
+            b.push_str(store_name)
+            b.push_str(operation_name)
+            hash_call_args(args, mut b)
+            b.push_str(clear_local ?? "")
         },
     }
 }

@@ -184,7 +184,10 @@ public final class InMemorySyncUpsStore: SyncUpsStore {
     public var syncUps: [SyncUp] { backing.syncUps }
     public func syncUp(syncUpId: Id<SyncUp>) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
     public func draftSyncUp(syncUpId: Id<SyncUp>?) -> Draft<SyncUp> { backing.draftSyncUp(syncUpId: syncUpId) }
+    public func draftAddingAttendee(draft: Draft<SyncUp>, name: String) -> Draft<SyncUp> { backing.draftAddingAttendee(draft: draft, name: name) }
+    public func draftRemovingAttendee(draft: Draft<SyncUp>, attendeeId: Id<Attendee>) -> Draft<SyncUp> { backing.draftRemovingAttendee(draft: draft, attendeeId: attendeeId) }
     public func draftMeeting(syncUpId: Id<SyncUp>) -> Draft<Meeting> { backing.draftMeeting(syncUpId: syncUpId) }
+    public func recordingAnchorDate(syncUpId: Id<SyncUp>) -> Date { backing.recordingAnchorDate(syncUpId: syncUpId) }
     public func recordingStartedEpochSeconds(syncUpId: Id<SyncUp>) -> Int { backing.recordingStartedEpochSeconds(syncUpId: syncUpId) }
     public func recordingElapsedSeconds(syncUpId: Id<SyncUp>) -> Int { backing.recordingElapsedSeconds(syncUpId: syncUpId) }
     public func recordingRemainingSeconds(syncUpId: Id<SyncUp>) -> Int { backing.recordingRemainingSeconds(syncUpId: syncUpId) }
@@ -227,7 +230,10 @@ public final class FailingSyncUpsStore: SyncUpsStore {
     public var syncUps: [SyncUp] { backing.syncUps }
     public func syncUp(syncUpId: Id<SyncUp>) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
     public func draftSyncUp(syncUpId: Id<SyncUp>?) -> Draft<SyncUp> { backing.draftSyncUp(syncUpId: syncUpId) }
+    public func draftAddingAttendee(draft: Draft<SyncUp>, name: String) -> Draft<SyncUp> { backing.draftAddingAttendee(draft: draft, name: name) }
+    public func draftRemovingAttendee(draft: Draft<SyncUp>, attendeeId: Id<Attendee>) -> Draft<SyncUp> { backing.draftRemovingAttendee(draft: draft, attendeeId: attendeeId) }
     public func draftMeeting(syncUpId: Id<SyncUp>) -> Draft<Meeting> { backing.draftMeeting(syncUpId: syncUpId) }
+    public func recordingAnchorDate(syncUpId: Id<SyncUp>) -> Date { backing.recordingAnchorDate(syncUpId: syncUpId) }
     public func recordingStartedEpochSeconds(syncUpId: Id<SyncUp>) -> Int { backing.recordingStartedEpochSeconds(syncUpId: syncUpId) }
     public func recordingElapsedSeconds(syncUpId: Id<SyncUp>) -> Int { backing.recordingElapsedSeconds(syncUpId: syncUpId) }
     public func recordingRemainingSeconds(syncUpId: Id<SyncUp>) -> Int { backing.recordingRemainingSeconds(syncUpId: syncUpId) }

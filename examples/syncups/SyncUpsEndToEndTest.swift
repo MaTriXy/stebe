@@ -38,6 +38,16 @@ struct SyncUpsEndToEndRunner {
         }
         expect(editFlow.machine.draft.value.id == Id<SyncUp>(rawValue: "design"), "Expected editor draft initialized with existing id 'design'")
         expect(editFlow.machine.draft.value.title == "Design", "Expected editor draft initialized with existing title 'Design'")
+        // Pure screenflow `update` transitions add/remove attendees via SyncUpsStore without raw Swift View mutation
+        let initialAttendees = editFlow.machine.draft.value.attendees.count
+        editFlow.machine.newAttendeeName = "Zoe"
+        editFlow.dispatch(.addAttendee)
+        expect(editFlow.machine.newAttendeeName.isEmpty, "Expected `clear newAttendeeName` after AddAttendee")
+        expect(editFlow.machine.draft.value.attendees.count == initialAttendees + 1, "Expected AddAttendee update to append Zoe")
+        if let addedZoe = editFlow.machine.draft.value.attendees.last {
+            editFlow.dispatch(.removeAttendee(addedZoe.id))
+            expect(editFlow.machine.draft.value.attendees.count == initialAttendees, "Expected RemoveAttendee update to remove Zoe")
+        }
         // Empty title transitions to .invalidTitle so user gets clear feedback
         editFlow.machine.draft.value.title = ""
         editFlow.dispatch(.saveSyncUp)

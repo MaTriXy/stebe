@@ -156,7 +156,7 @@ fn swift_ambient_effect(ts: [SwiftTok], i: u64) -> str {
     if tok_at(ts, pos, ".") && tok_at(ts, pos + 1u64, "init") { pos = pos + 2u64 }
     if tok_at(ts, pos, "(") {
         if name == "Date" && tok_at(ts, pos + 1u64, "timeIntervalSinceNow") { return "Date(timeIntervalSinceNow:)" }
-        if name == "UserDefaults" { return "UserDefaults(...)" }
+        if name == "UserDefaults" || name == "URLSession" || name == "FileManager" || name == "Process" { return "${name}(...)" }
         if (name == "Date" || name == "UUID") && tok_at(ts, pos + 1u64, ")") { return "${name}()" }
     }
     if !tok_at(ts, pos, ".") || pos + 1u64 >= ts.len() { return "" }
@@ -168,6 +168,12 @@ fn swift_ambient_effect(ts: [SwiftTok], i: u64) -> str {
         || (name == "FileManager" && field == "default")
         || (name == "ProcessInfo" && field == "processInfo")
         || (name == "Bundle" && field == "main")
+        || (name == "NotificationCenter" && field == "default")
+        || (name == "DispatchQueue" && (field == "main" || field == "global"))
+        || (name == "UIApplication" && field == "shared")
+        || (name == "UIPasteboard" && field == "general")
+        || (name == "Timer" && (field == "scheduledTimer" || field == "publish"))
+        || (name == "RunLoop" && (field == "main" || field == "current"))
     if is_ambient { "${name}.${field}" } else { "" }
 }
 
@@ -326,19 +332,41 @@ pub fn check_swift_boundary_file(
     }
 }
 
-/// Check pure raw Swift helper/Shape/Canvas body embedded inside a `.stebe` view/shape.
-/// Permits pure Swift math and CoreGraphics/Path/GraphicsContext drawing while forbidding ambient IO.
-/// When `forbid_user_strings` is true (e.g. a View helper func), non-empty string literals are also rejected.
+priv fn is_mutating_method_name(name: str) -> bool {
+    name == "append" || name == "remove" || name == "removeAll" || name == "removeFirst"
+        || name == "removeLast" || name == "insert" || name == "toggle" || name == "sort"
+        || name == "reverse" || name == "replaceSubrange"
+}
+
+priv fn is_assignment_op(text: str) -> bool {
+    text == "=" || text == "+=" || text == "-=" || text == "*=" || text == "/="
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SnippetCheckMode {
+    Drawing
+    ViewHelper
+    ViewAction
+}
+
+/// Check pure raw Swift helper/Shape/Canvas/closure body embedded inside a `.stebe` view/shape.
+/// Permits pure Swift math and CoreGraphics/Path/GraphicsContext drawing while forbidding ambient IO,
+/// nominal `Id<T>` fabrication, `@Binding` / domain mutations, and non-`@State` action closures.
 pub fn check_pure_swift_drawing_snippet(
     file: FileId,
     base_offset: u32,
     snippet: str,
     owner_name: str,
-    forbid_user_strings: bool,
+    mode: SnippetCheckMode,
+    binding_names: Set<str>,
+    state_names: Set<str>,
     mut sink: DiagnosticSink,
 ) {
+    let forbid_user_strings = mode == SnippetCheckMode.ViewHelper || mode == SnippetCheckMode.ViewAction
+    let is_action_closure = mode == SnippetCheckMode.ViewAction
     let ts = tokenize_swift(snippet)
     let i: u64 = 0u64
+    let saw_allowed_state_mutation = false
     while i < ts.len() {
         let tok = ts[i]
         let sp = SourceSpan { file: file, start: base_offset + tok.offset, end: base_offset + tok.offset + 1u32 }
@@ -357,6 +385,57 @@ pub fn check_pure_swift_drawing_snippet(
                 "Pure drawing/helper inside `${owner_name}` cannot spawn async `Task`.",
             )
         }
+        // Ban fabricating nominal entity IDs (`Id<T>(rawValue: ...)`, `Id<T>.init(...)`, or `Id(...)`) inside pure Views.
+        // Type annotations like `(_ listId: Id<ReminderList>)` are allowed.
+        if !tok.quoted && tok.text == "Id" && i + 1u64 < ts.len() {
+            let after_id = i + 1u64
+            if ts[after_id].text == "<" {
+                let depth: u64 = 1u64
+                after_id = after_id + 1u64
+                while after_id < ts.len() && depth > 0u64 {
+                    if ts[after_id].text == "<" { depth = depth + 1u64 }
+                    else if ts[after_id].text == ">" { depth = depth - 1u64 }
+                    after_id = after_id + 1u64
+                }
+            }
+            let is_ctor = (after_id < ts.len() && ts[after_id].text == "(")
+                || (after_id + 2u64 < ts.len() && ts[after_id].text == "." && ts[after_id + 1u64].text == "init" && ts[after_id + 2u64].text == "(")
+            if is_ctor {
+                sink.push(
+                    DiagnosticCode.ViewSideEffectForbidden,
+                    sp,
+                    "Pure view `${owner_name}` cannot fabricate nominal `Id<T>` values; allocate IDs inside a Swift `datastore`.",
+                )
+            }
+        }
+        // Ban mutating any `@Binding` parameter inside View helpers, Button closures, or `.onDelete`/`.onMove`.
+        if !tok.quoted && binding_names.contains(tok.text) {
+            let next_is_assign = i + 1u64 < ts.len() && is_assignment_op(ts[i + 1u64].text)
+            let next_is_member_mut = i + 2u64 < ts.len() && ts[i + 1u64].text == "." && is_mutating_method_name(ts[i + 2u64].text)
+            let next_is_field_assign = i + 3u64 < ts.len() && ts[i + 1u64].text == "." && is_assignment_op(ts[i + 3u64].text)
+            if next_is_assign || next_is_member_mut || next_is_field_assign {
+                sink.push(
+                    DiagnosticCode.ViewSideEffectForbidden,
+                    sp,
+                    "Pure view `${owner_name}` cannot mutate `@Binding` `${tok.text}` in raw Swift; emit a typed `screenflow` event instead.",
+                )
+            }
+        }
+        if is_action_closure && !tok.quoted {
+            if state_names.contains(tok.text) {
+                saw_allowed_state_mutation = true
+            } else if i + 1u64 < ts.len() && ts[i + 1u64].text == "(" {
+                // Reject calling arbitrary View helper methods from a raw Button closure (must use `emit:` or ephemeral `@State` toggle).
+                let is_state_method = i >= 2u64 && ts[i - 1u64].text == "." && state_names.contains(ts[i - 2u64].text)
+                if !is_state_method && tok.text != "withAnimation" {
+                    sink.push(
+                        DiagnosticCode.ViewSideEffectForbidden,
+                        sp,
+                        "`Button` closure inside `${owner_name}` cannot call `${tok.text}(...)`; emit a typed `screenflow` event (`emit: Event`) or mutate only ephemeral `@State`.",
+                    )
+                }
+            }
+        }
         if forbid_user_strings && tok.is_string && !tok.literal.is_empty() {
             sink.push(
                 DiagnosticCode.RawCopyLiteral,
@@ -365,6 +444,14 @@ pub fn check_pure_swift_drawing_snippet(
             )
         }
         i = i + 1u64
+    }
+    if is_action_closure && !saw_allowed_state_mutation && !ts.is_empty() {
+        let sp = SourceSpan { file: file, start: base_offset, end: base_offset + 1u32 }
+        sink.push(
+            DiagnosticCode.ViewSideEffectForbidden,
+            sp,
+            "Raw `Button` closure in `${owner_name}` must only mutate an ephemeral `@State` visual flag; use `emit: Event` for app actions.",
+        )
     }
 }
 

@@ -9,22 +9,15 @@ export struct ReminderInspectorView: View {
     @Binding var draftTitle: String
     @Binding var draftNotes: String
     @Binding var draftFlagged: Bool
-    @Binding var draftPriority: ReminderPriority
+    let draftPriority: ReminderPriority
     @Binding var hasDueDate: Bool
     @Binding var dueDate: Date
     let showValidationError: Bool
     emits {
+        CyclePriority;
         SaveChanges;
         RequestDelete;
         CloseInspector;
-    }
-    func cycleDraftPriority() {
-        switch draftPriority {
-            case .none: draftPriority = .low
-            case .low: draftPriority = .medium
-            case .medium: draftPriority = .high
-            case .high: draftPriority = .none
-        }
     }
     var body: some View {
         Form {
@@ -60,9 +53,7 @@ export struct ReminderInspectorView: View {
                 }
             }
             Section(ReminderCopy.priorityPicker) {
-                Button(ReminderCopy.cyclePriorityAction) {
-                    cycleDraftPriority()
-                }
+                Button(ReminderCopy.cyclePriorityAction, emit: CyclePriority)
                 Button(ReminderCopy.deleteReminderAction, role: .destructive, emit: RequestDelete)
                 .foregroundStyle(ReminderDesign.danger)
             }

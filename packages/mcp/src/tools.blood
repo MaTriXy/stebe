@@ -388,6 +388,12 @@ fn transition_matches_symbol(effect: stebe.core.TransitionEffect, symbol: str) -
             ref_matches(draft_name, symbol)
                 || (if next_state is .Some(ns) { ref_matches(ns, symbol) } else { false })
         },
+        stebe.core.TransitionEffect.Update { target_local, store_name, operation_name, .. } => {
+            ref_matches(target_local, symbol)
+                || ref_matches(store_name, symbol)
+                || ref_matches(operation_name, symbol)
+                || ref_matches("${store_name}.${operation_name}", symbol)
+        },
         _ => false,
     }
 }

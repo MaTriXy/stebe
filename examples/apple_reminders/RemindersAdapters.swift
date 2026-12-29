@@ -40,7 +40,7 @@ public final class InMemoryReminderPersistence: ReminderPersistence {
         self.forcedSaveFailure = forcedSaveFailure
     }
 
-    public var loadCatalog: RemindersCatalog { catalog }
+    public func loadCatalog() -> RemindersCatalog { catalog }
 
     public func saveCatalog(catalog: RemindersCatalog) async throws(ReminderPersistenceSaveCatalogFailure) {
         if let err = forcedSaveFailure { throw err }
@@ -62,7 +62,7 @@ public final class FileReminderPersistence: ReminderPersistence {
         return base.appendingPathComponent("StebeReminders/catalog.json")
     }
 
-    public var loadCatalog: RemindersCatalog {
+    public func loadCatalog() -> RemindersCatalog {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return RemindersCatalog()
         }

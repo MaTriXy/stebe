@@ -55,6 +55,32 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         return Draft(SyncUp(durationMinutes: 5, theme: .poppy))
     }
 
+    public func draftAddingAttendee(draft: Draft<SyncUp>, name: String) -> Draft<SyncUp> {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return draft }
+        var next = draft
+        var candidate = Id<Attendee>(rawValue: "attendee-\(clock.nowEpochSeconds)-\(nextIdSequence)")
+        while next.value.attendees.contains(where: { $0.id == candidate }) {
+            nextIdSequence += 1
+            candidate = Id<Attendee>(rawValue: "attendee-\(clock.nowEpochSeconds)-\(nextIdSequence)")
+        }
+        nextIdSequence += 1
+        next.value.attendees.append(Attendee(id: candidate, name: trimmed))
+        next.isDirty = true
+        return next
+    }
+
+    public func draftRemovingAttendee(draft: Draft<SyncUp>, attendeeId: Id<Attendee>) -> Draft<SyncUp> {
+        var next = draft
+        next.value.attendees.removeAll { $0.id == attendeeId }
+        next.isDirty = true
+        return next
+    }
+
+    public func recordingAnchorDate(syncUpId: Id<SyncUp>) -> Date {
+        Date(timeIntervalSince1970: TimeInterval(recordingStartedEpochSeconds(syncUpId: syncUpId)))
+    }
+
     public func draftMeeting(syncUpId: Id<SyncUp>) -> Draft<Meeting> {
         let su = syncUp(syncUpId: syncUpId)
         let started = startedEpochBySyncUp[syncUpId] ?? clock.nowEpochSeconds

@@ -495,7 +495,7 @@ fn Parser.parse_view_add_expr(mut p: Parser, mut spans: SpanTable, mut sink: Dia
         let op_tok = p.bump()
         let rhs = p.parse_view_mul_expr(mut spans, mut sink)
         if op_tok.kind == TokenKind.Plus {
-            if rhs is ViewValueExpr.StringLit { .. } {
+            if lhs is ViewValueExpr.StringLit { .. } || rhs is ViewValueExpr.StringLit { .. } {
                 return ViewValueExpr.StringLit {
                     value: "+",
                     has_interpolation: true,
@@ -643,16 +643,21 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         }
     }
 
-    // SwiftUI `if` / `if let`
+    // SwiftUI `if` / `if let x = expr` / Swift 5.7 shorthand `if let x {`
     if tok.kind == TokenKind.KwIf {
         let it = p.bump()
         let bname: Option<str> = .None
-        if p.eat(TokenKind.KwLet) {
-            let (bn, _) = p.expect_ident_like(mut sink)
-            if !bn.is_empty() { bname = .Some(bn) }
-            let _ = p.eat(TokenKind.Eq)
+        let cond = if p.eat(TokenKind.KwLet) {
+            let (bn, btok) = p.expect_ident_like(mut sink)
+            if !bn.is_empty() { bname = .Some(bn.clone()) }
+            if p.eat(TokenKind.Eq) {
+                p.parse_view_value_expr(mut spans, mut sink)
+            } else {
+                ViewValueExpr.Ident { name: bn, span: p.span_of(btok.start, btok.end, mut spans) }
+            }
+        } else {
+            p.parse_view_value_expr(mut spans, mut sink)
         }
-        let cond = p.parse_view_value_expr(mut spans, mut sink)
         let then_b = p.parse_view_block(mut spans, mut sink)
         let else_b: Vec<ViewExpr> = []
         if p.eat(TokenKind.KwElse) {
@@ -1256,7 +1261,8 @@ fn Parser.parse_interface_members(mut p: Parser, mut spans: SpanTable, mut sink:
             else if mtok.kind == TokenKind.KwCommand { StoreMemberKind.Command }
             else { StoreMemberKind.Request }
         let (mname, _) = p.expect_ident_like(mut sink)
-        let params = if p.peek().kind == TokenKind.LParen {
+        let has_parens = p.peek().kind == TokenKind.LParen
+        let params = if has_parens {
             p.parse_param_list(mut spans, mut sink)
         } else {
             []
@@ -1285,6 +1291,7 @@ fn Parser.parse_interface_members(mut p: Parser, mut spans: SpanTable, mut sink:
             kind: kind,
             name: mname,
             params: params,
+            has_parens: has_parens,
             return_type: ret,
             failure_types: fail_tys,
             span: p.span_of(mtok.start, end_b, mut spans),
@@ -1588,6 +1595,37 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
             }
         }
         return TransitionEffect.DiscardDraft { draft_name: dname, next_state: next_s }
+    }
+    if tok.kind == TokenKind.Ident && token_text(p.source, tok) == "update" {
+        let _ = p.bump()
+        let (target_local, _) = p.expect_ident_like(mut sink)
+        let _ = p.eat(TokenKind.Eq)
+        let (sname, _) = p.expect_ident_like(mut sink)
+        let op = ""
+        if p.eat(TokenKind.Dot) {
+            let (o, _) = p.expect_ident_like(mut sink)
+            op = o
+        }
+        let uargs = if p.peek().kind == TokenKind.LParen {
+            p.parse_call_args(mut spans, mut sink)
+        } else {
+            []
+        }
+        let clear_loc: Option<str> = .None
+        if p.eat(TokenKind.Comma) {
+            if p.peek().kind == TokenKind.Ident && token_text(p.source, p.peek()) == "clear" {
+                let _ = p.bump()
+                let (cl, _) = p.expect_ident_like(mut sink)
+                if !cl.is_empty() { clear_loc = .Some(cl) }
+            }
+        }
+        return TransitionEffect.Update {
+            target_local: target_local,
+            store_name: sname,
+            operation_name: op,
+            args: uargs,
+            clear_local: clear_loc,
+        }
     }
     if tok.kind == TokenKind.KwNotify {
         let _ = p.bump()

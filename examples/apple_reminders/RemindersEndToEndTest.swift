@@ -71,9 +71,11 @@ struct RemindersEndToEndRunner {
             fail("Expected detail.activeModal to present ReminderInspectorFlow")
         }
         expect(!previewStore.reminder(id: plantsId).isFlagged, "Expected unflagged initially")
-        // Edit title, notes, flag, priority, and due date through the single affine Draft<ReminderItem>
+        // Edit title, notes, flag, priority (via pure flow `update`: .low -> .medium), and due date through the single affine Draft<ReminderItem>
+        expect(inspector.machine.draft.value.priority == .low, "Expected item-water-plants to start at .low priority")
         inspector.machine.draft.value.isFlagged = true
-        inspector.machine.draft.value.priority = .medium
+        inspector.dispatch(.cyclePriority) // .low -> .medium
+        expect(inspector.machine.draft.value.priority == .medium, "Expected CyclePriority pure update to advance .low -> .medium")
         inspector.machine.draft.value.title = ""
         inspector.dispatch(.saveChanges)
         await inspector.waitForIdle()

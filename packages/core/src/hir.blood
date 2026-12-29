@@ -31,14 +31,74 @@ pub enum AccessMode {
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum InputPurpose {
     FreeText
-    Username
+    ShortTitle
+    PersonName
     ContactEmail
+    Username
     CurrentPassword
     NewPassword
     OneTimeCode
     Decimal
     Integer
+    Url
+    Phone
     Search
+}
+
+/// Single source of truth mapping `.purpose` dot-shorthand names to closed `InputPurpose`.
+pub fn parse_input_purpose(name: str) -> Option<InputPurpose> {
+    if name == "freeText" { return .Some(InputPurpose.FreeText) }
+    if name == "shortTitle" { return .Some(InputPurpose.ShortTitle) }
+    if name == "personName" { return .Some(InputPurpose.PersonName) }
+    if name == "contactEmail" { return .Some(InputPurpose.ContactEmail) }
+    if name == "username" { return .Some(InputPurpose.Username) }
+    if name == "currentPassword" { return .Some(InputPurpose.CurrentPassword) }
+    if name == "newPassword" { return .Some(InputPurpose.NewPassword) }
+    if name == "oneTimeCode" { return .Some(InputPurpose.OneTimeCode) }
+    if name == "decimal" { return .Some(InputPurpose.Decimal) }
+    if name == "integer" { return .Some(InputPurpose.Integer) }
+    if name == "url" { return .Some(InputPurpose.Url) }
+    if name == "phone" { return .Some(InputPurpose.Phone) }
+    if name == "search" { return .Some(InputPurpose.Search) }
+    .None
+}
+
+/// Canonical Swift/Stebe dot-shorthand case name for an `InputPurpose`.
+pub fn input_purpose_dot_name(p: InputPurpose) -> str {
+    match p {
+        InputPurpose.FreeText => "freeText",
+        InputPurpose.ShortTitle => "shortTitle",
+        InputPurpose.PersonName => "personName",
+        InputPurpose.ContactEmail => "contactEmail",
+        InputPurpose.Username => "username",
+        InputPurpose.CurrentPassword => "currentPassword",
+        InputPurpose.NewPassword => "newPassword",
+        InputPurpose.OneTimeCode => "oneTimeCode",
+        InputPurpose.Decimal => "decimal",
+        InputPurpose.Integer => "integer",
+        InputPurpose.Url => "url",
+        InputPurpose.Phone => "phone",
+        InputPurpose.Search => "search",
+    }
+}
+
+/// All closed `InputPurpose` variants in canonical order.
+pub fn all_input_purposes() -> Vec<InputPurpose> {
+    [
+        InputPurpose.FreeText,
+        InputPurpose.ShortTitle,
+        InputPurpose.PersonName,
+        InputPurpose.ContactEmail,
+        InputPurpose.Username,
+        InputPurpose.CurrentPassword,
+        InputPurpose.NewPassword,
+        InputPurpose.OneTimeCode,
+        InputPurpose.Decimal,
+        InputPurpose.Integer,
+        InputPurpose.Url,
+        InputPurpose.Phone,
+        InputPurpose.Search,
+    ]
 }
 
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -180,6 +240,7 @@ pub struct StoreMemberDecl {
     pub kind: StoreMemberKind
     pub name: str
     pub params: Vec<ParamSpec>
+    pub has_parens: bool = false
     pub return_type: Option<str>
     /// Named closed `failure` enum OR inline narrowable failure set (`fails { Offline, Server }`).
     pub failure_types: Vec<str>
@@ -433,6 +494,13 @@ pub enum TransitionEffect {
     }
     Notify { child_flow: str }
     DiscardDraft { draft_name: str, next_state: Option<str> }
+    Update {
+        target_local: str
+        store_name: str
+        operation_name: str
+        args: Vec<ViewCallArg>
+        clear_local: Option<str> = .None
+    }
 }
 
 pub struct FlowTransitionDecl {

@@ -174,6 +174,9 @@ pub fn format_program_map(program: Program) -> str {
                         },
                         TransitionEffect.Notify { child_flow } => { out.push_str("notify "); out.push_str(child_flow) },
                         TransitionEffect.DiscardDraft { draft_name, .. } => { out.push_str("discard "); out.push_str(draft_name) },
+                        TransitionEffect.Update { target_local, store_name, operation_name, .. } => {
+                            out.push_str("update "); out.push_str(target_local); out.push_str(" = "); out.push_str(store_name); out.push_byte(46u8); out.push_str(operation_name)
+                        },
                     }
                     out.push_byte(10u8)
                 }
@@ -254,6 +257,7 @@ pub fn format_symbol_impact(program: Program, symbol: str) -> str {
                         TransitionEffect.Push { child_flow } => { if child_flow == symbol { hit = true } },
                         TransitionEffect.Present { child_flow, .. } => { if child_flow == symbol { hit = true } },
                         TransitionEffect.Call { store_name, .. } => { if store_name == symbol { hit = true } },
+                        TransitionEffect.Update { store_name, .. } => { if store_name == symbol { hit = true } },
                         _ => {},
                     }
                 }

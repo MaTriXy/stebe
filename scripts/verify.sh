@@ -123,6 +123,7 @@ export struct ExpressiveCanvasView: View {
     let step: Int
     let on: Bool
     let rows: [DemoRow]
+    let anchorDate: Date
     @Binding var query: String
     @State private var isHighlighted: Bool = false
     @GestureState private var dragOffset: CGFloat = 0.0
@@ -170,14 +171,13 @@ export struct ExpressiveCanvasView: View {
                     let rect = CGRect(x: 0.0, y: 0.0, width: size.width, height: size.height)
                     context.stroke(Path(rect), with: .color(.blue), lineWidth: 2.0)
                 }
-                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                TimelineView(.periodic(from: anchorDate, by: 1.0)) { context in
                     Text(String(Int(proxy.size.width + context.date.timeIntervalSince1970)))
                 }
                 List {
                     ForEach(rows, id: \.id) { row in
                         Text(row.title)
                     }
-                    .onDelete { _ in }
                 }
             }
             .modifier(CardSurfaceModifier())
@@ -199,7 +199,7 @@ export screenflow HomeTabFlow() {
     local query: String;
     initial state ready;
     at ready {
-        show ExpressiveCanvasView(maybeNote: nil, step: 0, on: true, rows: [], query: $query) {
+        show ExpressiveCanvasView(maybeNote: nil, step: 0, on: true, rows: [], anchorDate: Date(timeIntervalSince1970: 0), query: $query) {
             CloseView -> return;
             CancelView -> return;
         }
@@ -416,8 +416,8 @@ run_check_expect("raw_spacing_float_padding", "examples/syncups",
 
 run_check_expect("ambiguous_list_row_buttons", "examples/syncups",
     lambda d: replace_in(d, "SyncUpsViews.stebe",
-        "Button(SyncUpCopy.removeAction) {\n                            removeAttendee(attendee.id)\n                        }\n                        .buttonStyle(.borderless)",
-        "Button(SyncUpCopy.addAttendeeAction) { addAttendee() }\n                        Button(SyncUpCopy.removeAction) {\n                            removeAttendee(attendee.id)\n                        }"),
+        "Button(SyncUpCopy.removeAction, emit: RemoveAttendee(attendee.id))\n                        .buttonStyle(.borderless)",
+        "Button(SyncUpCopy.addAttendeeAction, emit: AddAttendee)\n                        Button(SyncUpCopy.removeAction, emit: RemoveAttendee(attendee.id))"),
     "E_AMBIGUOUS_LIST_ROW_BUTTONS", also_check_build=True)
 
 run_check_expect("unwired_view_event", "examples/syncups",
@@ -425,7 +425,9 @@ run_check_expect("unwired_view_event", "examples/syncups",
     "E_UNWIRED_EVENT", also_check_build=True)
 
 run_check_expect("raw_string_in_view_helper", "examples/syncups",
-    lambda d: replace_in(d, "SyncUpsViews.stebe", 'newAttendeeName = ""', 'newAttendeeName = "Hardcoded"'),
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "guard startedEpochSeconds > 0 else { return elapsedSeconds }",
+        'let _ = "Hardcoded"\n        guard startedEpochSeconds > 0 else { return elapsedSeconds }'),
     "E_RAW_COPY", also_check_build=True)
 
 run_check_expect("dangling_sample_ref", "examples/syncups",
@@ -479,6 +481,96 @@ run_check_expect("live_world_uses_preview_provider", "examples/syncups",
 run_check_expect("nominal_id_mismatch", "examples/syncups",
     lambda d: replace_in(d, "SyncUpsFlows.stebe", "OpenMeeting(meetingId) -> push SyncUpsTranscriptFlow(meetingId: meetingId);", "OpenMeeting(meetingId) -> push SyncUpsDetailFlow(syncUpId: meetingId);"),
     "E_NOMINAL_ID_MISMATCH", also_check_build=True)
+
+run_check_expect("view_helper_binding_mutation", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "        CancelEdit;\n    }\n    var body: some View {",
+        "        CancelEdit;\n    }\n    func hackTitle() { draftTitle = draftTitle }\n    var body: some View {"),
+    "E_VIEW_SIDE_EFFECT", also_check_build=True)
+
+run_check_expect("view_button_raw_closure_call", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "Button(SyncUpCopy.addAttendeeAction, emit: AddAttendee)",
+        "Button(SyncUpCopy.addAttendeeAction) { hackAction() }"),
+    "E_VIEW_SIDE_EFFECT", also_check_build=True)
+
+run_check_expect("view_id_fabrication", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "guard startedEpochSeconds > 0 else { return elapsedSeconds }",
+        "let _ = Id<Attendee>(rawValue: String(startedEpochSeconds))\n        guard startedEpochSeconds > 0 else { return elapsedSeconds }"),
+    "E_VIEW_SIDE_EFFECT", also_check_build=True)
+
+run_check_expect("timeline_ambient_now", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "TimelineView(.periodic(from: clockAnchorDate, by: 1.0))",
+        "TimelineView(.periodic(from: .now, by: 1.0))"),
+    "E_AMBIENT_SIDE_EFFECT", also_check_build=True)
+
+run_check_expect("raw_system_color_dot", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        ".foregroundStyle(SyncUpDesign.danger)",
+        ".foregroundStyle(.red)"),
+    "E_RAW_COLOR", also_check_build=True)
+
+run_check_expect("wrong_token_category_font", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        ".font(SyncUpDesign.cardHeadline)",
+        ".font(SyncUpDesign.accent)"),
+    "E_RAW_FONT", also_check_build=True)
+
+run_check_expect("wrong_token_category_color", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        ".foregroundStyle(SyncUpDesign.danger)",
+        ".foregroundStyle(SyncUpDesign.m)"),
+    "E_RAW_COLOR", also_check_build=True)
+
+run_check_expect("wrong_token_category_padding", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        ".padding(SyncUpDesign.m)",
+        ".padding(SyncUpDesign.danger)"),
+    "E_RAW_SPACING", also_check_build=True)
+
+run_check_expect("raw_frame_height_literal", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        ".frame(height: SyncUpDesign.progressBarHeight)",
+        ".frame(height: 20)"),
+    "E_RAW_SPACING", also_check_build=True)
+
+run_check_expect("raw_rounded_rect_radius", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "RoundedRectangle(cornerRadius: SyncUpDesign.card)",
+        "RoundedRectangle(cornerRadius: 12)"),
+    "E_RAW_SPACING", also_check_build=True)
+
+run_check_expect("invalid_input_purpose", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "purpose: .shortTitle",
+        "purpose: .email"),
+    "E_MISSING_INPUT_PURPOSE", also_check_build=True)
+
+run_check_expect("invalid_type_style_token", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsDesign.stebe",
+        "type caption caption rank 0;",
+        "type caption bogusStyle rank 0;"),
+    "E_RAW_FONT", also_check_build=True)
+
+run_check_expect("lhs_string_concat", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "Text(attendee.name)",
+        'Text("Hi " + attendee.name)'),
+    "E_STRING_PROSE_ASSEMBLY", also_check_build=True)
+
+run_check_expect("button_title_and_label_closure", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe",
+        "Button(SyncUpCopy.editAction, emit: EditSyncUp)",
+        "Button(SyncUpCopy.editAction, emit: EditSyncUp) {\n                    Text(SyncUpCopy.editAction)\n                }"),
+    "E_PARSE", also_check_build=True)
+
+run_check_expect("wcag_4_5_contrast_floor", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsDesign.stebe",
+        "color secondary #4F5B6B #B8C2D1;",
+        "color secondary #888888 #777777;"),
+    "E_CONTRAST_WCAG", also_check_build=True)
 PY
 
 echo "=== 8. Verify native stdio MCP server & Ring 4 JSON APIs ==="

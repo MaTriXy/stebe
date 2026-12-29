@@ -64,6 +64,18 @@ public final class LiveRemindersStore: RemindersStore {
         Draft(reminder(id: id))
     }
 
+    public func draftCyclingPriority(draft: Draft<ReminderItem>) -> Draft<ReminderItem> {
+        var next = draft
+        switch next.value.priority {
+        case .none: next.value.priority = .low
+        case .low: next.value.priority = .medium
+        case .medium: next.value.priority = .high
+        case .high: next.value.priority = .none
+        }
+        next.isDirty = true
+        return next
+    }
+
     public func reminder(id: Id<ReminderItem>) -> ReminderItem {
         catalog.items.first(where: { $0.id == id }) ?? ReminderItem()
     }
@@ -335,12 +347,12 @@ public final class LiveRemindersStore: RemindersStore {
 
     public func refresh() async throws(RemindersStoreRefreshFailure) {
         if isOffline { throw .offline }
-        catalog = persistence.loadCatalog
+        catalog = persistence.loadCatalog()
     }
 
     public func sync() async throws(ReminderMutationFailure) {
         if isOffline { throw .offline }
-        catalog = persistence.loadCatalog
+        catalog = persistence.loadCatalog()
     }
 }
 
@@ -362,6 +374,7 @@ public final class InMemoryRemindersStore: RemindersStore {
     public func smartListHeader(kind: SmartListKind) -> ReminderList { backing.smartListHeader(kind: kind) }
     public func draftReminder(defaultListId: Id<ReminderList>?) -> Draft<ReminderItem> { backing.draftReminder(defaultListId: defaultListId) }
     public func draftExistingReminder(id: Id<ReminderItem>) -> Draft<ReminderItem> { backing.draftExistingReminder(id: id) }
+    public func draftCyclingPriority(draft: Draft<ReminderItem>) -> Draft<ReminderItem> { backing.draftCyclingPriority(draft: draft) }
     public func reminder(id: Id<ReminderItem>) -> ReminderItem { backing.reminder(id: id) }
     public func hasDueDate(id: Id<ReminderItem>) -> Bool { backing.hasDueDate(id: id) }
     public func dueDateFor(id: Id<ReminderItem>) -> Date { backing.dueDateFor(id: id) }
@@ -410,6 +423,7 @@ public final class OfflineRemindersStore: RemindersStore {
     public func smartListHeader(kind: SmartListKind) -> ReminderList { backing.smartListHeader(kind: kind) }
     public func draftReminder(defaultListId: Id<ReminderList>?) -> Draft<ReminderItem> { backing.draftReminder(defaultListId: defaultListId) }
     public func draftExistingReminder(id: Id<ReminderItem>) -> Draft<ReminderItem> { backing.draftExistingReminder(id: id) }
+    public func draftCyclingPriority(draft: Draft<ReminderItem>) -> Draft<ReminderItem> { backing.draftCyclingPriority(draft: draft) }
     public func reminder(id: Id<ReminderItem>) -> ReminderItem { backing.reminder(id: id) }
     public func hasDueDate(id: Id<ReminderItem>) -> Bool { backing.hasDueDate(id: id) }
     public func dueDateFor(id: Id<ReminderItem>) -> Date { backing.dueDateFor(id: id) }
