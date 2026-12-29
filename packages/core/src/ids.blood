@@ -105,3 +105,13 @@ pub fn LineIndex.line_col(idx: LineIndex, offset: u32) -> LineCol {
     let col = if offset >= line_start { offset - line_start + 1u32 } else { 1u32 }
     LineCol { line: lo.to_u32() + 1u32, column: col }
 }
+
+pub fn LineIndex.offset_of_line(idx: LineIndex, line: u32) -> u32 {
+    if line == 0u32 || idx.line_starts.is_empty() { return 0u32 }
+    let zero_idx = (line - 1u32).to_u64()
+    if zero_idx < idx.line_starts.len() {
+        idx.line_starts[zero_idx]
+    } else {
+        idx.line_starts[idx.line_starts.len() - 1u64]
+    }
+}

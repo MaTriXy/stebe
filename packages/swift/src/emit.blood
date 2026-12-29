@@ -102,15 +102,33 @@ fn lower_emit_action_expr(emit_val: stebe.core.ViewValueExpr) -> ExprIr {
     }
 }
 
-fn lower_view_nodes(view_name: str, nodes: [stebe.core.ViewExpr], mut hole_count: u64) -> Vec<NodeIr> {
+priv struct SourceLocTable {
+    spans: stebe.core.SpanTable
+    file_paths: Vec<str>
+    line_indices: Vec<stebe.core.LineIndex>
+}
+
+fn resolve_span_loc(locs: Option<SourceLocTable>, span_id: stebe.core.SpanId) -> Option<str> {
+    if locs is .Some(tbl) {
+        let sp = tbl.spans.get(span_id)
+        let fidx = sp.file.raw.to_u64()
+        if fidx < tbl.file_paths.len() && fidx < tbl.line_indices.len() {
+            let lc = tbl.line_indices[fidx].line_col(sp.start)
+            return .Some("${tbl.file_paths[fidx]}:${lc.line}")
+        }
+    }
+    .None
+}
+
+fn lower_view_nodes(view_name: str, nodes: [stebe.core.ViewExpr], locs: Option<SourceLocTable>, mut hole_count: u64) -> Vec<NodeIr> {
     let out: Vec<NodeIr> = []
     for node in nodes {
-        out.push(lower_view_node(view_name, node, mut hole_count))
+        out.push(lower_view_node(view_name, node, locs, mut hole_count))
     }
     out
 }
 
-fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u64) -> NodeIr {
+fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<SourceLocTable>, mut hole_count: u64) -> NodeIr {
     match node {
         stebe.core.ViewExpr.Hole { hole, .. } => {
             hole_count = hole_count + 1u64
@@ -120,14 +138,14 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
             NodeIr.If {
                 binding_name: binding_name.clone(),
                 condition: lower_value_expr(condition),
-                then_nodes: lower_view_nodes(view_name, then_branch, mut hole_count),
-                else_nodes: lower_view_nodes(view_name, else_branch, mut hole_count),
+                then_nodes: lower_view_nodes(view_name, then_branch, locs, mut hole_count),
+                else_nodes: lower_view_nodes(view_name, else_branch, locs, mut hole_count),
             }
         },
         stebe.core.ViewExpr.Switch { subject, cases, .. } => {
             let out_cases: Vec<(str, Vec<NodeIr>)> = []
             for c in cases {
-                out_cases.push((c.pattern.clone(), lower_view_nodes(view_name, c.body, mut hole_count)))
+                out_cases.push((c.pattern.clone(), lower_view_nodes(view_name, c.body, locs, mut hole_count)))
             }
             NodeIr.Switch { subject: lower_value_expr(subject), cases: out_cases }
         },
@@ -144,18 +162,18 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                     args: margs,
                     has_parens: m.has_parens,
                     raw_closure: m.raw_closure.clone(),
-                    children: lower_view_nodes(view_name, m.children, mut hole_count),
+                    children: lower_view_nodes(view_name, m.children, locs, mut hole_count),
                 })
             }
             NodeIr.ForEach {
                 collection: lower_value_expr(collection),
                 id_keypath: kp,
                 item_name: item_name.clone(),
-                body: lower_view_nodes(view_name, body, mut hole_count),
+                body: lower_view_nodes(view_name, body, locs, mut hole_count),
                 modifiers: out_mods,
             }
         },
-        stebe.core.ViewExpr.Control { id, name, args, has_parens, emits_event, closure_params, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers, .. } => {
+        stebe.core.ViewExpr.Control { id, name, args, has_parens, emits_event, closure_params, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers, span } => {
             let out_args: Vec<ArgIr> = []
             let emit_expr: Option<ExprIr> = .None
             let purpose_expr: Option<ExprIr> = .None
@@ -207,14 +225,14 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                     args: margs,
                     has_parens: m.has_parens,
                     raw_closure: m.raw_closure.clone(),
-                    children: lower_view_nodes(view_name, m.children, mut hole_count),
+                    children: lower_view_nodes(view_name, m.children, locs, mut hole_count),
                 })
             }
             let out_extra_closures: Vec<NamedNodeClosureIr> = []
             for ec in extra_closures {
                 out_extra_closures.push(NamedNodeClosureIr {
                     label: ec.label.clone(),
-                    children: lower_view_nodes(view_name, ec.children, mut hole_count),
+                    children: lower_view_nodes(view_name, ec.children, locs, mut hole_count),
                 })
             }
             let out_forwards: Vec<EventForwardIr> = []
@@ -230,13 +248,14 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
             let sem_id = "${view_name}.${name}#${id.raw}"
             NodeIr.Call {
                 semantic_id: .Some(sem_id),
+                source_loc: resolve_span_loc(locs, span),
                 name: name.clone(),
                 args: out_args,
                 has_parens: has_parens,
                 closure_params: closure_params.clone(),
                 raw_closure_body: raw_closure_body.clone(),
                 raw_action_body: raw_action_body.clone(),
-                children: lower_view_nodes(view_name, children, mut hole_count),
+                children: lower_view_nodes(view_name, children, locs, mut hole_count),
                 extra_closures: out_extra_closures,
                 event_forwards: out_forwards,
                 modifiers: out_mods,
@@ -427,6 +446,10 @@ fn extract_emitted_event_ir(ev: stebe.core.EmittedEventDecl) -> EmittedEventIr {
 
 /// Lower one Stebe ModuleHir into a typed FileIr.
 pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) -> FileIr {
+    lower_module_to_swift_ir_with_locs(m, .None, mut hole_count)
+}
+
+priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option<SourceLocTable>, mut hole_count: u64) -> FileIr {
     let tokens: Vec<TokenIr> = []
     for ds in m.design_systems {
         for e in ds.entries {
@@ -505,11 +528,12 @@ pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) ->
         }
         let emits: Vec<EmittedEventIr> = []
         for ev in v.emits { emits.push(extract_emitted_event_ir(ev)) }
-        let body = lower_view_nodes(v.name, v.body, mut hole_count)
+        let body = lower_view_nodes(v.name, v.body, locs, mut hole_count)
         views.push(ViewStructIr {
             name: v.name.clone(),
             conformance: v.conformance,
             doc: v.doc.clone(),
+            source_loc: resolve_span_loc(locs, v.span),
             properties: props,
             local_states: local_states,
             raw_members: raw_members,
@@ -592,6 +616,7 @@ pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) ->
         }
         machines.push(MachineIr {
             name: sf.name.clone(),
+            source_loc: resolve_span_loc(locs, sf.span),
             params: mparams,
             states: states,
             locals: locals,
@@ -1938,7 +1963,13 @@ fn render_swift_node(
                 out.push_byte(10u8)
             }
         },
-        NodeIr.Call { semantic_id, name, args, has_parens, closure_params, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers } => {
+        NodeIr.Call { semantic_id, source_loc, name, args, has_parens, closure_params, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers } => {
+            if source_loc is .Some(sloc) {
+                push_swift_indent(mut out, depth)
+                out.push_str("// @stebe-source ")
+                out.push_str(sloc)
+                out.push_byte(10u8)
+            }
             let child_sig_opt = find_view_sig_by_name(view_sigs, name)
             let is_reusable_view = child_sig_opt.is_some()
             let handled_button = false
@@ -2601,6 +2632,11 @@ fn render_views(file: FileIr, mut out: std.bytes.Bytes) {
         own
     }
     for v in file.views {
+        if v.source_loc is .Some(sloc) {
+            out.push_str("// @stebe-source ")
+            out.push_str(sloc)
+            out.push_byte(10u8)
+        }
         if v.doc is .Some(d) {
             out.push_str("/// ")
             out.push_str(d)
@@ -5416,8 +5452,13 @@ pub fn emit_verified_program(
     copy_json.push_str("{\"schema_version\":1,\"decks\":{")
     let first_deck = true
 
+    let loc_table: Option<SourceLocTable> = .Some(SourceLocTable {
+        spans: program.spans.clone(),
+        file_paths: program.file_paths.clone(),
+        line_indices: program.line_indices.clone(),
+    })
     for m in program.modules {
-        let ir = lower_module_to_swift_ir(m, mut hole_count)
+        let ir = lower_module_to_swift_ir_with_locs(m, loc_table, mut hole_count)
         ir.view_signatures = all_sigs.clone()
         ir.known_copy_decks = all_copy_decks.clone()
         ir.token_owners = all_token_owners.clone()

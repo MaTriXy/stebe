@@ -11,7 +11,9 @@ public final class LiveFieldTaskStore: FieldTaskStore {
         self.tasks = initial
     }
 
-    public func refresh() async throws(FieldTaskStoreRefreshFailure) {}
+    public func refresh() async throws(FieldTaskStoreRefreshFailure) {
+        tasks = tasks.sorted { $0.id.rawValue < $1.id.rawValue }
+    }
 
     public func saveTask(draft: Draft<FieldTask>) async throws(SaveTaskFailure) {
         var next = draft.value

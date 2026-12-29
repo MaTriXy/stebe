@@ -523,6 +523,69 @@ test "appworld preview inheriting live is rejected, appworld edits change semant
     assert bad_alert.diagnostics.contains_code(DiagnosticCode.ParseError)
 }
 
+test "anti-slop checks catch view contrast, String wrapper, field concat, Canvas literal, pipe cramming, nested Button, small button frame, unlabelled icon Button, bad SF Symbol, and store stubs" {
+    let bad_src = std.text.join([
+        "module AntiSlopDemo;",
+        "export designsystem BadDesign {",
+        "    surface lightCard #FFFFFF #121212;",
+        "    color darkInk #1A1A1A #F5F5F5;",
+        "    color darkCard #222222 #EAEAEA;",
+        "    space tiny 12;",
+        "    icon broken \"Not A Valid Symbol!\";",
+        "    icon ok \"plus\";",
+        "}",
+        "export copydeck BadCopy {",
+        "    crammed(a: String, b: String) = \"{a} | {b}\";",
+        "    ok = \"OK\";",
+        "}",
+        "export struct BadView: View {",
+        "    let a: String",
+        "    let b: String",
+        "    emits { Tap; Inner; IconOnly; Small; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Text(String(\"sneaky\"))",
+        "            Text(a + b)",
+        "            Text(BadCopy.ok)",
+        "                .foregroundStyle(BadDesign.darkInk)",
+        "                .background(BadDesign.darkCard)",
+        "            Canvas { ctx, _ in ctx.draw(Text(\"Canvas text\")) }",
+        "            Button(emit: Tap) {",
+        "                Button(BadCopy.ok, emit: Inner)",
+        "            }",
+        "            Button(emit: IconOnly) {",
+        "                Image(systemName: BadDesign.ok)",
+        "            }",
+        "            Button(BadCopy.ok, emit: Small)",
+        "                .frame(height: BadDesign.tiny)",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out = compile_program([SourceFileInput { path: "AntiSlopDemo.stebe", source: bad_src }])
+    assert out.diagnostics.contains_code(DiagnosticCode.RawIconLiteral)
+    assert out.diagnostics.contains_code(DiagnosticCode.MetadataCramming)
+    assert out.diagnostics.contains_code(DiagnosticCode.RawCopyLiteral)
+    assert out.diagnostics.contains_code(DiagnosticCode.StringProseAssembly)
+    assert out.diagnostics.contains_code(DiagnosticCode.ContrastBelowWcag)
+    assert out.diagnostics.contains_code(DiagnosticCode.AmbiguousListRowButtons)
+    assert out.diagnostics.contains_code(DiagnosticCode.MissingAccessibilityLabel)
+    assert out.diagnostics.contains_code(DiagnosticCode.HitTargetBelowMinimum)
+
+    // Store stubs (empty body + fatalError) must be rejected with EmptyAdapterBody
+    let stub_sink = DiagnosticSink.new()
+    check_swift_boundary_file(
+        FileId { raw: 0u32 },
+        "BadStore.swift",
+        "public final class BadStore { public func load() async {} public func save() { fatalError(\"TODO\") } }",
+        false,
+        mut stub_sink,
+    )
+    assert stub_sink.contains_code(DiagnosticCode.EmptyAdapterBody)
+    assert stub_sink.items.len() == 2u64
+}
+
 /// Benchmark pure compilation of the canonical FieldTasks module.
 pub fn bench_compile_field_tasks(mut b: std.perf.Bencher) -> u64 {
     let src = sample_valid_source()

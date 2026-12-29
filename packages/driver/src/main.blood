@@ -171,11 +171,12 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
             }
             let tc = stebe.swift.typecheck_swift_sources(swift_paths, stebe.swift.TypecheckConfig.ios_simulator("StebeCheck"))
             if !tc.succeeded {
-                swift_err = .Some(tc.stderr.clone())
+                let (mapped_err, err_span) = remap_swiftc_stderr_to_stebe(tc.stderr, out.program)
+                swift_err = .Some(mapped_err.clone())
                 all.push(
                     stebe.core.DiagnosticCode.SwiftBoundaryViolation,
-                    stebe.core.SourceSpan { file: stebe.core.FileId { raw: 0u32 }, start: 0u32, end: 0u32 },
-                    "iOS 27 Simulator Swift typecheck failed:\n${tc.stderr.trim()}",
+                    err_span,
+                    "iOS 27 Simulator Swift typecheck failed:\n${mapped_err.trim()}",
                 )
             }
         }
@@ -194,6 +195,101 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
     }
     let _ = swift_err
     if all.has_errors() { 1u8 } else { 0u8 }
+}
+
+priv fn parse_u32_digits(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let bytes: [u8] = s
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn lookup_stebe_marker(swift_path: str, swift_line: u32) -> Option<(str, u32)> needs { std.sys.Fs } {
+    if swift_line == 0u32 { return .None }
+    let content_opt: Option<str> = try std.sys.Fs.read_text(swift_path)
+    let content = match content_opt {
+        .Some(text) => text,
+        .None => return .None,
+    }
+    let lines = std.text.split(content, "\n")
+    let idx = if swift_line.to_u64() <= lines.len() { swift_line.to_u64() - 1u64 } else if !lines.is_empty() { lines.len() - 1u64 } else { return .None }
+    let prefix = "// @stebe-source "
+    while true {
+        let trimmed = lines[idx].trim()
+        if trimmed.starts_with(prefix) {
+            let loc = trimmed[prefix.len()..trimmed.len()].trim()
+            let last_colon: Option<u64> = .None
+            let bytes: [u8] = loc
+            let bi: u64 = 0u64
+            while bi < bytes.len() {
+                if bytes[bi] == 58u8 { last_colon = .Some(bi) }
+                bi = bi + 1u64
+            }
+            if last_colon is .Some(ci) && ci + 1u64 < loc.len() {
+                let spath = loc[0..ci].clone()
+                if parse_u32_digits(loc[ci + 1u64..loc.len()]) is .Some(sline) {
+                    return .Some((spath, sline))
+                }
+            }
+        }
+        if idx == 0u64 { break }
+        idx = idx - 1u64
+    }
+    .None
+}
+
+priv fn remap_swiftc_stderr_to_stebe(
+    stderr: str,
+    program: stebe.core.Program,
+) -> (str, stebe.core.SourceSpan) needs { std.sys.Fs } {
+    let default_span = stebe.core.SourceSpan { file: stebe.core.FileId { raw: 0u32 }, start: 0u32, end: 0u32 }
+    let mapped_span = default_span
+    let found_span = false
+    let out_lines: Vec<str> = []
+    let lines = std.text.split(stderr, "\n")
+    for line in lines {
+        let rewritten = line.clone()
+        let swift_pos = try line.find(".swift:")
+        if swift_pos is .Ok(si) {
+            let swift_path = line[0..si + 6u64].clone()
+            let after_swift = line[si + 7u64..line.len()].clone()
+            let c1 = try after_swift.find(":")
+            if c1 is .Ok(c1_idx) {
+                if parse_u32_digits(after_swift[0..c1_idx]) is .Some(sline) {
+                    let rest_after_line = after_swift[c1_idx + 1u64..after_swift.len()].clone()
+                    let msg_part = rest_after_line.clone()
+                    if (try rest_after_line.find(": ")) is .Ok(mi) {
+                        msg_part = rest_after_line[mi + 2u64..rest_after_line.len()].clone()
+                    }
+                    if lookup_stebe_marker(swift_path, sline) is .Some(pair) {
+                        let (stebe_path, stebe_line) = pair
+                        rewritten = "${stebe_path}:${stebe_line}: ${msg_part} (Swift: ${swift_path}:${sline})"
+                        if !found_span {
+                            let fi: u64 = 0u64
+                            while fi < program.file_paths.len() {
+                                if program.file_paths[fi] == stebe_path && fi < program.line_indices.len() {
+                                    let off = program.line_indices[fi].offset_of_line(stebe_line)
+                                    mapped_span = stebe.core.SourceSpan { file: stebe.core.FileId { raw: fi.to_u32() }, start: off, end: off + 1u32 }
+                                    found_span = true
+                                    break
+                                }
+                                fi = fi + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out_lines.push(rewritten)
+    }
+    (std.text.join(out_lines, "\n"), mapped_span)
 }
 
 fn verdict_label(v: stebe.verify.ProofVerdict) -> str {
@@ -322,7 +418,8 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     if do_typecheck_only {
         let tc = stebe.swift.typecheck_swift_sources(swift_paths, stebe.swift.TypecheckConfig.ios_simulator("StebeApp"))
         if !tc.succeeded {
-            std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${tc.stderr}")
+            let (mapped_err, _) = remap_swiftc_stderr_to_stebe(tc.stderr, out.program)
+            std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${mapped_err}")
             return 1u8
         }
         let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, "", false)
@@ -345,14 +442,16 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         )
         let built = stebe.swift.build_ios_sim_app(req)
         if !built.succeeded {
-            std.sys.Stdio.eprintln("error: iOS Simulator .app build failed (${built.elapsed_ms}ms):\n${built.stderr}")
+            let (mapped_err, _) = remap_swiftc_stderr_to_stebe(built.stderr, out.program)
+            std.sys.Stdio.eprintln("error: iOS Simulator .app build failed (${built.elapsed_ms}ms):\n${mapped_err}")
             return 1u8
         }
         std.sys.Stdio.write_out("ok: built ${built.app_path} (${built.elapsed_ms}ms)\n")?
     } else {
         let tc = stebe.swift.typecheck_swift_sources(swift_paths, stebe.swift.TypecheckConfig.ios_simulator(app_name))
         if !tc.succeeded {
-            std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${tc.stderr}")
+            let (mapped_err, _) = remap_swiftc_stderr_to_stebe(tc.stderr, out.program)
+            std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${mapped_err}")
             return 1u8
         }
     }

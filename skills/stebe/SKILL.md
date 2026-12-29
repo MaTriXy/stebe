@@ -59,4 +59,4 @@ Commands:
 - Missing contracts become explicit typed holes: `?copy(...)`, `?token(...)`, `?state(...)`, `?effect(...)`, `?nav(...)`, `?view(...)`.
 - `stebe check --json` lists every remaining hole with a concrete fix; `stebe build` passes once 0 holes remain.
 
-Registered diagnostic codes: **64** (see `docs/ERROR_CODES.md`).
+Registered diagnostic codes: **65** (see `docs/ERROR_CODES.md`).

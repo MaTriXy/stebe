@@ -195,6 +195,7 @@ priv struct SymbolTables {
     copy_templates: Map<str, str>
     design_tokens: Map<str, Set<str>>
     design_token_categories: Map<str, TokenCategory>
+    design_token_entries: Map<str, DesignTokenEntry>
     view_styles: Set<str>
     proto_fields: Map<str, Set<str>>
     views: Map<str, ViewDecl>
@@ -372,6 +373,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
     let copy_templates = Map.new<str, str>()
     let design_tokens = Map.new<str, Set<str>>()
     let design_token_categories = Map.new<str, TokenCategory>()
+    let design_token_entries = Map.new<str, DesignTokenEntry>()
     let design_systems = Map.new<str, DesignSystemDecl>()
     let view_styles = Set.new<str>()
     let proto_fields = build_proto_field_table(schemas)
@@ -387,6 +389,15 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
                 if !keys.insert(ce.key.clone()) {
                     sink.push(DiagnosticCode.DuplicateSymbol, spans.get(ce.span), "Duplicate copy key `${ce.key}` in `copydeck ${cd.name}`.")
                 }
+                if template_crams_metadata(ce.template)
+                    || (if ce.plural_one is .Some(p1) { template_crams_metadata(p1) } else { false })
+                    || (if ce.plural_other is .Some(p2) { template_crams_metadata(p2) } else { false }) {
+                    sink.push(
+                        DiagnosticCode.MetadataCramming,
+                        spans.get(ce.span),
+                        "Copy key `${cd.name}.${ce.key}` crams multiple metadata fields with a separator (`·`, `•`, `|`, `-`, `/`); render structured fields with distinct typography and spacing in SwiftUI.",
+                    )
+                }
                 copy_templates.insert("${cd.name}.${ce.key}", ce.template.clone())
             }
             copy_decks.insert(cd.name.clone(), keys)
@@ -396,7 +407,9 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             let names = Set.new<str>()
             for te in ds.entries {
                 let _ = names.insert(te.name.clone())
-                design_token_categories.insert("${ds.name}.${te.name}", te.category)
+                let fkey = "${ds.name}.${te.name}"
+                design_token_categories.insert(fkey.clone(), te.category)
+                design_token_entries.insert(fkey, te.clone())
             }
             design_tokens.insert(ds.name.clone(), names)
             design_systems.insert(ds.name.clone(), ds.clone())
@@ -498,6 +511,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             copy_templates: copy_templates.clone(),
             design_tokens: design_tokens.clone(),
             design_token_categories: design_token_categories.clone(),
+            design_token_entries: design_token_entries.clone(),
             view_styles: view_styles.clone(),
             proto_fields: proto_fields.clone(),
             views: views.clone(),
@@ -672,7 +686,75 @@ priv struct TypeStyleInfo {
     span: SpanId
 }
 
-fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: DiagnosticSink) {
+priv fn template_crams_metadata(tmpl: str) -> bool {
+    if tmpl.contains("·") || tmpl.contains("•") { return true }
+    if tmpl.contains("} | {") || tmpl.contains("} - {") || tmpl.contains("} / {")
+        || tmpl.contains("} — {") || tmpl.contains("} – {") {
+        return true
+    }
+    false
+}
+
+priv fn is_valid_sf_symbol_name(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let s = if trimmed.len() >= 2u64 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        trimmed[1..trimmed.len() - 1u64].clone()
+    } else {
+        trimmed
+    }
+    if s.is_empty() { return false }
+    let bytes: [u8] = s
+    if bytes[0] == 46u8 || bytes[bytes.len() - 1u64] == 46u8 { return false }
+    let prev_dot = false
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8
+        if !ok { return false }
+        if b == 46u8 && prev_dot { return false }
+        prev_dot = b == 46u8
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn nodes_contain_accessible_text(nodes: [ViewExpr]) -> bool {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { name, children, extra_closures, .. } => {
+                if name == "Text" || name == "Label" { return true }
+                if nodes_contain_accessible_text(children) { return true }
+                for ec in extra_closures {
+                    if nodes_contain_accessible_text(ec.children) { return true }
+                }
+            },
+            ViewExpr.If { then_branch, else_branch, .. } => {
+                if nodes_contain_accessible_text(then_branch) || nodes_contain_accessible_text(else_branch) {
+                    return true
+                }
+            },
+            ViewExpr.Switch { cases, .. } => {
+                for c in cases {
+                    if nodes_contain_accessible_text(c.body) { return true }
+                }
+            },
+            ViewExpr.ForEach { body, .. } => {
+                if nodes_contain_accessible_text(body) { return true }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn extract_member_token_key(expr: ViewValueExpr) -> Option<str> {
+    if expr is ViewValueExpr.MemberPath { segments, .. } && segments.len() == 2u64 {
+        return .Some("${segments[0]}.${segments[1]}")
+    }
+    .None
+}
+
+priv fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: DiagnosticSink) {
     let seen = Set.new<TokenNameKey>()
     let type_infos: Vec<TypeStyleInfo> = []
     // Collect ALL declared light/dark surfaces for real WCAG AA 4.5:1 contrast checking (fallback to #FFFFFF / #000000)
@@ -702,6 +784,15 @@ fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: Diagnost
                     DiagnosticCode.RawFontLiteral,
                     spans.get(e.span),
                     "Unknown Apple Dynamic Type style `${e.primary_value}` in `type ${e.name}`; use largeTitle, title, title2, title3, headline, subheadline, body, callout, footnote, caption, or caption2.",
+                )
+            }
+        }
+        if e.category == TokenCategory.Icon {
+            if !is_valid_sf_symbol_name(e.primary_value) {
+                sink.push(
+                    DiagnosticCode.RawIconLiteral,
+                    spans.get(e.span),
+                    "Invalid SF Symbol name `${e.primary_value}` in `icon ${e.name}`; use a valid lowercase dotted SF Symbol identifier (e.g. `\"plus.circle.fill\"`).",
                 )
             }
         }
@@ -920,7 +1011,7 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
         let sp = spans.get(rm.span)
         check_pure_swift_drawing_snippet(sp.file, sp.start, rm.raw_swift, v.name, helper_mode, binding_names, state_names, mut sink)
     }
-    check_view_expr_list(v.body, is_drawing, false, v.name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+    check_view_expr_list(v.body, is_drawing, false, false, v.name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
     check_list_row_buttons(v.body, false, v.name, spans, mut sink)
 
     let sum = summarize_view_body(v.body)
@@ -960,6 +1051,7 @@ priv fn check_view_expr_list(
     nodes: [ViewExpr],
     is_drawing: bool,
     in_dead_branch: bool,
+    in_button: bool,
     owner_view_name: str,
     owner_emits: Set<str>,
     syms: SymbolTables,
@@ -970,7 +1062,7 @@ priv fn check_view_expr_list(
     mut sink: DiagnosticSink,
 ) {
     for node in nodes {
-        check_view_expr_node(node, is_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+        check_view_expr_node(node, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
     }
 }
 
@@ -1120,6 +1212,17 @@ fn check_value_refs(
             }
         },
         ViewValueExpr.Call { callee, args, span } => {
+            if callee.len() == 1u64 && callee[0] == "String" {
+                for a in args {
+                    if a.value is ViewValueExpr.StringLit { span: vspan, .. } {
+                        sink.push(
+                            DiagnosticCode.RawCopyLiteral,
+                            spans.get(vspan),
+                            "Raw string wrapped in `String(\"...\")` inside `${owner_view_name}`; move user-facing text into a `copydeck`.",
+                        )
+                    }
+                }
+            }
             if callee.len() == 2u64 {
                 let owner = callee[0]
                 let member = callee[1]
@@ -1220,6 +1323,7 @@ priv fn check_view_expr_node(
     node: ViewExpr,
     is_drawing: bool,
     in_dead_branch: bool,
+    in_button: bool,
     owner_view_name: str,
     owner_emits: Set<str>,
     syms: SymbolTables,
@@ -1254,7 +1358,7 @@ priv fn check_view_expr_node(
                     inner_vars.insert(item_name.clone(), unwrap_proto_element_type(cty))
                 }
             }
-            check_view_expr_list(body, is_drawing, in_dead_branch, owner_view_name, owner_emits, syms, inner_vars, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(body, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, inner_vars, binding_names, state_names, spans, mut sink)
             for m in modifiers {
                 let cls = classify_sdk_modifier(m.name)
                 match cls {
@@ -1293,7 +1397,7 @@ priv fn check_view_expr_node(
                     let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, is_drawing, in_dead_branch, owner_view_name, owner_emits, syms, inner_vars, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, inner_vars, binding_names, state_names, spans, mut sink)
             }
         },
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
@@ -1302,17 +1406,24 @@ priv fn check_view_expr_node(
             let cb = eval_const_bool(condition)
             let then_dead = in_dead_branch || cb == .Some(false)
             let else_dead = in_dead_branch || cb == .Some(true)
-            check_view_expr_list(then_branch, is_drawing, then_dead, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
-            check_view_expr_list(else_branch, is_drawing, else_dead, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(then_branch, is_drawing, then_dead, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(else_branch, is_drawing, else_dead, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
         },
         ViewExpr.Switch { subject, cases, .. } => {
             check_value_holes_only(subject, spans, mut sink)
             check_value_refs(subject, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             for c in cases {
-                check_view_expr_list(c.body, is_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(c.body, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
         ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers, span, .. } => {
+            if in_button && name == "Button" {
+                sink.push(
+                    DiagnosticCode.AmbiguousListRowButtons,
+                    spans.get(span),
+                    "Nested `Button` inside another `Button` in `${owner_view_name}` is invalid in SwiftUI; separate sibling controls cleanly.",
+                )
+            }
             if emits_event is .Some(ev) {
                 if !owner_emits.contains(ev) {
                     sink.push(
@@ -1516,7 +1627,7 @@ priv fn check_view_expr_node(
                 check_pure_swift_drawing_snippet(sp.file, sp.start, raw_act, name, SnippetCheckMode.ViewAction, binding_names, state_names, mut sink)
             }
             // Text overflow is checked honestly against rendered font widths by optical redline and proto `max_len`.
-            // Check raw copy / string prose assembly on Text & copy-bearing controls
+            // Check raw copy / string prose assembly (including field `+` concatenation) on Text & copy-bearing controls
             if name == "Text" || control_requires_copy_first_arg(name) {
                 if args.len() > 0u64 {
                     match args[0].value {
@@ -1532,6 +1643,15 @@ priv fn check_view_expr_node(
                                     DiagnosticCode.RawCopyLiteral,
                                     spans.get(vspan),
                                     "Raw string literal in `${name}`; move user-facing text into a `copydeck`.",
+                                )
+                            }
+                        },
+                        ViewValueExpr.Binary { op, span: vspan, .. } => {
+                            if op == BinaryOp.Add {
+                                sink.push(
+                                    DiagnosticCode.StringProseAssembly,
+                                    spans.get(vspan),
+                                    "String concatenation (`+`) inside `${name}`; use a parameterised `copydeck` template or separate layout views.",
                                 )
                             }
                         },
@@ -1606,8 +1726,86 @@ priv fn check_view_expr_node(
                 }
             }
 
+            // Check icon-only Button accessibility label and view-level (foregroundStyle, background) WCAG contrast + <44pt button frame
+            let fg_token_key: Option<str> = .None
+            let bg_token_key: Option<str> = .None
+            let has_a11y_label = false
+            for m in modifiers {
+                if m.name == "accessibilityLabel" { has_a11y_label = true }
+                if (m.name == "foregroundStyle" || m.name == "foregroundColor") && !m.args.is_empty() {
+                    if extract_member_token_key(m.args[0].value) is .Some(tk) { fg_token_key = .Some(tk) }
+                }
+                if m.name == "background" {
+                    if !m.args.is_empty() {
+                        if extract_member_token_key(m.args[0].value) is .Some(tk) { bg_token_key = .Some(tk) }
+                    } else if m.children.len() == 1u64 {
+                        if m.children[0] is ViewExpr.Control { modifiers: bg_mods, .. } {
+                            for bm in bg_mods {
+                                if bm.name == "fill" && !bm.args.is_empty() {
+                                    if extract_member_token_key(bm.args[0].value) is .Some(tk) { bg_token_key = .Some(tk) }
+                                }
+                            }
+                        }
+                    }
+                }
+                if name == "Button" && m.name == "frame" {
+                    for ma in m.args {
+                        if ma.label is .Some(flbl) {
+                            if flbl == "width" || flbl == "height" || flbl == "minWidth" || flbl == "minHeight" {
+                                if extract_member_token_key(ma.value) is .Some(ftk) {
+                                    if syms.design_token_entries.lookup(ftk) is .Some(te) {
+                                        if te.numeric_value is .Some(nv) && nv < 44i64 {
+                                            sink.push(
+                                                DiagnosticCode.HitTargetBelowMinimum,
+                                                spans.get(ma.span),
+                                                "`Button` frame `${flbl}: ${ftk}` is ${nv} pt; Apple minimum interactive hit target is 44 pt.",
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if fg_token_key is .Some(fg_k) && bg_token_key is .Some(bg_k) {
+                if syms.design_token_entries.lookup(fg_k.clone()) is .Some(fg_e) {
+                    if syms.design_token_entries.lookup(bg_k.clone()) is .Some(bg_e) {
+                        if fg_e.primary_value.starts_with("#") && bg_e.primary_value.starts_with("#") {
+                            if wcag_contrast_ratio_x100(fg_e.primary_value, bg_e.primary_value) is .Some(rl) && rl < 450u64 {
+                                sink.push(
+                                    DiagnosticCode.ContrastBelowWcag,
+                                    spans.get(span),
+                                    "Light mode view in `${owner_view_name}` pairs `${fg_k}` (${fg_e.primary_value}) on `${bg_k}` (${bg_e.primary_value}) below WCAG 4.5:1.",
+                                )
+                            }
+                        }
+                        if fg_e.dark_value is .Some(fg_d) && bg_e.dark_value is .Some(bg_d) {
+                            if wcag_contrast_ratio_x100(fg_d, bg_d) is .Some(rd) && rd < 450u64 {
+                                sink.push(
+                                    DiagnosticCode.ContrastBelowWcag,
+                                    spans.get(span),
+                                    "Dark mode view in `${owner_view_name}` pairs `${fg_k}` (${fg_d}) on `${bg_k}` (${bg_d}) below WCAG 4.5:1.",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if name == "Button" && !has_a11y_label {
+                let has_pos_title = !args.is_empty() && args[0].label.is_none()
+                if !has_pos_title && !children.is_empty() && !nodes_contain_accessible_text(children) {
+                    sink.push(
+                        DiagnosticCode.MissingAccessibilityLabel,
+                        spans.get(span),
+                        "Icon-only `Button` in `${owner_view_name}` lacks `.accessibilityLabel(...)` from a typed `copydeck`.",
+                    )
+                }
+            }
+
             // Check modifiers against SDK semantic classifier + iOS 27 deprecations + dual numeric domains + category-typed tokens
             let child_drawing = is_drawing || name == "Canvas"
+            let child_in_button = in_button || name == "Button"
             for m in modifiers {
                 let depr = sdk_modifier_deprecation(m.name)
                 if !depr.is_empty() {
@@ -1767,12 +1965,12 @@ priv fn check_view_expr_node(
                     let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, child_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, child_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             }
 
-            check_view_expr_list(children, child_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(children, child_drawing, in_dead_branch, child_in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             for ec in extra_closures {
-                check_view_expr_list(ec.children, child_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(ec.children, child_drawing, in_dead_branch, child_in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
     }
@@ -2028,6 +2226,17 @@ fn check_flow_value_expr(
             }
         },
         ViewValueExpr.Call { callee, args, span } => {
+            if callee.len() == 1u64 && callee[0] == "String" {
+                for a in args {
+                    if a.value is ViewValueExpr.StringLit { span: vspan, .. } {
+                        sink.push(
+                            DiagnosticCode.RawCopyLiteral,
+                            spans.get(vspan),
+                            "Raw string wrapped in `String(\"...\")` inside `${sf.name}`; move user-facing text into a `copydeck`.",
+                        )
+                    }
+                }
+            }
             if callee.len() == 2u64 {
                 let owner = callee[0]
                 let mem_name = callee[1]

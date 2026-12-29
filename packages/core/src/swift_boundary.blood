@@ -201,10 +201,13 @@ fn swift_is_empty_stub_func(ts: [SwiftTok], start: u64) -> bool {
     let body: Vec<str> = []
     while i < ts.len() && ts[i].text != "}" {
         if ts[i].text != ";" { body.push(ts[i].text.clone()) }
-        if body.len() > 4u64 { return false }
+        if body.len() > 8u64 { return false }
         i = i + 1u64
     }
     if i >= ts.len() { return false }
+    if body.len() >= 3u64 && (body[0] == "fatalError" || body[0] == "preconditionFailure" || body[0] == "assertionFailure") && body[1] == "(" {
+        return true
+    }
     if body.len() == 3u64 && body[0] == "_" && body[1] == "=" { return true }
     let joined = std.text.join(body, " ")
     joined == "" || joined == "return" || joined == "( )" || joined == "return ( )" || joined == "_ = ( )"
@@ -307,12 +310,13 @@ pub fn check_swift_boundary_file(
                 || word == "extension" || word == "protocol" {
                 check_swift_inheritance(file, path, ts, i, mut sink)
             }
-            if is_adapter && word == "func" && swift_is_empty_stub_func(ts, i) {
+            if word == "func" && swift_is_empty_stub_func(ts, i) {
                 let fname = if i + 1u64 < ts.len() { ts[i + 1u64].text } else { "" }
+                let role_label = if is_adapter { "Live adapter" } else { "Domain store" }
                 sink.push(
                     DiagnosticCode.EmptyAdapterBody,
                     sp,
-                    "Live adapter method `${fname}` in `${path}` has an empty or no-op stub body.",
+                    "${role_label} method `${fname}` in `${path}` has an empty, no-op, or fatalError stub body.",
                 )
             }
         }
@@ -523,12 +527,15 @@ pub fn check_pure_swift_drawing_snippet(
                 }
             }
         }
-        if forbid_user_strings && tok.is_string && !tok.literal.is_empty() {
-            sink.push(
-                DiagnosticCode.RawCopyLiteral,
-                sp,
-                "Helper inside view `${owner_name}` contains raw string literal \"${tok.literal}\"; move user-facing text into a `copydeck`.",
-            )
+        if tok.is_string && !tok.literal.is_empty() {
+            let is_canvas_text_lit = i >= 2u64 && ts[i - 1u64].text == "(" && ts[i - 2u64].text == "Text"
+            if forbid_user_strings || is_canvas_text_lit {
+                sink.push(
+                    DiagnosticCode.RawCopyLiteral,
+                    sp,
+                    "Raw string literal \"${tok.literal}\" inside `${owner_name}`; move user-facing text into a `copydeck`.",
+                )
+            }
         }
         i = i + 1u64
     }
