@@ -11,6 +11,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
     private let speech: any SpeechRecognizer
     private let settings: any SystemSettings
     private var catalog: SyncUpsData
+    private var loadFailedDueToCorruption: Bool = false
     private var speakerIndices: [Id<SyncUp>: Int] = [:]
     private var startedEpochBySyncUp: [Id<SyncUp>: Int] = [:]
     private var nextIdSequence: Int = 1
@@ -128,13 +129,21 @@ public final class LiveSyncUpsStore: SyncUpsStore {
     }
 
     public func load() async throws(SyncUpLoadFailure) {
-        catalog = try await persistence.loadCatalog()
+        do {
+            catalog = try await persistence.loadCatalog()
+            loadFailedDueToCorruption = false
+        } catch {
+            loadFailedDueToCorruption = true
+            throw error
+        }
     }
 
     public func refresh() async throws(SyncUpsStoreRefreshFailure) {
         do {
             catalog = try await persistence.loadCatalog()
+            loadFailedDueToCorruption = false
         } catch {
+            loadFailedDueToCorruption = true
             switch error {
             case .unreadable: throw .offline
             case .corruptFile: throw .timeout
@@ -178,6 +187,9 @@ public final class LiveSyncUpsStore: SyncUpsStore {
     }
 
     public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) {
+        if loadFailedDueToCorruption {
+            throw .writeFailed
+        }
         var proposed = draft.value
         let trimmed = proposed.title.trimmingCharacters(in: .whitespacesAndNewlines)
         proposed.title = trimmed

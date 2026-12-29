@@ -454,8 +454,79 @@ pub struct IosSimAppResult {
     pub source_count: u64
 }
 
-priv fn ios_sim_info_plist(module_name: str, bundle_identifier: str, deployment_target: str) -> str {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleExecutable</key><string>${module_name}</string>\n<key>CFBundleIdentifier</key><string>${bundle_identifier}</string>\n<key>CFBundleName</key><string>${module_name}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n<key>CFBundleShortVersionString</key><string>1.0</string>\n<key>MinimumOSVersion</key><string>${deployment_target}</string>\n<key>UIDeviceFamily</key><array><integer>1</integer></array>\n<key>UILaunchScreen</key><dict/>\n<key>UIApplicationSceneManifest</key><dict>\n<key>UIApplicationSupportsMultipleScenes</key><false/>\n</dict>\n</dict></plist>\n"
+priv fn append_plist_usage_entry(mut xml: str, key: str, value: str) {
+    xml.push("<key>${key}</key><string>${value}</string>\n")
+}
+
+/// Automatically derive required iOS Info.plist privacy usage descriptions from the project's
+/// Swift framework imports so compiled `.app` bundles never crash on missing TCC strings.
+priv fn derive_ios_usage_descriptions(swift_sources: [str], app_name: str) -> str needs { std.sys.Fs } {
+    let needs_speech = false
+    let needs_mic = false
+    let needs_camera = false
+    let needs_photos = false
+    let needs_location = false
+    let needs_reminders = false
+    let needs_calendar = false
+    let needs_contacts = false
+    for path in swift_sources {
+        let src_opt: Option<str> = try std.sys.Fs.read_text(path)
+        if src_opt is .Some(src) {
+            if src.contains("import Speech") || src.contains("SFSpeechRecognizer") {
+                needs_speech = true
+                needs_mic = true
+            }
+            if src.contains("import AVFAudio") || src.contains("AVAudioSession") || src.contains("AVAudioEngine") {
+                needs_mic = true
+            }
+            if src.contains("AVCaptureDevice") || src.contains("UIImagePickerController") {
+                needs_camera = true
+            }
+            if src.contains("import Photos") || src.contains("PHPhotoLibrary") {
+                needs_photos = true
+            }
+            if src.contains("import CoreLocation") || src.contains("CLLocationManager") {
+                needs_location = true
+            }
+            if src.contains("import EventKit") || src.contains("EKEventStore") {
+                needs_reminders = true
+                needs_calendar = true
+            }
+            if src.contains("import Contacts") || src.contains("CNContactStore") {
+                needs_contacts = true
+            }
+        }
+    }
+    let out = ""
+    if needs_speech {
+        append_plist_usage_entry(mut out, "NSSpeechRecognitionUsageDescription", "${app_name} uses speech recognition to transcribe meetings.")
+    }
+    if needs_mic {
+        append_plist_usage_entry(mut out, "NSMicrophoneUsageDescription", "${app_name} uses the microphone to record audio.")
+    }
+    if needs_camera {
+        append_plist_usage_entry(mut out, "NSCameraUsageDescription", "${app_name} uses the camera to capture photos.")
+    }
+    if needs_photos {
+        append_plist_usage_entry(mut out, "NSPhotoLibraryUsageDescription", "${app_name} accesses your photo library.")
+    }
+    if needs_location {
+        append_plist_usage_entry(mut out, "NSLocationWhenInUseUsageDescription", "${app_name} uses your location while the app is open.")
+    }
+    if needs_reminders {
+        append_plist_usage_entry(mut out, "NSRemindersFullAccessUsageDescription", "${app_name} accesses your reminders.")
+    }
+    if needs_calendar {
+        append_plist_usage_entry(mut out, "NSCalendarsFullAccessUsageDescription", "${app_name} accesses your calendar.")
+    }
+    if needs_contacts {
+        append_plist_usage_entry(mut out, "NSContactsUsageDescription", "${app_name} accesses your contacts.")
+    }
+    out
+}
+
+priv fn ios_sim_info_plist(request: IosSimAppRequest, usage_entries_xml: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleExecutable</key><string>${request.module_name}</string>\n<key>CFBundleIdentifier</key><string>${request.bundle_identifier}</string>\n<key>CFBundleName</key><string>${request.module_name}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n<key>CFBundleShortVersionString</key><string>1.0</string>\n<key>MinimumOSVersion</key><string>${request.deployment_target}</string>\n<key>UIDeviceFamily</key><array><integer>1</integer></array>\n<key>UILaunchScreen</key><dict/>\n<key>UIApplicationSceneManifest</key><dict>\n<key>UIApplicationSupportsMultipleScenes</key><false/>\n</dict>\n${usage_entries_xml}</dict></plist>\n"
 }
 
 priv fn ios_sim_app_failure_result(
@@ -540,7 +611,8 @@ pub fn build_ios_sim_app(request: IosSimAppRequest) -> IosSimAppResult needs { s
     }
     let executable_path = std.path.join(request.output_app_path, request.module_name)
     let plist_path = std.path.join(request.output_app_path, "Info.plist")
-    let plist = ios_sim_info_plist(request.module_name, request.bundle_identifier, request.deployment_target)
+    let usage_xml = derive_ios_usage_descriptions(request.swift_sources, request.module_name)
+    let plist = ios_sim_info_plist(request, usage_xml)
     let write_failure: Option<str> = try {
         let _ = std.sys.Fs.write(plist_path, std.bytes.of_str(plist))?
         std.Option.None

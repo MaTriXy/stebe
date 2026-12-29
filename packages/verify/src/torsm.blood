@@ -284,6 +284,41 @@ pub fn verify_screenflow_with_role(
         ui = ui + 1u64
     }
 
+    // 1c. Ban silent `Err(...) -> stay` on non-error states (pure graph invariant: a state is an error/recovery
+    // state iff another state transitions into it via an `Err` arm).
+    let err_target_states = Set.new<str>()
+    for st in sf.states {
+        for tr in st.transitions {
+            if tr.effect is stebe.core.TransitionEffect.Call { err_arms, .. } {
+                for arm in err_arms {
+                    if outcome_target_state(arm.target) is .Some(ets) {
+                        if ets != st.name {
+                            let _ = err_target_states.insert(ets.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for st in sf.states {
+        if err_target_states.contains(st.name) { continue }
+        for tr in st.transitions {
+            if tr.effect is stebe.core.TransitionEffect.Call { store_name, operation_name, err_arms, .. } {
+                for arm in err_arms {
+                    if arm.target is stebe.core.CallOutcomeTarget.Stay {
+                        let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.SilentFailure)
+                        violations.push(stebe.core.Diagnostic {
+                            code: stebe.core.DiagnosticCode.SilentFailure,
+                            span: spans.get(tr.span),
+                            message: "Call `${store_name}.${operation_name}` in `${sf.name}.${st.name}` silently ignores `Err(.${arm.case_name}) -> stay`.",
+                            fix: meta.default_fix,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
     // 2. ATL turn-based User-vs-Environment attractor:
     // Winning set W = safe resting/exit states where the user can leave or navigate without relying on
     // a hostile server succeeding. Neither `st.is_initial` nor pure `Stay` EVER gets a free pass!

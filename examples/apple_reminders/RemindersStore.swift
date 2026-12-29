@@ -216,8 +216,7 @@ public final class LiveRemindersStore: RemindersStore {
         guard let idx = catalog.items.firstIndex(where: { $0.id == proposed.id }) else {
             throw .notFound
         }
-        // Preserve live priority/completion updates applied while inspector was open
-        proposed.priority = catalog.items[idx].priority
+        // Preserve completion state while inspector edits title, notes, flag, priority, and due date
         proposed.isCompleted = catalog.items[idx].isCompleted
         var next = catalog
         next.items[idx] = proposed

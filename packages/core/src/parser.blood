@@ -393,8 +393,8 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
         return ViewValueExpr.DotShorthand { name: name, span: p.span_of(d.start, nt.end, mut spans) }
     }
 
-    // Identifier / member path / call + postfix `.method(...) { ... }` chaining (e.g. DragGesture().updating(...) { ... })
-    if tok.kind == TokenKind.Ident || tok.kind.is_legacy() {
+    // Identifier / contextual keyword / member path / call + postfix `.method(...) { ... }` chaining (e.g. DragGesture().updating(...) { ... }, on ? 1.0 : 0.5)
+    if tok.kind.is_contextual_ident() || tok.kind.is_legacy() {
         let first = p.bump()
         if first.kind == TokenKind.KwLegacyRaw {
             sink.push(
@@ -1310,11 +1310,32 @@ fn Parser.parse_view_struct(mut p: Parser, is_exported: bool, doc: Option<str>, 
         while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
             if p.eat(TokenKind.Semicolon) { continue }
             let tok = p.peek()
-            // @Binding / @GestureState / ephemeral @State private var / forbidden ambient wrappers
+            // @Binding / @GestureState / @FocusState / @Namespace / @Environment / @ViewBuilder / ephemeral @State private var / forbidden ambient wrappers
             if tok.kind == TokenKind.At {
                 let at_tok = p.bump()
                 let (attr, _) = p.expect_ident_like(mut sink)
-                let _ = p.skip_balanced_parens()
+                let attr_arg = p.skip_balanced_parens()
+                if attr == "ViewBuilder" {
+                    let is_priv = p.eat(TokenKind.KwPrivate)
+                    if p.peek().kind == TokenKind.KwFunc {
+                        let fstart = at_tok.start
+                        let _ = p.bump()
+                        while p.peek().kind != TokenKind.LBrace && p.peek().kind != TokenKind.Eof {
+                            let _ = p.bump()
+                        }
+                        p.skip_balanced_braces()
+                        let fend = p.last_end
+                        let raw_member = if fend >= fstart && fend.to_u64() <= p.source.len() {
+                            p.source[fstart.to_u64()..fend.to_u64()].trim()
+                        } else { "" }
+                        let _ = is_priv
+                        raw_members.push(ViewRawMemberDecl {
+                            raw_swift: raw_member,
+                            span: p.span_of(fstart, fend, mut spans),
+                        })
+                        continue
+                    }
+                }
                 let is_priv = p.eat(TokenKind.KwPrivate)
                 let _ = p.eat(TokenKind.KwVar)
                 let _ = p.eat(TokenKind.KwLet)
@@ -1353,6 +1374,22 @@ fn Parser.parse_view_struct(mut p: Parser, is_exported: bool, doc: Option<str>, 
                         name: pname,
                         type_name: pty,
                         default_raw: default_raw,
+                        span: p.span_of(at_tok.start, p.peek().start, mut spans),
+                    })
+                } else if attr == "Namespace" {
+                    local_states.push(ViewLocalStateDecl {
+                        attr: LocalStateAttr.Namespace,
+                        name: pname,
+                        type_name: pty,
+                        default_raw: "",
+                        span: p.span_of(at_tok.start, p.peek().start, mut spans),
+                    })
+                } else if attr == "Environment" {
+                    local_states.push(ViewLocalStateDecl {
+                        attr: LocalStateAttr.Environment,
+                        name: pname,
+                        type_name: pty,
+                        default_raw: attr_arg,
                         span: p.span_of(at_tok.start, p.peek().start, mut spans),
                     })
                 } else if attr == "State" {

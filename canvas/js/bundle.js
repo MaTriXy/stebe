@@ -38,10 +38,45 @@ function directory(path) {
   return url
 }
 
+function camelCaseKey(k) {
+  return k.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase())
+}
+
+function normalizeJsonKeys(value) {
+  if (Array.isArray(value)) return value.map(normalizeJsonKeys)
+  if (!value || typeof value !== 'object') return value
+  const out = {}
+  for (const [k, v] of Object.entries(value)) {
+    out[camelCaseKey(k)] = normalizeJsonKeys(v)
+  }
+  return out
+}
+
+async function jsonNormalized(url, signal) {
+  const response = await request(url, signal)
+  if (!response) return null
+  return normalizeJsonKeys(await response.json())
+}
+
+async function measurementJson(url, signal) {
+  try {
+    return await jsonNormalized(url, signal)
+  } catch (error) {
+    if (signal.aborted) throw error
+    console.warn(error)
+    return null
+  }
+}
+
 export async function loadBundle(basePath, preference, signal, params = new URLSearchParams(), live = false) {
   let root = directory(basePath || (live ? './artifacts' : '.'))
   let layoutFailed = false
   async function readGraph() {
+    const jsonRes = await request(new URL('canvas_graph.json', root), signal)
+    if (jsonRes) {
+      layoutFailed = jsonRes.headers.get('X-Stebe-Build-Status') === 'failed-layout'
+      return await jsonRes.json()
+    }
     const response = await request(new URL('application_screen_graph.pb', root), signal)
     if (!response) return null
     layoutFailed = response.headers.get('X-Stebe-Build-Status') === 'failed-layout'
@@ -107,25 +142,32 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
   }
   async function loadScreen(screen, full = false) {
     const { ref, device } = screen
-    // The exporter emits sibling filenames inside element_boxes.pb and
+    const boxPath = ref.elementBoxesJsonPath || ref.elementBoxesPbPath
+    // The exporter emits sibling filenames inside element_boxes and
     // bundle-relative paths in the graph.
-    screen.asset = path => asset(path, path.includes('/') ? root : asset(ref.elementBoxesPbPath))
-    if (ref.elementBoxesPbPath) {
+    screen.asset = path => asset(path, path.includes('/') ? root : (boxPath ? asset(boxPath) : root))
+    if (ref.elementBoxesJsonPath) {
+      const boxes = await measurementJson(asset(ref.elementBoxesJsonPath), signal)
+      if (boxes && (ref.screenSiteId ? matches(ref, boxes) : boxes.appearance === ref.appearance)) screen.boxes = boxes
+    } else if (ref.elementBoxesPbPath) {
       const boxes = (full ? null : await indexedBoxes(ref)) ??
         await measurement(asset(ref.elementBoxesPbPath), decodeRenderedScreenElementBoxes, signal)
       if (boxes && (ref.screenSiteId ? matches(ref, boxes) : boxes.appearance === ref.appearance)) screen.boxes = boxes
     }
     screen.width = screen.boxes?.logicalWidthPt || device?.logicalWidthPt || screen.width || 402
     screen.height = screen.boxes?.logicalHeightPt || device?.logicalHeightPt || screen.height || 874
-    screen.scrolls = screen.boxes?.scrollRegions.filter(r => r.viewportFramePt && r.maxOffsetYPt > 0 &&
-      (r.fullContentPngPath || r.offsetFrames.some(f => f.framePngPath))) || []
+    screen.scrolls = screen.boxes?.scrollRegions?.filter(r => r.viewportFramePt && r.maxOffsetYPt > 0 &&
+      (r.fullContentPngPath || r.offsetFrames?.some(f => f.framePngPath))) || []
   }
   const queue = screens.values()
   const workers = Array.from({length:4}, async () => {
     for (const screen of queue) await loadScreen(screen)
   })
+  const auditPromise = graph.layoutAuditJsonPath
+    ? measurementJson(asset(graph.layoutAuditJsonPath), signal)
+    : measurement(asset(graph.layoutAuditPbPath || 'layout_audit.pb'), decodeLayoutAuditReport, signal)
   const [audit] = await Promise.all([
-    measurement(asset(graph.layoutAuditPbPath || 'layout_audit.pb'), decodeLayoutAuditReport, signal),
+    auditPromise,
     ...workers,
   ])
   const outdated = audit?.buildId && graph.buildId && audit.buildId !== graph.buildId

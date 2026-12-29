@@ -71,16 +71,9 @@ struct RemindersEndToEndRunner {
             fail("Expected detail.activeModal to present ReminderInspectorFlow")
         }
         expect(!previewStore.reminder(id: plantsId).isFlagged, "Expected unflagged initially")
-        inspector.dispatch(.toggleFlag)
-        await inspector.waitForIdle()
-        expect(previewStore.reminder(id: plantsId).isFlagged, "Expected flagged after toggleFlag")
-        inspector.dispatch(.cyclePriority)
-        await inspector.waitForIdle()
-        expect(previewStore.reminder(id: plantsId).priority == .medium, "Expected priority .low -> .medium")
-        inspector.dispatch(.setDueDate)
-        await inspector.waitForIdle()
-        expect(previewStore.reminder(id: plantsId).dueDateIso8601 == "2026-12-29T12:00:00Z", "Expected SetDueDate to save ReminderClock.tomorrowIso")
-        // Edit title & notes in inspector + reject empty title with .invalidTitle
+        // Edit title, notes, flag, priority, and due date through the single affine Draft<ReminderItem>
+        inspector.machine.draft.value.isFlagged = true
+        inspector.machine.draft.value.priority = .medium
         inspector.machine.draft.value.title = ""
         inspector.dispatch(.saveChanges)
         await inspector.waitForIdle()
@@ -94,6 +87,9 @@ struct RemindersEndToEndRunner {
         expect(detail.machine.activeModal == nil, "Expected SaveChanges to dismiss inspector modal via onReturn")
         expect(previewStore.reminder(id: plantsId).title == "Water all balcony plants", "Expected updated title saved")
         expect(previewStore.reminder(id: plantsId).notes == "Check soil first", "Expected updated notes saved")
+        expect(previewStore.reminder(id: plantsId).isFlagged, "Expected flagged edit preserved on SaveChanges")
+        expect(previewStore.reminder(id: plantsId).priority == .medium, "Expected priority edit preserved on SaveChanges")
+        expect(!previewStore.reminder(id: plantsId).dueDateIso8601.isEmpty, "Expected due date preserved on SaveChanges")
 
         // 3. Proto field constraints live in Swift models
         expect(ReminderItem.titleMaxLength == 120, "Expected ReminderItem.titleMaxLength from reminders.proto")

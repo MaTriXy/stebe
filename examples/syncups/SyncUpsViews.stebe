@@ -21,7 +21,11 @@ export struct SyncUpsLoadErrorView: View {
             Text(SyncUpCopy.loadErrorTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.retryAction, emit: RetryLoad)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.cancelAction, emit: DismissError)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -42,12 +46,16 @@ export struct SyncUpsListView: View {
                 Text(SyncUpCopy.screenTitle)
                 .viewstyle(SyncUpScreenTitleStyle)
                 Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
+                .frame(minHeight: SyncUpDesign.tap)
+                .contentShape(Rectangle())
             }
             .padding(SyncUpDesign.m)
             .navigationTitle(SyncUpCopy.screenTitle)
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
+                    .frame(minHeight: SyncUpDesign.tap)
+                    .contentShape(Rectangle())
                 }
             }
         } else {
@@ -71,6 +79,8 @@ export struct SyncUpsListView: View {
                             Spacer()
                             Button(SyncUpCopy.editAction, emit: EditSyncUp(syncUp.id))
                             .buttonStyle(.borderless)
+                            .frame(minWidth: SyncUpDesign.tap, minHeight: SyncUpDesign.tap)
+                            .contentShape(Rectangle())
                             .foregroundStyle(syncUp.theme.paletteInk)
                         }
                         .listRowBackground(syncUp.theme.paletteFill)
@@ -84,6 +94,8 @@ export struct SyncUpsListView: View {
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
+                    .frame(minHeight: SyncUpDesign.tap)
+                    .contentShape(Rectangle())
                 }
                 ToolbarItem(placement: .secondaryAction) {
                     Button(SyncUpCopy.retryAction, emit: RefreshSyncUps)
@@ -172,8 +184,13 @@ export struct SyncUpEditorView: View {
     func addAttendee() {
         let trimmed = newAttendeeName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let nextId = String(draftAttendees.count + 1) + trimmed
-        draftAttendees.append(Attendee(id: Id<Attendee>(rawValue: nextId), name: trimmed))
+        var seq = draftAttendees.count + 1
+        var candidate = Id<Attendee>(rawValue: String(seq) + trimmed)
+        while draftAttendees.contains(where: { $0.id == candidate }) {
+            seq += 1
+            candidate = Id<Attendee>(rawValue: String(seq) + trimmed)
+        }
+        draftAttendees.append(Attendee(id: candidate, name: trimmed))
         newAttendeeName = ""
     }
     func removeAttendee(_ attendeeId: Id<Attendee>) {
@@ -206,6 +223,8 @@ export struct SyncUpEditorView: View {
                             removeAttendee(attendee.id)
                         }
                         .buttonStyle(.borderless)
+                        .frame(minWidth: SyncUpDesign.tap, minHeight: SyncUpDesign.tap)
+                        .contentShape(Rectangle())
                     }
                 }
                 .onDelete { offsets in draftAttendees.remove(atOffsets: offsets) }
@@ -215,6 +234,8 @@ export struct SyncUpEditorView: View {
                         addAttendee()
                     }
                     .buttonStyle(.borderless)
+                    .frame(minHeight: SyncUpDesign.tap)
+                    .contentShape(Rectangle())
                 }
             }
         }
@@ -265,8 +286,12 @@ export struct SyncUpsMeetingView: View {
         NextSpeaker;
     }
     func liveElapsed(_ now: Date) -> Int {
-        let delta = startedEpochSeconds > 0 ? max(0, Int(now.timeIntervalSince1970) - startedEpochSeconds) : 0
-        return max(elapsedSeconds, delta)
+        guard startedEpochSeconds > 0 else { return elapsedSeconds }
+        let rawDelta = Int(now.timeIntervalSince1970) - startedEpochSeconds
+        if rawDelta < 0 || rawDelta > 86400 {
+            return elapsedSeconds
+        }
+        return max(elapsedSeconds, rawDelta)
     }
     func liveRemaining(_ now: Date) -> Int {
         let total = max(syncUp.durationMinutes * 60, 60)
@@ -304,9 +329,13 @@ export struct SyncUpsMeetingView: View {
                 .font(SyncUpDesign.rowTitle)
                 .foregroundStyle(syncUp.theme.paletteInk)
                 Button(SyncUpCopy.nextSpeakerAction, emit: NextSpeaker)
+                .frame(minHeight: SyncUpDesign.tap)
+                .contentShape(Rectangle())
                 .disabled(!hasMoreSpeakers)
                 .opacity(hasMoreSpeakers ? 1.0 : 0.45)
                 Button(SyncUpCopy.endMeeting, emit: EndMeeting)
+                .frame(minHeight: SyncUpDesign.tap)
+                .contentShape(Rectangle())
             }
             .padding(SyncUpDesign.m)
             .background(syncUp.theme.paletteFill)
@@ -330,8 +359,14 @@ export struct SyncUpsEndMeetingConfirmView: View {
             Text(SyncUpCopy.endMeetingConfirmTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.saveAndEndAction, emit: SaveAndEnd)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.discardMeetingAction, role: .destructive, emit: DiscardMeeting)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.resumeMeetingAction, role: .cancel, emit: ResumeMeeting)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -358,6 +393,8 @@ export struct SyncUpsTranscriptView: View {
                     .viewstyle(SyncUpRowMetaStyle)
                 }
                 Button(SyncUpCopy.backToList, emit: ReturnToList)
+                .frame(minHeight: SyncUpDesign.tap)
+                .contentShape(Rectangle())
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(SyncUpDesign.m)
@@ -395,8 +432,14 @@ export struct SyncUpsSpeechDeniedView: View {
             Text(SyncUpCopy.speechDeniedTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.continueWithoutSpeech, emit: ContinueWithoutSpeech)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.openSettingsAction, emit: OpenSettings)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.cancelAction, emit: CancelSpeech)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -413,7 +456,11 @@ export struct SyncUpsSpeechRestrictedView: View {
             Text(SyncUpCopy.speechRestrictedTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.continueWithoutSpeech, emit: ContinueWithoutSpeech)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.cancelAction, emit: CancelSpeech)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -428,6 +475,8 @@ export struct SyncUpsSavingView: View {
         VStack(spacing: SyncUpDesign.m) {
             ProgressView(SyncUpCopy.savingLabel)
             Button(SyncUpCopy.discardAction, emit: DiscardRecording)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -444,7 +493,11 @@ export struct SyncUpsUnsavedView: View {
             Text(SyncUpCopy.unsavedMeetingTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.retryAction, emit: RetrySave)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.discardAction, emit: DiscardRecording)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -460,6 +513,8 @@ export struct SyncUpsOrphanedView: View {
             Text(SyncUpCopy.orphanedMeetingTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.discardAction, emit: DiscardRecording)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -476,7 +531,11 @@ export struct SyncUpsSaveFailedView: View {
             Text(SyncUpCopy.cannotSaveTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.retryAction, emit: RetrySaveSyncUp)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.discardAction, emit: DiscardEdits)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -493,7 +552,11 @@ export struct SyncUpsDeleteConfirmView: View {
             Text(SyncUpCopy.deleteConfirmTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteConfirmed)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.cancelAction, role: .cancel, emit: DeleteCancelled)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -509,6 +572,8 @@ export struct SyncUpsDeleteErrorView: View {
             Text(SyncUpCopy.cannotDeleteTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.cancelAction, emit: DismissDeleteError)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }
@@ -525,7 +590,11 @@ export struct SyncUpsDeleteMeetingConfirmView: View {
             Text(SyncUpCopy.deleteMeetingConfirmTitle)
             .viewstyle(SyncUpScreenTitleStyle)
             Button(SyncUpCopy.deleteAction, role: .destructive, emit: DeleteMeetingConfirmed)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
             Button(SyncUpCopy.cancelAction, role: .cancel, emit: DeleteMeetingCancelled)
+            .frame(minHeight: SyncUpDesign.tap)
+            .contentShape(Rectangle())
         }
         .padding(SyncUpDesign.m)
     }

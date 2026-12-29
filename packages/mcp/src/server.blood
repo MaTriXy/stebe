@@ -28,6 +28,8 @@ pub enum ToolName {
     StebeGuide
     @std.Json(rename: "stebe_witnesses")
     StebeWitnesses
+    @std.Json(rename: "stebe_comments")
+    StebeComments
 }
 
 @derive(std.Json)
@@ -151,6 +153,7 @@ struct ErrorEnvelope {
 /// Incremental MCP server state; one `FacetStore` survives across all agent tool calls.
 pub struct StdioServer {
     priv sources: Vec<stebe.core.SourceFileInput>,
+    priv comments_jsonl: str,
     priv store: stebe.core.FacetStore,
     pub last_stats: stebe.core.IncrementalStats,
     priv last_check_digest: Option<stebe.core.ContentDigest>,
@@ -162,6 +165,7 @@ pub struct StdioServer {
 pub fn StdioServer.new() -> StdioServer {
     StdioServer {
         sources: [],
+        comments_jsonl: "",
         store: stebe.core.FacetStore.new(),
         last_stats: stebe.core.IncrementalStats {
             total_modules: 0u64,
@@ -180,6 +184,11 @@ pub fn StdioServer.new() -> StdioServer {
 /// Replace the source snapshot; the next tool call incrementally reuses unchanged facets.
 pub fn StdioServer.set_sources(mut server: StdioServer, files: Vec<stebe.core.SourceFileInput>) {
     server.sources = files.clone()
+}
+
+/// Update the raw spatial comments snapshot read from `<project>/.stebe-review/comments.jsonl`.
+pub fn StdioServer.set_comments_jsonl(mut server: StdioServer, raw: str) {
+    server.comments_jsonl = raw.clone()
 }
 
 fn StdioServer.compile_current(mut server: StdioServer) -> stebe.core.CompileOutput {
@@ -314,6 +323,11 @@ fn tools_list() -> Vec<ToolDescriptor> {
             "Return compiler-derived reachable (flow, state, view, world) witnesses and runtime explorer choices.",
             empty_input_schema(),
         ),
+        tool_descriptor(
+            ToolName.StebeComments,
+            "Return spatial review comments pinned on the visual board for this project so agents can act on human feedback.",
+            empty_input_schema(),
+        ),
     ]
 }
 
@@ -396,6 +410,21 @@ fn StdioServer.call_witnesses(mut server: StdioServer) -> ToolCallResult {
     text_result(json_text, false)
 }
 
+fn StdioServer.call_comments(server: StdioServer) -> ToolCallResult {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for line in server.comments_jsonl.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str(trimmed)
+    }
+    out.push_str("]")
+    text_result(out.to_str() ?? "[]", false)
+}
+
 fn StdioServer.call_tool(mut server: StdioServer, name: ToolName, symbol: str, topic: str) -> ToolCallResult {
     match name {
         ToolName.StebeCheck => server.call_check(),
@@ -405,6 +434,7 @@ fn StdioServer.call_tool(mut server: StdioServer, name: ToolName, symbol: str, t
         ToolName.StebeCatalog => server.call_catalog(),
         ToolName.StebeGuide => guide_result(topic),
         ToolName.StebeWitnesses => server.call_witnesses(),
+        ToolName.StebeComments => server.call_comments(),
     }
 }
 
@@ -524,6 +554,9 @@ pub fn serve_dir(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std
         }
         let line = next ?? ""
         server.set_sources(load_stebe_sources(dir)?)
+        let comments_path = std.path.join(std.path.join(dir, ".stebe-review"), "comments.jsonl")
+        let comments_raw: Option<str> = try std.sys.Fs.read_text(comments_path)
+        server.set_comments_jsonl(comments_raw ?? "")
         if handle_line(mut server, line) is .Some(reply) {
             std.sys.Stdio.write_out("${reply}\n")?
         }

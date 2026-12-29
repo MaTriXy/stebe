@@ -12,6 +12,21 @@ pub struct HealthReport {
     pub project_dir: str,
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct CanvasAppManifestEntry {
+    priv id: str,
+    priv name: str,
+    priv base_path: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct CanvasAppsManifest {
+    priv live: bool,
+    priv apps: Vec<CanvasAppManifestEntry>,
+}
+
 /// Generic JSON error response body.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -377,6 +392,56 @@ fn handle_copy_edit(req: http.Request, project_dir: str) -> http.Response needs 
     json_ok(status, report)
 }
 
+fn handle_apps_manifest(app_name: str, before_dir: str, before_name: str) -> http.Response {
+    let entries: Vec<CanvasAppManifestEntry> = [
+        CanvasAppManifestEntry {
+            id: "current",
+            name: if app_name.is_empty() { "Current Build" } else { app_name.clone() },
+            base_path: "./artifacts",
+        },
+    ]
+    if !before_dir.is_empty() {
+        entries.push(CanvasAppManifestEntry {
+            id: "before",
+            name: if before_name.is_empty() { "Before" } else { before_name.clone() },
+            base_path: "./before",
+        })
+    }
+    json_ok(200u16, CanvasAppsManifest { live: true, apps: entries })
+}
+
+fn handle_events() -> http.Response {
+    http.Response.text(200u16, "event: connected\ndata: {\"live\":true}\n\n")
+        .with_header("Content-Type", "text/event-stream; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+}
+
+fn handle_prefixed_asset(req: http.Request, prefix: str, root_dir: str) -> http.Response needs { std.sys.Fs } {
+    if root_dir.is_empty() {
+        return json_error(404u16, "bundle directory not configured")
+    }
+    let path = try {
+        std.bytes.to_str(req.path())?
+    } catch {
+        std.Malformed { at: _ } => "/",
+    }
+    let sub = if path.starts_with(prefix) {
+        let rest = path[prefix.len()..path.len()].clone()
+        if rest.is_empty() { "/" } else { rest }
+    } else {
+        path
+    }
+    http.serve_file(
+        std.path.OsPath.from_str(root_dir),
+        sub,
+        req,
+        http.FileOptions {
+            index: .None,
+            cache_control: .Some("no-store"),
+        },
+    )
+}
+
 fn handle_static_asset(req: http.Request, canvas_dir: str) -> http.Response needs { std.sys.Fs } {
     let path = try {
         std.bytes.to_str(req.path())?
@@ -394,33 +459,62 @@ fn handle_static_asset(req: http.Request, canvas_dir: str) -> http.Response need
     )
 }
 
+/// Configuration bundle for serving the Stebe spatial canvas and rendered artifacts.
+pub struct ServeConfig {
+    pub project_dir: str,
+    pub canvas_dir: str,
+    pub artifacts_dir: str,
+    pub before_dir: str,
+    pub app_name: str,
+    pub before_name: str,
+}
+
+/// Dispatch one routed HTTP request against the viewer APIs, bundle artifacts, or canvas static tree.
+pub fn handle_viewer_request_with_config(
+    mut req: http.Request,
+    config: ServeConfig,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if http.unmatched_response(req) is .Some(answer) {
+        return answer
+    }
+    match req.route_id() {
+        10u32 => handle_health(config.project_dir),
+        11u32 => handle_graph(config.project_dir),
+        12u32 => handle_comments_get(config.project_dir),
+        13u32 => handle_comments_post(req, config.project_dir),
+        14u32 => handle_comments_resolve(req, config.project_dir),
+        15u32 => handle_comments_delete(req, config.project_dir),
+        16u32 => handle_copy_list(config.project_dir),
+        17u32 => handle_copy_edit(req, config.project_dir),
+        18u32 => handle_copy_unlock(req, config.project_dir),
+        19u32 => handle_copy_locks(config.project_dir),
+        20u32 => handle_copy_edit(req, config.project_dir),
+        22u32 => handle_apps_manifest(config.app_name, config.before_dir, config.before_name),
+        23u32 => handle_events(),
+        24u32 => handle_prefixed_asset(req, "/artifacts", config.artifacts_dir),
+        25u32 => handle_prefixed_asset(req, "/before", config.before_dir),
+        _ => handle_static_asset(req, config.canvas_dir),
+    }
+}
+
 /// Dispatch one routed HTTP request against the viewer APIs or canvas static tree.
 pub fn handle_viewer_request(
     mut req: http.Request,
     project_dir: str,
     canvas_dir: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    if http.unmatched_response(req) is .Some(answer) {
-        return answer
-    }
-    match req.route_id() {
-        10u32 => handle_health(project_dir),
-        11u32 => handle_graph(project_dir),
-        12u32 => handle_comments_get(project_dir),
-        13u32 => handle_comments_post(req, project_dir),
-        14u32 => handle_comments_resolve(req, project_dir),
-        15u32 => handle_comments_delete(req, project_dir),
-        16u32 => handle_copy_list(project_dir),
-        17u32 => handle_copy_edit(req, project_dir),
-        18u32 => handle_copy_unlock(req, project_dir),
-        19u32 => handle_copy_locks(project_dir),
-        20u32 => handle_copy_edit(req, project_dir),
-        _ => handle_static_asset(req, canvas_dir),
-    }
+    handle_viewer_request_with_config(mut req, ServeConfig {
+        project_dir: project_dir.clone(),
+        canvas_dir: canvas_dir.clone(),
+        artifacts_dir: "",
+        before_dir: "",
+        app_name: "",
+        before_name: "",
+    })
 }
 
-/// HTTP App layer serving the Stebe spatial canvas and live review APIs.
-pub layer SpatialCanvasServer(project_dir: str, canvas_dir: str): http.App needs { std.sys.Fs, std.sys.Clock } {
+/// HTTP App layer serving the Stebe spatial canvas, rendered bundles, and live review APIs.
+pub layer SpatialCanvasServer(config: ServeConfig): http.App needs { std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/api/health", 10u32)?
         b.add(http.Method.Get, "/api/graph", 11u32)?
@@ -433,18 +527,25 @@ pub layer SpatialCanvasServer(project_dir: str, canvas_dir: str): http.App needs
         b.add(http.Method.Post, "/api/copy/unlock", 18u32)?
         b.add(http.Method.Get, "/api/copy-locks", 19u32)?
         b.add(http.Method.Post, "/api/copy-edit", 20u32)?
+        b.add(http.Method.Get, "/apps.json", 22u32)?
+        b.add(http.Method.Get, "/api/events", 23u32)?
+        b.add(http.Method.Get, "/artifacts/*file", 24u32)?
+        b.add(http.Method.Get, "/before/*file", 25u32)?
         b.add(http.Method.Get, "/*file", 21u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        handle_viewer_request(mut req, project_dir, canvas_dir)
+        handle_viewer_request_with_config(mut req, config)
     }
 }
 
-/// Serve the spatial canvas UI and live compiler-derived review APIs on `0.0.0.0:port`.
-pub fn serve_dir(project_dir: str, canvas_dir: str, port: u16) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
-    std.sys.Stdio.eprintln("Stebe spatial canvas listening on http://0.0.0.0:${port} (project ${project_dir}, canvas ${canvas_dir})")
-    provide { SpatialCanvasServer(project_dir.clone(), canvas_dir.clone()) } {
+/// Serve the spatial canvas UI, rendered screen bundles (with optional Before comparison), and live review APIs on `0.0.0.0:port`.
+pub fn serve_workspace(
+    config: ServeConfig,
+    port: u16,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    std.sys.Stdio.eprintln("Stebe spatial canvas listening on http://0.0.0.0:${port} (project ${config.project_dir}, artifacts ${config.artifacts_dir}, before ${config.before_dir}, canvas ${config.canvas_dir})")
+    provide { SpatialCanvasServer(config.clone()) } {
         http.serve_with(
             port,
             http.ServeOptions { addr: http.ANY_ADDR },
@@ -452,6 +553,18 @@ pub fn serve_dir(project_dir: str, canvas_dir: str, port: u16) -> u8 needs { std
         )?
     }
     0u8
+}
+
+/// Serve the spatial canvas UI and live compiler-derived review APIs on `0.0.0.0:port`.
+pub fn serve_dir(project_dir: str, canvas_dir: str, port: u16) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    serve_workspace(ServeConfig {
+        project_dir: project_dir.clone(),
+        canvas_dir: canvas_dir.clone(),
+        artifacts_dir: "",
+        before_dir: "",
+        app_name: "",
+        before_name: "",
+    }, port)?
 }
 
 /// Entry point: `stebe.viewer [PROJECT_DIR] [--port 8080] [--canvas canvas]`.

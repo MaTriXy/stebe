@@ -21,5 +21,5 @@ Honest comparison between upstream [`pointfreeco/syncups`](https://github.com/po
 
 - **Nominal entity IDs:** `Id<SyncUp>` and `Id<Meeting>` are distinct types generated directly from `syncups.proto` (`[(stebe.id) = "SyncUp"]`); passing a `Meeting` ID where a `SyncUp` ID is expected fails compilation (`E_NOMINAL_ID_MISMATCH`).
 - **Affine drafts:** `Draft<SyncUp>` and `Draft<Meeting>` must be committed or explicitly discarded on every exit path (`E_DRAFT_NOT_DISCHARGED`).
-- **Exhaustive typed throws:** Every store/capability failure enum case is verified in Stebe (`E_UNHANDLED_FAILURE`) and emitted as Swift 6 `async throws(<Failure>)`.
-- **Single-module Swift 6 build:** Emitted Swift + `SyncUpsStore.swift` + `SyncUpsAdapters.swift` compile and link in one `-swift-version 6 -warnings-as-errors` iOS 27 Simulator app build (`./scripts/verify.sh`).
+- **Exhaustive typed throws & no silent failure swallowing:** Every store/capability failure enum case is verified in Stebe (`E_UNHANDLED_FAILURE`), emitted as Swift 6 `async throws(<Failure>)`, and silently staying on a non-error state after `Err(...)` is rejected (`E_SILENT_FAILURE`).
+- **Single-command full onion build:** Plain `stebe build examples/syncups` compiles and signs the Swift 6 iOS 27 Simulator `.app` (with auto-derived `NSSpeechRecognitionUsageDescription` and `NSMicrophoneUsageDescription` in `Info.plist`), renders all 19 native iPhone screen/state PNGs via Mac Catalyst, runs optical layout redline (`0` errors), and emits the compiler-derived `canvas_graph.json` for `stebe serve`.

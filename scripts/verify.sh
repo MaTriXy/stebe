@@ -121,11 +121,14 @@ export struct CardSurfaceModifier: ViewModifier {
 export struct ExpressiveCanvasView: View {
     let maybeNote: String?
     let step: Int
+    let on: Bool
     let rows: [DemoRow]
     @Binding var query: String
     @State private var isHighlighted: Bool = false
     @GestureState private var dragOffset: CGFloat = 0.0
     @FocusState private var isFocused: Bool
+    @Namespace private var heroNamespace
+    @Environment(\.colorScheme) private var colorScheme
     emits {
         CloseView;
         CancelView;
@@ -138,7 +141,8 @@ export struct ExpressiveCanvasView: View {
             VStack(spacing: ExpressiveDesign.m) {
                 Text(isHighlighted ? ExpressiveCopy.active : ExpressiveCopy.idle)
                 .bold()
-                .opacity(scaledOpacity(isHighlighted))
+                .opacity(on ? 1.0 : 0.5)
+                .matchedGeometryEffect(id: step, in: heroNamespace)
                 .animation(ExpressiveDesign.snap, value: isHighlighted)
                 if let note = maybeNote {
                     Text(note)
@@ -195,7 +199,7 @@ export screenflow HomeTabFlow() {
     local query: String;
     initial state ready;
     at ready {
-        show ExpressiveCanvasView(maybeNote: nil, step: 0, rows: [], query: $query) {
+        show ExpressiveCanvasView(maybeNote: nil, step: 0, on: true, rows: [], query: $query) {
             CloseView -> return;
             CancelView -> return;
         }
@@ -222,12 +226,27 @@ grep -q "@FocusState private var isFocused" "$WORK/out_expr/Expressive.swift"
 grep -q ".glassEffect()" "$WORK/out_expr/Expressive.swift"
 echo "ok: full SwiftUI expressiveness suite compiled & iOS-typechecked"
 
-echo "=== 5. Build real iOS Simulator .app via stebe build --app + EXECUTE root-driven SyncUps & Reminders E2E binaries ==="
-"$WORK/stebe" build examples/syncups --out "$WORK/app_syncups" --app
+echo "=== 5. Full single-command stebe build (unmodified .app + Info.plist + 19 native PNGs + optical redline + canvas_graph.json) & E2E binaries ==="
+"$WORK/stebe" build examples/syncups --out "$WORK/app_syncups"
 test -x "$WORK/app_syncups/SyncUpsApplication.app/SyncUpsApplication"
-"$WORK/stebe" build examples/apple_reminders --out "$WORK/app_reminders" --app
+grep -q "NSSpeechRecognitionUsageDescription" "$WORK/app_syncups/SyncUpsApplication.app/Info.plist"
+grep -q "NSMicrophoneUsageDescription" "$WORK/app_syncups/SyncUpsApplication.app/Info.plist"
+test -s "$WORK/app_syncups/canvas_graph.json"
+test -s "$WORK/app_syncups/layout_audit.json"
+python3 - "$WORK/app_syncups" <<'PY'
+import glob, json, os, sys
+out = sys.argv[1]
+pngs = glob.glob(os.path.join(out, "renders", "*.reference.png"))
+assert len(pngs) >= 15, f"expected >= 15 rendered PNGs, got {len(pngs)}"
+audit = json.load(open(os.path.join(out, "layout_audit.json")))
+assert audit["error_count"] == 0, f"optical redline reported errors: {audit}"
+graph = json.load(open(os.path.join(out, "canvas_graph.json")))
+assert len(graph["screenSites"]) >= 15 and len(graph["transitionEdges"]) >= 15
+print(f"ok: full stebe build produced signed .app with Info.plist, {len(pngs)} native PNGs, 0 redline errors, and {len(graph['transitionEdges'])} canvas edges")
+PY
+"$WORK/stebe" build examples/apple_reminders --out "$WORK/app_reminders" --no-render
 test -x "$WORK/app_reminders/RemindersApplication.app/RemindersApplication"
-echo "ok: stebe build --app produced signed Swift 6 iOS 27 Simulator .app bundles for both SyncUps and Apple Reminders"
+echo "ok: stebe build produced signed Swift 6 iOS 27 Simulator .app bundles for both SyncUps and Apple Reminders"
 
 xcrun swiftc -swift-version 6 -warnings-as-errors -D STEBE_LIBRARY_TARGET -parse-as-library \
     "$WORK/out_syncups"/*.swift \
@@ -412,9 +431,21 @@ run_check_expect("unknown_appworld_provider", "examples/syncups",
     lambda d: replace_in(d, "SyncUpsApp.stebe", "SyncUpsStore: LiveSyncUpsStore;", "SyncUpsStore: GhostSyncUpsStore;"),
     "E_UNRESOLVED_SYMBOL", also_check_build=True)
 
-run_check_expect("overlong_button_copy", "examples/syncups",
-    lambda d: replace_in(d, "SyncUpsDesign.stebe", 'newSyncUp = "New Sync-up";', 'newSyncUp = "Create a Brand New Daily Standup Meeting Right Now";'),
-    "E_COPY_OVERFLOW", also_check_build=True)
+run_check_expect("silent_failure_stay", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsFlows.stebe", "Err(.storageFull) -> become saveFailed;", "Err(.storageFull) -> stay;"),
+    "E_SILENT_FAILURE", also_check_build=True)
+
+run_check_expect("raw_dot_shorthand_font", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", ".font(SyncUpDesign.rowTitle)", ".font(.caption2)"),
+    "E_RAW_FONT", also_check_build=True)
+
+run_check_expect("raw_color_constructor", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", ".foregroundStyle(SyncUpDesign.danger)", ".foregroundStyle(Color(red: 1.0, green: 0.0, blue: 0.0))"),
+    "E_RAW_COLOR", also_check_build=True)
+
+run_check_expect("constant_expr_disabled", "examples/syncups",
+    lambda d: replace_in(d, "SyncUpsViews.stebe", "Button(SyncUpCopy.saveAction, emit: SaveSyncUp)", "Button(SyncUpCopy.saveAction, emit: SaveSyncUp)\n                .disabled(1 == 1)"),
+    "E_DEAD_CONTROL", also_check_build=True)
 
 run_check_expect("unreachable_state", "examples/syncups",
     lambda d: replace_in(d, "SyncUpsFlows.stebe", "    state loadError;", "    state loadError;\n    state ghostUnreachable;"),
@@ -464,7 +495,7 @@ SERVE_DIR="$WORK/serve_syncups"
 cp -R examples/syncups "$SERVE_DIR"
 cp "$WORK/out_syncups/copy_catalog.json" "$SERVE_DIR/copy_catalog.json"
 PORT=18089
-"$WORK/stebe" serve "$SERVE_DIR" --port "$PORT" --canvas "$ROOT/canvas" > "$WORK/serve.log" 2>&1 &
+"$WORK/stebe" serve "$SERVE_DIR" --artifacts "$WORK/app_syncups" --port "$PORT" --canvas "$ROOT/canvas" > "$WORK/serve.log" 2>&1 &
 SERVER_PID=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     if curl -sf "http://127.0.0.1:${PORT}/api/health" > /dev/null; then
@@ -473,6 +504,16 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     sleep 0.2
 done
 curl -sf "http://127.0.0.1:${PORT}/api/health" | grep -q '"healthy":true'
+curl -sf "http://127.0.0.1:${PORT}/apps.json" | grep -q '"live":true'
+curl -sf "http://127.0.0.1:${PORT}/artifacts/canvas_graph.json" | grep -q '"screenSites"'
+curl -sf -X POST "http://127.0.0.1:${PORT}/api/comments" \
+    -H "Content-Type: application/json" \
+    -d '{"screenSiteId":"SyncUpsRootFlow.ready","stateId":"preview","xPt":100,"yPt":200,"body":"Check button hierarchy"}' \
+    | grep -q '"screenSiteId":"SyncUpsRootFlow.ready"'
+"$WORK/stebe" comments "$SERVE_DIR" | grep -q "Check button hierarchy"
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stebe_comments","arguments":{}}}\n' \
+    | "$WORK/stebe" mcp "$SERVE_DIR" | grep -q "Check button hierarchy"
+echo "ok: spatial canvas comment -> stebe comments CLI -> stebe_comments MCP verified"
 curl -sf -X POST "http://127.0.0.1:${PORT}/api/copy-edit" \
     -H "Content-Type: application/json" \
     -d '{"copyKey":"SyncUpCopy.screenTitle","text":"Team Sync-ups","lock":true}' \

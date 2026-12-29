@@ -31,7 +31,7 @@ function choice(id, title, label, options) {
 
 function samplePicker(model, journey) {
   const {device:profile, ref} = model.tree.entry
-  const size = model.graph.dynamicTypePresets.find(p => p.presetId === ref.dynamicTypeSize)
+  const size = (model.graph.dynamicTypePresets || []).find(p => p.presetId === ref.dynamicTypeSize)
   const detail = [profile?.displayName, size?.presetId !== 'default' && size?.displayName].filter(Boolean)
   const device = model.profile ? '' : `<span class="profile">${escape(detail.join(' · '))}</span>`
   if (journey) return device

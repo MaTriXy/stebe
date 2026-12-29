@@ -9,17 +9,22 @@ export struct ReminderInspectorView: View {
     @Binding var draftTitle: String
     @Binding var draftNotes: String
     @Binding var draftFlagged: Bool
+    @Binding var draftPriority: ReminderPriority
     @Binding var hasDueDate: Bool
     @Binding var dueDate: Date
-    let reminder: ReminderItem
     let showValidationError: Bool
     emits {
         SaveChanges;
-        ToggleFlag;
-        CyclePriority;
-        SetDueDate;
         RequestDelete;
         CloseInspector;
+    }
+    func cycleDraftPriority() {
+        switch draftPriority {
+            case .none: draftPriority = .low
+            case .low: draftPriority = .medium
+            case .medium: draftPriority = .high
+            case .high: draftPriority = .none
+        }
     }
     var body: some View {
         Form {
@@ -32,7 +37,7 @@ export struct ReminderInspectorView: View {
                 }
                 TextField(ReminderCopy.reminderNotesPrompt, text: $draftNotes, purpose: .freeText)
                 Toggle(ReminderCopy.flagToggle, isOn: $draftFlagged)
-                switch reminder.priority {
+                switch draftPriority {
                     case .none:
                     Text(ReminderCopy.priorityNone)
                     .viewstyle(ReminderRowMetaStyle)
@@ -53,14 +58,11 @@ export struct ReminderInspectorView: View {
                     Text(ReminderCopy.dueDateUnset)
                     .viewstyle(ReminderRowMetaStyle)
                 }
-                if !reminder.dueDateIso8601.isEmpty {
-                    LabeledContent(ReminderCopy.dueDatePicker, value: stebeFormatIsoDate(reminder.dueDateIso8601))
-                }
             }
             Section(ReminderCopy.priorityPicker) {
-                Button(ReminderCopy.flagAction, emit: ToggleFlag)
-                Button(ReminderCopy.cyclePriorityAction, emit: CyclePriority)
-                Button(ReminderCopy.setDueDateAction, emit: SetDueDate)
+                Button(ReminderCopy.cyclePriorityAction) {
+                    cycleDraftPriority()
+                }
                 Button(ReminderCopy.deleteReminderAction, role: .destructive, emit: RequestDelete)
                 .foregroundStyle(ReminderDesign.danger)
             }

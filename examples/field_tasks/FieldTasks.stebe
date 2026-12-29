@@ -149,15 +149,27 @@ export struct FieldTaskErrorView: View {
 export screenflow FieldTaskEditorFlow() needs { FieldTaskStore } {
     local draft: Draft<FieldTask>;
     initial state editing;
+    state saveFailed;
     at editing {
         show FieldTaskEditorView(draftTitle: $draft.title) {
             SaveTask -> call FieldTaskStore.saveTask(draft) {
+                Ok -> return;
+                Err(.offline) -> become saveFailed;
+                Err(.conflict) -> become saveFailed;
+                Err(.storageFull) -> become saveFailed;
+            };
+            DiscardTask -> discard draft, return;
+        }
+    }
+    at saveFailed {
+        show FieldTaskErrorView() {
+            RetryRefresh -> call FieldTaskStore.saveTask(draft) {
                 Ok -> return;
                 Err(.offline) -> stay;
                 Err(.conflict) -> stay;
                 Err(.storageFull) -> stay;
             };
-            DiscardTask -> discard draft, return;
+            ReturnToList -> discard draft, return;
         }
     }
 }

@@ -171,7 +171,7 @@ if [[ ! -x "$HOST_BIN" ]]; then
         -I "$CORE_DIR" \
         -D STEBE_EXPORT_HOST \
         -D STEBE_NATIVE_STORYBOARD_ONLY \
-        -Xlinker -stack_size -Xlinker 0x800000 \
+        -Xlinker -stack_size -Xlinker 0x2000000 \
         -module-name StebeStoryboardHost \
         "${APP_INPUTS[@]}" \
         "$CORE_OBJ" \

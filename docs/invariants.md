@@ -12,20 +12,20 @@ Enforce rules with Blood types, `blood lint`, `verify.breaks`, and Blood-native 
 | Vision, shift-left rules, zero-stringly law | `AGENTS.md` |
 | Naming lexicon, Modem discoverability, code style | `docs/style.md` |
 | Defaults, trust boundaries, deliberate omissions | `docs/defaults.md` |
-| Language surface, primitives, examples | `lang/LANGUAGE.md`, `stebe guide` (generated) |
-| Diagnostics, codes, fixes, error docs | `stebe.core/diagnostic.blood` -> `docs/ERROR_CODES.md` |
-| Lexing and keyword table | `stebe.core/lex.blood` (only keyword string compares -> `TokenKind`) |
-| Lossless CST, immutable HIR, TORSM, IDs | `stebe.core/{cst,hir,torsm,ids}.blood` |
-| Exhaustive IR traversal | `stebe.core/visit.blood` (one visitor/fold; zero hand-rolled clones) |
-| Digests, cache keys, incremental facets | `stebe.core/digest.blood`, `stebe.core/facet_store.blood` |
-| Static verification & mutation gates | `stebe.verify/` (Blood `pkg/verify`, `Proof<A>`, ATL recovery, `verify.breaks`) |
-| Bidirectional `SwiftUI <-> Stebe` bridge | `stebe.swift/` + `tools/stebe-syntax` (pinned SwiftSyntax, shared `SwiftUIAppIR`) |
-| SDK symbol-graph extraction & classification | `stebe.swift/sdk_surface.blood` |
-| Craft/HIG/bloat policy & runtime probes | `stebe.rules/` (separate from Ring 0 soundness) |
-| External format decoders (JSON, proto, CLI) | `stebe.driver/decode/` (only place wire-string DTOs exist) |
-| Compiler-anchored capture & warm daemon | `stebe.driver/` + `swift/StebeCaptureRuntime/` |
-| Spatial viewer, comments, copy lens, MCP | `stebe.viewer/` + `canvas/` |
-| Repo invariants, DAG & drift checker | `tools/stebe-verify/` (Blood-native; no regex/shell duplication) |
+| Language surface, primitives, examples | `stebe guide` (generated from `packages/core/src/guide.blood`) |
+| Diagnostics, codes, fixes, error docs | `packages/core/src/diagnostic.blood` -> `docs/ERROR_CODES.md` |
+| Lexing and keyword table | `packages/core/src/lex.blood` (only keyword string compares -> `TokenKind`) |
+| Lossless CST, immutable HIR, proto contracts, IDs | `packages/core/src/{cst,hir,proto,ids}.blood` |
+| Exhaustive IR traversal | `packages/core/src/visit.blood` (one visitor/fold; zero hand-rolled clones) |
+| Digests, cache keys, incremental facets | `packages/core/src/digest.blood`, `packages/core/src/facet_store.blood` |
+| Static TORSM verification & ATL recovery | `packages/verify/src/torsm.blood` |
+| Bidirectional `SwiftUI <-> Stebe` bridge & iOS build | `packages/swift/src/{emit,lift,ios_build}.blood` + `tools/stebe-syntax` |
+| SDK symbol-graph extraction & classification | `packages/core/src/{sdk_model,sdk_swiftui_table}.blood` |
+| Craft/HIG/bloat policy | `packages/rules/src/craft.blood` |
+| CLI driver, storyboard capture & optical redline | `packages/driver/src/main.blood` + `swift/StebeLayerExporter/` + `swift/OpticalRedline/` |
+| Spatial viewer, comments, copy lens, live HTTP server | `packages/viewer/src/` + `canvas/` |
+| Native stdio MCP server | `packages/mcp/src/` |
+| Repo invariants, DAG & drift checker | `tools/repo-check/` |
 
 ## Core Invariants
 

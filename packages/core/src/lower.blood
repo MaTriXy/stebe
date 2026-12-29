@@ -951,6 +951,49 @@ fn check_value_refs(
     }
 }
 
+fn eval_const_int(expr: ViewValueExpr) -> Option<i64> {
+    match expr {
+        ViewValueExpr.IntLit { value, .. } => .Some(value),
+        _ => .None,
+    }
+}
+
+fn eval_const_bool(expr: ViewValueExpr) -> Option<bool> {
+    match expr {
+        ViewValueExpr.BoolLit { value, .. } => .Some(value),
+        ViewValueExpr.Unary { op, operands, .. } => {
+            if op == UnaryOp.Not && operands.len() == 1u64 {
+                if eval_const_bool(operands[0]) is .Some(b) { return .Some(!b) }
+            }
+            .None
+        },
+        ViewValueExpr.Binary { op, operands, .. } => {
+            if operands.len() != 2u64 { return .None }
+            if op == BinaryOp.And {
+                if eval_const_bool(operands[0]) is .Some(a) && eval_const_bool(operands[1]) is .Some(b) {
+                    return .Some(a && b)
+                }
+            } else if op == BinaryOp.Or {
+                if eval_const_bool(operands[0]) is .Some(a) && eval_const_bool(operands[1]) is .Some(b) {
+                    return .Some(a || b)
+                }
+            } else if eval_const_int(operands[0]) is .Some(a) && eval_const_int(operands[1]) is .Some(b) {
+                if op == BinaryOp.Eq { return .Some(a == b) }
+                if op == BinaryOp.NotEq { return .Some(a != b) }
+                if op == BinaryOp.Lt { return .Some(a < b) }
+                if op == BinaryOp.LtEq { return .Some(a <= b) }
+                if op == BinaryOp.Gt { return .Some(a > b) }
+                if op == BinaryOp.GtEq { return .Some(a >= b) }
+            } else if eval_const_bool(operands[0]) is .Some(a) && eval_const_bool(operands[1]) is .Some(b) {
+                if op == BinaryOp.Eq { return .Some(a == b) }
+                if op == BinaryOp.NotEq { return .Some(a != b) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 priv fn check_view_expr_node(
     node: ViewExpr,
     is_drawing: bool,
@@ -990,14 +1033,9 @@ priv fn check_view_expr_node(
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
             check_value_holes_only(condition, spans, mut sink)
             check_value_refs(condition, syms, var_types, spans, mut sink)
-            let then_dead = in_dead_branch || match condition {
-                ViewValueExpr.BoolLit { value: false, .. } => true,
-                _ => false,
-            }
-            let else_dead = in_dead_branch || match condition {
-                ViewValueExpr.BoolLit { value: true, .. } => true,
-                _ => false,
-            }
+            let cb = eval_const_bool(condition)
+            let then_dead = in_dead_branch || cb == .Some(false)
+            let else_dead = in_dead_branch || cb == .Some(true)
             check_view_expr_list(then_branch, is_drawing, then_dead, syms, var_types, spans, mut sink)
             check_view_expr_list(else_branch, is_drawing, else_dead, syms, var_types, spans, mut sink)
         },
@@ -1024,23 +1062,7 @@ priv fn check_view_expr_node(
                 let sp = spans.get(span)
                 check_pure_swift_drawing_snippet(sp.file, sp.start, raw_act, name, true, mut sink)
             }
-            // Check overlong button label copy (> 32 chars)
-            if name == "Button" && args.len() > 0u64 && args[0].label.is_none() {
-                if args[0].value is ViewValueExpr.MemberPath { segments, span: cspan } {
-                    if segments.len() == 2u64 {
-                        let key = "${segments[0]}.${segments[1]}"
-                        if syms.copy_templates.lookup(key.clone()) is .Some(tmpl) {
-                            if tmpl.len() > 32u64 {
-                                sink.push(
-                                    DiagnosticCode.CopyOverflow,
-                                    spans.get(cspan),
-                                    "Button copy `${key}` is ${tmpl.len()} characters (max 32); shorten the action label.",
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            // Text overflow is checked honestly against rendered font widths by optical redline and proto `max_len`.
             // Check raw copy / string prose assembly on Text & copy-bearing controls
             if name == "Text" || control_requires_copy_first_arg(name) {
                 if args.len() > 0u64 {
@@ -1168,23 +1190,36 @@ priv fn check_view_expr_node(
                         }
                     }
                     if modifier_requires_color_token(m.name) {
-                        if ma.value is ViewValueExpr.HexColor { span: vspan, .. } {
-                            sink.push(
-                                DiagnosticCode.RawColorLiteral,
-                                spans.get(vspan),
-                                "Raw hex colour in `.${m.name}(...)`; declare a colour token in `designsystem`.",
-                            )
+                        match ma.value {
+                            ViewValueExpr.HexColor { span: vspan, .. } => {
+                                sink.push(
+                                    DiagnosticCode.RawColorLiteral,
+                                    spans.get(vspan),
+                                    "Raw hex colour in `.${m.name}(...)`; declare a colour token in `designsystem`.",
+                                )
+                            },
+                            ViewValueExpr.Call { callee, span: vspan, .. } => {
+                                if callee.len() >= 1u64 && (callee[0] == "Color" || callee[0] == "UIColor") {
+                                    sink.push(
+                                        DiagnosticCode.RawColorLiteral,
+                                        spans.get(vspan),
+                                        "Raw `${callee[0]}(...)` literal in `.${m.name}(...)`; declare a colour token in `designsystem`.",
+                                    )
+                                }
+                            },
+                            _ => {},
                         }
                     }
                     if modifier_requires_font_token(m.name) {
                         match ma.value {
                             ViewValueExpr.Call { span: vspan, .. }
+                            | ViewValueExpr.DotShorthand { span: vspan, .. }
                             | ViewValueExpr.IntLit { span: vspan, .. }
                             | ViewValueExpr.FloatLit { span: vspan, .. } => {
                                 sink.push(
                                     DiagnosticCode.RawFontLiteral,
                                     spans.get(vspan),
-                                    "Raw `.font(...)` size/constructor literal; reference a typography token or `viewstyle` from `designsystem`.",
+                                    "Raw `.font(...)` size/style literal; reference a typography token or `viewstyle` from `designsystem`.",
                                 )
                             },
                             _ => {},
@@ -1202,8 +1237,13 @@ priv fn check_view_expr_node(
                 }
                 if emits_event is .Some(ev) {
                     let const_disabled = (m.name == "hidden" && m.args.is_empty())
-                        || (m.name == "disabled" && m.args.len() == 1u64 && match m.args[0].value { ViewValueExpr.BoolLit { value: true, .. } => true, _ => false })
-                        || (m.name == "allowsHitTesting" && m.args.len() == 1u64 && match m.args[0].value { ViewValueExpr.BoolLit { value: false, .. } => true, _ => false })
+                        || (m.name == "disabled" && m.args.len() == 1u64 && eval_const_bool(m.args[0].value) == .Some(true))
+                        || (m.name == "allowsHitTesting" && m.args.len() == 1u64 && eval_const_bool(m.args[0].value) == .Some(false))
+                        || (m.name == "opacity" && m.args.len() == 1u64 && match m.args[0].value {
+                            ViewValueExpr.IntLit { value: 0i64, .. } => true,
+                            ViewValueExpr.FloatLit { raw, .. } => raw == "0.0" || raw == "0",
+                            _ => false,
+                        })
                     if const_disabled {
                         sink.push(
                             DiagnosticCode.DeadControl,

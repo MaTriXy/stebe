@@ -60,6 +60,7 @@ pub enum DiagnosticCode {
     UnknownStateTarget
     UnhandledEvent
     UnhandledFailure
+    SilentFailure
     ModalCollision
     ModalTrap
     DeadlockState
@@ -144,6 +145,7 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.UnknownStateTarget,
         DiagnosticCode.UnhandledEvent,
         DiagnosticCode.UnhandledFailure,
+        DiagnosticCode.SilentFailure,
         DiagnosticCode.ModalCollision,
         DiagnosticCode.ModalTrap,
         DiagnosticCode.DeadlockState,
@@ -396,6 +398,11 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             code: code, id: "E_UNHANDLED_FAILURE", severity: Severity.Error,
             summary: "`call` does not exhaustively handle every case of the callee's `failure` enum.",
             default_fix: "Handle every failure case explicitly (no wildcard `Err(_)` swallowing).",
+        },
+        DiagnosticCode.SilentFailure => DiagnosticMeta {
+            code: code, id: "E_SILENT_FAILURE", severity: Severity.Error,
+            summary: "Failed `call` on a normal screen uses `Err(...) -> stay`, silently swallowing the error.",
+            default_fix: "Transition to a visible error or recovery state (`become ...`) or exit explicitly instead of `stay`.",
         },
         DiagnosticCode.ModalCollision => DiagnosticMeta {
             code: code, id: "E_MODAL_COLLISION", severity: Severity.Error,

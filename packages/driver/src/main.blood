@@ -127,7 +127,7 @@ fn compile_dir_with_contracts(dir: str, sources: [stebe.core.SourceFileInput]) -
     out
 }
 
-fn run_check(dir: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let sources = load_stebe_sources(dir)?
     if sources.is_empty() {
         std.sys.Stdio.eprintln("error: no .stebe files found in ${dir}")
@@ -135,12 +135,48 @@ fn run_check(dir: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     }
     let out = compile_dir_with_contracts(dir, sources)?
     let (verified, vsink) = stebe.verify.verify_program(out.program)
-    for vf in move verified { vf.release() }
     let rules_sink = stebe.rules.check_craft_rules(out.program, stebe.rules.CraftPolicyConfig.default())
 
     let all = out.diagnostics
     for d in vsink.items { all.items.push(d.clone()) }
     for d in rules_sink.items { all.items.push(d.clone()) }
+
+    let swift_err: Option<str> = .None
+    if !all.has_errors() && !skip_swift {
+        let emitted = stebe.swift.emit_verified_program(out.program, move verified)
+        if emitted.blocked_by_holes == 0u64 {
+            let tmp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let swift_paths: Vec<str> = []
+            for f in emitted.files {
+                let target_path = std.r#test.TempDir.join(tmp, f.file_name)?
+                std.sys.write_text(target_path, f.contents)?
+                swift_paths.push(target_path)
+            }
+            let dir_entries = std.sys.Fs.list(dir)?
+            let host_swift_names: Vec<str> = []
+            for e in dir_entries {
+                if e.name.ends_with(".swift") && !e.name.ends_with("Test.swift") && !e.name.ends_with("Tests.swift") {
+                    host_swift_names.push(e.name.clone())
+                }
+            }
+            host_swift_names.sort()
+            for sname in host_swift_names {
+                swift_paths.push(std.path.join(dir, sname))
+            }
+            let tc = stebe.swift.typecheck_swift_sources(swift_paths, stebe.swift.TypecheckConfig.ios_simulator("StebeCheck"))
+            if !tc.succeeded {
+                swift_err = .Some(tc.stderr.clone())
+                all.push(
+                    stebe.core.DiagnosticCode.SwiftBoundaryViolation,
+                    stebe.core.SourceSpan { file: stebe.core.FileId { raw: 0u32 }, start: 0u32, end: 0u32 },
+                    "iOS 27 Simulator Swift typecheck failed:\n${tc.stderr.trim()}",
+                )
+            }
+        }
+    } else {
+        for vf in move verified { vf.release() }
+    }
 
     if as_json {
         let js = stebe.core.format_diagnostics_json(all, out.program.file_paths, out.program.line_indices)
@@ -151,10 +187,27 @@ fn run_check(dir: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         let txt = stebe.core.format_diagnostics_text(all, out.program.file_paths, out.program.line_indices)
         std.sys.Stdio.write_out(txt)?
     }
+    let _ = swift_err
     if all.has_errors() { 1u8 } else { 0u8 }
 }
 
-priv fn run_build(dir: str, out_dir: str, do_typecheck: bool, do_app: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+fn file_exists_bool(path: str) -> bool needs { std.sys.Fs } {
+    let r: Option<bool> = try std.sys.Fs.exists(path)
+    r ?? false
+}
+
+fn locate_repo_tool(rel_path: str) -> str needs { std.sys.Fs } {
+    if file_exists_bool(rel_path) {
+        return rel_path.clone()
+    }
+    let up1 = "../${rel_path}"
+    if file_exists_bool(up1) { return up1 }
+    let up2 = "../../${rel_path}"
+    if file_exists_bool(up2) { return up2 }
+    rel_path.clone()
+}
+
+priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool, do_render: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let sources = load_stebe_sources(dir)?
     let out = compile_dir_with_contracts(dir, sources)?
     let (verified, vsink) = stebe.verify.verify_program(out.program)
@@ -176,12 +229,18 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck: bool, do_app: bool) -> u
         return 1u8
     }
 
-    std.sys.Fs.make_dir_all(out_dir)?
+    let swift_dir = std.path.join(out_dir, "swift")
+    std.sys.Fs.make_dir_all(swift_dir)?
     let swift_paths: Vec<str> = []
     for f in emitted.files {
         let target_path = std.path.join(out_dir, f.file_name)
         std.sys.write_text(target_path, f.contents)?
+        let staged_path = std.path.join(swift_dir, f.file_name)
+        std.sys.write_text(staged_path, f.contents)?
         swift_paths.push(target_path)
+    }
+    if !emitted.storyboard_host_swift.is_empty() {
+        std.sys.write_text(std.path.join(out_dir, "StebeStoryboardHost.swift"), emitted.storyboard_host_swift)?
     }
     // Include real Swift domain store / adapter files from the project directory in ONE single swiftc module!
     let dir_entries = std.sys.Fs.list(dir)?
@@ -193,18 +252,38 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck: bool, do_app: bool) -> u
     }
     host_swift_names.sort()
     for sname in host_swift_names {
-        swift_paths.push(std.path.join(dir, sname))
+        let orig = std.path.join(dir, sname)
+        let body = std.sys.Fs.read_text(orig)?
+        std.sys.write_text(std.path.join(swift_dir, sname), body)?
+        swift_paths.push(orig)
     }
     std.sys.write_text(std.path.join(out_dir, "copy_catalog.json"), emitted.copy_catalog_json)?
     std.sys.write_text(std.path.join(out_dir, "map.txt"), stebe.core.format_program_map(out.program))?
     std.sys.write_text(std.path.join(out_dir, "app.sig"), stebe.core.format_program_sig(out.program))?
     let graph = stebe.viewer.derive_application_screen_graph(out.program)
     std.sys.write_text(std.path.join(out_dir, "application_screen_graph.json"), std.json.encode(graph))?
-    if do_app {
-        let app_name = "StebeApp"
-        for m in out.program.modules {
-            for app in m.applications { app_name = app.name.clone() }
+
+    let digest_hex = out.program.semantic_digest.to_hex()
+    let short_digest = if digest_hex.len() >= 12u64 { digest_hex[0..12u64].clone() } else { digest_hex.clone() }
+    let build_id = "b-${short_digest}-${std.sys.Clock.wall().ns / 1000000i64}"
+
+    if do_typecheck_only {
+        let tc = stebe.swift.typecheck_swift_sources(swift_paths, stebe.swift.TypecheckConfig.ios_simulator("StebeApp"))
+        if !tc.succeeded {
+            std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${tc.stderr}")
+            return 1u8
         }
+        let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, "", false)
+        std.sys.write_text(std.path.join(out_dir, "canvas_graph.json"), std.json.encode(canvas_graph))?
+        std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) + ${host_swift_names.len()} host Swift file(s) to ${out_dir} and verified in ONE iOS 27 Simulator swiftc -typecheck (${tc.elapsed_ms}ms)\n")?
+        return 0u8
+    }
+
+    let app_name = "StebeApp"
+    for m in out.program.modules {
+        for app in m.applications { app_name = app.name.clone() }
+    }
+    if do_app {
         let app_path = std.path.join(out_dir, "${app_name}.app")
         let req = stebe.swift.IosSimAppRequest.ios27(
             app_name,
@@ -217,17 +296,68 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck: bool, do_app: bool) -> u
             std.sys.Stdio.eprintln("error: iOS Simulator .app build failed (${built.elapsed_ms}ms):\n${built.stderr}")
             return 1u8
         }
-        std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) + ${host_swift_names.len()} host Swift file(s) and built ${built.app_path} (${built.elapsed_ms}ms)\n")?
-    } else if do_typecheck {
-        let tc = stebe.swift.typecheck_swift_sources(swift_paths, stebe.swift.TypecheckConfig.ios_simulator("StebeApp"))
+        std.sys.Stdio.write_out("ok: built ${built.app_path} (${built.elapsed_ms}ms)\n")?
+    } else {
+        let tc = stebe.swift.typecheck_swift_sources(swift_paths, stebe.swift.TypecheckConfig.ios_simulator(app_name))
         if !tc.succeeded {
             std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${tc.stderr}")
             return 1u8
         }
-        std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) + ${host_swift_names.len()} host Swift file(s) to ${out_dir} and verified in ONE iOS 27 Simulator swiftc -typecheck (${tc.elapsed_ms}ms)\n")?
-    } else {
-        std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) to ${out_dir}\n")?
     }
+
+    let render_manifest_json = ""
+    let has_layout_audit = false
+    if do_render && !emitted.storyboard_host_swift.is_empty() {
+        let exporter_script = locate_repo_tool("swift/StebeLayerExporter/run_stebe_storyboard.sh")
+        let storyboard_host = std.path.join(out_dir, "StebeStoryboardHost.swift")
+        if file_exists_bool(exporter_script) {
+            let cmd = std.sys.command(exporter_script)
+            std.sys.arg(mut cmd, swift_dir)
+            std.sys.arg(mut cmd, storyboard_host)
+            std.sys.arg(mut cmd, out_dir)
+            let res = std.sys.Process.run_status(cmd)?
+            if !(res.status is .Code { code: 0 }) {
+                std.sys.Stdio.eprintln("error: native storyboard capture failed:\n${res.stdout}\n${res.stderr}")
+                return 1u8
+            }
+            let manifest_path = std.path.join(std.path.join(out_dir, "renders"), "render_manifest.json")
+            if file_exists_bool(manifest_path) {
+                render_manifest_json = std.sys.Fs.read_text(manifest_path)?
+            }
+            // Run optical redline over captured screens (precompile once into cached binary for speed).
+            let redline_src = locate_repo_tool("swift/OpticalRedline/optical_redline.swift")
+            if file_exists_bool(redline_src) {
+                let cache_bin = "/tmp/stebe-optical-redline-v1"
+                let bin_ready = file_exists_bool(cache_bin)
+                if !bin_ready {
+                    let compiled = stebe.swift.compile_optical_redline(redline_src, cache_bin)
+                    bin_ready = compiled.succeeded
+                }
+                if bin_ready {
+                    let red_req = stebe.swift.OpticalRedlineRequest {
+                        binary_path: cache_bin,
+                        export_dir: std.path.join(out_dir, "renders"),
+                        output_png_path: std.path.join(out_dir, "layout.png"),
+                        columns: 4u64,
+                        report_json_path: std.path.join(out_dir, "layout_audit.json"),
+                        build_id: build_id.clone(),
+                        expected_screens_path: "",
+                        expected_appearances: "light",
+                        timeout_ms: 120000u64,
+                    }
+                    let red_res = stebe.swift.run_optical_redline(red_req)
+                    std.sys.write_text(std.path.join(out_dir, "layout.txt"), red_res.stdout)?
+                    if file_exists_bool(std.path.join(out_dir, "layout_audit.json")) {
+                        has_layout_audit = true
+                    }
+                }
+            }
+            std.sys.Stdio.write_out("ok: captured native storyboard renders and optical layout audit in ${out_dir}\n")?
+        }
+    }
+
+    let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, render_manifest_json, has_layout_audit)
+    std.sys.write_text(std.path.join(out_dir, "canvas_graph.json"), std.json.encode(canvas_graph))?
     0u8
 }
 
@@ -344,13 +474,16 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
         }
         if verb == "check" {
             let as_json = false
+            let skip_swift = false
             let dir = "."
             let i: u64 = 1u64
             while i < args.len() {
-                if args[i] == "--json" { as_json = true } else { dir = args[i] }
+                if args[i] == "--json" { as_json = true }
+                else if args[i] == "--no-swift" { skip_swift = true }
+                else { dir = args[i] }
                 i = i + 1u64
             }
-            return run_check(dir, as_json)?
+            return run_check(dir, as_json, skip_swift)?
         }
         if verb == "mcp" {
             let dir = if args.len() > 1u64 { args[1] } else { "." }
@@ -358,7 +491,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
         }
         if verb == "serve" {
             let project_dir = "."
-            let canvas_dir = "canvas"
+            let canvas_dir = locate_repo_tool("canvas")
+            let artifacts_dir = ""
+            let before_dir = ""
+            let app_name = ""
+            let before_name = ""
             let port = 8080u64
             let i: u64 = 1u64
             while i < args.len() {
@@ -367,15 +504,78 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
                     port = parsed ?? 8080u64
                     i = i + 2u64
                 } else if args[i] == "--canvas" && i + 1u64 < args.len() {
-                    canvas_dir = args[i + 1u64]
+                    canvas_dir = args[i + 1u64].clone()
+                    i = i + 2u64
+                } else if args[i] == "--artifacts" && i + 1u64 < args.len() {
+                    artifacts_dir = args[i + 1u64].clone()
+                    i = i + 2u64
+                } else if args[i] == "--before" && i + 1u64 < args.len() {
+                    before_dir = args[i + 1u64].clone()
+                    i = i + 2u64
+                } else if args[i] == "--app-name" && i + 1u64 < args.len() {
+                    app_name = args[i + 1u64].clone()
+                    i = i + 2u64
+                } else if args[i] == "--before-name" && i + 1u64 < args.len() {
+                    before_name = args[i + 1u64].clone()
                     i = i + 2u64
                 } else {
-                    project_dir = args[i]
+                    project_dir = args[i].clone()
                     i = i + 1u64
                 }
             }
+            if artifacts_dir.is_empty() {
+                artifacts_dir = std.path.join(project_dir, ".stebe-build")
+                if !file_exists_bool(std.path.join(artifacts_dir, "canvas_graph.json")) {
+                    let build_rc = run_build(project_dir, artifacts_dir, false, false, true)?
+                    if build_rc != 0u8 { return build_rc }
+                }
+            }
             let bounded_port: u16 = if port > 0u64 && port <= 65535u64 { port.to_u16() } else { 8080u16 }
-            return stebe.viewer.serve_dir(project_dir, canvas_dir, bounded_port)?
+            return stebe.viewer.serve_workspace(stebe.viewer.ServeConfig {
+                project_dir: project_dir,
+                canvas_dir: canvas_dir,
+                artifacts_dir: artifacts_dir,
+                before_dir: before_dir,
+                app_name: app_name,
+                before_name: before_name,
+            }, bounded_port)?
+        }
+        if verb == "comments" {
+            let project_dir = "."
+            let show_all = false
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "--all" { show_all = true } else { project_dir = args[i] }
+                i = i + 1u64
+            }
+            let all_comments = stebe.viewer.load_comments(project_dir)?
+            let filtered: Vec<stebe.viewer.SpatialComment> = []
+            for c in all_comments {
+                if show_all || c.status == stebe.viewer.CommentStatus.Open {
+                    filtered.push(c.clone())
+                }
+            }
+            std.sys.Stdio.write_out("${std.json.encode(filtered)}\n")?
+            return 0u8
+        }
+        if verb == "resolve-comment" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln("usage: stebe resolve-comment <project-dir> <comment-id> [note]")
+                return 2u8
+            }
+            let note = if args.len() > 3u64 { args[3].clone() } else { "" }
+            let now_ms = std.sys.Clock.wall().ns / 1000000i64
+            let outcome = stebe.viewer.resolve_comment(
+                args[1],
+                stebe.viewer.ResolveCommentRequest { id: args[2].clone(), resolved: true, resolution_note: note },
+                now_ms,
+            )?
+            if outcome.status == stebe.viewer.CommentStoreStatus.Resolved {
+                std.sys.Stdio.write_out("ok: resolved comment ${args[2]}\n")?
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("error: ${outcome.message}")
+            return 1u8
         }
         if verb == "compare" {
             if args.len() < 3u64 {
@@ -391,25 +591,32 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
         if verb == "build" {
             let dir = "."
             let out_dir = "dist/swift"
-            let do_typecheck = false
-            let do_app = false
+            let do_typecheck_only = false
+            let do_app = true
+            let do_render = true
             let i: u64 = 1u64
             while i < args.len() {
                 if args[i] == "--out" && i + 1u64 < args.len() {
                     out_dir = args[i + 1u64]
                     i = i + 2u64
                 } else if args[i] == "--typecheck" {
-                    do_typecheck = true
+                    do_typecheck_only = true
                     i = i + 1u64
                 } else if args[i] == "--app" {
                     do_app = true
+                    i = i + 1u64
+                } else if args[i] == "--no-app" {
+                    do_app = false
+                    i = i + 1u64
+                } else if args[i] == "--no-render" {
+                    do_render = false
                     i = i + 1u64
                 } else {
                     dir = args[i]
                     i = i + 1u64
                 }
             }
-            return run_build(dir, out_dir, do_typecheck, do_app)?
+            return run_build(dir, out_dir, do_typecheck_only, do_app, do_render)?
         }
         if verb == "lift" {
             let swift_dir = "."
