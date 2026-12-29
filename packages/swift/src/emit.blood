@@ -155,7 +155,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                 modifiers: out_mods,
             }
         },
-        stebe.core.ViewExpr.Control { id, name, args, has_parens, emits_event, closure_params, raw_closure_body, raw_action_body, children, extra_closures, modifiers, .. } => {
+        stebe.core.ViewExpr.Control { id, name, args, has_parens, emits_event, closure_params, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers, .. } => {
             let out_args: Vec<ArgIr> = []
             let emit_expr: Option<ExprIr> = .None
             let purpose_expr: Option<ExprIr> = .None
@@ -217,6 +217,16 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                     children: lower_view_nodes(view_name, ec.children, mut hole_count),
                 })
             }
+            let out_forwards: Vec<EventForwardIr> = []
+            for ef in event_forwards {
+                let parg_ir: Option<ExprIr> = if ef.parent_arg is .Some(pa) { .Some(lower_value_expr(pa)) } else { .None }
+                out_forwards.push(EventForwardIr {
+                    child_event: ef.child_event.clone(),
+                    payload_binding: ef.payload_binding.clone(),
+                    parent_event: ef.parent_event.clone(),
+                    parent_arg: parg_ir,
+                })
+            }
             let sem_id = "${view_name}.${name}#${id.raw}"
             NodeIr.Call {
                 semantic_id: .Some(sem_id),
@@ -228,6 +238,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, mut hole_count: u6
                 raw_action_body: raw_action_body.clone(),
                 children: lower_view_nodes(view_name, children, mut hole_count),
                 extra_closures: out_extra_closures,
+                event_forwards: out_forwards,
                 modifiers: out_mods,
             }
         },
@@ -1462,6 +1473,13 @@ public struct StebeStepper<V: Strideable>: View {
     }
 }
 
+public func stebeRowRecordID<T>(_ value: T) -> String {
+    if let identifiable = value as? any Identifiable {
+        return String(describing: identifiable.id)
+    }
+    return String(describing: value)
+}
+
 public extension View {
     #if !STEBE_EXPORT_HOST
     func stebeSemanticAnchor(_ id: String) -> some View {
@@ -1661,8 +1679,9 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
                 out.push_byte(41u8)
             }
             if raw_closure is .Some(rc) {
+                let rew = stebe.core.rewrite_gesture_emits(rc)
                 out.push_str(" {")
-                out.push_str(rc)
+                out.push_str(rew.rewritten_swift)
                 out.push_byte(125u8)
             }
         },
@@ -1705,7 +1724,58 @@ fn render_modifier_args(args: Vec<ArgIr>, mod_name: str, copy_decks: Vec<str>, m
     out.push_byte(41u8)
 }
 
-fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
+fn find_view_sig_by_name(sigs: [ViewSignatureIr], target: str) -> Option<ViewSignatureIr> {
+    for s in sigs {
+        if s.name == target { return .Some(s.clone()) }
+    }
+    .None
+}
+
+fn child_event_has_payload(sig: ViewSignatureIr, child_event: str) -> bool {
+    for ev in sig.emits {
+        if ev.name == child_event { return ev.payload_type.is_some() }
+    }
+    false
+}
+
+fn render_event_forward_closure(
+    child_sig: ViewSignatureIr,
+    forwards: [EventForwardIr],
+    copy_decks: Vec<str>,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("{ childEvent in switch childEvent { ")
+    for ef in forwards {
+        out.push_str("case .")
+        out.push_str(swift_ident(lower_camel(ef.child_event)))
+        let has_payload = child_event_has_payload(child_sig, ef.child_event)
+        if ef.payload_binding is .Some(pb) {
+            out.push_str("(let ")
+            out.push_str(swift_ident(pb))
+            out.push_byte(41u8)
+        } else if has_payload {
+            out.push_str("(_)")
+        }
+        out.push_str(": onEmit(.")
+        out.push_str(swift_ident(lower_camel(ef.parent_event)))
+        if ef.parent_arg is .Some(parg) {
+            out.push_byte(40u8)
+            render_swift_expr(parg, copy_decks, mut out)
+            out.push_byte(41u8)
+        }
+        out.push_str("); ")
+    }
+    out.push_str("} }")
+}
+
+fn render_swift_node(
+    node: NodeIr,
+    depth: u32,
+    copy_decks: Vec<str>,
+    view_sigs: [ViewSignatureIr],
+    row_item: Option<str>,
+    mut out: std.bytes.Bytes,
+) {
     match node {
         NodeIr.Hole { payload, .. } => {
             push_swift_indent(mut out, depth)
@@ -1723,11 +1793,11 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
             }
             render_swift_expr(condition, copy_decks, mut out)
             out.push_str(" {\n")
-            for n in then_nodes { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
+            for n in then_nodes { render_swift_node(n, depth + 1u32, copy_decks, view_sigs, row_item, mut out) }
             push_swift_indent(mut out, depth)
             if else_nodes.len() > 0u64 {
                 out.push_str("} else {\n")
-                for n in else_nodes { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
+                for n in else_nodes { render_swift_node(n, depth + 1u32, copy_decks, view_sigs, row_item, mut out) }
                 push_swift_indent(mut out, depth)
             }
             out.push_str("}\n")
@@ -1747,7 +1817,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                     out.push_str(pat)
                     out.push_str(":\n")
                 }
-                for n in body { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
+                for n in body { render_swift_node(n, depth + 1u32, copy_decks, view_sigs, row_item, mut out) }
             }
             push_swift_indent(mut out, depth)
             out.push_str("}\n")
@@ -1763,7 +1833,8 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
             out.push_str(") { ")
             out.push_str(swift_ident(item_name))
             out.push_str(" in\n")
-            for n in body { render_swift_node(n, depth + 1u32, copy_decks, mut out) }
+            let next_row: Option<str> = .Some(item_name.clone())
+            for n in body { render_swift_node(n, depth + 1u32, copy_decks, view_sigs, next_row, mut out) }
             push_swift_indent(mut out, depth)
             out.push_str("}\n")
             for m in modifiers {
@@ -1780,19 +1851,22 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                     out.push_str("()")
                 }
                 if m.raw_closure is .Some(rc) {
+                    let rew = stebe.core.rewrite_gesture_emits(rc)
                     out.push_str(" {")
-                    out.push_str(rc)
+                    out.push_str(rew.rewritten_swift)
                     out.push_byte(125u8)
                 } else if m.children.len() > 0u64 {
                     out.push_str(" {\n")
-                    for mc in m.children { render_swift_node(mc, depth + 2u32, copy_decks, mut out) }
+                    for mc in m.children { render_swift_node(mc, depth + 2u32, copy_decks, view_sigs, next_row, mut out) }
                     push_swift_indent(mut out, depth + 1u32)
                     out.push_byte(125u8)
                 }
                 out.push_byte(10u8)
             }
         },
-        NodeIr.Call { semantic_id, name, args, has_parens, closure_params, raw_closure_body, raw_action_body, children, extra_closures, modifiers } => {
+        NodeIr.Call { semantic_id, name, args, has_parens, closure_params, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers } => {
+            let child_sig_opt = find_view_sig_by_name(view_sigs, name)
+            let is_reusable_view = child_sig_opt.is_some()
             let handled_button = false
             if name == "Button" {
                 let action_expr: Option<ExprIr> = .None
@@ -1830,7 +1904,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                     push_swift_indent(mut out, depth)
                     out.push_str("} label: {\n")
                     if children.len() > 0u64 {
-                        for c in children { render_swift_node(c, depth + 1u32, copy_decks, mut out) }
+                        for c in children { render_swift_node(c, depth + 1u32, copy_decks, view_sigs, row_item, mut out) }
                     } else if title_expr is .Some(tx) {
                         push_swift_indent(mut out, depth + 1u32)
                         out.push_str("Text(")
@@ -1865,7 +1939,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                     push_swift_indent(mut out, depth)
                     out.push_str("} label: {\n")
                     if children.len() > 0u64 {
-                        for c in children { render_swift_node(c, depth + 1u32, copy_decks, mut out) }
+                        for c in children { render_swift_node(c, depth + 1u32, copy_decks, view_sigs, row_item, mut out) }
                     } else if title_expr is .Some(tx) {
                         push_swift_indent(mut out, depth + 1u32)
                         out.push_str("Text(")
@@ -1887,26 +1961,39 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                     out.push_str(swift_ident(name))
                 }
                 let has_closure = raw_closure_body.is_some() || children.len() > 0u64
-                let container_without_parens = args.len() == 0u64 && has_closure
+                let container_without_parens = args.len() == 0u64 && event_forwards.is_empty() && has_closure
                 let starts_upper = !name.is_empty() && name.byte(0) >= 65u8 && name.byte(0) <= 90u8
-                if args.len() > 0u64 {
+                if args.len() > 0u64 || !event_forwards.is_empty() {
                     out.push_byte(40u8)
                     let i: u64 = 0u64
                     while i < args.len() {
                         if i > 0u64 { out.push_str(", ") }
                         let a = args[i]
-                        if a.label is .Some(lbl) {
-                            out.push_str(lbl)
-                            out.push_str(": ")
-                        }
                         if a.label is .Some(lbl) && lbl == "action" {
-                            out.push_str("{ ")
-                            render_swift_expr(a.expr, copy_decks, mut out)
-                            out.push_str(" }")
+                            if is_reusable_view {
+                                out.push_str("onEmit: { _ in ")
+                                render_swift_expr(a.expr, copy_decks, mut out)
+                                out.push_str(" }")
+                            } else {
+                                out.push_str("action: { ")
+                                render_swift_expr(a.expr, copy_decks, mut out)
+                                out.push_str(" }")
+                            }
                         } else {
+                            if a.label is .Some(lbl) {
+                                out.push_str(lbl)
+                                out.push_str(": ")
+                            }
                             render_swift_expr(a.expr, copy_decks, mut out)
                         }
                         i = i + 1u64
+                    }
+                    if !event_forwards.is_empty() {
+                        if child_sig_opt is .Some(child_sig) {
+                            if args.len() > 0u64 { out.push_str(", ") }
+                            out.push_str("onEmit: ")
+                            render_event_forward_closure(child_sig, event_forwards, copy_decks, mut out)
+                        }
                     }
                     out.push_byte(41u8)
                 } else if has_parens || (!container_without_parens && starts_upper) {
@@ -1929,7 +2016,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                         out.push_str(" in")
                     }
                     out.push_byte(10u8)
-                    for c in children { render_swift_node(c, depth + 1u32, copy_decks, mut out) }
+                    for c in children { render_swift_node(c, depth + 1u32, copy_decks, view_sigs, row_item, mut out) }
                     push_swift_indent(mut out, depth)
                     out.push_byte(125u8)
                 }
@@ -1937,7 +2024,7 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                     out.push_byte(32u8)
                     out.push_str(swift_ident(ec.label))
                     out.push_str(": {\n")
-                    for c in ec.children { render_swift_node(c, depth + 1u32, copy_decks, mut out) }
+                    for c in ec.children { render_swift_node(c, depth + 1u32, copy_decks, view_sigs, row_item, mut out) }
                     push_swift_indent(mut out, depth)
                     out.push_byte(125u8)
                 }
@@ -1957,12 +2044,13 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                     out.push_str("()")
                 }
                 if m.raw_closure is .Some(rc) {
+                    let rew = stebe.core.rewrite_gesture_emits(rc)
                     out.push_str(" {")
-                    out.push_str(rc)
+                    out.push_str(rew.rewritten_swift)
                     out.push_byte(125u8)
                 } else if m.children.len() > 0u64 {
                     out.push_str(" {\n")
-                    for mc in m.children { render_swift_node(mc, depth + 2u32, copy_decks, mut out) }
+                    for mc in m.children { render_swift_node(mc, depth + 2u32, copy_decks, view_sigs, row_item, mut out) }
                     push_swift_indent(mut out, depth + 1u32)
                     out.push_byte(125u8)
                 }
@@ -2005,6 +2093,23 @@ fn render_swift_node(node: NodeIr, depth: u32, copy_decks: Vec<str>, mut out: st
                         push_swift_indent(mut out, depth + 1u32)
                         out.push_str(".stebeTrackControl(")
                         push_swift_string(mut out, sid)
+                        if row_item is .Some(ri) {
+                            out.push_str(", recordID: stebeRowRecordID(")
+                            out.push_str(swift_ident(ri))
+                            out.push_byte(41u8)
+                        }
+                        out.push_str(")\n")
+                    } else if is_reusable_view {
+                        push_swift_indent(mut out, depth + 1u32)
+                        out.push_str(".stebeTrackComponent(")
+                        push_swift_string(mut out, name)
+                        out.push_str(", instanceID: ")
+                        push_swift_string(mut out, sid)
+                        if row_item is .Some(ri) {
+                            out.push_str(", recordID: stebeRowRecordID(")
+                            out.push_str(swift_ident(ri))
+                            out.push_byte(41u8)
+                        }
                         out.push_str(")\n")
                     }
                 }
@@ -2508,7 +2613,7 @@ fn render_views(file: FileIr, mut out: std.bytes.Bytes) {
             if v.body.len() == 0u64 {
                 out.push_str("        content\n")
             } else {
-                for n in v.body { render_swift_node(n, 2u32, copy_names, mut out) }
+                for n in v.body { render_swift_node(n, 2u32, copy_names, file.view_signatures, .None, mut out) }
             }
             out.push_str("    }\n}\n\n")
         } else if is_style {
@@ -2516,12 +2621,12 @@ fn render_views(file: FileIr, mut out: std.bytes.Bytes) {
             if v.body.len() == 0u64 {
                 out.push_str("        EmptyView()\n")
             } else {
-                for n in v.body { render_swift_node(n, 2u32, copy_names, mut out) }
+                for n in v.body { render_swift_node(n, 2u32, copy_names, file.view_signatures, .None, mut out) }
             }
             out.push_str("    }\n}\n\n")
         } else {
             out.push_str("\n    public var body: some View {\n")
-            for n in v.body { render_swift_node(n, 2u32, copy_names, mut out) }
+            for n in v.body { render_swift_node(n, 2u32, copy_names, file.view_signatures, .None, mut out) }
             out.push_str("    }\n}\n\n")
         }
     }

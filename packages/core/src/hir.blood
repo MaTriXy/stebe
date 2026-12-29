@@ -346,6 +346,16 @@ pub struct NamedViewClosure {
     pub span: SpanId
 }
 
+/// One event-forwarding mapping on a reusable child View call:
+/// `ChildView(...) on { ChildEvent[(x)] -> ParentEvent[(expr)]; }`
+pub struct EventForwardDecl {
+    pub child_event: str
+    pub payload_binding: Option<str>
+    pub parent_event: str
+    pub parent_arg: Option<ViewValueExpr>
+    pub span: SpanId
+}
+
 /// Closed pure View tree IR (SwiftUI-verbatim constructs + typed holes).
 pub enum ViewExpr {
     Control {
@@ -359,6 +369,7 @@ pub enum ViewExpr {
         raw_action_body: Option<str> = .None
         children: Vec<ViewExpr>
         extra_closures: Vec<NamedViewClosure> = []
+        event_forwards: Vec<EventForwardDecl> = []
         modifiers: Vec<ViewModifierCall>
         span: SpanId
     }

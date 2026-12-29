@@ -369,6 +369,113 @@ test "semantic body digest changes on copy ref swap and transition target swap, 
     assert !out_expr.diagnostics.has_errors()
 }
 
+test "reusable child views enforce exhaustive event forwarding and gesture emit" {
+    let valid_src = std.text.join([
+        "module CompDemo;",
+        "export copydeck CCopy { row = \"Row\"; inspect = \"Inspect\"; tile = \"Tile\"; }",
+        "export struct TileView: View {",
+        "    let label: String",
+        "    emits { Tap; }",
+        "    var body: some View {",
+        "        Button(label, emit: Tap)",
+        "    }",
+        "}",
+        "export struct RowView: View {",
+        "    let itemId: String",
+        "    emits { Toggle(String); Inspect; }",
+        "    var body: some View {",
+        "        HStack {",
+        "            Button(CCopy.row, emit: Toggle(itemId))",
+        "            Button(CCopy.inspect, emit: Inspect)",
+        "        }",
+        "        .gesture(DragGesture().onEnded { value in if value.translation.width > 40 { emit Toggle(itemId) } })",
+        "    }",
+        "}",
+        "export struct ParentView: View {",
+        "    let ids: [String]",
+        "    emits { OpenTile; ToggleRow(String); InspectRow(String); SwipeRow(String); }",
+        "    var body: some View {",
+        "        VStack {",
+        "            TileView(label: CCopy.tile, emit: OpenTile)",
+        "            ForEach(ids, id: \\.hashValue) { rid in",
+        "                RowView(itemId: rid) on {",
+        "                    Toggle(x) -> ToggleRow(x);",
+        "                    Inspect -> InspectRow(rid);",
+        "                }",
+        "                .onTapGesture { emit SwipeRow(rid) }",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let ok_out = compile_program([SourceFileInput { path: "CompDemo.stebe", source: valid_src }])
+    assert !ok_out.diagnostics.has_errors()
+
+    // Missing child event forwarding must fail with UnwiredViewEvent
+    let missing_fwd = std.text.join([
+        "module CompMissing;",
+        "export copydeck CCopy { row = \"Row\"; inspect = \"Inspect\"; }",
+        "export struct RowView: View {",
+        "    let itemId: String",
+        "    emits { Toggle; Inspect; }",
+        "    var body: some View {",
+        "        HStack {",
+        "            Button(CCopy.row, emit: Toggle)",
+        "            Button(CCopy.inspect, emit: Inspect)",
+        "        }",
+        "    }",
+        "}",
+        "export struct ParentView: View {",
+        "    let rid: String",
+        "    emits { ToggleRow; }",
+        "    var body: some View {",
+        "        RowView(itemId: rid) on { Toggle -> ToggleRow; }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let bad_missing = compile_program([SourceFileInput { path: "CompMissing.stebe", source: missing_fwd }])
+    assert bad_missing.diagnostics.has_errors()
+    assert bad_missing.diagnostics.contains_code(DiagnosticCode.UnwiredViewEvent)
+
+    // Unknown trailing closure on reusable view must fail with ParseError
+    let bad_closure_src = std.text.join([
+        "module CompClosure;",
+        "export copydeck CCopy { tile = \"Tile\"; }",
+        "export struct TileView: View {",
+        "    let label: String",
+        "    var body: some View { Text(label) }",
+        "}",
+        "export struct ParentView: View {",
+        "    var body: some View {",
+        "        TileView(label: CCopy.tile) { Text(CCopy.tile) }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let bad_closure = compile_program([SourceFileInput { path: "CompClosure.stebe", source: bad_closure_src }])
+    assert bad_closure.diagnostics.has_errors()
+    assert bad_closure.diagnostics.contains_code(DiagnosticCode.ParseError)
+
+    // Undeclared gesture emit must fail with UnresolvedSymbol
+    let bad_gesture_src = std.text.join([
+        "module BadGesture;",
+        "export copydeck CCopy { tile = \"Tile\"; }",
+        "export struct GestureView: View {",
+        "    emits { Known; }",
+        "    var body: some View {",
+        "        Button(CCopy.tile, emit: Known)",
+        "            .gesture(DragGesture().onEnded { _ in emit Phantom })",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let bad_gesture = compile_program([SourceFileInput { path: "BadGesture.stebe", source: bad_gesture_src }])
+    assert bad_gesture.diagnostics.has_errors()
+    assert bad_gesture.diagnostics.contains_code(DiagnosticCode.UnresolvedSymbol)
+}
+
 /// Benchmark pure compilation of the canonical FieldTasks module.
 pub fn bench_compile_field_tasks(mut b: std.perf.Bencher) -> u64 {
     let src = sample_valid_source()

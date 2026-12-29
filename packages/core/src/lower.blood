@@ -196,6 +196,7 @@ priv struct SymbolTables {
     design_token_categories: Map<str, TokenCategory>
     view_styles: Set<str>
     proto_fields: Map<str, Set<str>>
+    views: Map<str, ViewDecl>
     access: Map<str, SymbolAccess>
 }
 
@@ -497,6 +498,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             design_token_categories: design_token_categories.clone(),
             view_styles: view_styles.clone(),
             proto_fields: proto_fields.clone(),
+            views: views.clone(),
             access: access.clone(),
         }
         for v in m.views {
@@ -898,11 +900,15 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
     for ls in v.local_states {
         let _ = state_names.insert(ls.name.clone())
     }
+    let owner_emits = Set.new<str>()
+    for ev in v.emits {
+        let _ = owner_emits.insert(ev.name.clone())
+    }
     for rm in v.raw_members {
         let sp = spans.get(rm.span)
         check_pure_swift_drawing_snippet(sp.file, sp.start, rm.raw_swift, v.name, helper_mode, binding_names, state_names, mut sink)
     }
-    check_view_expr_list(v.body, is_drawing, false, syms, var_types, binding_names, state_names, spans, mut sink)
+    check_view_expr_list(v.body, is_drawing, false, v.name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
     check_list_row_buttons(v.body, false, v.name, spans, mut sink)
 
     let sum = summarize_view_body(v.body)
@@ -942,6 +948,8 @@ priv fn check_view_expr_list(
     nodes: [ViewExpr],
     is_drawing: bool,
     in_dead_branch: bool,
+    owner_view_name: str,
+    owner_emits: Set<str>,
     syms: SymbolTables,
     var_types: Map<str, str>,
     binding_names: Set<str>,
@@ -950,7 +958,7 @@ priv fn check_view_expr_list(
     mut sink: DiagnosticSink,
 ) {
     for node in nodes {
-        check_view_expr_node(node, is_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
+        check_view_expr_node(node, is_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
     }
 }
 
@@ -1063,6 +1071,8 @@ fn check_proto_member_field(
 
 fn check_value_refs(
     val: ViewValueExpr,
+    owner_view_name: str,
+    owner_emits: Set<str>,
     syms: SymbolTables,
     var_types: Map<str, str>,
     binding_names: Set<str>,
@@ -1114,28 +1124,38 @@ fn check_value_refs(
                 }
             }
             for a in args {
-                check_value_refs(a.value, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_value_refs(a.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
         ViewValueExpr.Unary { operands, .. } => {
-            for op in operands { check_value_refs(op, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for op in operands { check_value_refs(op, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         ViewValueExpr.Binary { operands, .. } => {
-            for op in operands { check_value_refs(op, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for op in operands { check_value_refs(op, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         ViewValueExpr.Ternary { parts, .. } => {
-            for pt in parts { check_value_refs(pt, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for pt in parts { check_value_refs(pt, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         ViewValueExpr.PostfixCall { base, args, raw_closure, span, .. } => {
-            for b in base { check_value_refs(b, syms, var_types, binding_names, state_names, spans, mut sink) }
-            for a in args { check_value_refs(a.value, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for b in base { check_value_refs(b, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for a in args { check_value_refs(a.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
             if raw_closure is .Some(rc) {
                 let sp = spans.get(span)
-                check_pure_swift_drawing_snippet(sp.file, sp.start, rc, "gesture/closure", SnippetCheckMode.Drawing, binding_names, state_names, mut sink)
+                let rew = rewrite_gesture_emits(rc)
+                for gev in rew.emitted_events {
+                    if !owner_emits.contains(gev) {
+                        sink.push(
+                            DiagnosticCode.UnresolvedSymbol,
+                            sp,
+                            "Gesture closure in `${owner_view_name}` emits undeclared event `${gev}`.",
+                        )
+                    }
+                }
+                check_pure_swift_drawing_snippet(sp.file, sp.start, rc, owner_view_name, SnippetCheckMode.GestureClosure, binding_names, state_names, mut sink)
             }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
-            for el in elements { check_value_refs(el, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for el in elements { check_value_refs(el, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         _ => {},
     }
@@ -1188,6 +1208,8 @@ priv fn check_view_expr_node(
     node: ViewExpr,
     is_drawing: bool,
     in_dead_branch: bool,
+    owner_view_name: str,
+    owner_emits: Set<str>,
     syms: SymbolTables,
     var_types: Map<str, str>,
     binding_names: Set<str>,
@@ -1220,7 +1242,7 @@ priv fn check_view_expr_node(
                     inner_vars.insert(item_name.clone(), unwrap_proto_element_type(cty))
                 }
             }
-            check_view_expr_list(body, is_drawing, in_dead_branch, syms, inner_vars, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(body, is_drawing, in_dead_branch, owner_view_name, owner_emits, syms, inner_vars, binding_names, state_names, spans, mut sink)
             for m in modifiers {
                 let cls = classify_sdk_modifier(m.name)
                 match cls {
@@ -1242,38 +1264,157 @@ priv fn check_view_expr_node(
                 }
                 for ma in m.args {
                     check_value_holes_only(ma.value, spans, mut sink)
-                    check_value_refs(ma.value, syms, var_types, binding_names, state_names, spans, mut sink)
+                    check_value_refs(ma.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
                 }
                 if m.raw_closure is .Some(rc) {
                     let msp = spans.get(m.span)
-                    let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.Drawing }
+                    let rew = rewrite_gesture_emits(rc)
+                    for gev in rew.emitted_events {
+                        if !owner_emits.contains(gev) {
+                            sink.push(
+                                DiagnosticCode.UnresolvedSymbol,
+                                msp,
+                                "Modifier `.${m.name}` in `${owner_view_name}` emits undeclared event `${gev}`.",
+                            )
+                        }
+                    }
+                    let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, is_drawing, in_dead_branch, syms, inner_vars, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, is_drawing, in_dead_branch, owner_view_name, owner_emits, syms, inner_vars, binding_names, state_names, spans, mut sink)
             }
         },
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
             check_value_holes_only(condition, spans, mut sink)
-            check_value_refs(condition, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_value_refs(condition, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             let cb = eval_const_bool(condition)
             let then_dead = in_dead_branch || cb == .Some(false)
             let else_dead = in_dead_branch || cb == .Some(true)
-            check_view_expr_list(then_branch, is_drawing, then_dead, syms, var_types, binding_names, state_names, spans, mut sink)
-            check_view_expr_list(else_branch, is_drawing, else_dead, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(then_branch, is_drawing, then_dead, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(else_branch, is_drawing, else_dead, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
         },
         ViewExpr.Switch { subject, cases, .. } => {
             check_value_holes_only(subject, spans, mut sink)
-            check_value_refs(subject, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_value_refs(subject, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             for c in cases {
-                check_view_expr_list(c.body, is_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(c.body, is_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
-        ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, extra_closures, modifiers, span, .. } => {
+        ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers, span, .. } => {
+            if emits_event is .Some(ev) {
+                if !owner_emits.contains(ev) {
+                    sink.push(
+                        DiagnosticCode.UnresolvedSymbol,
+                        spans.get(span),
+                        "Control `${name}` in `${owner_view_name}` emits undeclared event `${ev}`.",
+                    )
+                }
+            }
             if in_dead_branch && emits_event is .Some(ev) {
                 sink.push(
                     DiagnosticCode.DeadControl,
                     spans.get(span),
                     "Control `${name}` emitting `${ev}` is inside a statically unreachable constant branch (`if false` / dead `else`).",
+                )
+            }
+            if in_dead_branch && !event_forwards.is_empty() {
+                sink.push(
+                    DiagnosticCode.DeadControl,
+                    spans.get(span),
+                    "Reusable view `${name}` forwarding events is inside a statically unreachable constant branch.",
+                )
+            }
+            // Reusable Stebe View component call check: visibility, inputs, exhaustive event forwarding, reject unknown closures
+            if syms.views.lookup(name) is .Some(child_view) {
+                check_symbol_visibility(name, syms.current_module, syms.access, spans.get(span), mut sink)
+                if child_view.conformance == ViewConformance.View
+                    && (!children.is_empty() || !extra_closures.is_empty() || raw_closure_body.is_some() || raw_action_body.is_some()) {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(span),
+                        "Reusable view `${name}` does not accept a trailing view closure; forward events with `on { ChildEvent -> ParentEvent; }`.",
+                    )
+                }
+                let call_args: Vec<ViewCallArg> = []
+                for a in args {
+                    if a.label is .Some(lbl) && lbl == "emit" { continue }
+                    call_args.push(a.clone())
+                }
+                check_call_arguments("View", name, child_view.inputs, call_args, spans.get(span), mut sink)
+                check_nominal_id_args("View", name, child_view.inputs, call_args, var_types, spans.get(span), mut sink)
+
+                if child_view.emits.is_empty() {
+                    if emits_event.is_some() || !event_forwards.is_empty() {
+                        sink.push(
+                            DiagnosticCode.UnresolvedSymbol,
+                            spans.get(span),
+                            "Reusable view `${name}` declares no `emits` events and cannot forward events.",
+                        )
+                    }
+                } else if emits_event.is_some() && event_forwards.is_empty() {
+                    if child_view.emits.len() != 1u64 {
+                        sink.push(
+                            DiagnosticCode.UnwiredViewEvent,
+                            spans.get(span),
+                            "Reusable view `${name}` emits ${child_view.emits.len()} events; forward all of them with `on { ChildEvent -> ParentEvent; }` instead of `emit:`.",
+                        )
+                    }
+                } else {
+                    let child_emit_map = Map.new<str, Option<str>>()
+                    for cev in child_view.emits {
+                        child_emit_map.insert(cev.name.clone(), cev.payload_type.clone())
+                    }
+                    let seen_forwards = Set.new<str>()
+                    for ef in event_forwards {
+                        if !child_emit_map.contains(ef.child_event) {
+                            sink.push(
+                                DiagnosticCode.UnresolvedSymbol,
+                                spans.get(ef.span),
+                                "Reusable view `${name}` has no emitted event `${ef.child_event}`.",
+                            )
+                        }
+                        if !seen_forwards.insert(ef.child_event.clone()) {
+                            sink.push(
+                                DiagnosticCode.DuplicateSymbol,
+                                spans.get(ef.span),
+                                "Duplicate forwarding arm for child event `${ef.child_event}` on `${name}`.",
+                            )
+                        }
+                        if !owner_emits.contains(ef.parent_event) {
+                            sink.push(
+                                DiagnosticCode.UnresolvedSymbol,
+                                spans.get(ef.span),
+                                "Event forwarding on `${name}` targets undeclared event `${ef.parent_event}` on `${owner_view_name}`.",
+                            )
+                        }
+                        if ef.parent_arg is .Some(parg) {
+                            check_value_holes_only(parg, spans, mut sink)
+                            let fwd_vars = var_types.clone()
+                            if ef.payload_binding is .Some(pb) {
+                                if child_emit_map.lookup(ef.child_event) is .Some(pt_opt) {
+                                    if pt_opt is .Some(pt) {
+                                        fwd_vars.insert(pb.clone(), pt.clone())
+                                    }
+                                }
+                            }
+                            check_value_refs(parg, owner_view_name, owner_emits, syms, fwd_vars, binding_names, state_names, spans, mut sink)
+                        }
+                    }
+                    for cev in child_view.emits {
+                        if !seen_forwards.contains(cev.name) {
+                            sink.push(
+                                DiagnosticCode.UnwiredViewEvent,
+                                spans.get(span),
+                                "Call to reusable view `${name}` in `${owner_view_name}` must forward child event `${cev.name}` via `on { ${cev.name} -> ...; }`.",
+                            )
+                        }
+                    }
+                }
+            } else if !event_forwards.is_empty() {
+                sink.push(
+                    DiagnosticCode.UnresolvedSymbol,
+                    spans.get(span),
+                    "`on { ... }` event forwarding can only be attached to a declared Stebe View (not `${name}`).",
                 )
             }
             if name == "Button" && !children.is_empty() && !args.is_empty() && args[0].label.is_none() {
@@ -1382,7 +1523,7 @@ priv fn check_view_expr_node(
             // Check raw SF Symbol on Image(systemName: "...") or systemImage: "..." and typed design tokens on control arguments
             for a in args {
                 check_value_holes_only(a.value, spans, mut sink)
-                check_value_refs(a.value, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_value_refs(a.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
                 if a.label is .Some(lbl) {
                     if lbl == "systemName" || lbl == "systemImage" {
                         if a.value is ViewValueExpr.StringLit { span: vspan, .. } {
@@ -1476,7 +1617,7 @@ priv fn check_view_expr_node(
                 }
                 for ma in m.args {
                     check_value_holes_only(ma.value, spans, mut sink)
-                    check_value_refs(ma.value, syms, var_types, binding_names, state_names, spans, mut sink)
+                    check_value_refs(ma.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
                     if m.name == "viewstyle" {
                         if ma.value is ViewValueExpr.Ident { name: style_name, span: vspan } {
                             check_symbol_visibility(style_name, syms.current_module, syms.access, spans.get(vspan), mut sink)
@@ -1593,15 +1734,25 @@ priv fn check_view_expr_node(
                 }
                 if m.raw_closure is .Some(rc) {
                     let msp = spans.get(m.span)
-                    let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.Drawing }
+                    let rew = rewrite_gesture_emits(rc)
+                    for gev in rew.emitted_events {
+                        if !owner_emits.contains(gev) {
+                            sink.push(
+                                DiagnosticCode.UnresolvedSymbol,
+                                msp,
+                                "Modifier `.${m.name}` in `${owner_view_name}` emits undeclared event `${gev}`.",
+                            )
+                        }
+                    }
+                    let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, child_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, child_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             }
 
-            check_view_expr_list(children, child_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(children, child_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             for ec in extra_closures {
-                check_view_expr_list(ec.children, child_drawing, in_dead_branch, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(ec.children, child_drawing, in_dead_branch, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
     }
@@ -2591,11 +2742,18 @@ fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
     b.push_u64(nodes.len())
     for node in nodes {
         match node {
-            ViewExpr.Control { name, args, emits_event, children, extra_closures, modifiers, .. } => {
+            ViewExpr.Control { name, args, emits_event, children, extra_closures, event_forwards, modifiers, .. } => {
                 b.push_u64(1u64)
                 b.push_str(name)
                 b.push_str(emits_event ?? "")
                 hash_call_args(args, mut b)
+                b.push_u64(event_forwards.len())
+                for ef in event_forwards {
+                    b.push_str(ef.child_event)
+                    b.push_str(ef.payload_binding ?? "")
+                    b.push_str(ef.parent_event)
+                    if ef.parent_arg is .Some(parg) { hash_value_expr(parg, mut b) }
+                }
                 b.push_u64(modifiers.len())
                 for m in modifiers {
                     b.push_str(m.name)

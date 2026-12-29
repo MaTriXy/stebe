@@ -914,6 +914,59 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         }
     }
 
+    // Optional reusable child View event forwarding: `ChildView(...) on { ChildEv[(x)] -> ParentEv[(expr)]; }`
+    let event_forwards: Vec<EventForwardDecl> = []
+    if p.eat(TokenKind.KwOn) {
+        if p.eat(TokenKind.LBrace) {
+            while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                if p.eat(TokenKind.Semicolon) || p.eat(TokenKind.Comma) { continue }
+                let (child_ev, ctok) = p.expect_ident_like(mut sink)
+                let payload_binding: Option<str> = .None
+                if p.eat(TokenKind.LParen) {
+                    if p.peek().kind != TokenKind.RParen {
+                        let (pb, _) = p.expect_ident_like(mut sink)
+                        if !pb.is_empty() { payload_binding = .Some(pb) }
+                    }
+                    let _ = p.eat(TokenKind.RParen)
+                }
+                if !p.eat(TokenKind.Arrow) {
+                    let bad = p.peek()
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        SourceSpan { file: p.file, start: bad.start, end: bad.end },
+                        "Expected `->` in child view `on { ChildEvent -> ParentEvent; }` forwarding arm.",
+                    )
+                }
+                let (parent_ev, _) = p.expect_ident_like(mut sink)
+                let parent_arg: Option<ViewValueExpr> = .None
+                if p.eat(TokenKind.LParen) {
+                    if p.peek().kind != TokenKind.RParen {
+                        parent_arg = .Some(p.parse_view_value_expr(mut spans, mut sink))
+                    }
+                    let _ = p.eat(TokenKind.RParen)
+                }
+                let end_b = p.peek().start
+                let _ = p.eat(TokenKind.Semicolon)
+                let _ = p.eat(TokenKind.Comma)
+                event_forwards.push(EventForwardDecl {
+                    child_event: child_ev,
+                    payload_binding: payload_binding,
+                    parent_event: parent_ev,
+                    parent_arg: parent_arg,
+                    span: p.span_of(ctok.start, end_b, mut spans),
+                })
+            }
+            let _ = p.eat(TokenKind.RBrace)
+        } else {
+            let bad = p.peek()
+            sink.push(
+                DiagnosticCode.ParseError,
+                SourceSpan { file: p.file, start: bad.start, end: bad.end },
+                "Expected `{` after `on` in reusable view event forwarding.",
+            )
+        }
+    }
+
     let modifiers: Vec<ViewModifierCall> = []
     while p.peek().kind == TokenKind.Dot {
         let dot = p.bump()
@@ -959,6 +1012,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         raw_action_body: raw_action_body,
         children: children,
         extra_closures: extra_closures,
+        event_forwards: event_forwards,
         modifiers: modifiers,
         span: p.span_of(name_tok.start, p.peek().start, mut spans),
     }

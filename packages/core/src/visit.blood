@@ -94,9 +94,18 @@ fn modifier_is_statically_disabled(m: ViewModifierCall) -> bool {
     false
 }
 
+fn record_emitted_event(ev: str, is_direct: bool, mut summary: ViewWalkSummary) {
+    if !summary.emitted_events.contains(ev) {
+        summary.emitted_events.push(ev.clone())
+    }
+    if is_direct && !summary.direct_emitted_events.contains(ev) {
+        summary.direct_emitted_events.push(ev.clone())
+    }
+}
+
 fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalkSummary) {
     match node {
-        ViewExpr.Control { name, args, emits_event, children, extra_closures, modifiers, .. } => {
+        ViewExpr.Control { name, args, emits_event, children, extra_closures, event_forwards, modifiers, .. } => {
             summary.control_count = summary.control_count + 1u64
             if !summary.control_names.contains(name) {
                 summary.control_names.push(name.clone())
@@ -107,21 +116,33 @@ fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalk
             }
             if !is_dead {
                 if emits_event is .Some(ev) {
-                    if !summary.emitted_events.contains(ev) {
-                        summary.emitted_events.push(ev.clone())
-                    }
-                    if !in_indirect && !summary.direct_emitted_events.contains(ev) {
-                        summary.direct_emitted_events.push(ev.clone())
+                    record_emitted_event(ev, !in_indirect, mut summary)
+                }
+                for ef in event_forwards {
+                    if !ef.parent_event.is_empty() {
+                        record_emitted_event(ef.parent_event, !in_indirect, mut summary)
                     }
                 }
             }
+            for ef in event_forwards {
+                if ef.parent_arg is .Some(parg) {
+                    collect_value_holes(parg, false, false, mut summary)
+                }
+            }
             for a in args {
-                collect_value_holes(a.value, mut summary)
+                collect_value_holes(a.value, !is_dead, !in_indirect, mut summary)
             }
             for m in modifiers {
                 summary.modifier_count = summary.modifier_count + 1u64
+                let mod_is_direct_gesture = m.name == "onTapGesture" && !in_indirect
                 for ma in m.args {
-                    collect_value_holes(ma.value, mut summary)
+                    collect_value_holes(ma.value, !is_dead, false, mut summary)
+                }
+                if !is_dead && m.raw_closure is .Some(rc) {
+                    let rew = rewrite_gesture_emits(rc)
+                    for gev in rew.emitted_events {
+                        record_emitted_event(gev, mod_is_direct_gesture, mut summary)
+                    }
                 }
                 let mod_indirect = in_indirect || m.name == "contextMenu" || m.name == "swipeActions"
                 collect_summary_list(m.children, mod_indirect, mut summary)
@@ -132,7 +153,7 @@ fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalk
             }
         },
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
-            collect_value_holes(condition, mut summary)
+            collect_value_holes(condition, false, false, mut summary)
             match condition {
                 ViewValueExpr.BoolLit { value: false, .. } => {
                     collect_summary_list(else_branch, in_indirect, mut summary)
@@ -147,14 +168,27 @@ fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalk
             }
         },
         ViewExpr.Switch { subject, cases, .. } => {
-            collect_value_holes(subject, mut summary)
+            collect_value_holes(subject, false, false, mut summary)
             for c in cases {
                 collect_summary_list(c.body, in_indirect, mut summary)
             }
         },
-        ViewExpr.ForEach { collection, body, .. } => {
-            collect_value_holes(collection, mut summary)
+        ViewExpr.ForEach { collection, body, modifiers, .. } => {
+            collect_value_holes(collection, false, false, mut summary)
             collect_summary_list(body, in_indirect, mut summary)
+            for m in modifiers {
+                summary.modifier_count = summary.modifier_count + 1u64
+                for ma in m.args {
+                    collect_value_holes(ma.value, true, false, mut summary)
+                }
+                if m.raw_closure is .Some(rc) {
+                    let rew = rewrite_gesture_emits(rc)
+                    for gev in rew.emitted_events {
+                        record_emitted_event(gev, m.name == "onTapGesture" && !in_indirect, mut summary)
+                    }
+                }
+                collect_summary_list(m.children, in_indirect, mut summary)
+            }
         },
         ViewExpr.Hole { hole, .. } => {
             summary.holes.push(hole.clone())
@@ -162,7 +196,7 @@ fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalk
     }
 }
 
-fn collect_value_holes(val: ViewValueExpr, mut summary: ViewWalkSummary) {
+priv fn collect_value_holes(val: ViewValueExpr, collect_gesture_emits: bool, is_direct: bool, mut summary: ViewWalkSummary) {
     match val {
         ViewValueExpr.Hole { hole } => { summary.holes.push(hole.clone()) },
         ViewValueExpr.BindingPath { segments, .. } => {
@@ -186,24 +220,30 @@ fn collect_value_holes(val: ViewValueExpr, mut summary: ViewWalkSummary) {
                 }
             }
             for a in args {
-                collect_value_holes(a.value, mut summary)
+                collect_value_holes(a.value, collect_gesture_emits, is_direct, mut summary)
             }
         },
         ViewValueExpr.Unary { operands, .. } => {
-            for op in operands { collect_value_holes(op, mut summary) }
+            for op in operands { collect_value_holes(op, collect_gesture_emits, is_direct, mut summary) }
         },
         ViewValueExpr.Binary { operands, .. } => {
-            for op in operands { collect_value_holes(op, mut summary) }
+            for op in operands { collect_value_holes(op, collect_gesture_emits, is_direct, mut summary) }
         },
         ViewValueExpr.Ternary { parts, .. } => {
-            for pt in parts { collect_value_holes(pt, mut summary) }
+            for pt in parts { collect_value_holes(pt, collect_gesture_emits, is_direct, mut summary) }
         },
-        ViewValueExpr.PostfixCall { base, args, .. } => {
-            for b in base { collect_value_holes(b, mut summary) }
-            for a in args { collect_value_holes(a.value, mut summary) }
+        ViewValueExpr.PostfixCall { base, args, raw_closure, .. } => {
+            for b in base { collect_value_holes(b, collect_gesture_emits, is_direct, mut summary) }
+            for a in args { collect_value_holes(a.value, collect_gesture_emits, is_direct, mut summary) }
+            if collect_gesture_emits && raw_closure is .Some(rc) {
+                let rew = rewrite_gesture_emits(rc)
+                for gev in rew.emitted_events {
+                    record_emitted_event(gev, is_direct, mut summary)
+                }
+            }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
-            for el in elements { collect_value_holes(el, mut summary) }
+            for el in elements { collect_value_holes(el, collect_gesture_emits, is_direct, mut summary) }
         },
         _ => {},
     }

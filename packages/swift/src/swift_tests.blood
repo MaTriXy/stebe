@@ -299,6 +299,59 @@ test "emitted Swift contains real design tokens, viewstyles, Observable copy, pr
     assert !app_src.contains("STEBE_HOST_PROVIDERS")
 }
 
+test "emits reusable component onEmit forwarding, gesture emit rewrite, and row recordIDs" {
+    let src = std.text.join([
+        "module CompEmitDemo;",
+        "export copydeck CCopy { row = \"Row\"; inspect = \"Inspect\"; tile = \"Tile\"; }",
+        "export struct TileView: View {",
+        "    let label: String",
+        "    emits { Tap; }",
+        "    var body: some View { Button(label, emit: Tap) }",
+        "}",
+        "export struct RowView: View {",
+        "    let itemId: String",
+        "    emits { Toggle(String); Inspect; }",
+        "    var body: some View {",
+        "        HStack {",
+        "            Button(CCopy.row, emit: Toggle(itemId))",
+        "            Button(CCopy.inspect, emit: Inspect)",
+        "        }",
+        "        .gesture(DragGesture().onEnded { value in if value.translation.width > 40 { emit Toggle(itemId) } })",
+        "    }",
+        "}",
+        "export struct ParentView: View {",
+        "    let ids: [String]",
+        "    emits { OpenTile; ToggleRow(String); InspectRow(String); }",
+        "    var body: some View {",
+        "        VStack {",
+        "            TileView(label: CCopy.tile, emit: OpenTile)",
+        "            ForEach(ids, id: \\.hashValue) { rid in",
+        "                RowView(itemId: rid) on {",
+        "                    Toggle(x) -> ToggleRow(x);",
+        "                    Inspect -> InspectRow(rid);",
+        "                }",
+        "                Button(CCopy.row, emit: ToggleRow(rid))",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "CompEmitDemo.stebe", source: src }])
+    assert !compiled.diagnostics.has_errors()
+    let (verified, vsink) = stebe.verify.verify_program(compiled.program)
+    assert !vsink.has_errors()
+    let emitted = emit_verified_program(compiled.program, move verified)
+    let swift_src = emitted_file_contents(emitted.files, "CompEmitDemo.swift")
+    let runtime_src = emitted_file_contents(emitted.files, "StebeRuntime.swift")
+    assert runtime_src.contains("public func stebeRowRecordID<T>(_ value: T) -> String")
+    assert swift_src.contains("TileView(label: CCopy.shared.tile, onEmit: { _ in onEmit(.openTile) })")
+    assert swift_src.contains("onEmit: { childEvent in switch childEvent { case .toggle(let x): onEmit(.toggleRow(x)); case .inspect: onEmit(.inspectRow(rid)); } }")
+    assert swift_src.contains("onEmit(.toggle(itemId))")
+    assert swift_src.contains(".stebeTrackComponent(\"RowView\", instanceID:")
+    assert swift_src.contains("recordID: stebeRowRecordID(rid)")
+}
+
 
 fn emitted_file_contents(files: Vec<EmittedSwiftFile>, name: str) -> str {
     for f in files {

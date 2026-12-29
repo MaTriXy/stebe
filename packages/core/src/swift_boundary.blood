@@ -9,6 +9,7 @@ priv struct SwiftTok {
     quoted: bool
     is_string: bool
     offset: u32
+    end_offset: u32
 }
 
 fn is_swift_ident_start(b: u8) -> bool {
@@ -68,7 +69,7 @@ fn tokenize_swift(source: str) -> Vec<SwiftTok> {
                 }
                 let lit = source[content_start..i].clone()
                 if i + 2u64 < n { i = i + 3u64 }
-                out.push(SwiftTok { text: "\"", literal: lit, quoted: false, is_string: true, offset: start.to_u32() })
+                out.push(SwiftTok { text: "\"", literal: lit, quoted: false, is_string: true, offset: start.to_u32(), end_offset: i.to_u32() })
             } else {
                 i = i + 1u64
                 let content_start = i
@@ -81,7 +82,7 @@ fn tokenize_swift(source: str) -> Vec<SwiftTok> {
                 }
                 let lit = source[content_start..i].clone()
                 if i < n && bytes[i] == 34u8 { i = i + 1u64 }
-                out.push(SwiftTok { text: "\"", literal: lit, quoted: false, is_string: true, offset: start.to_u32() })
+                out.push(SwiftTok { text: "\"", literal: lit, quoted: false, is_string: true, offset: start.to_u32(), end_offset: i.to_u32() })
             }
             continue
         }
@@ -93,7 +94,7 @@ fn tokenize_swift(source: str) -> Vec<SwiftTok> {
             while i < n && bytes[i] != 96u8 && bytes[i] != 10u8 { i = i + 1u64 }
             let id_text = source[id_start..i].clone()
             if i < n && bytes[i] == 96u8 { i = i + 1u64 }
-            out.push(SwiftTok { text: id_text, literal: "", quoted: true, is_string: false, offset: start.to_u32() })
+            out.push(SwiftTok { text: id_text, literal: "", quoted: true, is_string: false, offset: start.to_u32(), end_offset: i.to_u32() })
             continue
         }
         // Identifier
@@ -101,13 +102,13 @@ fn tokenize_swift(source: str) -> Vec<SwiftTok> {
             let start = i
             i = i + 1u64
             while i < n && is_swift_ident_cont(bytes[i]) { i = i + 1u64 }
-            out.push(SwiftTok { text: source[start..i].clone(), literal: "", quoted: false, is_string: false, offset: start.to_u32() })
+            out.push(SwiftTok { text: source[start..i].clone(), literal: "", quoted: false, is_string: false, offset: start.to_u32(), end_offset: i.to_u32() })
             continue
         }
         // Single punctuation byte
         let start = i
         i = i + 1u64
-        out.push(SwiftTok { text: source[start..i].clone(), literal: "", quoted: false, is_string: false, offset: start.to_u32() })
+        out.push(SwiftTok { text: source[start..i].clone(), literal: "", quoted: false, is_string: false, offset: start.to_u32(), end_offset: i.to_u32() })
     }
     out
 }
@@ -347,6 +348,92 @@ pub enum SnippetCheckMode {
     Drawing
     ViewHelper
     ViewAction
+    GestureClosure
+}
+
+priv fn lower_camel_event(name: str) -> str {
+    if name.is_empty() { return name.clone() }
+    let bytes: [u8] = name
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if i == 0u64 && b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? name.clone()
+}
+
+pub struct GestureEmitRewrite {
+    pub emitted_events: Vec<str>
+    pub rewritten_swift: str
+}
+
+/// Tokenize a SwiftUI gesture closure (zero regexes), extract every `emit EventName[(args)]`
+/// statement, and rewrite each one to `onEmit(.eventName[(args)])` preserving all surrounding bytes.
+pub fn rewrite_gesture_emits(snippet: str) -> GestureEmitRewrite {
+    let ts = tokenize_swift(snippet)
+    let events: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ts.len() {
+        let tok = ts[i]
+        if !tok.quoted && !tok_is_member(ts, i) && tok.text == "emit" && i + 1u64 < ts.len() {
+            let ev_tok = ts[i + 1u64]
+            if !ev_tok.is_string && !ev_tok.text.is_empty() && is_swift_ident_start(ev_tok.text.byte(0)) {
+                let emit_start = tok.offset.to_u64()
+                if emit_start > cursor && emit_start <= snippet.len() {
+                    out.push_str(snippet[cursor..emit_start])
+                }
+                let ev_name = ev_tok.text.clone()
+                if !events.contains(ev_name) {
+                    events.push(ev_name.clone())
+                }
+                let end_idx = i + 1u64
+                let arg_slice = ""
+                if i + 2u64 < ts.len() && ts[i + 2u64].text == "(" {
+                    let arg_start = ts[i + 2u64].offset.to_u64()
+                    let depth: u64 = 0u64
+                    let j = i + 2u64
+                    while j < ts.len() {
+                        if ts[j].text == "(" { depth = depth + 1u64 }
+                        else if ts[j].text == ")" {
+                            if depth > 0u64 { depth = depth - 1u64 }
+                            if depth == 0u64 {
+                                end_idx = j
+                                break
+                            }
+                        }
+                        j = j + 1u64
+                    }
+                    let arg_end = ts[end_idx].end_offset.to_u64()
+                    if arg_end >= arg_start && arg_end <= snippet.len() {
+                        arg_slice = snippet[arg_start..arg_end].clone()
+                    }
+                }
+                out.push_str("onEmit(.")
+                out.push_str(lower_camel_event(ev_name))
+                out.push_str(arg_slice)
+                out.push_byte(41u8)
+                cursor = ts[end_idx].end_offset.to_u64()
+                i = end_idx + 1u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if cursor < snippet.len() {
+        out.push_str(snippet[cursor..snippet.len()])
+    }
+    GestureEmitRewrite {
+        emitted_events: events,
+        rewritten_swift: out.to_str() ?? snippet.clone(),
+    }
 }
 
 /// Check pure raw Swift helper/Shape/Canvas/closure body embedded inside a `.stebe` view/shape.
@@ -362,7 +449,7 @@ pub fn check_pure_swift_drawing_snippet(
     state_names: Set<str>,
     mut sink: DiagnosticSink,
 ) {
-    let forbid_user_strings = mode == SnippetCheckMode.ViewHelper || mode == SnippetCheckMode.ViewAction
+    let forbid_user_strings = mode == SnippetCheckMode.ViewHelper || mode == SnippetCheckMode.ViewAction || mode == SnippetCheckMode.GestureClosure
     let is_action_closure = mode == SnippetCheckMode.ViewAction
     let ts = tokenize_swift(snippet)
     let i: u64 = 0u64
