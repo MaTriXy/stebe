@@ -4,6 +4,106 @@ import ReminderDesign;
 import ReminderStrings;
 import ReminderDomain;
 
+/// Reusable Apple Reminders smart-list summary tile forwarding its tap event.
+export struct ReminderSmartListTileView: View {
+    let title: String
+    let count: Int
+    let iconName: String
+    emits {
+        Tap;
+    }
+    var body: some View {
+        Button(emit: Tap) {
+            VStack(alignment: .leading, spacing: ReminderDesign.s) {
+                HStack(alignment: .center) {
+                    Image(systemName: iconName)
+                    .font(ReminderDesign.sectionTitle)
+                    .foregroundStyle(ReminderDesign.accent)
+                    Spacer()
+                    Text(String(count))
+                    .font(ReminderDesign.sectionTitle)
+                    .foregroundStyle(ReminderDesign.ink)
+                }
+                Text(title)
+                .viewstyle(ReminderRowTitleStyle)
+            }
+            .frame(maxWidth: .infinity, minHeight: ReminderDesign.row, alignment: .leading)
+            .padding(ReminderDesign.m)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(ReminderDesign.card)
+        .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+    }
+}
+
+/// Reusable custom reminder list row forwarding its open event.
+export struct ReminderCustomListRowView: View {
+    let name: String
+    let openCount: Int
+    emits {
+        Open;
+    }
+    var body: some View {
+        Button(emit: Open) {
+            HStack(alignment: .center, spacing: ReminderDesign.s) {
+                Image(systemName: ReminderDesign.list)
+                .foregroundStyle(ReminderDesign.accent)
+                Text(name)
+                .viewstyle(ReminderRowTitleStyle)
+                Spacer()
+                Text(ReminderCopy.openCount(count: openCount))
+                .viewstyle(ReminderRowMetaStyle)
+            }
+            .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap, alignment: .leading)
+            .padding(ReminderDesign.m)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(ReminderDesign.card)
+        .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+    }
+}
+
+/// Reusable reminder row with completion circle, swipe-to-complete gesture, and inspector tap forwarding.
+export struct ReminderRowView: View {
+    let reminder: ReminderItem
+    emits {
+        Toggle;
+        Inspect;
+    }
+    var body: some View {
+        HStack(alignment: .center, spacing: ReminderDesign.s) {
+            Button(emit: Toggle) {
+                Image(systemName: ReminderDesign.circle)
+                .foregroundStyle(ReminderDesign.accent)
+                .frame(minWidth: ReminderDesign.tap, minHeight: ReminderDesign.tap)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(ReminderCopy.markCompleteAction)
+            .buttonStyle(.borderless)
+            Button(emit: Inspect) {
+                HStack(alignment: .center, spacing: ReminderDesign.s) {
+                    VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                        Text(reminder.title)
+                        .viewstyle(ReminderRowTitleStyle)
+                        if reminder.isFlagged {
+                            Label(ReminderCopy.flagToggle, systemImage: ReminderDesign.flag)
+                            .font(ReminderDesign.rowMeta)
+                            .foregroundStyle(ReminderDesign.flaggedInk)
+                        }
+                    }
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .gesture(DragGesture().onEnded { value in if value.translation.width > 80 { emit Toggle } })
+    }
+}
+
 /// Smart-list overview grid with custom lists, offline banner, and primary creation actions.
 export struct ReminderSmartListsView: View {
     let smartLists: [ReminderSmartList]
@@ -46,56 +146,12 @@ export struct ReminderSmartListsView: View {
                     .viewstyle(ReminderRowTitleStyle)
                     Grid(horizontalSpacing: ReminderDesign.s, verticalSpacing: ReminderDesign.s) {
                         GridRow {
-                            Button(emit: OpenToday) {
-                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
-                                    Label(ReminderCopy.smartToday, systemImage: ReminderDesign.calendar)
-                                    .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: todayCount))
-                                    .viewstyle(ReminderRowMetaStyle)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(ReminderDesign.m)
-                            }
-                            .background(ReminderDesign.card)
-                            .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
-                            Button(emit: OpenScheduled) {
-                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
-                                    Label(ReminderCopy.smartScheduled, systemImage: ReminderDesign.clock)
-                                    .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: scheduledCount))
-                                    .viewstyle(ReminderRowMetaStyle)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(ReminderDesign.m)
-                            }
-                            .background(ReminderDesign.card)
-                            .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                            ReminderSmartListTileView(title: ReminderCopy.smartToday, count: todayCount, iconName: ReminderDesign.calendar, emit: OpenToday)
+                            ReminderSmartListTileView(title: ReminderCopy.smartScheduled, count: scheduledCount, iconName: ReminderDesign.clock, emit: OpenScheduled)
                         }
                         GridRow {
-                            Button(emit: OpenAll) {
-                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
-                                    Label(ReminderCopy.smartAll, systemImage: ReminderDesign.list)
-                                    .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: allCount))
-                                    .viewstyle(ReminderRowMetaStyle)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(ReminderDesign.m)
-                            }
-                            .background(ReminderDesign.card)
-                            .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
-                            Button(emit: OpenFlagged) {
-                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
-                                    Label(ReminderCopy.smartFlagged, systemImage: ReminderDesign.flag)
-                                    .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: flaggedCount))
-                                    .viewstyle(ReminderRowMetaStyle)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(ReminderDesign.m)
-                            }
-                            .background(ReminderDesign.card)
-                            .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                            ReminderSmartListTileView(title: ReminderCopy.smartAll, count: allCount, iconName: ReminderDesign.list, emit: OpenAll)
+                            ReminderSmartListTileView(title: ReminderCopy.smartFlagged, count: flaggedCount, iconName: ReminderDesign.flag, emit: OpenFlagged)
                         }
                     }
                 }
@@ -108,39 +164,34 @@ export struct ReminderSmartListsView: View {
                         .viewstyle(ReminderRowMetaStyle)
                     }
                     ForEach(lists, id: \.id) { list in
-                        Button(emit: OpenList(list.id)) {
-                            HStack(spacing: ReminderDesign.s) {
-                                Image(systemName: ReminderDesign.list)
-                                .foregroundStyle(ReminderDesign.accent)
-                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
-                                    Text(list.name)
-                                    .viewstyle(ReminderRowTitleStyle)
-                                    Text(ReminderCopy.openCount(count: openCountForList(list.id)))
-                                    .viewstyle(ReminderRowMetaStyle)
-                                }
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(ReminderDesign.s)
-                        }
-                        .background(ReminderDesign.card)
-                        .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                        ReminderCustomListRowView(name: list.name, openCount: openCountForList(list.id), emit: OpenList(list.id))
                     }
                 }
                 VStack(spacing: ReminderDesign.s) {
                     Button(ReminderCopy.newReminderAction, emit: CreateReminder)
-                    .padding(ReminderDesign.m)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap)
+                    .padding(ReminderDesign.s)
                     .background(ReminderDesign.accent)
                     .foregroundStyle(ReminderDesign.onAccent)
                     .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
                     Button(ReminderCopy.newListAction, emit: AddList)
-                    .padding(ReminderDesign.m)
-                    .frame(maxWidth: .infinity)
-                    .background(ReminderDesign.card)
-                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
-                    Button(ReminderCopy.refreshAction, emit: RefreshReminders)
+                    .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap)
                     .padding(ReminderDesign.s)
+                    .background(ReminderDesign.card)
+                    .foregroundStyle(ReminderDesign.ink)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    Button(ReminderCopy.refreshAction, emit: RefreshReminders)
+                    .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap)
+                    .padding(ReminderDesign.s)
+                    .background(ReminderDesign.card)
+                    .foregroundStyle(ReminderDesign.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
                 }
             }
             .padding(ReminderDesign.l)
@@ -171,20 +222,9 @@ export struct ReminderListDetailView: View {
                     ContentUnavailableView(ReminderCopy.emptyAllTitle, systemImage: ReminderDesign.inbox, description: Text(ReminderCopy.emptyAllHint))
                 } else {
                     ForEach(reminders, id: \.id) { reminder in
-                        HStack(spacing: ReminderDesign.s) {
-                            Button(ReminderCopy.markCompleteAction, emit: ToggleComplete(reminder.id))
-                            .buttonStyle(.borderless)
-                            Button(emit: OpenInspector(reminder.id)) {
-                                VStack(alignment: .leading, spacing: ReminderDesign.xs) {
-                                    Text(reminder.title)
-                                    .viewstyle(ReminderRowTitleStyle)
-                                    if reminder.isFlagged {
-                                        Label(ReminderCopy.flagToggle, systemImage: ReminderDesign.flag)
-                                        .foregroundStyle(ReminderDesign.flaggedInk)
-                                    }
-                                }
-                            }
-                            .padding(ReminderDesign.xs)
+                        ReminderRowView(reminder: reminder) on {
+                            Toggle -> ToggleComplete(reminder.id);
+                            Inspect -> OpenInspector(reminder.id);
                         }
                     }
                 }
@@ -196,7 +236,10 @@ export struct ReminderListDetailView: View {
                             Text(done.title)
                             .viewstyle(ReminderCompletedTitleStyle)
                             .strikethrough(true)
+                            .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -239,7 +282,10 @@ export struct ReminderCompletedView: View {
                     Button(emit: OpenInspector(done.id)) {
                         Label(done.title, systemImage: ReminderDesign.check)
                         .viewstyle(ReminderCompletedTitleStyle)
+                        .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -260,17 +306,28 @@ export struct ReminderLoadErrorView: View {
     var body: some View {
         VStack(spacing: ReminderDesign.m) {
             Image(systemName: ReminderDesign.warning)
+            .font(ReminderDesign.screenTitle)
             .foregroundStyle(ReminderDesign.danger)
             Text(ReminderCopy.loadErrorTitle)
             .viewstyle(ReminderRowTitleStyle)
             Text(ReminderCopy.loadErrorHint)
             .viewstyle(ReminderRowMetaStyle)
             Button(ReminderCopy.retryAction, emit: RetryRefresh)
-            .padding(ReminderDesign.m)
-            .background(ReminderDesign.card)
-            .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
-            Button(ReminderCopy.dismissErrorAction, emit: DismissError)
+            .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap)
             .padding(ReminderDesign.s)
+            .background(ReminderDesign.accent)
+            .foregroundStyle(ReminderDesign.onAccent)
+            .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            Button(ReminderCopy.dismissErrorAction, emit: DismissError)
+            .frame(maxWidth: .infinity, minHeight: ReminderDesign.tap)
+            .padding(ReminderDesign.s)
+            .background(ReminderDesign.card)
+            .foregroundStyle(ReminderDesign.ink)
+            .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+            .contentShape(Rectangle())
+            .buttonStyle(.plain)
         }
         .padding(ReminderDesign.l)
     }

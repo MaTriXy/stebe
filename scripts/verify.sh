@@ -226,13 +226,14 @@ grep -q "@FocusState private var isFocused" "$WORK/out_expr/Expressive.swift"
 grep -q ".glassEffect()" "$WORK/out_expr/Expressive.swift"
 echo "ok: full SwiftUI expressiveness suite compiled & iOS-typechecked"
 
-echo "=== 5. Full single-command stebe build (unmodified .app + Info.plist + 19 native PNGs + optical redline + canvas_graph.json) & E2E binaries ==="
+echo "=== 5. Full single-command stebe build (unmodified .app + Info.plist + Light+Dark PNGs + hard optical redline + motion audit + canvas_graph.json) & E2E binaries ==="
 "$WORK/stebe" build examples/syncups --out "$WORK/app_syncups"
 test -x "$WORK/app_syncups/SyncUpsApplication.app/SyncUpsApplication"
 grep -q "NSSpeechRecognitionUsageDescription" "$WORK/app_syncups/SyncUpsApplication.app/Info.plist"
 grep -q "NSMicrophoneUsageDescription" "$WORK/app_syncups/SyncUpsApplication.app/Info.plist"
 test -s "$WORK/app_syncups/canvas_graph.json"
 test -s "$WORK/app_syncups/layout_audit.json"
+test -s "$WORK/app_syncups/motion_audit.json"
 python3 - "$WORK/app_syncups" <<'PY'
 import glob, json, os, sys
 out = sys.argv[1]
@@ -243,13 +244,37 @@ assert audit["error_count"] == 0, f"optical redline reported errors: {audit}"
 assert audit["warning_count"] == 0, f"optical redline reported warnings: {audit}"
 incomplete = [s["screen_site_id"] for s in audit.get("screens", []) if s.get("coverage_status") != "MEASUREMENT_COVERAGE_STATUS_COMPLETE"]
 assert not incomplete, f"optical redline reported incomplete screens: {incomplete}"
+motion = json.load(open(os.path.join(out, "motion_audit.json")))
+assert motion["total_motion_tokens"] >= 1 and motion["missing_reduced_count"] == 0, f"motion audit failed: {motion}"
 graph = json.load(open(os.path.join(out, "canvas_graph.json")))
-assert len(graph["screenSites"]) >= 15 and len(graph["transitionEdges"]) >= 15
-print(f"ok: full stebe build produced signed .app with Info.plist, {len(pngs)} Mac Catalyst Light+Dark PNGs (all complete, 0 errors, 0 warnings), and {len(graph['transitionEdges'])} canvas edges")
+assert len(graph["screenSites"]) >= 15 and len(graph["transitionEdges"]) >= 50, f"expected rich transition edges, got {len(graph['transitionEdges'])}"
+print(f"ok: SyncUps full build produced signed .app + Info.plist, {len(pngs)} Light+Dark PNGs (all complete, 0 errors, 0 warnings), motion audit ok, and {len(graph['transitionEdges'])} canvas edges")
 PY
-"$WORK/stebe" build examples/apple_reminders --out "$WORK/app_reminders" --no-render
+
+"$WORK/stebe" build examples/apple_reminders --out "$WORK/app_reminders"
 test -x "$WORK/app_reminders/RemindersApplication.app/RemindersApplication"
-echo "ok: stebe build produced signed Swift 6 iOS 27 Simulator .app bundles for both SyncUps and Apple Reminders"
+test -s "$WORK/app_reminders/canvas_graph.json"
+test -s "$WORK/app_reminders/layout_audit.json"
+test -s "$WORK/app_reminders/motion_audit.json"
+python3 - "$WORK/app_reminders" <<'PY'
+import glob, json, os, sys
+out = sys.argv[1]
+pngs = glob.glob(os.path.join(out, "renders", "*.reference.png"))
+assert len(pngs) >= 34, f"expected >= 34 Light+Dark rendered PNGs for Reminders, got {len(pngs)}"
+audit = json.load(open(os.path.join(out, "layout_audit.json")))
+assert audit["error_count"] == 0, f"Reminders optical redline reported errors: {audit}"
+assert audit["warning_count"] == 0, f"Reminders optical redline reported warnings: {audit}"
+incomplete = [s["screen_site_id"] for s in audit.get("screens", []) if s.get("coverage_status") != "MEASUREMENT_COVERAGE_STATUS_COMPLETE"]
+assert not incomplete, f"Reminders optical redline reported incomplete screens: {incomplete}"
+motion = json.load(open(os.path.join(out, "motion_audit.json")))
+assert motion["total_motion_tokens"] >= 2 and motion["missing_reduced_count"] == 0, f"Reminders motion audit failed: {motion}"
+graph = json.load(open(os.path.join(out, "canvas_graph.json")))
+reusable = set(graph.get("reusableComponents", []))
+for comp in ("ReminderSmartListTileView", "ReminderCustomListRowView", "ReminderRowView"):
+    assert comp in reusable, f"Expected reusable component {comp} in canvas_graph.json, got {sorted(reusable)}"
+assert len(graph["screenSites"]) >= 18 and len(graph["transitionEdges"]) >= 40, f"expected rich Reminders graph, got {len(graph['screenSites'])} sites / {len(graph['transitionEdges'])} edges"
+print(f"ok: Reminders full build produced signed .app, {len(pngs)} Light+Dark PNGs (all complete, 0 errors, 0 warnings), {len(reusable)} reusable components, motion audit ok, and {len(graph['transitionEdges'])} canvas edges")
+PY
 
 xcrun swiftc -swift-version 6 -warnings-as-errors -D STEBE_LIBRARY_TARGET -parse-as-library \
     "$WORK/out_syncups"/*.swift \
@@ -596,6 +621,9 @@ print(f"ok: stebe check --json emitted real Proved verdicts for {len(proofs)} Sy
 PY
 
 echo "=== 8. Verify native stdio MCP server & Ring 4 JSON APIs ==="
+"$WORK/stebe" impact examples/syncups SyncUpCopy | grep -q "affected view"
+"$WORK/stebe" impact examples/apple_reminders ReminderRowView | grep -q "ReminderListDetailView"
+echo "ok: CLI stebe impact matches unified stebe.core propagation (including reusable child View dependents)"
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stebe_check","arguments":{}}}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stebe_impact","arguments":{"symbol":"SyncUpCopy"}}}\n' \
     | "$WORK/stebe" mcp examples/syncups \
     | python3 -c '
