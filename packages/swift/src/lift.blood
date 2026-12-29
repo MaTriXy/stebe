@@ -25,8 +25,11 @@ fn sanitize_hole_payload(raw: str) -> str {
                 depth = depth - 1u64
                 out.push_byte(b)
             }
-        } else if b == 34u8 {
-            out.push_byte(39u8)
+        } else if b == 34u8 || b == 39u8 || b == 96u8 || b == 92u8 {
+            out.push_byte(32u8)
+        } else if b == 35u8 {
+            // Avoid `#` lexing as hex color when followed by letters inside hole payload
+            out.push_str("hash_")
         } else {
             out.push_byte(b)
         }
@@ -43,6 +46,7 @@ fn sanitize_copy_text(raw: str) -> str {
     let out = std.bytes.Bytes.new()
     let bytes: [u8] = raw
     let i: u64 = 0u64
+    let interp_depth: u64 = 0u64
     while i < bytes.len() {
         let b = bytes[i]
         if b == 10u8 || b == 13u8 {
@@ -51,11 +55,22 @@ fn sanitize_copy_text(raw: str) -> str {
             out.push_str("\\\"")
         } else if b == 92u8 {
             if i + 1u64 < bytes.len() && bytes[i + 1u64] == 40u8 {
+                interp_depth = interp_depth + 1u64
                 out.push_byte(123u8)
                 i = i + 2u64
                 continue
             }
             out.push_byte(b)
+        } else if b == 40u8 && interp_depth > 0u64 {
+            interp_depth = interp_depth + 1u64
+            out.push_byte(b)
+        } else if b == 41u8 && interp_depth > 0u64 {
+            interp_depth = interp_depth - 1u64
+            if interp_depth == 0u64 {
+                out.push_byte(125u8)
+            } else {
+                out.push_byte(b)
+            }
         } else {
             out.push_byte(b)
         }
@@ -147,7 +162,9 @@ fn collect_on_emit_events(nodes: [NodeIr], mut seen: Set<str>, mut out: Vec<Emit
 fn is_safe_stebe_ident_expr(raw: str) -> bool {
     let t = raw.trim()
     if t.is_empty() { return false }
-    if t.contains("{") || t.contains("}") || t.contains("\n") || t.contains(";") || t.contains("->") || t.contains(" in ") {
+    if t.contains("{") || t.contains("}") || t.contains("\n") || t.contains(";")
+        || t.contains("->") || t.contains(" in ") || t.contains("'") || t.contains("\"")
+        || t.contains("`") || t.contains("#") || t.contains("\\") {
         return false
     }
     if t.starts_with("try ") || t.starts_with("await ") || t.contains(" as ") || t.contains(" as?") {
@@ -210,11 +227,16 @@ pub fn lift_swift_ir_to_stebe(file: FileIr) -> LiftResult {
                     out.push_str(sanitize_hole_payload("${p.name}: ${p.type_name}"))
                     out.push_str(")\n")
                 }
-            } else if p.type_name.contains("->") {
-                // Lift SwiftUI callback closures (`let onOpen: () -> Void`) into typed `emits { OnOpen; }`
+            } else if p.type_name.contains("-> Void") || p.type_name.contains("-> ()") {
+                // Lift SwiftUI event callback closures (`let onOpen: () -> Void`) into typed `emits { OnOpen; }`
                 let ev_name = lift_cap_first(p.name)
                 callback_map.insert(p.name.clone(), ev_name.clone())
                 extra_emits.push(EmittedEventIr { name: ev_name, payload_type: .None })
+            } else if p.type_name.contains("->") {
+                holes = holes + 1u64
+                out.push_str("    ?view(")
+                out.push_str(sanitize_hole_payload("${p.name}: ${p.type_name}"))
+                out.push_str(")\n")
             } else {
                 out.push_str("    let ")
                 out.push_str(p.name)
@@ -582,80 +604,84 @@ fn lift_node_to_stebe(
             out.push_str("}\n")
             lift_modifiers_to_stebe(modifiers, depth, callback_map, mut out, mut holes)
         },
-        NodeIr.Call { name, args, has_parens, raw_action_body, children, modifiers, .. } => {
-            // Handle SwiftUI Button with lifted callback (`emit: OnOpen`) or imperative action (`?effect(...)`)
+        NodeIr.Call { leading_comments, name, args, has_parens, closure_params, raw_action_body, children, extra_closures, modifiers, .. } => {
+            for lc in leading_comments {
+                push_stebe_indent(mut out, depth)
+                out.push_str(lc)
+                out.push_byte(10u8)
+            }
+            // Handle SwiftUI Button with lifted callback (`emit: OnOpen`) or imperative action (`emit: ?effect(...)`)
+            // preserving ALL label UI (`children`) and modifiers!
             if name == "Button" && raw_action_body is .Some(act) {
-                if match_callback_action(act, callback_map) is .Some(ev_name) {
-                    // Collapse trivial `Button(action: ...) { Text(title) }` back into `Button(title, emit: Ev)`
-                    let single_text_title: Option<ExprIr> = if children.len() == 1u64 {
-                        match children[0] {
-                            NodeIr.Call { name: cname, args: cargs, children: cch, modifiers: cmods, .. } => {
-                                if cname == "Text" && cargs.len() == 1u64 && cargs[0].label.is_none() && cch.is_empty() && cmods.is_empty() {
-                                    .Some(cargs[0].expr.clone())
-                                } else {
-                                    .None
-                                }
-                            },
-                            _ => .None,
-                        }
-                    } else {
-                        .None
-                    }
-                    push_stebe_indent(mut out, depth)
-                    out.push_str("Button(")
-                    let wrote_arg = false
-                    if single_text_title is .Some(texpr) {
-                        wrote_arg = true
-                        lift_expr_to_stebe(texpr, LiftExprExpect.Copy, mut out, mut holes)
-                        for a in args {
-                            if a.label is .Some(lbl) {
-                                out.push_str(", ")
-                                out.push_str(lbl); out.push_str(": ")
-                                lift_expr_to_stebe(a.expr, LiftExprExpect.Plain, mut out, mut holes)
+                let emit_expr_text: Option<str> = match_callback_action(act, callback_map)
+                let single_text_title: Option<ExprIr> = if children.len() == 1u64 {
+                    match children[0] {
+                        NodeIr.Call { name: cname, args: cargs, children: cch, modifiers: cmods, .. } => {
+                            if cname == "Text" && cargs.len() == 1u64 && cargs[0].label.is_none() && cch.is_empty() && cmods.is_empty() {
+                                .Some(cargs[0].expr.clone())
+                            } else {
+                                .None
                             }
+                        },
+                        _ => .None,
+                    }
+                } else {
+                    .None
+                }
+                push_stebe_indent(mut out, depth)
+                out.push_str("Button(")
+                let wrote_arg = false
+                if single_text_title is .Some(texpr) {
+                    wrote_arg = true
+                    lift_expr_to_stebe(texpr, LiftExprExpect.Copy, mut out, mut holes)
+                    for a in args {
+                        if a.label is .Some(lbl) {
+                            out.push_str(", ")
+                            out.push_str(lbl); out.push_str(": ")
+                            lift_expr_to_stebe(a.expr, LiftExprExpect.Plain, mut out, mut holes)
                         }
-                    } else if children.is_empty() {
-                        let i: u64 = 0u64
-                        while i < args.len() {
+                    }
+                } else if children.is_empty() {
+                    let i: u64 = 0u64
+                    while i < args.len() {
+                        if wrote_arg { out.push_str(", ") }
+                        wrote_arg = true
+                        let a = args[i]
+                        if a.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                        let exp = if i == 0u64 && a.label.is_none() { LiftExprExpect.Copy } else { LiftExprExpect.Plain }
+                        lift_expr_to_stebe(a.expr, exp, mut out, mut holes)
+                        i = i + 1u64
+                    }
+                } else {
+                    for a in args {
+                        if a.label is .Some(lbl) {
                             if wrote_arg { out.push_str(", ") }
                             wrote_arg = true
-                            let a = args[i]
-                            if a.label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
-                            let exp = if i == 0u64 && a.label.is_none() { LiftExprExpect.Copy } else { LiftExprExpect.Plain }
-                            lift_expr_to_stebe(a.expr, exp, mut out, mut holes)
-                            i = i + 1u64
-                        }
-                    } else {
-                        for a in args {
-                            if a.label is .Some(lbl) {
-                                if wrote_arg { out.push_str(", ") }
-                                wrote_arg = true
-                                out.push_str(lbl); out.push_str(": ")
-                                lift_expr_to_stebe(a.expr, LiftExprExpect.Plain, mut out, mut holes)
-                            }
+                            out.push_str(lbl); out.push_str(": ")
+                            lift_expr_to_stebe(a.expr, LiftExprExpect.Plain, mut out, mut holes)
                         }
                     }
-                    if wrote_arg { out.push_str(", ") }
+                }
+                if wrote_arg { out.push_str(", ") }
+                if emit_expr_text is .Some(ev_name) {
                     out.push_str("emit: ")
                     out.push_str(ev_name)
-                    out.push_byte(41u8)
-                    if !children.is_empty() && single_text_title.is_none() {
-                        out.push_str(" {\n")
-                        for c in children { lift_node_to_stebe(c, depth + 1u32, callback_map, mut out, mut holes) }
-                        push_stebe_indent(mut out, depth)
-                        out.push_byte(125u8)
-                    }
-                    out.push_byte(10u8)
-                    lift_modifiers_to_stebe(modifiers, depth, callback_map, mut out, mut holes)
-                    return
                 } else {
                     holes = holes + 1u64
-                    push_stebe_indent(mut out, depth)
-                    out.push_str("?effect(Button: ")
+                    out.push_str("emit: ?effect(")
                     out.push_str(sanitize_hole_payload(act))
-                    out.push_str(")\n")
-                    return
+                    out.push_byte(41u8)
                 }
+                out.push_byte(41u8)
+                if !children.is_empty() && single_text_title.is_none() {
+                    out.push_str(" {\n")
+                    for c in children { lift_node_to_stebe(c, depth + 1u32, callback_map, mut out, mut holes) }
+                    push_stebe_indent(mut out, depth)
+                    out.push_byte(125u8)
+                }
+                out.push_byte(10u8)
+                lift_modifiers_to_stebe(modifiers, depth, callback_map, mut out, mut holes)
+                return
             }
 
             let needs_copy = name == "Text" || stebe.core.control_requires_copy_first_arg(name)
@@ -667,7 +693,24 @@ fn lift_node_to_stebe(
             } else {
                 false
             }
-            if args.len() > 0u64 || (has_parens && children.is_empty()) {
+            // If a non-container view call has a single Hole child (lifted from a SwiftUI trailing callback like `Row(item: x) { store.toggle(x.id) }`),
+            // lift it into an explicit `emit: ?effect(...)` argument instead of an invalid trailing view closure.
+            let trailing_effect_hole: Option<str> = if extra_closures.is_empty() && children.len() == 1u64
+                && name != "VStack" && name != "HStack" && name != "ZStack" && name != "List"
+                && name != "ScrollView" && name != "Group" && name != "Form" && name != "Section"
+                && name != "NavigationStack" && name != "Grid" && name != "GridRow" && name != "LazyVStack"
+                && name != "LazyHStack" && name != "LazyVGrid" && name != "LazyHGrid" && name != "GeometryReader"
+                && name != "Canvas" && name != "TimelineView" && name != "ToolbarItem" && name != "ToolbarItemGroup"
+                && name != "Menu" && name != "Picker" && name != "Toggle" && name != "Label"
+                && name != "ContentUnavailableView" && name != "DisclosureGroup" && name != "NavigationLink" {
+                match children[0] {
+                    NodeIr.Hole { payload, .. } => .Some(payload.clone()),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+            if args.len() > 0u64 || trailing_effect_hole.is_some() || (has_parens && children.is_empty()) {
                 out.push_byte(40u8)
                 let i: u64 = 0u64
                 while i < args.len() {
@@ -698,11 +741,37 @@ fn lift_node_to_stebe(
                     holes = holes + 1u64
                     out.push_str("purpose: ?token(inputPurpose)")
                 }
+                if trailing_effect_hole is .Some(eff_payload) {
+                    if args.len() > 0u64 || (is_text_input && !has_purpose) { out.push_str(", ") }
+                    holes = holes + 1u64
+                    out.push_str("emit: ?effect(")
+                    out.push_str(sanitize_hole_payload(eff_payload))
+                    out.push_byte(41u8)
+                }
                 out.push_byte(41u8)
             }
-            if children.len() > 0u64 {
-                out.push_str(" {\n")
+            if children.len() > 0u64 && trailing_effect_hole.is_none() {
+                out.push_str(" {")
+                if !closure_params.is_empty() {
+                    out.push_byte(32u8)
+                    let cpi: u64 = 0u64
+                    while cpi < closure_params.len() {
+                        if cpi > 0u64 { out.push_str(", ") }
+                        out.push_str(closure_params[cpi])
+                        cpi = cpi + 1u64
+                    }
+                    out.push_str(" in")
+                }
+                out.push_byte(10u8)
                 for c in children { lift_node_to_stebe(c, depth + 1u32, callback_map, mut out, mut holes) }
+                push_stebe_indent(mut out, depth)
+                out.push_byte(125u8)
+            }
+            for ec in extra_closures {
+                out.push_byte(32u8)
+                out.push_str(ec.label)
+                out.push_str(": {\n")
+                for c in ec.children { lift_node_to_stebe(c, depth + 1u32, callback_map, mut out, mut holes) }
                 push_stebe_indent(mut out, depth)
                 out.push_byte(125u8)
             }
@@ -731,11 +800,12 @@ fn lift_modifiers_to_stebe(
             } else {
                 stebe.core.TypedHoleKind.Effect
             }
-            trailing_holes.push((kind, ".${m.name}"))
+            let detail = summarize_modifier_hole(m)
+            trailing_holes.push((kind, detail))
             continue
         }
         if cls == stebe.core.SdkSymbolClass.Unclassified {
-            trailing_holes.push((stebe.core.TypedHoleKind.View, ".${m.name}"))
+            trailing_holes.push((stebe.core.TypedHoleKind.View, summarize_modifier_hole(m)))
             continue
         }
         push_stebe_indent(mut out, depth + 1u32)
@@ -779,6 +849,59 @@ fn lift_modifiers_to_stebe(
         push_stebe_indent(mut out, depth)
         push_hole_syntax(hkind, sanitize_hole_payload(hpayload), mut out)
         out.push_byte(10u8)
+    }
+}
+
+fn summarize_node_names(nodes: [NodeIr], mut parts: Vec<str>) {
+    for n in nodes {
+        match n {
+            NodeIr.Call { name, args, children, .. } => {
+                if !args.is_empty() {
+                    if args[0].expr is ExprIr.StringLit { value, .. } {
+                        parts.push("${name}[${value}]")
+                    } else {
+                        parts.push(name.clone())
+                    }
+                } else {
+                    parts.push(name.clone())
+                }
+                summarize_node_names(children, mut parts)
+            },
+            NodeIr.If { then_nodes, else_nodes, .. } => {
+                summarize_node_names(then_nodes, mut parts)
+                summarize_node_names(else_nodes, mut parts)
+            },
+            NodeIr.Switch { cases, .. } => {
+                for pair in cases {
+                    let (_, cbody) = pair
+                    summarize_node_names(cbody, mut parts)
+                }
+            },
+            NodeIr.ForEach { body, .. } => summarize_node_names(body, mut parts),
+            NodeIr.Hole { payload, .. } => parts.push(payload.clone()),
+        }
+    }
+}
+
+fn summarize_modifier_hole(m: ModifierIr) -> str {
+    let parts: Vec<str> = []
+    for a in m.args {
+        if a.expr is ExprIr.StringLit { value, .. } {
+            parts.push(value.clone())
+        } else if a.expr is ExprIr.Binding { segments } {
+            let path = std.text.join(segments, ".")
+            let dollar = "$$"
+            parts.push("${dollar}${path}")
+        } else if a.expr is ExprIr.Ident { name } {
+            parts.push(name.clone())
+        }
+    }
+    summarize_node_names(m.children, mut parts)
+    if parts.is_empty() {
+        ".${m.name}"
+    } else {
+        let joined = std.text.join(parts, ", ")
+        ".${m.name}: ${joined}"
     }
 }
 
@@ -839,17 +962,26 @@ enum SyntaxNodeKind {
 }
 
 @derive(std.Json)
+struct SyntaxNamedClosureJson {
+    label: str
+    children: Vec<SyntaxNodeJson>
+}
+
+@derive(std.Json)
 struct SyntaxNodeJson {
     kind: SyntaxNodeKind
     name: str
     args: Vec<SyntaxArgJson>
     has_parens: bool
     closure_param: str
+    closure_params: Vec<str> = []
     action_body: str
     binding_name: str
     condition: str
+    leading_comments: Vec<str> = []
     children: Vec<SyntaxNodeJson>
     else_children: Vec<SyntaxNodeJson>
+    extra_closures: Vec<SyntaxNamedClosureJson> = []
     switch_cases: Vec<SyntaxSwitchCaseJson>
     modifiers: Vec<SyntaxModifierJson>
 }
@@ -1020,14 +1152,23 @@ fn decode_syntax_node(obj: SyntaxNodeJson) -> NodeIr {
     for co in obj.children {
         children.push(decode_syntax_node(co))
     }
+    let extra_closures: Vec<NamedNodeClosureIr> = []
+    for ec in obj.extra_closures {
+        let echildren: Vec<NodeIr> = []
+        for co in ec.children { echildren.push(decode_syntax_node(co)) }
+        extra_closures.push(NamedNodeClosureIr { label: ec.label.clone(), children: echildren })
+    }
     let act: Option<str> = if obj.action_body.is_empty() { .None } else { .Some(obj.action_body.clone()) }
     NodeIr.Call {
         semantic_id: .None,
+        leading_comments: obj.leading_comments.clone(),
         name: obj.name.clone(),
         args: args,
         has_parens: obj.has_parens,
+        closure_params: obj.closure_params.clone(),
         raw_action_body: act,
         children: children,
+        extra_closures: extra_closures,
         modifiers: decode_syntax_modifiers(obj.modifiers),
     }
 }

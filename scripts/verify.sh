@@ -738,7 +738,7 @@ assert "E_PARSE" not in codes and "E_LEX" not in codes, f"stebe lift emitted unp
 for expected_hole in ("E_HOLE_TOKEN", "E_HOLE_COPY", "E_HOLE_EFFECT", "E_HOLE_NAV", "E_UNSTABLE_FOREACH_ID"):
     assert expected_hole in codes, f"Expected {expected_hole} in lifted diagnostics, got {codes}"
 
-# Also verify bidirectional round-trip on Stebe-emitted SyncUpsViews.swift (zero E_PARSE / E_LEX)
+# Also verify bidirectional round-trip on Stebe-emitted SyncUpsViews.swift AND full Trailbook SwiftUI app (zero E_PARSE / E_LEX)
 rt_dir = os.path.join(work, "lift_rt_syncups")
 os.makedirs(rt_dir, exist_ok=True)
 rt_out = os.path.join(rt_dir, "SyncUpsViews.stebe")
@@ -748,7 +748,43 @@ rcp = subprocess.run([stebe, "check", "--json", rt_dir], stdout=subprocess.PIPE,
 rdata = json.loads(rcp.stdout)
 rcodes = [d["code"] for d in rdata["diagnostics"]]
 assert "E_PARSE" not in rcodes and "E_LEX" not in rcodes, f"round-trip SyncUpsViews lift hit parse/lex errors: {[d for d in rdata['diagnostics'] if d['code'] in ('E_PARSE','E_LEX')]}"
-print(f"ok: stebe lift -> stebe check verified (Sample SwiftUI + full SyncUpsViews.swift round-trip, 0 E_PARSE, {len(codes)} honest holes)")
+
+# Verify real-world multi-file SwiftUI app (Trailbook) + Button { action } label: { Label } + UIViewRepresentable
+tb_dir = os.path.join(work, "lift_trailbook")
+os.makedirs(tb_dir, exist_ok=True)
+for tb_file in ("Components.swift", "Screens.swift", "TrailbookApp.swift"):
+    tb_in = os.path.join("examples/Trailbook/Sources", tb_file)
+    tb_out = os.path.join(tb_dir, tb_file.replace(".swift", ".stebe"))
+    tlp = subprocess.run([stebe, "lift", tb_in, "--out", tb_out], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert tlp.returncode == 0, f"Trailbook lift failed for {tb_file}: {tlp.stderr}"
+    tcp = subprocess.run([stebe, "check", "--json", tb_dir], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    tdata = json.loads(tcp.stdout)
+    tbad = [d for d in tdata["diagnostics"] if d["code"] in ("E_PARSE", "E_LEX")]
+    assert not tbad, f"Trailbook lift hit parse/lex errors on {tb_file}: {tbad[:3]}"
+screens_lifted = open(os.path.join(tb_dir, "Screens.stebe")).read()
+assert 'Button(emit: ?effect(' in screens_lifted or 'emit: ?effect(' in screens_lifted, "Button { action } label: { ... } must preserve label UI with emit: ?effect(...)"
+assert "{name)" not in screens_lifted, "String interpolation must convert \\(x) -> {x}, never {x)"
+
+rep_swift = os.path.join(work, "MetalRepresentable.swift")
+open(rep_swift, "w").write("""import SwiftUI
+import UIKit
+struct CameraMetalView: UIViewRepresentable {
+    let exposure: Double
+    func makeUIView(context: Context) -> UIView { UIView() }
+    func updateUIView(_ uiView: UIView, context: Context) {}
+}
+""")
+rep_dir = os.path.join(work, "lift_rep")
+os.makedirs(rep_dir, exist_ok=True)
+rep_out = os.path.join(rep_dir, "CameraMetalView.stebe")
+rep_lp = subprocess.run([stebe, "lift", rep_swift, "--out", rep_out], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+assert rep_lp.returncode == 0, f"UIViewRepresentable lift failed: {rep_lp.stderr}"
+rep_src = open(rep_out).read()
+assert "?view(UIViewRepresentable: CameraMetalView)" in rep_src, f"UIViewRepresentable must emit explicit typed hole:\n{rep_src}"
+rep_cp = subprocess.run([stebe, "check", "--json", rep_dir], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+rep_codes = [d["code"] for d in json.loads(rep_cp.stdout)["diagnostics"]]
+assert "E_HOLE_VIEW" in rep_codes and "E_PARSE" not in rep_codes, f"Expected E_HOLE_VIEW on UIViewRepresentable, got {rep_codes}"
+print(f"ok: stebe lift -> stebe check verified (Sample SwiftUI + SyncUpsViews + Trailbook + UIViewRepresentable, 0 E_PARSE, {len(codes)} sample holes)")
 PY
 
 echo "ALL STEBE CORE, EXPRESSIVENESS, MUTATION, LIFT & ROOT-DRIVEN E2E GATES PASSED"
