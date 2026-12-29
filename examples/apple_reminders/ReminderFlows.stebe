@@ -100,7 +100,7 @@ export screenflow ReminderDeleteConfirmFlow(reminderId: Id<ReminderItem>) needs 
                 Err(.invalidTitle) -> become deleteOffline;
                 Err(.storageFull) -> become deleteOffline;
                 Err(.syncConflict) -> become deleteOffline;
-                Err(.notFound) -> return;
+                Err(.notFound) -> become deleteOffline;
                 Err(.offline) -> become deleteOffline;
             };
             CancelDelete -> return;
@@ -137,7 +137,7 @@ export screenflow ReminderInspectorFlow(reminderId: Id<ReminderItem>) needs { Re
                 Err(.invalidTitle) -> become invalidTitle;
                 Err(.storageFull) -> become saveFailed;
                 Err(.syncConflict) -> become saveFailed;
-                Err(.notFound) -> discard draft, return;
+                Err(.notFound) -> become saveFailed;
                 Err(.offline) -> become saveFailed;
             };
             RequestDelete -> present alert ReminderDeleteConfirmFlow(reminderId: reminderId) {
@@ -155,7 +155,7 @@ export screenflow ReminderInspectorFlow(reminderId: Id<ReminderItem>) needs { Re
                 Err(.invalidTitle) -> stay;
                 Err(.storageFull) -> become saveFailed;
                 Err(.syncConflict) -> become saveFailed;
-                Err(.notFound) -> discard draft, return;
+                Err(.notFound) -> become saveFailed;
                 Err(.offline) -> become saveFailed;
             };
             RequestDelete -> present alert ReminderDeleteConfirmFlow(reminderId: reminderId) {

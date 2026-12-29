@@ -60,7 +60,7 @@ priv fn compile_program_internal(
     check_module_graph(modules, mut sink)
 
     // 2. Unified design system, palette, copy deck, view purity, proto field resolution, screenflow & application soundness
-    check_all_modules(modules, schemas, spans, mut sink)
+    let resolved_worlds = check_all_modules(modules, schemas, spans, mut sink)
 
     // 3. Span-free 256-bit semantic program digest
     let digest = compute_program_semantic_digest(modules)
@@ -69,6 +69,7 @@ priv fn compile_program_internal(
         modules: modules,
         proto_schemas: schemas,
         sample_fixtures: fixtures,
+        resolved_worlds: resolved_worlds,
         spans: spans,
         file_paths: file_paths,
         line_indices: line_indices,
@@ -360,7 +361,8 @@ fn check_symbol_visibility(
     }
 }
 
-fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTable, mut sink: DiagnosticSink) {
+fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTable, mut sink: DiagnosticSink) -> Vec<ResolvedWorld> {
+    let resolved_worlds_out: Vec<ResolvedWorld> = []
     let failures = Map.new<str, FailureDecl>()
     let views = Map.new<str, ViewDecl>()
     let stores = Map.new<str, DataStoreDecl>()
@@ -508,13 +510,15 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             check_screenflow_soundness(sf, m.name, access, views, interfaces, failures, flows, proto_fields, spans, mut sink)
         }
         for app in m.applications {
-            check_application_soundness(app, flows, stores, spans, mut sink)
+            let rws = check_application_soundness(app, flows, stores, spans, mut sink)
+            for rw in rws { resolved_worlds_out.push(rw.clone()) }
         }
     }
     check_alert_flow_views(modules, views, spans, mut sink)
+    resolved_worlds_out
 }
 
-fn check_alert_dialog_children(nodes: [ViewExpr], spans: SpanTable, mut sink: DiagnosticSink) {
+fn check_alert_dialog_children(nodes: [ViewExpr], spans: SpanTable, mut has_cancel: bool, mut sink: DiagnosticSink) {
     for node in nodes {
         match node {
             ViewExpr.Control { name, args, emits_event, children, span, .. } => {
@@ -536,11 +540,19 @@ fn check_alert_dialog_children(nodes: [ViewExpr], spans: SpanTable, mut sink: Di
                         spans.get(span),
                         "`AlertDialog` `Button` must pass a typed `copydeck` title as its first positional argument (no custom label closure).",
                     )
+                } else {
+                    for a in args {
+                        if a.label is .Some(lbl) && lbl == "role" {
+                            if a.value is ViewValueExpr.DotShorthand { name: rname, .. } && rname == "cancel" {
+                                has_cancel = true
+                            }
+                        }
+                    }
                 }
             },
             ViewExpr.If { then_branch, else_branch, .. } => {
-                check_alert_dialog_children(then_branch, spans, mut sink)
-                check_alert_dialog_children(else_branch, spans, mut sink)
+                check_alert_dialog_children(then_branch, spans, mut has_cancel, mut sink)
+                check_alert_dialog_children(else_branch, spans, mut has_cancel, mut sink)
             },
             ViewExpr.Hole { .. } => {},
             _ => {
@@ -1485,7 +1497,15 @@ priv fn check_view_expr_node(
                         "`AlertDialog` must declare at least one `Button(..., emit: ...)` action.",
                     )
                 }
-                check_alert_dialog_children(children, spans, mut sink)
+                let alert_has_cancel = false
+                check_alert_dialog_children(children, spans, mut alert_has_cancel, mut sink)
+                if !children.is_empty() && !alert_has_cancel {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(span),
+                        "`AlertDialog` must include an explicit `Button(..., role: .cancel, emit: ...)` action so iOS cannot inject an untracked Cancel button.",
+                    )
+                }
             }
             if raw_closure_body is .Some(raw_body) {
                 let sp = spans.get(span)
@@ -2532,13 +2552,85 @@ fn collect_transitive_required_ifaces(
     }
 }
 
+priv fn resolve_single_world(
+    app_name: str,
+    world_name: str,
+    world_map: Map<str, AppWorldDecl>,
+    spans: SpanTable,
+    mut visiting: Set<str>,
+    mut sink: DiagnosticSink,
+) -> ResolvedWorld {
+    let w_opt = world_map.lookup(world_name)
+    let w = match w_opt {
+        .Some(found) => found,
+        .None => return ResolvedWorld {
+            app_name: app_name.clone(),
+            name: world_name.clone(),
+            seed_name: .None,
+            providers: [],
+            inherits_from_live: false,
+        },
+    }
+    let providers: Vec<ProviderBinding> = []
+    let seed: Option<str> = w.seed_name.clone()
+    let inherits_live = false
+    if w.parent_world is .Some(parent_name) {
+        if parent_name == "live" {
+            inherits_live = true
+        }
+        if !world_map.contains(parent_name) {
+            sink.push(
+                DiagnosticCode.UnresolvedSymbol,
+                spans.get(w.span),
+                "`appworld ${w.name}` inherits from unknown parent world `${parent_name}`.",
+            )
+        } else if visiting.contains(parent_name) {
+            sink.push(
+                DiagnosticCode.ImportCycle,
+                spans.get(w.span),
+                "Cyclic `appworld` inheritance involving `${w.name}` and `${parent_name}`.",
+            )
+        } else {
+            let _ = visiting.insert(world_name.clone())
+            let parent_rw = resolve_single_world(app_name, parent_name, world_map, spans, mut visiting, mut sink)
+            if parent_rw.inherits_from_live { inherits_live = true }
+            if seed.is_none() { seed = parent_rw.seed_name.clone() }
+            for pb in parent_rw.providers {
+                providers.push(pb.clone())
+            }
+        }
+    }
+    for pb in w.providers {
+        let replaced = false
+        let i: u64 = 0u64
+        while i < providers.len() {
+            if providers[i].interface_name == pb.interface_name {
+                providers[i] = pb.clone()
+                replaced = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !replaced {
+            providers.push(pb.clone())
+        }
+    }
+    ResolvedWorld {
+        app_name: app_name.clone(),
+        name: w.name.clone(),
+        seed_name: seed,
+        providers: providers,
+        inherits_from_live: inherits_live,
+    }
+}
+
 fn check_application_soundness(
     app: ApplicationDecl,
     flows: Map<str, ScreenflowDecl>,
     stores: Map<str, DataStoreDecl>,
     spans: SpanTable,
     mut sink: DiagnosticSink,
-) {
+) -> Vec<ResolvedWorld> {
     if !flows.contains(app.root_flow) {
         sink.push(
             DiagnosticCode.UnknownStateTarget,
@@ -2566,17 +2658,19 @@ fn check_application_soundness(
     let visited = Set.new<str>()
     collect_transitive_required_ifaces(app.root_flow, flows, stores, mut visited, mut required_ifaces)
 
+    let resolved: Vec<ResolvedWorld> = []
     for w in app.worlds {
-        let provided = Set.new<str>()
-        if w.parent_world is .Some(parent_name) {
-            let popt = world_map.lookup(parent_name)
-            if popt is .Some(pw) {
-                for pb in pw.providers {
-                    let _ = provided.insert(pb.interface_name.clone())
-                }
-            }
+        let visiting = Set.new<str>()
+        let rw = resolve_single_world(app.name, w.name, world_map, spans, mut visiting, mut sink)
+        if w.name != "live" && rw.inherits_from_live {
+            sink.push(
+                DiagnosticCode.LiveWorldUsesPreviewProvider,
+                spans.get(w.span),
+                "Non-live `appworld ${w.name}` cannot inherit from `appworld live`; deterministic preview/test worlds must use isolated providers.",
+            )
         }
-        for pb in w.providers {
+        let provided = Set.new<str>()
+        for pb in rw.providers {
             let _ = provided.insert(pb.interface_name.clone())
         }
         for req in required_ifaces {
@@ -2588,19 +2682,20 @@ fn check_application_soundness(
                 )
             }
         }
+        resolved.push(rw)
     }
 
-    // Non-stringly check: `appworld live` must not bind the same provider type as any non-live preview/test world.
+    // Non-stringly check on RESOLVED worlds: `appworld live` must not bind the same provider type as any non-live world.
     let preview_pairs = Set.new<str>()
-    for w in app.worlds {
-        if w.name == "live" { continue }
-        for pb in w.providers {
+    for rw in resolved {
+        if rw.name == "live" { continue }
+        for pb in rw.providers {
             let _ = preview_pairs.insert("${pb.interface_name}::${pb.provider_name}")
         }
     }
-    for w in app.worlds {
-        if w.name != "live" { continue }
-        for pb in w.providers {
+    for rw in resolved {
+        if rw.name != "live" { continue }
+        for pb in rw.providers {
             if preview_pairs.contains("${pb.interface_name}::${pb.provider_name}") {
                 sink.push(
                     DiagnosticCode.LiveWorldUsesPreviewProvider,
@@ -2610,6 +2705,7 @@ fn check_application_soundness(
             }
         }
     }
+    resolved
 }
 
 /// Compute a canonical 256-bit span-free semantic digest of the resolved Program.
@@ -2926,6 +3022,21 @@ pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
                 b.push_str(tr.payload_binding ?? "")
                 b.push_bool(tr.is_user_controlled)
                 hash_transition_effect(tr.effect, mut b)
+            }
+        }
+    }
+    for app in m.applications {
+        b.push_str(app.name)
+        b.push_str(app.root_flow)
+        b.push_u64(app.worlds.len())
+        for w in app.worlds {
+            b.push_str(w.name)
+            b.push_str(w.parent_world ?? "")
+            b.push_str(w.seed_name ?? "")
+            b.push_u64(w.providers.len())
+            for pb in w.providers {
+                b.push_str(pb.interface_name)
+                b.push_str(pb.provider_name)
             }
         }
     }

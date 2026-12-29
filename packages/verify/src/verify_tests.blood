@@ -216,6 +216,152 @@ test "Real compiled Stebe ScreenflowDecl is exhaustively Proved by Blood pkg/ver
     verify.breaks("leaked_draft_on_return", sp_bad.try_explore(.{}).verdict, .{}).assert_caught()
 }
 
+@derive(Copy, Eq, Hash, Show)
+struct EpochAuthorityState {
+    modal_open: bool
+    modal_epoch: u8
+    stale_modal_epoch: u8
+    has_stale_modal: bool
+    active_ticket: u8
+    stale_ticket: u8
+    has_stale_call: bool
+    corrupted: bool
+}
+
+@derive(Copy, Eq, Show)
+enum EpochAuthorityOp {
+    OpenModal
+    DismissCurrentModal
+    FireStaleModalReturn
+    StartCall
+    CancelAndAdvance
+    CompleteStaleCall
+}
+
+@derive(Copy)
+struct EpochAuthorityModel {
+    enforce_epochs: bool
+}
+
+impl verify.Model<EpochAuthorityState, EpochAuthorityOp> for EpochAuthorityModel {
+    fn init(m: EpochAuthorityModel, mut out: Vec<EpochAuthorityState>) {
+        let _ = m
+        out.push(EpochAuthorityState {
+            modal_open: false,
+            modal_epoch: 0u8,
+            stale_modal_epoch: 0u8,
+            has_stale_modal: false,
+            active_ticket: 0u8,
+            stale_ticket: 0u8,
+            has_stale_call: false,
+            corrupted: false,
+        })
+    }
+
+    fn actions(m: EpochAuthorityModel, s: EpochAuthorityState, mut out: Vec<EpochAuthorityOp>) {
+        let _ = m
+        if !s.modal_open && s.modal_epoch < 3u8 { out.push(EpochAuthorityOp.OpenModal) }
+        if s.modal_open { out.push(EpochAuthorityOp.DismissCurrentModal) }
+        if s.has_stale_modal { out.push(EpochAuthorityOp.FireStaleModalReturn) }
+        if s.active_ticket < 3u8 { out.push(EpochAuthorityOp.StartCall) }
+        if s.active_ticket > 0u8 && s.active_ticket < 4u8 { out.push(EpochAuthorityOp.CancelAndAdvance) }
+        if s.has_stale_call { out.push(EpochAuthorityOp.CompleteStaleCall) }
+    }
+
+    fn step(m: EpochAuthorityModel, s: EpochAuthorityState, op: EpochAuthorityOp) -> Option<EpochAuthorityState> {
+        match op {
+            EpochAuthorityOp.OpenModal => .Some(EpochAuthorityState {
+                modal_open: true,
+                modal_epoch: s.modal_epoch + 1u8,
+                stale_modal_epoch: s.stale_modal_epoch,
+                has_stale_modal: s.has_stale_modal,
+                active_ticket: s.active_ticket,
+                stale_ticket: s.stale_ticket,
+                has_stale_call: s.has_stale_call,
+                corrupted: s.corrupted,
+            }),
+            EpochAuthorityOp.DismissCurrentModal => .Some(EpochAuthorityState {
+                modal_open: false,
+                modal_epoch: s.modal_epoch + 1u8,
+                stale_modal_epoch: s.modal_epoch,
+                has_stale_modal: true,
+                active_ticket: s.active_ticket,
+                stale_ticket: s.stale_ticket,
+                has_stale_call: s.has_stale_call,
+                corrupted: s.corrupted,
+            }),
+            EpochAuthorityOp.FireStaleModalReturn => {
+                let stale_hits_open = s.modal_open && (!m.enforce_epochs || s.stale_modal_epoch == s.modal_epoch)
+                .Some(EpochAuthorityState {
+                    modal_open: if stale_hits_open { false } else { s.modal_open },
+                    modal_epoch: s.modal_epoch,
+                    stale_modal_epoch: s.stale_modal_epoch,
+                    has_stale_modal: false,
+                    active_ticket: s.active_ticket,
+                    stale_ticket: s.stale_ticket,
+                    has_stale_call: s.has_stale_call,
+                    corrupted: s.corrupted || stale_hits_open,
+                })
+            },
+            EpochAuthorityOp.StartCall => .Some(EpochAuthorityState {
+                modal_open: s.modal_open,
+                modal_epoch: s.modal_epoch,
+                stale_modal_epoch: s.stale_modal_epoch,
+                has_stale_modal: s.has_stale_modal,
+                active_ticket: s.active_ticket + 1u8,
+                stale_ticket: s.active_ticket + 1u8,
+                has_stale_call: true,
+                corrupted: s.corrupted,
+            }),
+            EpochAuthorityOp.CancelAndAdvance => .Some(EpochAuthorityState {
+                modal_open: s.modal_open,
+                modal_epoch: s.modal_epoch,
+                stale_modal_epoch: s.stale_modal_epoch,
+                has_stale_modal: s.has_stale_modal,
+                active_ticket: s.active_ticket + 1u8,
+                stale_ticket: s.stale_ticket,
+                has_stale_call: s.has_stale_call,
+                corrupted: s.corrupted,
+            }),
+            EpochAuthorityOp.CompleteStaleCall => {
+                let stale_applies = s.stale_ticket != s.active_ticket && !m.enforce_epochs
+                .Some(EpochAuthorityState {
+                    modal_open: s.modal_open,
+                    modal_epoch: s.modal_epoch,
+                    stale_modal_epoch: s.stale_modal_epoch,
+                    has_stale_modal: s.has_stale_modal,
+                    active_ticket: s.active_ticket,
+                    stale_ticket: s.stale_ticket,
+                    has_stale_call: false,
+                    corrupted: s.corrupted || stale_applies,
+                })
+            },
+        }
+    }
+
+    fn check(m: EpochAuthorityModel, s: EpochAuthorityState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.corrupted {
+            broken.push(verify.FailureId.invariant("epoch_authority", verify.FailureKind.Custom("stale_callback_corrupted_state")))
+        }
+    }
+}
+
+impl verify.Named<EpochAuthorityOp> for EpochAuthorityModel {
+    fn action_name(m: EpochAuthorityModel, op: EpochAuthorityOp) -> str {
+        let _ = m
+        "${op}"
+    }
+}
+
+test "Blood pkg/verify exhaustively proves modalEpoch and activeTicket reject stale callbacks and catches unguarded mutant" {
+    let sp_safe = verify.spec<EpochAuthorityModel, EpochAuthorityState, EpochAuthorityOp>(EpochAuthorityModel { enforce_epochs: true })
+    sp_safe.try_explore(.{}).verdict.assert_proved()
+
+    let sp_unsafe = verify.spec<EpochAuthorityModel, EpochAuthorityState, EpochAuthorityOp>(EpochAuthorityModel { enforce_epochs: false })
+    verify.breaks("stale_callback_corrupted_state", sp_unsafe.try_explore(.{}).verdict, .{}).assert_caught()
+}
+
 test "ATL recovery catches hostile-server trap and approves user-controlled escape" {
     // Hostile trap: `trapped` only exits via server Ok, zero user cancel arm
     let trap_src = std.text.join([

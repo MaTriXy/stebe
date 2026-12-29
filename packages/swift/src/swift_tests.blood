@@ -352,6 +352,57 @@ test "emits reusable component onEmit forwarding, gesture emit rewrite, and row 
     assert swift_src.contains("recordID: stebeRowRecordID(rid)")
 }
 
+test "emits exact motion token params, modalEpoch authority, and interactiveDismissDisabled for Draft flows" {
+    let src = std.text.join([
+        "module MotionEpochDemo;",
+        "export designsystem MDesign {",
+        "    motion quick spring(response: 0.22, damping: 0.78) reduced: dissolve(110ms);",
+        "    motion fade easeInOut(200ms) reduced: instant;",
+        "}",
+        "export copydeck MCopy { open = \"Open\"; save = \"Save\"; cancel = \"Cancel\"; }",
+        "export datastore MStore { command save(commit draft: Draft<String>) fails { offline }; }",
+        "export struct RootV: View { emits { Open; } var body: some View { Button(MCopy.open, emit: Open) } }",
+        "export struct EditV: View { emits { Save; Cancel; } var body: some View { VStack { Button(MCopy.save, emit: Save) Button(MCopy.cancel, emit: Cancel) } } }",
+        "export screenflow EditFlow() needs { MStore } {",
+        "    local draft: Draft<String>;",
+        "    initial state editing;",
+        "    state failed;",
+        "    at editing {",
+        "        show EditV() {",
+        "            Save -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> become failed; };",
+        "            Cancel -> discard draft, return;",
+        "        }",
+        "    }",
+        "    at failed {",
+        "        show EditV() {",
+        "            Save -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> stay; };",
+        "            Cancel -> discard draft, return;",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow RootFlow() needs { MStore } {",
+        "    initial state ready;",
+        "    at ready {",
+        "        show RootV() {",
+        "            Open -> present sheet EditFlow() { Ok -> stay; cancel -> stay; };",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "MotionEpochDemo.stebe", source: src }])
+    assert !compiled.diagnostics.has_errors()
+    let (verified, vsink) = stebe.verify.verify_program(compiled.program)
+    assert !vsink.has_errors()
+    let emitted = emit_verified_program(compiled.program, move verified)
+    let swift_src = emitted_file_contents(emitted.files, "MotionEpochDemo.swift")
+    assert swift_src.contains(".spring(response: 0.22, dampingFraction: 0.78)")
+    assert swift_src.contains(".easeInOut(duration: 200 / 1000.0)")
+    assert swift_src.contains("public private(set) var modalEpoch: UInt64 = 0")
+    assert swift_src.contains("if let expectedEpoch = epoch, expectedEpoch != modalEpoch { return }")
+    assert swift_src.contains(".interactiveDismissDisabled(runtime.machine.draft.isDirty)")
+}
+
 
 fn emitted_file_contents(files: Vec<EmittedSwiftFile>, name: str) -> str {
     for f in files {

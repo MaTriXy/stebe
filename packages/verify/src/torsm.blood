@@ -332,12 +332,20 @@ pub fn verify_screenflow_with_role(
         for tr in st.transitions {
             if tr.effect is stebe.core.TransitionEffect.Call { store_name, operation_name, err_arms, .. } {
                 for arm in err_arms {
-                    if arm.target is stebe.core.CallOutcomeTarget.Stay {
+                    let is_silent = match arm.target {
+                        stebe.core.CallOutcomeTarget.Stay => true,
+                        stebe.core.CallOutcomeTarget.Return => true,
+                        stebe.core.CallOutcomeTarget.Pop => true,
+                        stebe.core.CallOutcomeTarget.ResetToRoot => true,
+                        stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => next_state.is_none(),
+                        stebe.core.CallOutcomeTarget.Become { .. } => false,
+                    }
+                    if is_silent {
                         let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.SilentFailure)
                         violations.push(stebe.core.Diagnostic {
                             code: stebe.core.DiagnosticCode.SilentFailure,
                             span: spans.get(tr.span),
-                            message: "Call `${store_name}.${operation_name}` in `${sf.name}.${st.name}` silently ignores `Err(.${arm.case_name}) -> stay`.",
+                            message: "Call `${store_name}.${operation_name}` in `${sf.name}.${st.name}` silently drops `Err(.${arm.case_name})` without transitioning to a failure/recovery state.",
                             fix: meta.default_fix,
                         })
                     }

@@ -476,6 +476,53 @@ test "reusable child views enforce exhaustive event forwarding and gesture emit"
     assert bad_gesture.diagnostics.contains_code(DiagnosticCode.UnresolvedSymbol)
 }
 
+test "appworld preview inheriting live is rejected, appworld edits change semantic digest, and AlertDialog requires cancel role" {
+    let base_src = std.text.join([
+        "module WorldCheck;",
+        "export copydeck WCopy { ok = \"OK\"; del = \"Delete\"; cancel = \"Cancel\"; }",
+        "export datastore WStore { query count: Int; }",
+        "export struct WView: View { var body: some View { Text(WCopy.ok) } }",
+        "export struct WAlert: View {",
+        "    emits { Confirm; Cancel; }",
+        "    var body: some View {",
+        "        AlertDialog(title: WCopy.ok) {",
+        "            Button(WCopy.del, role: .destructive, emit: Confirm)",
+        "            Button(WCopy.cancel, role: .cancel, emit: Cancel)",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow WRoot() needs { WStore } {",
+        "    initial state ready;",
+        "    at ready { show WView() {} }",
+        "}",
+        "export application WApp {",
+        "    root: WRoot();",
+        "    appworld live { WStore: LiveWStore; }",
+        "    appworld preview { WStore: PreviewWStore; }",
+        "}",
+        "",
+    ], "\n")
+    let ok_out = compile_program([SourceFileInput { path: "WorldCheck.stebe", source: base_src.clone() }])
+    assert !ok_out.diagnostics.has_errors()
+    assert ok_out.program.resolved_worlds.len() == 2u64
+
+    // Changing appworld provider MUST change semantic_digest
+    let changed_world = base_src.replace("PreviewWStore", "AltPreviewWStore")
+    let changed_out = compile_program([SourceFileInput { path: "WorldCheck.stebe", source: changed_world }])
+    assert !changed_out.diagnostics.has_errors()
+    assert ok_out.program.semantic_digest != changed_out.program.semantic_digest
+
+    // `appworld preview: live` MUST fail with LiveWorldUsesPreviewProvider
+    let preview_from_live = base_src.replace("appworld preview { WStore: PreviewWStore; }", "appworld preview: live {}")
+    let bad_world = compile_program([SourceFileInput { path: "WorldCheck.stebe", source: preview_from_live }])
+    assert bad_world.diagnostics.contains_code(DiagnosticCode.LiveWorldUsesPreviewProvider)
+
+    // AlertDialog missing role: .cancel MUST fail with ParseError
+    let no_cancel_alert = base_src.replace("Button(WCopy.cancel, role: .cancel, emit: Cancel)", "Button(WCopy.cancel, emit: Cancel)")
+    let bad_alert = compile_program([SourceFileInput { path: "WorldCheck.stebe", source: no_cancel_alert }])
+    assert bad_alert.diagnostics.contains_code(DiagnosticCode.ParseError)
+}
+
 /// Benchmark pure compilation of the canonical FieldTasks module.
 pub fn bench_compile_field_tasks(mut b: std.perf.Bencher) -> u64 {
     let src = sample_valid_source()

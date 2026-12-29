@@ -1054,20 +1054,36 @@ fn Parser.parse_designsystem(mut p: Parser, is_exported: bool, doc: Option<str>,
             let numeric: Option<i64> = .None
             let type_rank: Option<u64> = .None
             let first_val = true
+            let motion_start: u32 = 0u32
+            let motion_end: u32 = 0u32
             while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
                 if p.eat(TokenKind.KwReduced) {
                     let _ = p.eat(TokenKind.Colon)
-                    let red_buf = std.bytes.Bytes.new()
+                    let red_start = p.peek().start
+                    let red_end = red_start
                     while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
                         let rt = p.bump()
-                        red_buf.push_str(token_text(p.source, rt))
+                        red_end = rt.end
                     }
-                    reduced = .Some(red_buf.to_str() ?? "")
+                    if red_end >= red_start && red_end.to_u64() <= p.source.len() {
+                        reduced = .Some(p.source[red_start.to_u64()..red_end.to_u64()].trim())
+                    } else {
+                        reduced = .Some("")
+                    }
                     break
                 }
                 let vt = p.bump()
                 let vtext = token_text(p.source, vt)
-                if cat == TokenCategory.TypeStyle && vtext == "rank" {
+                if cat == TokenCategory.Motion {
+                    if first_val {
+                        motion_start = vt.start
+                        first_val = false
+                    }
+                    motion_end = vt.end
+                    if motion_end >= motion_start && motion_end.to_u64() <= p.source.len() {
+                        primary = p.source[motion_start.to_u64()..motion_end.to_u64()].trim()
+                    }
+                } else if cat == TokenCategory.TypeStyle && vtext == "rank" {
                     let _ = p.eat(TokenKind.Colon)
                     let rtok = p.bump()
                     if parse_i64_prefix(token_text(p.source, rtok)) is .Some(rv) {

@@ -800,16 +800,90 @@ fn motion_reduced_duration_ms(raw: str) -> u64 {
     if raw.contains("ms") { acc } else if raw.contains("s") { acc * 1000u64 } else { 0u64 }
 }
 
+fn extract_motion_number_after(raw: str, key: str) -> Option<str> {
+    let found = try raw.find(key)
+    let pos = match found {
+        .Ok(idx) => idx + key.len(),
+        .Err(_) => return .None,
+    }
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    while pos < n && (bytes[pos] == 32u8 || bytes[pos] == 9u8 || bytes[pos] == 58u8) {
+        pos = pos + 1u64
+    }
+    let start = pos
+    while pos < n && ((bytes[pos] >= 48u8 && bytes[pos] <= 57u8) || bytes[pos] == 46u8) {
+        pos = pos + 1u64
+    }
+    if pos > start { .Some(raw[start..pos].clone()) } else { .None }
+}
+
+fn extract_motion_duration_expr(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n && !(bytes[i] >= 48u8 && bytes[i] <= 57u8) {
+        i = i + 1u64
+    }
+    if i >= n { return "0.25" }
+    let start = i
+    while i < n && ((bytes[i] >= 48u8 && bytes[i] <= 57u8) || bytes[i] == 46u8) {
+        i = i + 1u64
+    }
+    let num = raw[start..i].clone()
+    let rest = raw[i..n].lower()
+    if rest.starts_with("ms") {
+        "${num} / 1000.0"
+    } else {
+        num
+    }
+}
+
 fn push_swift_animation(mut out: std.bytes.Bytes, token: TokenIr) {
-    let primary = token.primary_value.lower()
-    if primary == "linear" {
-        out.push_str(".linear(duration: 0.25)")
-    } else if primary == "easein" {
-        out.push_str(".easeIn(duration: 0.25)")
-    } else if primary == "easeinout" {
-        out.push_str(".easeInOut(duration: 0.25)")
-    } else if primary == "none" {
+    let raw = token.primary_value.trim()
+    let lower = raw.lower()
+    if lower == "none" || lower.starts_with("instant") {
         out.push_str(".linear(duration: 0)")
+    } else if lower.starts_with("linear") {
+        out.push_str(".linear(duration: ")
+        out.push_str(extract_motion_duration_expr(raw))
+        out.push_byte(41u8)
+    } else if lower.starts_with("easeinout") {
+        out.push_str(".easeInOut(duration: ")
+        out.push_str(extract_motion_duration_expr(raw))
+        out.push_byte(41u8)
+    } else if lower.starts_with("easein") {
+        out.push_str(".easeIn(duration: ")
+        out.push_str(extract_motion_duration_expr(raw))
+        out.push_byte(41u8)
+    } else if lower.starts_with("easeout") {
+        out.push_str(".easeOut(duration: ")
+        out.push_str(extract_motion_duration_expr(raw))
+        out.push_byte(41u8)
+    } else if lower.starts_with("spring") {
+        let resp = extract_motion_number_after(raw, "response")
+        let damp: Option<str> = if extract_motion_number_after(raw, "dampingFraction") is .Some(df) {
+            .Some(df)
+        } else {
+            extract_motion_number_after(raw, "damping")
+        }
+        let dur = extract_motion_number_after(raw, "duration")
+        let bounce = extract_motion_number_after(raw, "bounce")
+        if dur is .Some(d) {
+            out.push_str(".spring(duration: ")
+            out.push_str(d)
+            if bounce is .Some(b) {
+                out.push_str(", bounce: ")
+                out.push_str(b)
+            }
+            out.push_byte(41u8)
+        } else {
+            out.push_str(".spring(response: ")
+            out.push_str(resp ?? "0.3")
+            out.push_str(", dampingFraction: ")
+            out.push_str(damp ?? "0.85")
+            out.push_byte(41u8)
+        }
     } else {
         out.push_str(".spring(response: 0.3, dampingFraction: 0.85)")
     }
@@ -3549,6 +3623,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         }
         out.push_str("    public private(set) var activeTicket: UInt64 = 0\n")
         out.push_str("    public private(set) var isCallInFlight: Bool = false\n")
+        if has_modal {
+            out.push_str("    public private(set) var modalEpoch: UInt64 = 0\n")
+        }
 
         out.push_str("    public init(")
         let pi: u64 = 0u64
@@ -3582,9 +3659,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("        self.phase = phase\n    }\n")
 
         if has_modal {
-            out.push_str("    public mutating func dismissModal(confirmed: Bool = false) {\n")
+            out.push_str("    public mutating func dismissModal(epoch: UInt64? = nil, confirmed: Bool = false) {\n")
+            out.push_str("        if let expectedEpoch = epoch, expectedEpoch != modalEpoch { return }\n")
             out.push_str("        let previous = activeModal\n")
             out.push_str("        activeModal = nil\n")
+            out.push_str("        modalEpoch &+= 1\n")
             out.push_str("        guard confirmed, let previous else { return }\n")
             out.push_str("        switch previous {\n")
             for md in modals {
@@ -3630,6 +3709,8 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                 out.push_str("                return nil\n")
                             },
                             MachineEffectIr.Become { target } => {
+                                out.push_str("                activeTicket &+= 1\n")
+                                out.push_str("                isCallInFlight = false\n")
                                 out.push_str("                phase = .")
                                 out.push_str(swift_ident(target))
                                 out.push_str("\n                return nil\n")
@@ -3656,12 +3737,16 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                 out.push_str(")\n                return nil\n")
                             },
                             MachineEffectIr.Pop => {
+                                out.push_str("                activeTicket &+= 1\n")
+                                out.push_str("                isCallInFlight = false\n")
                                 if has_push {
                                     out.push_str("                if !navigationPath.isEmpty { navigationPath.removeLast() }\n")
                                 }
                                 out.push_str("                didReturn = true\n                return nil\n")
                             },
                             MachineEffectIr.ResetToRoot => {
+                                out.push_str("                activeTicket &+= 1\n")
+                                out.push_str("                isCallInFlight = false\n")
                                 if has_push {
                                     out.push_str("                navigationPath.removeAll()\n")
                                 }
@@ -3670,10 +3755,13 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                 out.push_str("\n                return nil\n")
                             },
                             MachineEffectIr.Return => {
+                                out.push_str("                activeTicket &+= 1\n")
+                                out.push_str("                isCallInFlight = false\n")
                                 out.push_str("                didReturn = true\n                return nil\n")
                             },
                             MachineEffectIr.Present { child_flow, args, .. } => {
                                 let cparams = find_flow_params(file, child_flow)
+                                out.push_str("                modalEpoch &+= 1\n")
                                 out.push_str("                activeModal = .")
                                 out.push_str(swift_ident(lower_camel(child_flow)))
                                 if cparams.len() > 0u64 {
@@ -3786,7 +3874,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
 
         if has_calls {
             out.push_str("    @discardableResult\n    public mutating func completeCall(ticket: UInt64, outcome: CallOutcome) -> Bool {\n")
-            out.push_str("        guard ticket == activeTicket else { return false }\n")
+            out.push_str("        guard !didReturn, ticket == activeTicket else { return false }\n")
             out.push_str("        isCallInFlight = false\n")
             out.push_str("        switch outcome {\n")
             for cs in calls {
@@ -4049,8 +4137,8 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str("        }\n    }\n")
                 }
             }
-            out.push_str("    public func dismissModal(confirmed: Bool = false) {\n")
-            out.push_str("        machine.dismissModal(confirmed: confirmed)\n")
+            out.push_str("    public func dismissModal(epoch: UInt64? = nil, confirmed: Bool = false) {\n")
+            out.push_str("        machine.dismissModal(epoch: epoch, confirmed: confirmed)\n")
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
             }
@@ -4066,7 +4154,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("    }\n")
             out.push_str("    public func makeModalRuntime(for modal: ")
             out.push_str(swift_ident("${m.name}Machine"))
-            out.push_str(".ActiveModal) -> ModalRuntime {\n        switch modal {\n")
+            out.push_str(".ActiveModal) -> ModalRuntime {\n        let capturedEpoch = machine.modalEpoch\n        switch modal {\n")
             for md in modals {
                 let cparams = find_flow_params(file, md.child_flow)
                 let child_needs: Vec<str> = []
@@ -4108,7 +4196,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str(lower_camel(iface))
                 }
                 if !mfirst { out.push_str(", ") }
-                out.push_str("onModalReturn: { [weak self] confirmed in self?.dismissModal(confirmed: confirmed) }))\n")
+                out.push_str("onModalReturn: { [weak self] confirmed in self?.dismissModal(epoch: capturedEpoch, confirmed: confirmed) }))\n")
             }
             out.push_str("        }\n    }\n")
         }
@@ -4117,6 +4205,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str(swift_ident("${m.name}Machine"))
         out.push_str(".Event) {\n")
         if has_calls || has_updates {
+            out.push_str("        let prevTicket = machine.activeTicket\n")
             out.push_str("        let effect = machine.send(event)\n")
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
@@ -4128,7 +4217,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("            activeTask = Task { @MainActor [weak self] in\n")
                 out.push_str("                guard let self else { return }\n")
                 out.push_str("                await self.executeCall(ticket: ticket, call: pendingCall)\n")
-                out.push_str("            }\n        }\n")
+                out.push_str("            }\n        } else if machine.activeTicket != prevTicket {\n")
+                out.push_str("            activeTask?.cancel()\n")
+                out.push_str("            activeTask = nil\n        }\n")
             }
             if has_updates {
                 out.push_str("        if case let .update(pendingUpdate) = effect {\n")
@@ -4512,6 +4603,22 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("        }\n")
             }
         }
+        let draft_locals: Vec<str> = []
+        for loc in m.locals {
+            if loc.is_draft { draft_locals.push(loc.name.clone()) }
+        }
+        if !draft_locals.is_empty() {
+            out.push_str("        .interactiveDismissDisabled(")
+            let di: u64 = 0u64
+            while di < draft_locals.len() {
+                if di > 0u64 { out.push_str(" || ") }
+                out.push_str("runtime.machine.")
+                out.push_str(swift_ident(draft_locals[di]))
+                out.push_str(".isDirty")
+                di = di + 1u64
+            }
+            out.push_str(")\n")
+        }
         if has_enter {
             out.push_str("        .task(id: runtime.machine.phase) {\n")
             out.push_str("            if !runtime.skipOnEnter { await runtime.runOnEnter() }\n        }\n")
@@ -4723,7 +4830,8 @@ fn render_modal_modifier(
         out.push_str(swift_ident(lower_camel(md.child_flow)))
         out.push_str(": return true\n")
     }
-    out.push_str("            default: return false\n            }\n        }, set: { presented in if !presented { runtime.dismissModal() } })) {\n")
+    out.push_str("            default: return false\n            }\n        }, set: { presented in if !presented { runtime.dismissModal(confirmed: false) } })) {\n")
+    out.push_str("            let capturedEpoch = runtime.machine.modalEpoch\n")
     out.push_str("            switch runtime.machine.activeModal {\n")
     for md in specs {
         let cparams = find_flow_params(file, md.child_flow)
@@ -4744,7 +4852,7 @@ fn render_modal_modifier(
             out.push_byte(41u8)
         }
         out.push_str(":\n                ")
-        render_child_host_call(file, md.child_flow, pass_args, .None, .None, .Some("{ confirmed in runtime.dismissModal(confirmed: confirmed) }"), mut out)
+        render_child_host_call(file, md.child_flow, pass_args, .None, .None, .Some("{ confirmed in runtime.dismissModal(epoch: capturedEpoch, confirmed: confirmed) }"), mut out)
         out.push_byte(10u8)
     }
     out.push_str("            default:\n                EmptyView()\n            }\n        }\n")
@@ -4768,20 +4876,17 @@ fn render_swift_file(file: FileIr) -> str {
     out.to_str() ?? ""
 }
 
-fn find_world_providers(
-    worlds: Map<str, stebe.core.AppWorldDecl>,
+fn find_resolved_world(
+    program: stebe.core.Program,
+    app_name: str,
     world_name: str,
-) -> Vec<stebe.core.ProviderBinding> {
-    let out: Vec<stebe.core.ProviderBinding> = []
-    if worlds.lookup(world_name) is .Some(w) {
-        if w.parent_world is .Some(parent) {
-            for pb in find_world_providers(worlds, parent) {
-                out.push(pb.clone())
-            }
+) -> Option<stebe.core.ResolvedWorld> {
+    for rw in program.resolved_worlds {
+        if rw.app_name == app_name && rw.name == world_name {
+            return .Some(rw.clone())
         }
-        for pb in w.providers { out.push(pb.clone()) }
     }
-    out
+    .None
 }
 
 fn render_application_file(program: stebe.core.Program) -> str {
@@ -4801,12 +4906,19 @@ fn render_application_file(program: stebe.core.Program) -> str {
         let (fname, needs) = pair
         if fname == app.root_flow { root_needs = needs.clone() }
     }
-    let worlds = Map.new<str, stebe.core.AppWorldDecl>()
-    for w in app.worlds { worlds.insert(w.name.clone(), w.clone()) }
-    let live_name = if worlds.contains("live") { "live" } else if worlds.contains("preview") { "preview" } else if app.worlds.len() > 0u64 { app.worlds[0].name } else { "" }
-    let live_providers = find_world_providers(worlds, live_name)
+    let live_rw: Option<stebe.core.ResolvedWorld> = if find_resolved_world(program, app.name, "live") is .Some(w) {
+        .Some(w)
+    } else if find_resolved_world(program, app.name, "preview") is .Some(w) {
+        .Some(w)
+    } else if !app.worlds.is_empty() {
+        find_resolved_world(program, app.name, app.worlds[0].name)
+    } else {
+        .None
+    }
     let provider_map = Map.new<str, str>()
-    for pb in live_providers { provider_map.insert(pb.interface_name.clone(), pb.provider_name.clone()) }
+    if live_rw is .Some(rw) {
+        for pb in rw.providers { provider_map.insert(pb.interface_name.clone(), pb.provider_name.clone()) }
+    }
 
     let out = std.bytes.Bytes.new()
     out.push_str("// Generated by Stebe compiler (composition root wired to Swift providers).\n")
@@ -4826,14 +4938,19 @@ fn render_application_file(program: stebe.core.Program) -> str {
     out.push_str(": App {\n")
     out.push_str("    public init() {}\n")
     for iface in root_needs.clone() {
-        let provider = provider_map.lookup(iface.clone()) ?? "Live${iface}"
         out.push_str("    private let ")
         out.push_str(lower_camel(iface))
         out.push_str(": any ")
         out.push_str(swift_ident(iface))
         out.push_str(" = ")
-        out.push_str(swift_ident(provider))
-        out.push_str("()\n")
+        if provider_map.lookup(iface.clone()) is .Some(provider) {
+            out.push_str(swift_ident(provider))
+            out.push_str("()\n")
+        } else {
+            out.push_str("/* missing provider for ")
+            out.push_str(iface)
+            out.push_str(" */\n")
+        }
     }
     out.push_str("    public var body: some Scene {\n")
     out.push_str("        WindowGroup {\n            ")
@@ -4969,13 +5086,20 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
         .Some(found) => found,
         .None => return "",
     }
-    let worlds = Map.new<str, stebe.core.AppWorldDecl>()
-    for w in app.worlds { worlds.insert(w.name.clone(), w.clone()) }
-    let preview_name = if worlds.contains("preview") { "preview" } else if !app.worlds.is_empty() { app.worlds[0].name.clone() } else { "preview" }
-    let preview_providers = find_world_providers(worlds, preview_name)
+    let preview_rw: Option<stebe.core.ResolvedWorld> = if find_resolved_world(program, app.name, "preview") is .Some(w) {
+        .Some(w)
+    } else if !app.worlds.is_empty() {
+        find_resolved_world(program, app.name, app.worlds[0].name)
+    } else {
+        .None
+    }
+    let preview_name = if preview_rw is .Some(rw) { rw.name.clone() } else { "preview" }
     let provider_map = Map.new<str, str>()
-    for pb in preview_providers { provider_map.insert(pb.interface_name.clone(), pb.provider_name.clone()) }
-    let seed_name: Option<str> = if worlds.lookup(preview_name) is .Some(pw) { pw.seed_name.clone() } else { .None }
+    let seed_name: Option<str> = .None
+    if preview_rw is .Some(rw) {
+        seed_name = rw.seed_name.clone()
+        for pb in rw.providers { provider_map.insert(pb.interface_name.clone(), pb.provider_name.clone()) }
+    }
 
     let flow_needs_all = compute_program_flow_needs(program)
     let all_ifaces: Vec<str> = []
@@ -5066,14 +5190,19 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     out.push_str("        let textSize = RenderDynamicTypePreset.requested\n")
     out.push_str("        let device = profiles.first(where: { $$0.profileId == requestedDevice }) ?? .iphone17Pro\n")
     for iface in all_ifaces.clone() {
-        let prov = provider_map.lookup(iface.clone()) ?? "Live${iface}"
         out.push_str("        let ")
         out.push_str(lower_camel(iface))
         out.push_str(": any ")
         out.push_str(swift_ident(iface))
         out.push_str(" = ")
-        out.push_str(swift_ident(prov))
-        out.push_str("()\n")
+        if provider_map.lookup(iface.clone()) is .Some(prov) {
+            out.push_str(swift_ident(prov))
+            out.push_str("()\n")
+        } else {
+            out.push_str("/* missing provider for ")
+            out.push_str(iface)
+            out.push_str(" */\n")
+        }
     }
     // Preload preview store using root flow's initial on-enter call if zero-arg.
     for m in program.modules {

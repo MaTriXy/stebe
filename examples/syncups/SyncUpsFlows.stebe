@@ -177,7 +177,7 @@ export screenflow SyncUpsEndMeetingAlertFlow(syncUpId: Id<SyncUp>) needs { SyncU
             };
             DiscardMeeting -> call SyncUpsStore.discardRecording(syncUpId: syncUpId) {
                 Ok -> discard draft, return;
-                Err(.teamRemoved) -> discard draft, return;
+                Err(.teamRemoved) -> become orphaned;
             };
             ResumeMeeting -> discard draft, return;
         }
@@ -190,6 +190,7 @@ export screenflow SyncUpsEndMeetingAlertFlow(syncUpId: Id<SyncUp>) needs { SyncU
                 Err(.writeFailed) -> stay;
             };
             DiscardRecording -> discard draft, return;
+            ResumeMeeting -> discard draft, return;
         }
     }
     at orphaned {
@@ -217,7 +218,7 @@ export screenflow SyncUpsDeleteAlertFlow(syncUpId: Id<SyncUp>) needs { SyncUpsSt
         show SyncUpsDeleteConfirmView() {
             DeleteConfirmed -> call SyncUpsStore.deleteSyncUp(syncUpId) {
                 Ok -> return;
-                Err(.alreadyRemoved) -> return;
+                Err(.alreadyRemoved) -> become deleteFailed;
                 Err(.writeFailed) -> become deleteFailed;
             };
             DeleteCancelled -> return;
@@ -233,14 +234,20 @@ export screenflow SyncUpsDeleteAlertFlow(syncUpId: Id<SyncUp>) needs { SyncUpsSt
 /// Delete confirmation alert flow for a past meeting with exhaustive failure recovery.
 export screenflow SyncUpsDeleteMeetingAlertFlow(meetingId: Id<Meeting>) needs { SyncUpsStore } {
     initial state confirming;
+    state deleteFailed;
     at confirming {
         show SyncUpsDeleteMeetingConfirmView() {
             DeleteMeetingConfirmed -> call SyncUpsStore.deleteMeeting(meetingId) {
                 Ok -> return;
-                Err(.alreadyRemoved) -> return;
-                Err(.writeFailed) -> return;
+                Err(.alreadyRemoved) -> become deleteFailed;
+                Err(.writeFailed) -> become deleteFailed;
             };
             DeleteMeetingCancelled -> return;
+        }
+    }
+    at deleteFailed {
+        show SyncUpsDeleteErrorView() {
+            DismissDeleteError -> return;
         }
     }
 }
