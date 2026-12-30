@@ -59,7 +59,7 @@ pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, 
         }
     }
 
-    // Collect pushed flows (which inherit iOS's native navigation Back button unless presented modally or hiding back).
+    // Collect pushed & modal flows recursively across direct, call-outcome, and modal-return transitions.
     let pushed_flows = Set.new<str>()
     let modal_flows = Set.new<str>()
     for m in program.modules {
@@ -71,13 +71,16 @@ pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, 
                 for tr in st.transitions {
                     match tr.effect {
                         stebe.core.TransitionEffect.Push { child_flow, .. } => { let _ = pushed_flows.insert(child_flow.clone()) },
-                        stebe.core.TransitionEffect.Present { child_flow, .. } => { let _ = modal_flows.insert(child_flow.clone()) },
+                        stebe.core.TransitionEffect.Present { child_flow, return_arms, .. } => {
+                            let _ = modal_flows.insert(child_flow.clone())
+                            for arm in return_arms {
+                                collect_outcome_pushed_and_modal(arm.target, mut pushed_flows, mut modal_flows)
+                            }
+                        },
                         stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
-                            if ok_target is stebe.core.CallOutcomeTarget.Push { child_flow, .. } { let _ = pushed_flows.insert(child_flow.clone()) }
-                            if ok_target is stebe.core.CallOutcomeTarget.Present { child_flow, .. } { let _ = modal_flows.insert(child_flow.clone()) }
+                            collect_outcome_pushed_and_modal(ok_target, mut pushed_flows, mut modal_flows)
                             for arm in err_arms {
-                                if arm.target is stebe.core.CallOutcomeTarget.Push { child_flow, .. } { let _ = pushed_flows.insert(child_flow.clone()) }
-                                if arm.target is stebe.core.CallOutcomeTarget.Present { child_flow, .. } { let _ = modal_flows.insert(child_flow.clone()) }
+                                collect_outcome_pushed_and_modal(arm.target, mut pushed_flows, mut modal_flows)
                             }
                         },
                         _ => {},
@@ -740,6 +743,33 @@ priv fn verify_screenflow_with_roles(
         },
         reachable_state_count: r_count,
         violations: violations,
+    }
+}
+
+priv fn collect_outcome_pushed_and_modal(
+    target: stebe.core.CallOutcomeTarget,
+    mut pushed_flows: Set<str>,
+    mut modal_flows: Set<str>,
+) {
+    match target {
+        stebe.core.CallOutcomeTarget.Push { child_flow, .. } => {
+            let _ = pushed_flows.insert(child_flow.clone())
+        },
+        stebe.core.CallOutcomeTarget.Present { child_flow, return_arms, .. } => {
+            let _ = modal_flows.insert(child_flow.clone())
+            for arm in return_arms {
+                collect_outcome_pushed_and_modal(arm.target, mut pushed_flows, mut modal_flows)
+            }
+        },
+        stebe.core.CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            for ok_t in ok_target {
+                collect_outcome_pushed_and_modal(ok_t, mut pushed_flows, mut modal_flows)
+            }
+            for arm in err_arms {
+                collect_outcome_pushed_and_modal(arm.target, mut pushed_flows, mut modal_flows)
+            }
+        },
+        _ => {},
     }
 }
 

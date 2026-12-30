@@ -814,17 +814,20 @@ priv fn remove_dir_recursive_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-/// Ensure a tiny cached native macOS `renamex_np(..., RENAME_SWAP)` helper binary exists for true single-syscall atomic bundle replacement.
-priv fn ensure_atomic_swap_helper() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
-    let bin_path = "/tmp/stebe-atomic-swap-v1"
+/// Ensure a tiny cached native macOS `renamex_np(..., RENAME_SWAP)` helper exists inside a private per-user directory
+/// (never shared world-writable `/tmp`) for true single-syscall atomic bundle replacement.
+priv fn ensure_atomic_swap_helper(base_dir: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let tool_dir = std.path.join(base_dir, ".stebe-tools-v1")
+    let _ = try { std.sys.Fs.make_dir_all(tool_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let bin_path = std.path.join(tool_dir, "stebe-atomic-swap")
     if (match try std.sys.Fs.exists(bin_path) { .Ok(v) => v, .Err(_) => false }) {
         return .Some(bin_path)
     }
-    let src_path = "/tmp/stebe-atomic-swap-v1.c"
+    let src_path = std.path.join(tool_dir, "stebe-atomic-swap.c")
     let c_src = "#include <stdio.h>\nint main(int argc, char **argv) {\n    if (argc != 3) return 2;\n    return renamex_np(argv[1], argv[2], RENAME_SWAP) == 0 ? 0 : 1;\n}\n"
     let wrote = match try std.sys.write_text(src_path, c_src) { .Ok(_) => true, .Err(_) => false }
     if !wrote { return .None }
-    let tmp_bin = "/tmp/stebe-atomic-swap-v1.tmp"
+    let tmp_bin = std.path.join(tool_dir, "stebe-atomic-swap.tmp")
     let cc = std.sys.command("/usr/bin/xcrun")
     std.sys.arg(mut cc, "clang")
     std.sys.arg(mut cc, "-O2")
@@ -860,7 +863,8 @@ priv fn sign_and_publish_staged_app(
     }
     let had_existing = match try std.sys.Fs.exists(final_app_path) { .Ok(v) => v, .Err(_) => false }
     if had_existing {
-        if ensure_atomic_swap_helper() is .Some(swap_bin) {
+        let parent_dir = std.path.parent(final_app_path) ?? "."
+        if ensure_atomic_swap_helper(parent_dir) is .Some(swap_bin) {
             let sw = std.sys.command(swap_bin)
             std.sys.arg(mut sw, stage_dir)
             std.sys.arg(mut sw, final_app_path)

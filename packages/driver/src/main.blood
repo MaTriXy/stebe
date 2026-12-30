@@ -467,12 +467,49 @@ fn locate_repo_tool(rel_path: str) -> str needs { std.sys.Env, std.sys.Fs, std.s
     rel_path.clone()
 }
 
+@derive(Copy, std.Json)
+priv struct RenderEdgeInsetsCheckJson {
+    top: f64
+    leading: f64
+    bottom: f64
+    trailing: f64
+}
+
+@derive(std.Json)
+priv struct RenderDeviceProfileCheckJson {
+    profileId: str
+    displayName: str
+    logicalWidthPt: f64
+    logicalHeightPt: f64
+    pixelScale: f64
+    cornerRadiusPt: f64
+    safeAreaInsetsPt: RenderEdgeInsetsCheckJson
+    topCutoutKind: str
+}
+
 @derive(std.Json)
 priv struct ManifestEntryCheckJson {
-    screen_site_id: str = ""
-    appearance: str = ""
-    scenario_id: str = ""
-    reference_png_path: str = ""
+    screen_site_id: str
+    state_id: str
+    device_profile_id: str
+    device_profile: RenderDeviceProfileCheckJson
+    appearance: str
+    dynamic_type_size: str
+    scenario_id: str
+    fragment_html_path: str
+    element_boxes_json_path: str
+    reference_png_path: str
+    thumbnail_png_path: str
+    missing_expected_texts: Vec<str>
+    content_hash: str
+    element_boxes_sha256: str
+    capture_schema_version: u32
+    html_byte_count: i64
+    element_box_count: i64
+    vector_text_count: i64
+    vector_path_count: i64
+    gpu_fallback_slice_count: i64
+    export_duration_ms: i64
 }
 
 priv fn expected_storyboard_tuples(
@@ -561,15 +598,30 @@ priv fn validate_render_manifest(
     if entries.is_empty() { return false }
     let present = Set.new<str>()
     for e in entries {
-        if e.screen_site_id.is_empty() || e.reference_png_path.is_empty() {
+        if e.screen_site_id.is_empty()
+            || e.state_id.is_empty()
+            || e.device_profile_id.is_empty()
+            || e.device_profile.profileId.is_empty()
+            || e.appearance.is_empty()
+            || e.dynamic_type_size.is_empty()
+            || e.scenario_id.is_empty()
+            || e.reference_png_path.is_empty()
+            || e.thumbnail_png_path.is_empty()
+            || e.element_boxes_json_path.is_empty()
+            || e.content_hash.is_empty()
+            || e.element_boxes_sha256.is_empty()
+            || e.capture_schema_version != 4u32
+        {
             return false
         }
         let png_path = std.path.join(renders_dir, e.reference_png_path)
-        if !file_exists_bool(png_path) {
+        let thumb_path = std.path.join(renders_dir, e.thumbnail_png_path)
+        let boxes_path = std.path.join(renders_dir, e.element_boxes_json_path)
+        if !file_exists_bool(png_path) || !file_exists_bool(thumb_path) || !file_exists_bool(boxes_path) {
             return false
         }
-        let ap = if e.appearance.trim().is_empty() { "light" } else { e.appearance.trim().lower() }
-        let sc = if e.scenario_id.trim().is_empty() { "preview" } else { e.scenario_id.trim().clone() }
+        let ap = e.appearance.trim().lower()
+        let sc = e.scenario_id.trim().clone()
         let _ = present.insert("${e.screen_site_id}|${ap}|${sc}")
     }
     for tup in expected_tuples {
@@ -1183,6 +1235,10 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             if !captured {
                 return 1u8
             }
+        }
+        if !validate_render_manifest(manifest_path, renders_dir_check, expected_tuples) {
+            std.sys.Stdio.eprintln("error: post-capture render_manifest.json is incomplete or malformed (missing required fields or expected capture tuples).")
+            return 1u8
         }
         if file_exists_bool(manifest_path) {
             render_manifest_json = std.sys.Fs.read_text(manifest_path)?

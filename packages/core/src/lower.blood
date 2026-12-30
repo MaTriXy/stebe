@@ -707,43 +707,84 @@ priv fn outcome_commits_draft(target: CallOutcomeTarget, stores: Map<str, DataSt
 
 priv fn state_commits_draft(st: FlowStateDecl, stores: Map<str, DataStoreDecl>) -> bool {
     for tr in st.transitions {
-        if tr.effect is TransitionEffect.Call { store_name, operation_name, ok_target, err_arms, .. } {
-            if op_commits_draft(stores, store_name, operation_name) { return true }
-            if outcome_commits_draft(ok_target, stores) { return true }
-            for arm in err_arms {
-                if outcome_commits_draft(arm.target, stores) { return true }
-            }
+        match tr.effect {
+            TransitionEffect.Call { store_name, operation_name, ok_target, err_arms, .. } => {
+                if op_commits_draft(stores, store_name, operation_name) { return true }
+                if outcome_commits_draft(ok_target, stores) { return true }
+                for arm in err_arms {
+                    if outcome_commits_draft(arm.target, stores) { return true }
+                }
+            },
+            TransitionEffect.Present { return_arms, .. } => {
+                for arm in return_arms {
+                    if outcome_commits_draft(arm.target, stores) { return true }
+                }
+            },
+            _ => {},
         }
     }
     false
 }
 
-priv fn expr_binds_draft(val: ViewValueExpr, draft_locals: Set<str>) -> bool {
+priv fn expr_has_writable_binding(val: ViewValueExpr) -> bool {
     match val {
-        ViewValueExpr.BindingPath { segments, .. } => {
-            if !segments.is_empty() && draft_locals.contains(segments[0]) {
-                return true
-            }
-            false
-        },
+        ViewValueExpr.BindingPath { .. } => true,
         ViewValueExpr.Call { args, .. } => {
-            for a in args { if expr_binds_draft(a.value, draft_locals) { return true } }
+            for a in args { if expr_has_writable_binding(a.value) { return true } }
             false
         },
         ViewValueExpr.Unary { operands, .. } => {
-            for op in operands { if expr_binds_draft(op, draft_locals) { return true } }
+            for op in operands { if expr_has_writable_binding(op) { return true } }
             false
         },
         ViewValueExpr.Binary { operands, .. } => {
-            for op in operands { if expr_binds_draft(op, draft_locals) { return true } }
+            for op in operands { if expr_has_writable_binding(op) { return true } }
             false
         },
         ViewValueExpr.Ternary { parts, .. } => {
-            for pt in parts { if expr_binds_draft(pt, draft_locals) { return true } }
+            for pt in parts { if expr_has_writable_binding(pt) { return true } }
             false
         },
         _ => false,
     }
+}
+
+priv fn modifier_blocks_interaction_when_paused(m: ViewModifierCall) -> bool {
+    if m.name == "hidden" { return true }
+    if m.name == "disabled" {
+        if m.args.is_empty() { return true }
+        // Only `.disabled(false)` is guaranteed enabled when paused; any other expression
+        // (including `true`, `hasQueueFailure`, or arbitrary dynamic expressions) may disable recovery!
+        if m.args[0].value is ViewValueExpr.BoolLit { value: false, .. } {
+            return false
+        }
+        return true
+    }
+    if m.name == "allowsHitTesting" {
+        if m.args.is_empty() { return false }
+        if m.args[0].value is ViewValueExpr.BoolLit { value: true, .. } {
+            return false
+        }
+        return true
+    }
+    if m.name == "opacity" && !m.args.is_empty() {
+        match m.args[0].value {
+            ViewValueExpr.IntLit { value, .. } => return value <= 0i64,
+            ViewValueExpr.FloatLit { raw, .. } => {
+                // Reject 0 / 0.0 / negative literals; allow positive literals.
+                let trimmed = raw.trim()
+                if trimmed.is_empty() || trimmed.starts_with("-") { return true }
+                let any_nonzero = false
+                for ch in trimmed.chars() {
+                    if ch >= '1' && ch <= '9' { any_nonzero = true }
+                }
+                return !any_nonzero
+            },
+            // Any dynamic opacity expression (e.g. `.opacity(hasQueueFailure ? 0 : 1)`) may hide recovery!
+            _ => return true,
+        }
+    }
+    false
 }
 
 priv fn expr_is_queue_failure_flag(val: ViewValueExpr, store_name: str, group_name: str) -> bool {
@@ -769,6 +810,14 @@ priv fn view_nodes_emit_event_when_paused(
     for node in nodes {
         match node {
             ViewExpr.Control { args, children, extra_closures, modifiers, .. } => {
+                let blocked = for m in modifiers {
+                    if modifier_blocks_interaction_when_paused(m) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if blocked { continue }
                 for a in args {
                     if a.value is ViewValueExpr.Ident { name, .. } && name == event_name {
                         if a.label == .Some("emit") || a.label == .Some("action") { return true }
@@ -855,17 +904,27 @@ priv fn check_serial_queue_ownership(
     spans: SpanTable,
     mut sink: DiagnosticSink,
 ) {
-    // 1. Invariant: Any state committing an affine `Draft<T>` in flight RESERVES the draft completely:
+    // 1. Invariant: Any state committing an affine `Draft<T>` in flight RESERVES the draft and ALL submitted inputs:
     //    - No user transitions other than `retry`/`discard` queue recovery controls.
     //    - No `after` timers that could leave the state while the commit is in flight.
-    //    - No writable `$draft` bindings passed to the rendered view while the commit runs.
+    //    - No writable `$...` bindings passed to the rendered view while the commit runs.
+    //    - Modal `present ... { .case -> call ... }` return arms cannot invoke bare `call` directly on a resting state.
     for m in modules {
         for sf in m.screenflows {
-            let draft_locals = Set.new<str>()
-            for loc in sf.locals {
-                if loc.is_draft { let _ = draft_locals.insert(loc.name.clone()) }
-            }
             for st in sf.states {
+                for tr in st.transitions {
+                    if tr.effect is TransitionEffect.Present { return_arms, .. } {
+                        for arm in return_arms {
+                            if arm.target is CallOutcomeTarget.Call { store_name, operation_name, .. } {
+                                sink.push(
+                                    DiagnosticCode.ImplicitAsyncOverlap,
+                                    spans.get(arm.span),
+                                    "Modal return arm in `${sf.name}.${st.name}` cannot directly invoke `call ${store_name}.${operation_name}`; transition to an explicit working state (`become saving;` + `on enter saving -> call ...`) or `enqueue` a serial group operation.",
+                                )
+                            }
+                        }
+                    }
+                }
                 if state_commits_draft(st, stores) {
                     if st.after_target.is_some() {
                         sink.push(
@@ -875,11 +934,11 @@ priv fn check_serial_queue_ownership(
                         )
                     }
                     for a in st.rendered_view_args {
-                        if expr_binds_draft(a.value, draft_locals) {
+                        if expr_has_writable_binding(a.value) {
                             sink.push(
                                 DiagnosticCode.DraftNotDischarged,
                                 spans.get(a.span),
-                                "State `${sf.name}.${st.name}` commits an affine `Draft<T>` in flight and cannot pass a writable `$$draft` binding to its view while the commit runs.",
+                                "State `${sf.name}.${st.name}` commits an affine `Draft<T>` in flight and cannot pass a writable binding (`$$...`) to its view while the commit runs.",
                             )
                         }
                     }

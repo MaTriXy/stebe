@@ -1189,10 +1189,8 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         let manifestUrl = outputDirectoryUrl.appendingPathComponent(manifestFilename)
         let entriesToWrite: [ExportedScreenArtifactSummary]
         if mergeExisting {
-            var existing: [ExportedScreenArtifactSummary] = []
-            if let data = try? Data(contentsOf: manifestUrl) {
-                existing = (try? JSONDecoder().decode([ExportedScreenArtifactSummary].self, from: data)) ?? []
-            }
+            let data = try Data(contentsOf: manifestUrl)
+            let existing = try JSONDecoder().decode([ExportedScreenArtifactSummary].self, from: data)
             var renderedByKey: [ManifestEntryKey: ExportedScreenArtifactSummary] = [:]
             for summary in renderedSummaries {
                 renderedByKey[ManifestEntryKey(summary)] = summary
