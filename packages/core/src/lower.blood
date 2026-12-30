@@ -582,7 +582,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
         }
     }
     check_alert_flow_views(modules, views, spans, mut sink)
-    check_serial_queue_ownership(modules, stores, spans, mut sink)
+    check_serial_queue_ownership(modules, stores, views, spans, mut sink)
     resolved_worlds_out
 }
 
@@ -621,28 +621,189 @@ priv fn collect_queue_ops_from_outcome(
     }
 }
 
-priv fn state_awaits_serial_group(st: FlowStateDecl, group_key: str) -> bool {
-    for tr in st.transitions {
-        if tr.effect is TransitionEffect.Call { store_name, serial_group, .. } {
+priv fn outcome_awaits_serial_group(target: CallOutcomeTarget, group_key: str) -> bool {
+    match target {
+        CallOutcomeTarget.Call { store_name, serial_group, ok_target, err_arms, .. } => {
             if serial_group is .Some(sg) && "${store_name}.${sg}" == group_key {
                 return true
+            }
+            for ok_t in ok_target {
+                if outcome_awaits_serial_group(ok_t, group_key) { return true }
+            }
+            for arm in err_arms {
+                if outcome_awaits_serial_group(arm.target, group_key) { return true }
+            }
+            false
+        },
+        CallOutcomeTarget.Present { return_arms, .. } => {
+            for arm in return_arms {
+                if outcome_awaits_serial_group(arm.target, group_key) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn state_awaits_serial_group(st: FlowStateDecl, group_key: str) -> bool {
+    for tr in st.transitions {
+        match tr.effect {
+            TransitionEffect.Call { store_name, serial_group, ok_target, err_arms, .. } => {
+                if serial_group is .Some(sg) && "${store_name}.${sg}" == group_key {
+                    return true
+                }
+                if outcome_awaits_serial_group(ok_target, group_key) { return true }
+                for arm in err_arms {
+                    if outcome_awaits_serial_group(arm.target, group_key) { return true }
+                }
+            },
+            TransitionEffect.Present { return_arms, .. } => {
+                for arm in return_arms {
+                    if outcome_awaits_serial_group(arm.target, group_key) { return true }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn op_commits_draft(stores: Map<str, DataStoreDecl>, store_name: str, operation_name: str) -> bool {
+    if stores.lookup(store_name) is .Some(ds) {
+        for mem in ds.members {
+            if mem.name == operation_name {
+                for mp in mem.params {
+                    if mp.is_commit || mp.type_name.starts_with("Draft<") {
+                        return true
+                    }
+                }
             }
         }
     }
     false
 }
 
-priv fn state_has_queue_control(st: FlowStateDecl, group_key: str, want_retry: bool) -> bool {
+priv fn outcome_commits_draft(target: CallOutcomeTarget, stores: Map<str, DataStoreDecl>) -> bool {
+    match target {
+        CallOutcomeTarget.Call { store_name, operation_name, ok_target, err_arms, .. } => {
+            if op_commits_draft(stores, store_name, operation_name) { return true }
+            for ok_t in ok_target {
+                if outcome_commits_draft(ok_t, stores) { return true }
+            }
+            for arm in err_arms {
+                if outcome_commits_draft(arm.target, stores) { return true }
+            }
+            false
+        },
+        CallOutcomeTarget.Present { return_arms, .. } => {
+            for arm in return_arms {
+                if outcome_commits_draft(arm.target, stores) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn state_commits_draft(st: FlowStateDecl, stores: Map<str, DataStoreDecl>) -> bool {
     for tr in st.transitions {
-        if !tr.is_user_controlled { continue }
-        match tr.effect {
-            TransitionEffect.RetryQueue { store_name, serial_group } => {
-                if want_retry && "${store_name}.${serial_group}" == group_key { return true }
+        if tr.effect is TransitionEffect.Call { store_name, operation_name, ok_target, err_arms, .. } {
+            if op_commits_draft(stores, store_name, operation_name) { return true }
+            if outcome_commits_draft(ok_target, stores) { return true }
+            for arm in err_arms {
+                if outcome_commits_draft(arm.target, stores) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn view_nodes_emit_event_unconditionally_under_false_props(
+    nodes: [ViewExpr],
+    event_name: str,
+    false_props: Set<str>,
+) -> bool {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { args, children, extra_closures, modifiers, .. } => {
+                for a in args {
+                    if a.value is ViewValueExpr.Ident { name, .. } && name == event_name {
+                        if a.label == .Some("emit") || a.label == .Some("action") { return true }
+                    }
+                    if a.value is ViewValueExpr.EmitAction { event: en, .. } && en == event_name {
+                        return true
+                    }
+                }
+                if view_nodes_emit_event_unconditionally_under_false_props(children, event_name, false_props) { return true }
+                for ec in extra_closures {
+                    if view_nodes_emit_event_unconditionally_under_false_props(ec.children, event_name, false_props) { return true }
+                }
+                for m in modifiers {
+                    if view_nodes_emit_event_unconditionally_under_false_props(m.children, event_name, false_props) { return true }
+                }
             },
-            TransitionEffect.DiscardQueue { store_name, serial_group } => {
-                if !want_retry && "${store_name}.${serial_group}" == group_key { return true }
+            ViewExpr.If { condition, then_branch, else_branch, .. } => {
+                let cond_is_false = match condition {
+                    ViewValueExpr.BoolLit { value: false, .. } => true,
+                    ViewValueExpr.Ident { name, .. } => false_props.contains(name),
+                    _ => false,
+                }
+                if cond_is_false {
+                    if view_nodes_emit_event_unconditionally_under_false_props(else_branch, event_name, false_props) { return true }
+                } else {
+                    if view_nodes_emit_event_unconditionally_under_false_props(then_branch, event_name, false_props) { return true }
+                    if view_nodes_emit_event_unconditionally_under_false_props(else_branch, event_name, false_props) { return true }
+                }
+            },
+            ViewExpr.Switch { cases, .. } => {
+                for c in cases {
+                    if view_nodes_emit_event_unconditionally_under_false_props(c.body, event_name, false_props) { return true }
+                }
+            },
+            ViewExpr.ForEach { body, modifiers, .. } => {
+                if view_nodes_emit_event_unconditionally_under_false_props(body, event_name, false_props) { return true }
+                for m in modifiers {
+                    if view_nodes_emit_event_unconditionally_under_false_props(m.children, event_name, false_props) { return true }
+                }
             },
             _ => {},
+        }
+    }
+    false
+}
+
+priv fn state_has_queue_control(
+    st: FlowStateDecl,
+    views: Map<str, ViewDecl>,
+    group_key: str,
+    want_retry: bool,
+) -> bool {
+    let false_props = Set.new<str>()
+    for a in st.rendered_view_args {
+        if a.label is .Some(lbl) && a.value is ViewValueExpr.BoolLit { value: false, .. } {
+            let _ = false_props.insert(lbl.clone())
+        }
+    }
+    for tr in st.transitions {
+        if !tr.is_user_controlled { continue }
+        let matched = match tr.effect {
+            TransitionEffect.RetryQueue { store_name, serial_group } => {
+                want_retry && "${store_name}.${serial_group}" == group_key
+            },
+            TransitionEffect.DiscardQueue { store_name, serial_group } => {
+                !want_retry && "${store_name}.${serial_group}" == group_key
+            },
+            _ => false,
+        }
+        if matched {
+            if st.rendered_view is .Some(vname) {
+                if views.lookup(vname) is .Some(vdecl) {
+                    if !view_nodes_emit_event_unconditionally_under_false_props(vdecl.body, tr.trigger_event, false_props) {
+                        continue
+                    }
+                }
+            }
+            return true
         }
     }
     false
@@ -651,9 +812,35 @@ priv fn state_has_queue_control(st: FlowStateDecl, group_key: str, want_retry: b
 priv fn check_serial_queue_ownership(
     modules: [ModuleHir],
     stores: Map<str, DataStoreDecl>,
+    views: Map<str, ViewDecl>,
     spans: SpanTable,
     mut sink: DiagnosticSink,
 ) {
+    // 1. Invariant: Any state committing an affine `Draft<T>` in flight MUST NOT allow user transitions
+    //    that could discard, exit, or leave the state while the commit runs (only `retry`/`discard` queue controls).
+    for m in modules {
+        for sf in m.screenflows {
+            for st in sf.states {
+                if state_commits_draft(st, stores) {
+                    for tr in st.transitions {
+                        if !tr.is_user_controlled { continue }
+                        let is_queue_ctrl = match tr.effect {
+                            TransitionEffect.RetryQueue { .. } | TransitionEffect.DiscardQueue { .. } => true,
+                            _ => false,
+                        }
+                        if !is_queue_ctrl {
+                            sink.push(
+                                DiagnosticCode.DraftNotDischarged,
+                                spans.get(tr.span),
+                                "State `${sf.name}.${st.name}` commits an affine `Draft<T>` in flight and cannot expose user transition `${tr.trigger_event}` that could discard, exit, or leave while the commit runs; only `retry`/`discard` queue recovery controls are permitted.",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let enqueued = Map.new<str, SourceSpan>()
     let retried = Set.new<str>()
     let discarded = Set.new<str>()
@@ -709,8 +896,8 @@ priv fn check_serial_queue_ownership(
                     for sf in m.screenflows {
                         for st in sf.states {
                             let awaits_group = state_awaits_serial_group(st, key)
-                            let has_r = state_has_queue_control(st, key, true)
-                            let has_d = state_has_queue_control(st, key, false)
+                            let has_r = state_has_queue_control(st, views, key, true)
+                            let has_d = state_has_queue_control(st, views, key, false)
                             if !awaits_group && has_r && has_d {
                                 has_resting_recovery = true
                             }
@@ -718,7 +905,7 @@ priv fn check_serial_queue_ownership(
                                 sink.push(
                                     DiagnosticCode.UnownedQueueFailure,
                                     spans.get(st.span),
-                                    "State `${sf.name}.${st.name}` awaits `serial` group `${sname}.${gname}` which can pause on an enqueued failure, so it must expose explicit `retry ${sname}.${gname};` and `discard ${sname}.${gname};` recovery to avoid deadlocking behind a paused queue.",
+                                    "State `${sf.name}.${st.name}` awaits `serial` group `${sname}.${gname}` (directly or via a chained call) which can pause on an enqueued failure, so it must expose reachable `retry ${sname}.${gname};` and `discard ${sname}.${gname};` recovery controls.",
                                 )
                             }
                         }
@@ -728,7 +915,7 @@ priv fn check_serial_queue_ownership(
                     sink.push(
                         DiagnosticCode.UnownedQueueFailure,
                         sp,
-                        "Enqueued serial group `${sname}.${gname}` can fail, so at least one resting state must own both `retry ${sname}.${gname};` and `discard ${sname}.${gname};` recovery.",
+                        "Enqueued serial group `${sname}.${gname}` can fail, so at least one resting state must own reachable `retry ${sname}.${gname};` and `discard ${sname}.${gname};` recovery controls.",
                     )
                 }
             }

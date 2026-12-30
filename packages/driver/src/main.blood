@@ -467,6 +467,47 @@ fn locate_repo_tool(rel_path: str) -> str needs { std.sys.Env, std.sys.Fs, std.s
     rel_path.clone()
 }
 
+@derive(std.Json)
+priv struct ManifestEntryCheckJson {
+    screen_site_id: str = ""
+    reference_png_path: str = ""
+}
+
+priv fn validate_render_manifest(
+    manifest_path: str,
+    renders_dir: str,
+    expected_sites: [str],
+) -> bool needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(manifest_path)
+    let raw = match raw_opt {
+        .Some(r) => r,
+        .None => return false,
+    }
+    let entries_opt: Option<Vec<ManifestEntryCheckJson>> = try std.json.decode<Vec<ManifestEntryCheckJson>>(raw)
+    let entries = match entries_opt {
+        .Some(es) => es,
+        .None => return false,
+    }
+    if entries.is_empty() { return false }
+    let present = Set.new<str>()
+    for e in entries {
+        if e.screen_site_id.is_empty() || e.reference_png_path.is_empty() {
+            return false
+        }
+        let png_path = std.path.join(renders_dir, e.reference_png_path)
+        if !file_exists_bool(png_path) {
+            return false
+        }
+        let _ = present.insert(e.screen_site_id.clone())
+    }
+    for site in expected_sites {
+        if !present.contains(site) {
+            return false
+        }
+    }
+    true
+}
+
 @derive(Copy, std.Json)
 priv struct LayoutAuditSummaryJson {
     total_screens: u64
@@ -825,8 +866,10 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     let state_path = std.path.join(out_dir, ".stebe_outputs_state.json")
     let state = load_build_outputs_state(state_path)
     let app_bundle_path = std.path.join(out_dir, "${app_name}.app")
-    let manifest_path = std.path.join(std.path.join(out_dir, "renders"), "render_manifest.json")
+    let renders_dir_check = std.path.join(out_dir, "renders")
+    let manifest_path = std.path.join(renders_dir_check, "render_manifest.json")
     let audit_path = std.path.join(out_dir, "layout_audit.json")
+    let cur_snap = stebe.core.compute_decl_digest_snapshot(out.program)
 
     let emitted_up_to_date = state.emitted_key == cur_emitted_key
         && file_exists_bool(std.path.join(out_dir, "canvas_graph.json"))
@@ -849,11 +892,16 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         .None
     }
     let cached_audit_valid = if cached_audit_summary is .Some(s) { s.total_screens > 0u64 } else { false }
+    let manifest_valid = if effective_render && !emitted.storyboard_host_swift.is_empty() {
+        validate_render_manifest(manifest_path, renders_dir_check, cur_snap.screen_sites)
+    } else {
+        true
+    }
     let render_up_to_date = !effective_render
         || emitted.storyboard_host_swift.is_empty()
         || (state.render_key == cur_emitted_key
             && state.render_env_key == cur_render_env_key
-            && file_exists_bool(manifest_path)
+            && manifest_valid
             && cached_audit_valid
             && (!emit_contact_sheet || file_exists_bool(std.path.join(out_dir, "layout.png"))))
 
@@ -936,7 +984,6 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     let has_layout_audit = false
     let layout_error_count: u64 = 0u64
     let layout_incomplete_count: u64 = 0u64
-    let cur_snap = stebe.core.compute_decl_digest_snapshot(out.program)
     let skip_render_noop = false
     let only_screens: Vec<str> = []
     if need_render_phase {
@@ -959,7 +1006,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         }
         let host_swift_changed = state.render_host_swift_key != cur_host_swift_key
         let render_env_changed = state.render_env_key != cur_render_env_key
-        let has_prev_manifest = file_exists_bool(manifest_path)
+        let has_prev_manifest = manifest_valid
         skip_render_noop = !host_swift_changed
             && !render_env_changed
             && has_prev_manifest

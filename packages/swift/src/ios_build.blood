@@ -795,17 +795,96 @@ pub fn prepare_ios_sim_app_compile(request: IosSimAppRequest) -> Result<Prepared
     })
 }
 
-priv fn install_staged_app_contents(prepared: PreparedIosSimAppCompile) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+priv fn remove_dir_recursive_quiet(path: str) needs { std.sys.Fs } {
+    let exists_opt: Option<bool> = try std.sys.Fs.exists(path)
+    if exists_opt != .Some(true) { return }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    if entries_opt is .Some(entries) {
+        for e in entries {
+            let p = std.path.join(path, e.name)
+            if e.kind == std.sys.FileKind.Dir {
+                remove_dir_recursive_quiet(p)
+            } else {
+                let _ = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Sign a complete staged `.app` directory, verify its signature strictly, and atomically swap it into `final_app_path`.
+/// If signing fails, deletes `stage_dir` and leaves any existing `final_app_path` completely untouched.
+priv fn sign_and_publish_staged_app(
+    stage_dir: str,
+    final_app_path: str,
+) -> (bool, u64, std.sys.Exit, ToolFailureKind, str, str, str) needs { std.sys.Process, std.sys.Fs } {
+    let sign = std.sys.command("codesign")
+    std.sys.arg(mut sign, "-s")
+    std.sys.arg(mut sign, "-")
+    std.sys.arg(mut sign, "--force")
+    std.sys.arg(mut sign, stage_dir)
+    let sign_run = run_tool_process(sign)
+    if !sign_run.succeeded {
+        remove_dir_recursive_quiet(stage_dir)
+        return (false, sign_run.elapsed_ms, sign_run.exit, sign_run.failure, "codesign failed: ${sign_run.failure_message}", sign_run.stdout, sign_run.stderr)
+    }
+    let backup_dir = "${final_app_path}.prev_publish"
+    remove_dir_recursive_quiet(backup_dir)
+    let had_existing = match try std.sys.Fs.exists(final_app_path) { .Ok(v) => v, .Err(_) => false }
+    if had_existing {
+        let mv_old: Option<str> = try {
+            std.sys.Fs.rename(final_app_path, backup_dir)?
+            std.Option.None
+        } catch {
+            std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+        }
+        if mv_old is .Some(reason) {
+            remove_dir_recursive_quiet(stage_dir)
+            return (false, sign_run.elapsed_ms, std.sys.Exit.Unknown, ToolFailureKind.FileSystem, "failed to move existing bundle aside: ${reason}", "", "")
+        }
+    }
+    let mv_new: Option<str> = try {
+        std.sys.Fs.rename(stage_dir, final_app_path)?
+        std.Option.None
+    } catch {
+        std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+    }
+    if mv_new is .Some(reason) {
+        if had_existing {
+            let _ = try { std.sys.Fs.rename(backup_dir, final_app_path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        remove_dir_recursive_quiet(stage_dir)
+        return (false, sign_run.elapsed_ms, std.sys.Exit.Unknown, ToolFailureKind.FileSystem, "failed to publish signed bundle: ${reason}", "", "")
+    }
+    if had_existing {
+        remove_dir_recursive_quiet(backup_dir)
+    }
+    (true, sign_run.elapsed_ms, sign_run.exit, ToolFailureKind.None, "", sign_run.stdout, sign_run.stderr)
+}
+
+priv struct StagedBundleSpec {
+    stage_dir: str
+    bin_source_path: str
+    plist_content: str
+    module_name: str
+    bundle_resources: Vec<str>
+}
+
+priv fn populate_staged_app_dir(spec: StagedBundleSpec) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    remove_dir_recursive_quiet(spec.stage_dir)
     let mk_err: Option<str> = try {
-        let _ = std.sys.Fs.make_dir_all(prepared.request.output_app_path)?
+        let _ = std.sys.Fs.make_dir_all(spec.stage_dir)?
         std.Option.None
     } catch {
         std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
     }
     if mk_err is .Some(r) { return .Some(r) }
+    let staged_bin = std.path.join(spec.stage_dir, spec.module_name)
     let cp_bin: Option<str> = try {
-        let bin_bytes = std.sys.Fs.read(prepared.staged_executable_path)?
-        std.sys.Fs.write(prepared.executable_path, bin_bytes)?
+        let bin_bytes = std.sys.Fs.read(spec.bin_source_path)?
+        std.sys.Fs.write(staged_bin, bin_bytes)?
         std.Option.None
     } catch {
         std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
@@ -813,25 +892,23 @@ priv fn install_staged_app_contents(prepared: PreparedIosSimAppCompile) -> Optio
     if cp_bin is .Some(r) { return .Some(r) }
     let ch = std.sys.command("/bin/chmod")
     std.sys.arg(mut ch, "755")
-    std.sys.arg(mut ch, prepared.executable_path)
+    std.sys.arg(mut ch, staged_bin)
     let ch_run = run_tool_process(ch)
     if !ch_run.succeeded {
         return .Some("chmod failed: ${ch_run.failure_message}")
     }
-    let plist_path = std.path.join(prepared.request.output_app_path, "Info.plist")
-    let usage_xml = derive_ios_usage_descriptions(prepared.request.swift_sources, prepared.request.module_name)
-    let plist = ios_sim_info_plist(prepared.request, usage_xml)
+    let plist_path = std.path.join(spec.stage_dir, "Info.plist")
     let pl_err: Option<str> = try {
-        let _ = write_if_changed_text(plist_path, plist)?
+        std.sys.write_text(plist_path, spec.plist_content)?
         std.Option.None
     } catch {
         std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
     }
     if pl_err is .Some(r) { return .Some(r) }
-    copy_bundle_resources(prepared.request.output_app_path, prepared.request.bundle_resources)
+    copy_bundle_resources(spec.stage_dir, spec.bundle_resources)
 }
 
-/// Install staged binary, `Info.plist`, resources, and sign `.app` ONLY AFTER `swiftc` succeeds.
+/// Stage complete bundle, sign it, and atomically publish into `output_app_path` ONLY AFTER `swiftc` succeeds.
 pub fn finish_ios_sim_app_sign(
     prepared: PreparedIosSimAppCompile,
     compile_out: std.sys.Output,
@@ -846,24 +923,29 @@ pub fn finish_ios_sim_app_sign(
             prepared.executable_path, false,
         )
     }
-    if install_staged_app_contents(prepared) is .Some(reason) {
+    let stage_dir = "${prepared.request.output_app_path}.staging"
+    let usage_xml = derive_ios_usage_descriptions(prepared.request.swift_sources, prepared.request.module_name)
+    let plist = ios_sim_info_plist(prepared.request, usage_xml)
+    if populate_staged_app_dir(StagedBundleSpec {
+        stage_dir: stage_dir.clone(),
+        bin_source_path: prepared.staged_executable_path.clone(),
+        plist_content: plist,
+        module_name: prepared.request.module_name.clone(),
+        bundle_resources: prepared.request.bundle_resources.clone(),
+    }) is .Some(reason) {
+        remove_dir_recursive_quiet(stage_dir)
         return ios_sim_app_failure_result(
             prepared.request, prepared.start_ns, true, false, compile_out.status,
             ToolFailureKind.FileSystem, reason, compile_out.stdout, compile_out.stderr,
             compile_out.elapsed_ms, 0u64, prepared.executable_path, false,
         )
     }
-    let sign = std.sys.command("codesign")
-    std.sys.arg(mut sign, "-s")
-    std.sys.arg(mut sign, "-")
-    std.sys.arg(mut sign, "--force")
-    std.sys.arg(mut sign, prepared.request.output_app_path)
-    let sign_run = run_tool_process(sign)
-    if !sign_run.succeeded {
+    let (pub_ok, sign_ms, sign_exit, sign_fail, sign_msg, sign_out, sign_err) = sign_and_publish_staged_app(stage_dir, prepared.request.output_app_path)
+    if !pub_ok {
         return ios_sim_app_failure_result(
-            prepared.request, prepared.start_ns, sign_run.started, sign_run.timed_out, sign_run.exit,
-            sign_run.failure, "codesign failed: ${sign_run.failure_message}", sign_run.stdout, sign_run.stderr,
-            compile_out.elapsed_ms, sign_run.elapsed_ms, prepared.executable_path, false,
+            prepared.request, prepared.start_ns, true, false, sign_exit,
+            sign_fail, sign_msg, sign_out, sign_err,
+            compile_out.elapsed_ms, sign_ms, prepared.executable_path, false,
         )
     }
     let total_ns = std.perf.now_ns() - prepared.start_ns
@@ -879,7 +961,7 @@ pub fn finish_ios_sim_app_sign(
         elapsed_ms: total_ns / 1000000u64,
         elapsed_ns: total_ns,
         compile_elapsed_ms: compile_out.elapsed_ms,
-        sign_elapsed_ms: sign_run.elapsed_ms,
+        sign_elapsed_ms: sign_ms,
         app_path: prepared.request.output_app_path.clone(),
         executable_path: prepared.executable_path.clone(),
         bundle_identifier: prepared.request.bundle_identifier.clone(),
@@ -888,27 +970,40 @@ pub fn finish_ios_sim_app_sign(
     }
 }
 
-/// Update only runtime catalogue resources in an existing `.app` bundle and ad-hoc re-sign (~25 ms, zero `swiftc`).
+/// Atomically stage, update runtime catalogue resources, sign, and swap an existing `.app` bundle (~30 ms, zero `swiftc`).
+/// Never mutates the live `.app` bundle in place if signing fails!
 pub fn repackage_ios_sim_app_resources(request: IosSimAppRequest) -> IosSimAppResult needs { std.sys.Process, std.sys.Fs } {
     let start_ns = std.perf.now_ns()
     let executable_path = std.path.join(request.output_app_path, request.module_name)
-    if copy_bundle_resources(request.output_app_path, request.bundle_resources) is .Some(reason) {
+    let existing_plist_path = std.path.join(request.output_app_path, "Info.plist")
+    let plist_opt: Option<str> = try std.sys.Fs.read_text(existing_plist_path)
+    let plist = match plist_opt {
+        .Some(p) => p,
+        .None => {
+            let usage_xml = derive_ios_usage_descriptions(request.swift_sources, request.module_name)
+            ios_sim_info_plist(request, usage_xml)
+        },
+    }
+    let stage_dir = "${request.output_app_path}.staging"
+    if populate_staged_app_dir(StagedBundleSpec {
+        stage_dir: stage_dir.clone(),
+        bin_source_path: executable_path.clone(),
+        plist_content: plist,
+        module_name: request.module_name.clone(),
+        bundle_resources: request.bundle_resources.clone(),
+    }) is .Some(reason) {
+        remove_dir_recursive_quiet(stage_dir)
         return ios_sim_app_failure_result(
             request, start_ns, false, false, std.sys.Exit.Unknown, ToolFailureKind.FileSystem,
             reason, "", "", 0u64, 0u64, executable_path, false,
         )
     }
-    let sign = std.sys.command("codesign")
-    std.sys.arg(mut sign, "-s")
-    std.sys.arg(mut sign, "-")
-    std.sys.arg(mut sign, "--force")
-    std.sys.arg(mut sign, request.output_app_path)
-    let sign_run = run_tool_process(sign)
-    if !sign_run.succeeded {
+    let (pub_ok, sign_ms, sign_exit, sign_fail, sign_msg, sign_out, sign_err) = sign_and_publish_staged_app(stage_dir, request.output_app_path)
+    if !pub_ok {
         return ios_sim_app_failure_result(
-            request, start_ns, sign_run.started, sign_run.timed_out, sign_run.exit,
-            sign_run.failure, "codesign failed: ${sign_run.failure_message}", sign_run.stdout, sign_run.stderr,
-            0u64, sign_run.elapsed_ms, executable_path, false,
+            request, start_ns, true, false, sign_exit,
+            sign_fail, sign_msg, sign_out, sign_err,
+            0u64, sign_ms, executable_path, false,
         )
     }
     let total_ns = std.perf.now_ns() - start_ns
@@ -916,7 +1011,7 @@ pub fn repackage_ios_sim_app_resources(request: IosSimAppRequest) -> IosSimAppRe
         succeeded: true,
         started: true,
         timed_out: false,
-        exit: sign_run.exit,
+        exit: sign_exit,
         failure: ToolFailureKind.None,
         failure_message: "",
         stdout: "",
@@ -924,7 +1019,7 @@ pub fn repackage_ios_sim_app_resources(request: IosSimAppRequest) -> IosSimAppRe
         elapsed_ms: total_ns / 1000000u64,
         elapsed_ns: total_ns,
         compile_elapsed_ms: 0u64,
-        sign_elapsed_ms: sign_run.elapsed_ms,
+        sign_elapsed_ms: sign_ms,
         app_path: request.output_app_path.clone(),
         executable_path: executable_path,
         bundle_identifier: request.bundle_identifier.clone(),
@@ -957,7 +1052,17 @@ pub fn build_ios_sim_app(request: IosSimAppRequest) -> IosSimAppResult needs { s
             false,
         )
     }
-    if install_staged_app_contents(prepared) is .Some(reason) {
+    let stage_dir = "${prepared.request.output_app_path}.staging"
+    let usage_xml = derive_ios_usage_descriptions(prepared.request.swift_sources, prepared.request.module_name)
+    let plist = ios_sim_info_plist(prepared.request, usage_xml)
+    if populate_staged_app_dir(StagedBundleSpec {
+        stage_dir: stage_dir.clone(),
+        bin_source_path: prepared.staged_executable_path.clone(),
+        plist_content: plist,
+        module_name: prepared.request.module_name.clone(),
+        bundle_resources: prepared.request.bundle_resources.clone(),
+    }) is .Some(reason) {
+        remove_dir_recursive_quiet(stage_dir)
         return ios_sim_app_failure_result(
             prepared.request,
             prepared.start_ns,
@@ -974,25 +1079,20 @@ pub fn build_ios_sim_app(request: IosSimAppRequest) -> IosSimAppResult needs { s
             false,
         )
     }
-    let sign = std.sys.command("codesign")
-    std.sys.arg(mut sign, "-s")
-    std.sys.arg(mut sign, "-")
-    std.sys.arg(mut sign, "--force")
-    std.sys.arg(mut sign, prepared.request.output_app_path)
-    let sign_run = run_tool_process(sign)
-    if !sign_run.succeeded {
+    let (pub_ok, sign_ms, sign_exit, sign_fail, sign_msg, sign_out, sign_err) = sign_and_publish_staged_app(stage_dir, prepared.request.output_app_path)
+    if !pub_ok {
         return ios_sim_app_failure_result(
             prepared.request,
             prepared.start_ns,
-            sign_run.started,
-            sign_run.timed_out,
-            sign_run.exit,
-            sign_run.failure,
-            "codesign failed: ${sign_run.failure_message}",
-            sign_run.stdout,
-            sign_run.stderr,
+            true,
+            false,
+            sign_exit,
+            sign_fail,
+            sign_msg,
+            sign_out,
+            sign_err,
             compile_run.elapsed_ms,
-            sign_run.elapsed_ms,
+            sign_ms,
             prepared.executable_path,
             false,
         )
@@ -1010,7 +1110,7 @@ pub fn build_ios_sim_app(request: IosSimAppRequest) -> IosSimAppResult needs { s
         elapsed_ms: total_ns / 1000000u64,
         elapsed_ns: total_ns,
         compile_elapsed_ms: compile_run.elapsed_ms,
-        sign_elapsed_ms: sign_run.elapsed_ms,
+        sign_elapsed_ms: sign_ms,
         app_path: prepared.request.output_app_path.clone(),
         executable_path: prepared.executable_path.clone(),
         bundle_identifier: prepared.request.bundle_identifier.clone(),

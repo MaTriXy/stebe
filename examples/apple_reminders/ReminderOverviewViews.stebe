@@ -113,6 +113,8 @@ export struct ReminderSmartListsView: View {
     let lists: [ReminderList]
     let openReminders: [ReminderItem]
     let searchResults: [ReminderItem]
+    let isSearching: Bool
+    let hasSearchFailure: Bool
     @Binding var searchQuery: String
     let todayCount: Int
     let scheduledCount: Int
@@ -180,7 +182,29 @@ export struct ReminderSmartListsView: View {
                     .background(ReminderDesign.card)
                     .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
                 }
-                if !searchResults.isEmpty {
+                if isSearching {
+                    HStack(spacing: ReminderDesign.s) {
+                        ProgressView()
+                        Text(ReminderCopy.searchingLabel)
+                        .viewstyle(ReminderRowMetaStyle)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(ReminderDesign.m)
+                    .background(ReminderDesign.card)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                } else if hasSearchFailure {
+                    HStack(spacing: ReminderDesign.s) {
+                        Image(systemName: ReminderDesign.warning)
+                        .foregroundStyle(ReminderDesign.danger)
+                        Text(ReminderCopy.searchErrorHint)
+                        .font(ReminderDesign.rowMeta)
+                        .foregroundStyle(ReminderDesign.danger)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(ReminderDesign.m)
+                    .background(ReminderDesign.card)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                } else if !searchResults.isEmpty {
                     VStack(alignment: .leading, spacing: ReminderDesign.s) {
                         Text(ReminderCopy.searchResultsTitle)
                         .viewstyle(ReminderRowTitleStyle)

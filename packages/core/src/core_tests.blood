@@ -1087,6 +1087,7 @@ test "semantic digest tracks all semantic fields and dirty screen planner comput
         "export copydeck AC { flag = \"Flag\"; keep = \"Keep\"; drop = \"Drop\"; err = \"Err\"; save = \"Save\"; }",
         "export datastore AStore { command save(commit d: Draft<String>) fails { offline }; }",
         "export struct EditView: View { emits { Save; Cancel; } var body: some View { VStack { Text(AC.flag) Button(AC.save, action: emit Save) Button(AC.drop, action: emit Cancel) } } }",
+        "export struct SavingView: View { var body: some View { Text(AC.flag) } }",
         "export struct DiscardV: View { emits { Keep; Drop; } var body: some View { AlertDialog(title: AC.drop) { Button(AC.keep, role: .cancel, action: emit Keep) Button(AC.drop, role: .destructive, action: emit Drop) } } }",
         "export struct ErrV: View { emits { Ok; } var body: some View { AlertDialog(title: AC.err) { Button(AC.keep, role: .cancel, action: emit Ok) } } }",
         "export screenflow DiscardAlert() -> Choice { initial state ask; at ask { show DiscardV() { Keep -> return .keep; Drop -> return .drop; } } }",
@@ -1103,10 +1104,7 @@ test "semantic digest tracks all semantic fields and dirty screen planner comput
         "        }",
         "    }",
         "    at saving {",
-        "        show EditView() {",
-        "            Save -> stay;",
-        "            Cancel -> discard d, return;",
-        "        }",
+        "        show SavingView() {}",
         "    }",
         "    on enter saving -> call AStore.save(d: d) { Ok -> return; Err(.offline) -> present alert SaveErrAlert(); };",
         "}",
@@ -1278,6 +1276,109 @@ test "explicit async model bans resting-state calls, requires serial queue failu
     let snap_b = compute_decl_digest_snapshot(pb.program)
     let plan_p = compute_dirty_screens(snap_b, pa.program)
     assert plan_p.dirty_screen_sites.contains("PF.main")
+
+    // Invariant 1 (P0-1): Saving state committing a Draft<T> MUST reject Cancel/discard user transitions!
+    let bad_saving_cancel = std.text.join([
+        "module SavingCancelBan;",
+        "export copydeck SC { save = \"Save\"; cancel = \"Cancel\"; }",
+        "export datastore SStore { command save(commit draft: Draft<String>) fails { offline }; }",
+        "export struct EditV: View { emits { Save; Cancel; } var body: some View { VStack { Button(SC.save, action: emit Save); Button(SC.cancel, action: emit Cancel) } } }",
+        "export struct SavingV: View { emits { Cancel; } var body: some View { Button(SC.cancel, action: emit Cancel) } }",
+        "export screenflow SF() needs { SStore } {",
+        "    local draft: Draft<String>;",
+        "    on dirtyDismiss block;",
+        "    initial state editing;",
+        "    state saving;",
+        "    on enter saving -> call SStore.save(draft: draft) { Ok -> return; Err(.offline) -> become editing; };",
+        "    at editing { show EditV() { Save -> become saving; Cancel -> discard draft, return; } }",
+        "    at saving { show SavingV() { Cancel -> discard draft, return; } }",
+        "}",
+        "",
+    ], "\n")
+    let r_save_cancel = compile_program([SourceFileInput { path: "SavingCancelBan.stebe", source: bad_saving_cancel }])
+    assert r_save_cancel.diagnostics.contains_code(DiagnosticCode.DraftNotDischarged)
+
+    // Invariant 2a (P0-2): Chained call onto pausable serial group inside Ok arm MUST require retry/discard!
+    let chained_deadlock = std.text.join([
+        "module ChainedQueueDeadlock;",
+        "export copydeck QC { go = \"Go\"; retry = \"Retry\"; drop = \"Drop\"; }",
+        "export datastore QStore {",
+        "    request prep() fails { offline };",
+        "    serial edits {",
+        "        command toggle(id: String) fails { offline };",
+        "        request refresh() fails { offline };",
+        "    }",
+        "}",
+        "export struct MainV: View {",
+        "    emits { Toggle(String); Refresh; RetryQ; DropQ; }",
+        "    var body: some View { VStack { Button(QC.go, action: emit Toggle(\"1\")); Button(QC.go, action: emit Refresh); Button(QC.retry, action: emit RetryQ); Button(QC.drop, action: emit DropQ) } }",
+        "}",
+        "export struct SpinV: View { var body: some View { Text(QC.go) } }",
+        "export screenflow QF() needs { QStore } {",
+        "    initial state ready;",
+        "    state refreshing;",
+        "    on enter refreshing -> call QStore.prep() {",
+        "        Ok -> call QStore.edits.refresh() { Ok -> become ready; Err(.offline) -> become ready; };",
+        "        Err(.offline) -> become ready;",
+        "    };",
+        "    at ready { show MainV() { Toggle(id) -> enqueue QStore.edits.toggle(id: id); Refresh -> become refreshing; RetryQ -> retry QStore.edits; DropQ -> discard QStore.edits; } }",
+        "    at refreshing { show SpinV() {} }",
+        "}",
+        "",
+    ], "\n")
+    let r_chain_dl = compile_program([SourceFileInput { path: "ChainedQueueDeadlock.stebe", source: chained_deadlock }])
+    assert r_chain_dl.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // Invariant 2b: Passing literal `hasQueueFailure: false` to hide Retry/Discard on a waiting state MUST be rejected!
+    let hidden_recovery = std.text.join([
+        "module HiddenQueueRecovery;",
+        "export copydeck QC { go = \"Go\"; retry = \"Retry\"; drop = \"Drop\"; }",
+        "export datastore QStore {",
+        "    serial edits {",
+        "        command toggle(id: String) fails { offline };",
+        "        request refresh() fails { offline };",
+        "    }",
+        "}",
+        "export struct MainV: View {",
+        "    emits { Toggle(String); Refresh; RetryQ; DropQ; }",
+        "    var body: some View { VStack { Button(QC.go, action: emit Toggle(\"1\")); Button(QC.go, action: emit Refresh); Button(QC.retry, action: emit RetryQ); Button(QC.drop, action: emit DropQ) } }",
+        "}",
+        "export struct SpinV: View {",
+        "    let hasQueueFailure: Bool",
+        "    emits { RetryQ; DropQ; }",
+        "    var body: some View { if hasQueueFailure { VStack { Button(QC.retry, action: emit RetryQ); Button(QC.drop, action: emit DropQ) } } else { Text(QC.go) } }",
+        "}",
+        "export screenflow QF() needs { QStore } {",
+        "    initial state ready;",
+        "    state refreshing;",
+        "    on enter refreshing -> call QStore.edits.refresh() { Ok -> become ready; Err(.offline) -> become ready; };",
+        "    at ready { show MainV() { Toggle(id) -> enqueue QStore.edits.toggle(id: id); Refresh -> become refreshing; RetryQ -> retry QStore.edits; DropQ -> discard QStore.edits; } }",
+        "    at refreshing { show SpinV(hasQueueFailure: false) { RetryQ -> retry QStore.edits; DropQ -> discard QStore.edits; } }",
+        "}",
+        "",
+    ], "\n")
+    let r_hidden_rec = compile_program([SourceFileInput { path: "HiddenQueueRecovery.stebe", source: hidden_recovery }])
+    assert r_hidden_rec.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // Invariant 4 (P1-4): Flow local initialized from a copy key marks that flow's screens dirty on copy edit!
+    let loc_copy_before = std.text.join([
+        "module LocalCopyDirty;",
+        "export copydeck LC { greeting = \"Hello\"; }",
+        "export struct TV: View { let title: String var body: some View { Text(title) } }",
+        "export screenflow LF() {",
+        "    local header: String = LC.greeting;",
+        "    initial state main;",
+        "    at main { show TV(title: header) {} }",
+        "}",
+        "",
+    ], "\n")
+    let loc_copy_after = loc_copy_before.replace("greeting = \"Hello\";", "greeting = \"Bonjour\";")
+    let lcb = compile_program([SourceFileInput { path: "LocalCopyDirty.stebe", source: loc_copy_before }])
+    let lca = compile_program([SourceFileInput { path: "LocalCopyDirty.stebe", source: loc_copy_after }])
+    assert !lcb.diagnostics.has_errors()
+    assert !lca.diagnostics.has_errors()
+    let lc_plan = compute_dirty_screens(compute_decl_digest_snapshot(lcb.program), lca.program)
+    assert lc_plan.dirty_screen_sites.contains("LF.main")
 }
 
 /// Benchmark pure compilation of the canonical FieldTasks module.

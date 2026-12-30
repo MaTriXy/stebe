@@ -14,6 +14,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
     private var loadFailedDueToCorruption: Bool = false
     private var speakerIndices: [Id<SyncUp>: Int] = [:]
     private var startedEpochBySyncUp: [Id<SyncUp>: Int] = [:]
+    private var endedEpochBySyncUp: [Id<SyncUp>: Int] = [:]
     private var nextIdSequence: Int = 1
     public let catalogQueue = StebeSerialQueue()
 
@@ -107,6 +108,16 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         }
         speakerIndices[syncUpId] = 0
         startedEpochBySyncUp[syncUpId] = clock.nowEpochSeconds
+        endedEpochBySyncUp.removeValue(forKey: syncUpId)
+    }
+
+    public func finishRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreFinishRecordingFailure) {
+        guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
+            throw .teamRemoved
+        }
+        if endedEpochBySyncUp[syncUpId] == nil {
+            endedEpochBySyncUp[syncUpId] = clock.nowEpochSeconds
+        }
     }
 
     public func discardRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreDiscardRecordingFailure) {
@@ -115,6 +126,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         }
         speakerIndices.removeValue(forKey: syncUpId)
         startedEpochBySyncUp.removeValue(forKey: syncUpId)
+        endedEpochBySyncUp.removeValue(forKey: syncUpId)
     }
 
     public func recordingElapsedSeconds(syncUpId: Id<SyncUp>) -> Int {
@@ -268,9 +280,10 @@ public final class LiveSyncUpsStore: SyncUpsStore {
             throw .teamRemoved
         }
         if let started = startedEpochBySyncUp[proposed.syncUpId] {
-            proposed.durationSeconds = max(1, clock.nowEpochSeconds - started)
+            let endEpoch = endedEpochBySyncUp[proposed.syncUpId] ?? clock.nowEpochSeconds
+            proposed.durationSeconds = max(1, endEpoch - started)
             proposed.dateIso8601 = ISO8601DateFormatter().string(
-                from: Date(timeIntervalSince1970: TimeInterval(clock.nowEpochSeconds))
+                from: Date(timeIntervalSince1970: TimeInterval(endEpoch))
             )
         }
         if proposed.id.isEmpty {
@@ -285,6 +298,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         }
         catalog = next
         startedEpochBySyncUp.removeValue(forKey: proposed.syncUpId)
+        endedEpochBySyncUp.removeValue(forKey: proposed.syncUpId)
         speakerIndices.removeValue(forKey: proposed.syncUpId)
     }
 

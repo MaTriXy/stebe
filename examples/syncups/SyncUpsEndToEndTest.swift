@@ -94,10 +94,26 @@ struct SyncUpsEndToEndRunner {
         let engId = Id<SyncUp>(rawValue: "eng")
         expect(previewStore.recordingSpeakerIndex(syncUpId: engId) == 0, "Expected speaker index 0 initially")
 
-        // 5a. Controllable clock proof: advancing clock by 73s during recording MUST persist durationSeconds == 73!
+        // 5a. Controllable clock proof: advancing clock by 73s during recording, PLUS waiting 45s behind a paused
+        //     catalog queue before saving, MUST persist durationSeconds == 73 (NOT 118)!
+        @MainActor
+        final class PausingSyncUpsPersistence: Persistence {
+            private var data: SyncUpsData
+            public var failNextSaveCount: Int = 0
+            init(seed: SyncUpsData) { self.data = seed }
+            func loadCatalog() async throws(SyncUpLoadFailure) -> SyncUpsData { data }
+            func saveCatalog(data: SyncUpsData) async throws(SyncUpWriteFailure) {
+                if failNextSaveCount > 0 {
+                    failNextSaveCount -= 1
+                    throw .writeFailed
+                }
+                self.data = data
+            }
+        }
         let timedClock = FixedMeetingClock(seconds: 1_800_000_000)
+        let timedPersist = PausingSyncUpsPersistence(seed: StebeSampleData.defaultSyncUps)
         let timedStore = LiveSyncUpsStore(
-            persistence: InMemoryPersistence(seed: StebeSampleData.defaultSyncUps),
+            persistence: timedPersist,
             clock: timedClock,
             speech: ScriptedSpeechRecognizer()
         )
@@ -108,6 +124,17 @@ struct SyncUpsEndToEndRunner {
               case .syncUpsDetailFlow(let tDetail) = timedRoot.makeChildRuntime(for: tDetRoute) else {
             fail("Expected timed detail route")
         }
+        // Pause catalogQueue with a failed enqueued meeting delete first!
+        timedPersist.failNextSaveCount = 1
+        tDetail.dispatch(.deleteMeeting(Id<Meeting>(rawValue: "m1")))
+        guard let tdModal = tDetail.machine.activeModal,
+              case .syncUpsDeleteMeetingAlertFlow(let tdAlert) = tDetail.makeModalRuntime(for: tdModal) else {
+            fail("Expected delete meeting alert on timedDetail")
+        }
+        tdAlert.dispatch(.deleteMeetingConfirmed)
+        await timedStore.catalogQueue.waitUntilIdle()
+        expect(timedStore.catalogQueue.hasFailure, "Expected catalogQueue paused before timed recording")
+
         tDetail.dispatch(.startMeeting)
         guard let tRecRoute = tDetail.machine.navigationPath.last,
               case .syncUpsRecordingFlow(let tRec) = tDetail.makeChildRuntime(for: tRecRoute) else {
@@ -122,9 +149,15 @@ struct SyncUpsEndToEndRunner {
             fail("Expected timed end-meeting alert")
         }
         tEndAlert.dispatch(.saveAndEnd)
+        // Let finishRecording snapshot endEpoch at T+73 while appendMeeting waits behind paused queue
+        await Task.yield()
+        await Task.yield()
+        timedClock.nowEpochSeconds += 45
+        // Unblock queue via DiscardQueue right inside .savingMeeting!
+        tRec.dispatch(.discardQueue)
         await tRec.waitForIdle()
         let savedTimedMeetings = timedStore.meetings(syncUpId: engId)
-        expect(savedTimedMeetings.last?.durationSeconds == 73, "Expected saved meeting durationSeconds == 73, got \(savedTimedMeetings.last?.durationSeconds ?? -1)")
+        expect(savedTimedMeetings.last?.durationSeconds == 73, "Expected saved meeting durationSeconds == 73 even after 45s queue delay, got \(savedTimedMeetings.last?.durationSeconds ?? -1)")
         let elapsedBefore = previewStore.recordingElapsedSeconds(syncUpId: engId)
         recording.dispatch(.nextSpeaker)
         expect(recording.machine.phase == .advancingSpeaker, "Expected NextSpeaker to enter explicit .advancingSpeaker state")

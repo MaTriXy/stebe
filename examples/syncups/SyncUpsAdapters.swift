@@ -203,6 +203,7 @@ public final class InMemorySyncUpsStore: SyncUpsStore {
     public func requestSpeechPermission() async throws(SyncUpsStoreRequestSpeechPermissionFailure) { try await backing.requestSpeechPermission() }
     public func openSettings() async throws(SettingsFailure) { try await backing.openSettings() }
     public func startRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreStartRecordingFailure) { try await backing.startRecording(syncUpId: syncUpId) }
+    public func finishRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreFinishRecordingFailure) { try await backing.finishRecording(syncUpId: syncUpId) }
     public func discardRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreDiscardRecordingFailure) { try await backing.discardRecording(syncUpId: syncUpId) }
     public func advanceSpeaker(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreAdvanceSpeakerFailure) { try await backing.advanceSpeaker(syncUpId: syncUpId) }
     public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) { try await backing.saveSyncUp(draft: draft) }
@@ -250,6 +251,7 @@ public final class FailingSyncUpsStore: SyncUpsStore {
     public func requestSpeechPermission() async throws(SyncUpsStoreRequestSpeechPermissionFailure) { try await backing.requestSpeechPermission() }
     public func openSettings() async throws(SettingsFailure) { try await backing.openSettings() }
     public func startRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreStartRecordingFailure) { try await backing.startRecording(syncUpId: syncUpId) }
+    public func finishRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreFinishRecordingFailure) { try await backing.finishRecording(syncUpId: syncUpId) }
     public func discardRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreDiscardRecordingFailure) { try await backing.discardRecording(syncUpId: syncUpId) }
     public func advanceSpeaker(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreAdvanceSpeakerFailure) { try await backing.advanceSpeaker(syncUpId: syncUpId) }
     public func saveSyncUp(draft: Draft<SyncUp>) async throws(SyncUpWriteFailure) { try await backing.saveSyncUp(draft: draft) }

@@ -1698,11 +1698,14 @@ public final class StebeQuerySlot<Value: Sendable, Failure: Error & Sendable> {
     public private(set) var value: Value
     public private(set) var isLoading: Bool = false
     public private(set) var failure: Failure? = nil
+    public var hasFailure: Bool { failure != nil }
+    private let initialValue: Value
     private var generation: UInt64 = 0
     private var activeTask: Task<Void, Never>? = nil
 
     public init(initial: Value) {
         self.value = initial
+        self.initialValue = initial
     }
 
     public func run(_ work: @escaping @MainActor () async throws(Failure) -> Value) {
@@ -1720,6 +1723,7 @@ public final class StebeQuerySlot<Value: Sendable, Failure: Error & Sendable> {
                 self.failure = nil
             } catch {
                 guard let self, self.generation == ticket, !Task.isCancelled else { return }
+                self.value = self.initialValue
                 self.isLoading = false
                 self.failure = error
             }

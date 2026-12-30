@@ -369,6 +369,15 @@ struct RemindersEndToEndRunner {
         expect(concurrentStore.searchResults.value.count == 1 && concurrentStore.searchResults.value[0].id == todayItem,
                "Newer fast search MUST win over slower earlier search, got \(concurrentStore.searchResults.value.map(\.title))")
 
+        // 7e. Failed search MUST clear stale previous search results and record typed failure!
+        concurrentStore.searchDelayHook = nil
+        concurrentStore.isOffline = true
+        cRoot.machine.searchQuery = "plants"
+        cRoot.dispatch(.searchReminders)
+        await concurrentStore.searchResults.waitUntilSettled()
+        expect(concurrentStore.searchResults.failure == .offline, "Expected failing search to record .offline failure")
+        expect(concurrentStore.searchResults.value.isEmpty, "Failed search MUST NOT leave stale results from an earlier query")
+
         print("PASS: Apple Reminders root-driven end-to-end + serial FIFO queue + query superseding verified")
     }
 }

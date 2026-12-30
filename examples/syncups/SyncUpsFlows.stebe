@@ -161,10 +161,13 @@ export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStor
         Ok -> become recording;
         Err(.teamRemoved) -> become orphaned;
     };
-    on enter savingMeeting -> call SyncUpsStore.catalog.appendMeeting(draft: meetingDraft) {
-        Ok -> pop;
+    on enter savingMeeting -> call SyncUpsStore.finishRecording(syncUpId: syncUpId) {
+        Ok -> call SyncUpsStore.catalog.appendMeeting(draft: meetingDraft) {
+            Ok -> pop;
+            Err(.teamRemoved) -> become orphaned;
+            Err(.writeFailed) -> become unsaved;
+        };
         Err(.teamRemoved) -> become orphaned;
-        Err(.writeFailed) -> become unsaved;
     };
     on enter discardingMeeting -> call SyncUpsStore.discardRecording(syncUpId: syncUpId) {
         Ok -> discard meetingDraft, pop;

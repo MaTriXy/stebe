@@ -951,17 +951,22 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
     for fs in changed_flow_states { let _ = dirty_flow_state_set.insert(fs.clone()) }
     for m in cur_program.modules {
         for sf in m.screenflows {
-            let flow_local_palette_dirty = false
-            if !changed_palettes.is_empty() {
-                for loc in sf.locals {
-                    if loc.init_expr is .Some(ie) && expr_uses_palette(ie, dirty_palette_set) {
-                        flow_local_palette_dirty = true
+            let flow_local_dirty = false
+            let loc_crefs = Set.new<str>()
+            let loc_trefs = Set.new<str>()
+            for loc in sf.locals {
+                if loc.init_expr is .Some(ie) {
+                    collect_expr_symbols(ie, copy_decks, token_owners, mut loc_crefs, mut loc_trefs)
+                    if !changed_palettes.is_empty() && expr_uses_palette(ie, dirty_palette_set) {
+                        flow_local_dirty = true
                     }
                 }
             }
+            for cr in loc_crefs.items_view() { if dirty_copy_set.contains(cr) { flow_local_dirty = true } }
+            for tr in loc_trefs.items_view() { if dirty_token_set.contains(tr) { flow_local_dirty = true } }
             for st in sf.states {
                 let site = "${sf.name}.${st.name}"
-                let site_dirty = dirty_tab_child_flows.contains(sf.name) || dirty_flow_state_set.contains(site) || flow_local_palette_dirty
+                let site_dirty = dirty_tab_child_flows.contains(sf.name) || dirty_flow_state_set.contains(site) || flow_local_dirty
                 if st.rendered_view is .Some(vn) {
                     if dirty_views.contains(vn) { site_dirty = true }
                 }

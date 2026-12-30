@@ -227,7 +227,17 @@ fn verify_incremental_soundness(
         std.sys.Stdio.eprintln("error: build accepted malformed layout_audit.json as up-to-date instead of re-auditing")
         return false
     }
-    std.sys.Stdio.write_out("PASS: incremental build soundness (alerts, --no-render, fail+revert codesign, palette data-only .app repackage, malformed audit rejection) verified\n")?
+
+    // 6. Corrupt or truncated render_manifest.json must NEVER be accepted or merged over; build must recapture all screens!
+    let manifest_path = std.path.join(renders_dir, "render_manifest.json")
+    std.sys.write_text(manifest_path, "[{\"screen_site_id\":\"bogus\",\"reference_png_path\":\"missing.png\"}]\n")?
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
+    let restored_manifest = std.sys.Fs.read_text(manifest_path)?
+    if !restored_manifest.contains("SyncUpsRootFlow.ready") || !restored_manifest.contains("SyncUpsDeleteAlertFlow.confirming") {
+        std.sys.Stdio.eprintln("error: build accepted corrupt render_manifest.json instead of recapturing all screens")
+        return false
+    }
+    std.sys.Stdio.write_out("PASS: incremental build soundness (alerts, --no-render, fail+revert codesign, palette data-only .app repackage, malformed audit & corrupt manifest rejection) verified\n")?
     true
 }
 

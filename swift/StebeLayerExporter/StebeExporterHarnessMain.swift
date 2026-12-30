@@ -867,6 +867,18 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         }
     }
 
+    private func navigationBarHeightSignature(in root: UIView) -> String {
+        var parts: [String] = []
+        func walk(_ v: UIView) {
+            if let navBar = v as? UINavigationBar {
+                parts.append(String(format: "%.1f:%.1f", navBar.frame.origin.y, navBar.frame.size.height))
+            }
+            for sub in v.subviews { walk(sub) }
+        }
+        walk(root)
+        return parts.joined(separator: "|")
+    }
+
     private func settleHierarchyLayout(on window: PhoneWindow, duration: TimeInterval) {
         window.setNeedsLayout()
         window.layoutIfNeeded()
@@ -983,6 +995,23 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     window.rootViewController = hostingController
                     window.makeKeyAndVisible()
                     settleHierarchyLayout(on: window, duration: (expectsModal || !job.nativeOnly) ? 0.030 : 0.008)
+                    if expectsModal {
+                        // Deterministically wait for UIKit NavigationStack large-title / UIScrollView inset layout to stabilize
+                        // before presenting alerts/sheets so prewarmed and one-shot captures match 100% identically.
+                        var prevNavSig = navigationBarHeightSignature(in: window)
+                        var stableTicks = 0
+                        let stabilizeDeadline = Date(timeIntervalSinceNow: 0.15)
+                        while stableTicks < 2 && Date() < stabilizeDeadline {
+                            settleHierarchyLayout(on: window, duration: 0.012)
+                            let curNavSig = navigationBarHeightSignature(in: window)
+                            if curNavSig == prevNavSig && !curNavSig.isEmpty {
+                                stableTicks += 1
+                            } else {
+                                prevNavSig = curNavSig
+                                stableTicks = 0
+                            }
+                        }
+                    }
 
                     if let hook = job.afterMountHook {
                         hook(window)
