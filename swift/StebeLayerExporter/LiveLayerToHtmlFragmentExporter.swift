@@ -683,6 +683,8 @@ public struct ProtoRenderedScreenElementBoxes: Codable, Sendable {
 }
 
 public struct ExportedScreenArtifactSummary: Codable, Sendable {
+    public static let currentCaptureSchemaVersion: UInt32 = 4
+
     public let screen_site_id: String
     public let state_id: String
     public let device_profile_id: String
@@ -696,12 +698,134 @@ public struct ExportedScreenArtifactSummary: Codable, Sendable {
     public let thumbnail_png_path: String
     public let missing_expected_texts: [String]
     public let content_hash: String
+    public let elementBoxesSha256: String
+    public let capture_schema_version: UInt32
     public let html_byte_count: Int
     public let element_box_count: Int
     public let vector_text_count: Int
     public let vector_path_count: Int
     public let gpu_fallback_slice_count: Int
     public let export_duration_ms: Int
+
+    enum CodingKeys: String, CodingKey {
+        case screen_site_id
+        case state_id
+        case device_profile_id
+        case device_profile
+        case appearance
+        case dynamic_type_size
+        case scenario_id
+        case fragment_html_path
+        case element_boxes_json_path
+        case reference_png_path
+        case thumbnail_png_path
+        case missing_expected_texts
+        case content_hash
+        case elementBoxesSha256 = "element_boxes_sha256"
+        case capture_schema_version
+        case html_byte_count
+        case element_box_count
+        case vector_text_count
+        case vector_path_count
+        case gpu_fallback_slice_count
+        case export_duration_ms
+    }
+
+    public init(
+        screen_site_id: String,
+        state_id: String,
+        device_profile_id: String,
+        device_profile: RenderDeviceProfile,
+        appearance: String,
+        dynamic_type_size: String,
+        scenario_id: String,
+        fragment_html_path: String,
+        element_boxes_json_path: String,
+        reference_png_path: String,
+        thumbnail_png_path: String,
+        missing_expected_texts: [String],
+        content_hash: String,
+        elementBoxesSha256: String,
+        capture_schema_version: UInt32 = ExportedScreenArtifactSummary.currentCaptureSchemaVersion,
+        html_byte_count: Int,
+        element_box_count: Int,
+        vector_text_count: Int,
+        vector_path_count: Int,
+        gpu_fallback_slice_count: Int,
+        export_duration_ms: Int
+    ) {
+        self.screen_site_id = screen_site_id
+        self.state_id = state_id
+        self.device_profile_id = device_profile_id
+        self.device_profile = device_profile
+        self.appearance = appearance
+        self.dynamic_type_size = dynamic_type_size
+        self.scenario_id = scenario_id
+        self.fragment_html_path = fragment_html_path
+        self.element_boxes_json_path = element_boxes_json_path
+        self.reference_png_path = reference_png_path
+        self.thumbnail_png_path = thumbnail_png_path
+        self.missing_expected_texts = missing_expected_texts
+        self.content_hash = content_hash
+        self.elementBoxesSha256 = elementBoxesSha256
+        self.capture_schema_version = capture_schema_version
+        self.html_byte_count = html_byte_count
+        self.element_box_count = element_box_count
+        self.vector_text_count = vector_text_count
+        self.vector_path_count = vector_path_count
+        self.gpu_fallback_slice_count = gpu_fallback_slice_count
+        self.export_duration_ms = export_duration_ms
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        screen_site_id = try c.decode(String.self, forKey: .screen_site_id)
+        state_id = try c.decode(String.self, forKey: .state_id)
+        device_profile_id = try c.decode(String.self, forKey: .device_profile_id)
+        device_profile = try c.decode(RenderDeviceProfile.self, forKey: .device_profile)
+        appearance = try c.decode(String.self, forKey: .appearance)
+        dynamic_type_size = try c.decode(String.self, forKey: .dynamic_type_size)
+        scenario_id = try c.decode(String.self, forKey: .scenario_id)
+        fragment_html_path = try c.decode(String.self, forKey: .fragment_html_path)
+        element_boxes_json_path = try c.decode(String.self, forKey: .element_boxes_json_path)
+        reference_png_path = try c.decode(String.self, forKey: .reference_png_path)
+        thumbnail_png_path = try c.decode(String.self, forKey: .thumbnail_png_path)
+        missing_expected_texts = try c.decode([String].self, forKey: .missing_expected_texts)
+        content_hash = try c.decode(String.self, forKey: .content_hash)
+        elementBoxesSha256 = try c.decodeIfPresent(String.self, forKey: .elementBoxesSha256) ?? ""
+        capture_schema_version = try c.decodeIfPresent(UInt32.self, forKey: .capture_schema_version) ?? 0
+        html_byte_count = try c.decode(Int.self, forKey: .html_byte_count)
+        element_box_count = try c.decode(Int.self, forKey: .element_box_count)
+        vector_text_count = try c.decode(Int.self, forKey: .vector_text_count)
+        vector_path_count = try c.decode(Int.self, forKey: .vector_path_count)
+        gpu_fallback_slice_count = try c.decode(Int.self, forKey: .gpu_fallback_slice_count)
+        export_duration_ms = try c.decode(Int.self, forKey: .export_duration_ms)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(screen_site_id, forKey: .screen_site_id)
+        try c.encode(state_id, forKey: .state_id)
+        try c.encode(device_profile_id, forKey: .device_profile_id)
+        try c.encode(device_profile, forKey: .device_profile)
+        try c.encode(appearance, forKey: .appearance)
+        try c.encode(dynamic_type_size, forKey: .dynamic_type_size)
+        try c.encode(scenario_id, forKey: .scenario_id)
+        try c.encode(fragment_html_path, forKey: .fragment_html_path)
+        try c.encode(element_boxes_json_path, forKey: .element_boxes_json_path)
+        try c.encode(reference_png_path, forKey: .reference_png_path)
+        try c.encode(thumbnail_png_path, forKey: .thumbnail_png_path)
+        try c.encode(missing_expected_texts, forKey: .missing_expected_texts)
+        try c.encode(content_hash, forKey: .content_hash)
+        try c.encode(elementBoxesSha256, forKey: .elementBoxesSha256)
+        try c.encode(capture_schema_version, forKey: .capture_schema_version)
+        try c.encode(html_byte_count, forKey: .html_byte_count)
+        try c.encode(element_box_count, forKey: .element_box_count)
+        try c.encode(vector_text_count, forKey: .vector_text_count)
+        try c.encode(vector_path_count, forKey: .vector_path_count)
+        try c.encode(gpu_fallback_slice_count, forKey: .gpu_fallback_slice_count)
+        try c.encode(export_duration_ms, forKey: .export_duration_ms)
+    }
 }
 
 public struct StebeNodeAccessibilityMetadata: Sendable {
@@ -1149,6 +1273,26 @@ enum ViewAndAccessibilityMetadataHarvester {
                         let fitted = label.sizeThatFits(CGSize(width: max(1, label.bounds.width), height: .greatestFiniteMagnitude))
                         labelIsTruncated = fitted.height > label.bounds.height + 1.0
                     }
+                }
+            } else if let field = view as? UITextField {
+                let text = field.text ?? field.attributedText?.string ?? ""
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    labelText = text
+                    let font = field.font ?? UIFont.systemFont(ofSize: 17)
+                    labelFontSizePt = Double(font.pointSize)
+                    let unconstrainedSize: CGSize
+                    if let attributed = field.attributedText, attributed.length > 0 {
+                        unconstrainedSize = attributed.boundingRect(
+                            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+                            options: [.usesLineFragmentOrigin, .usesFontLeading],
+                            context: nil
+                        ).size
+                    } else {
+                        unconstrainedSize = (text as NSString).size(withAttributes: [.font: font])
+                    }
+                    labelIntrinsicWidthPt = Double(ceil(unconstrainedSize.width))
+                    let availableWidth = max(1.0, Double(field.textRect(forBounds: field.bounds).width))
+                    labelIsTruncated = Double(unconstrainedSize.width) > availableWidth + 1.0
                 }
             }
 
@@ -1881,7 +2025,31 @@ public final class LiveLayerToHtmlFragmentExporter {
             var reportedBoxRect = windowFramePt
             var spokenFallback = false
 
-            if let label = layer.delegate as? UILabel {
+            if let field = layer.delegate as? UITextField {
+                let text = (field.text ?? field.attributedText?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    resolvedText = text
+                    let font = field.font ?? UIFont.systemFont(ofSize: 17)
+                    fontSizePt = Double(font.pointSize)
+                    let unconstrainedSize: CGSize
+                    if let attributed = field.attributedText, attributed.length > 0 {
+                        unconstrainedSize = attributed.boundingRect(
+                            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+                            options: [.usesLineFragmentOrigin, .usesFontLeading],
+                            context: nil
+                        ).size
+                    } else {
+                        unconstrainedSize = (text as NSString).size(withAttributes: [.font: font])
+                    }
+                    intrinsicWidthPt = Double(ceil(unconstrainedSize.width))
+                    let textRect = field.textRect(forBounds: field.bounds)
+                    let availableWidth = max(1.0, Double(textRect.width))
+                    isTruncated = Double(unconstrainedSize.width) > availableWidth + 1.0
+                    if Double(unconstrainedSize.height) > max(1.0, Double(textRect.height)) + 1.0 {
+                        isClipped = true
+                    }
+                }
+            } else if let label = layer.delegate as? UILabel {
                 let text = (label.text ?? label.attributedText?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty {
                     resolvedText = text
@@ -2146,7 +2314,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             if layer.delegate is UIStepper { return }
             // Once a UILabel has emitted its own text box, skip internal _UILabelLayer / _UIMultiLayer
             // backing sublayers to prevent duplicate text entries and inflated rail counts (e.g. on alerts).
-            if layer.delegate is UILabel && effectiveHasText {
+            if (layer.delegate is UILabel || layer.delegate is UITextField) && effectiveHasText {
                 return
             }
 
@@ -2330,22 +2498,27 @@ public final class LiveLayerToHtmlFragmentExporter {
                     window.setNeedsLayout()
                     window.layoutIfNeeded()
                     CATransaction.flush()
-                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+                    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
                     window.layoutIfNeeded()
                     CATransaction.flush()
 
                     // UIKit updates contentOffset before SwiftUI publishes its
                     // anchors. A stale snapshot makes every row appear pinned.
                     // Never infer that a particular row moved from the offset.
-                    if let activeCollector, !previousBounds.isEmpty || !previousControls.isEmpty || !previousTexts.isEmpty,
+                    let hasPreviousScrollSnapshot = !previousBounds.isEmpty
+                        || !previousControls.isEmpty
+                        || !previousTexts.isEmpty
+                    if let activeCollector, hasPreviousScrollSnapshot,
                        abs(sv.contentOffset.y - currentOffsetY) > 1 {
                         let deadline = Date(timeIntervalSinceNow: max(0.15, job.settleDelaySeconds))
                         while activeCollector.componentBounds == previousBounds && activeCollector.trackedControls == previousControls
                                 && activeCollector.trackedTexts == previousTexts && Date() < deadline {
-                            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+                            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
                             window.layoutIfNeeded()
                             CATransaction.flush()
                         }
+                    } else if !hasPreviousScrollSnapshot {
+                        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.008))
                     }
 
                     // A tab or sheet has its own hosting view. Its new anchors
@@ -2869,11 +3042,17 @@ public final class LiveLayerToHtmlFragmentExporter {
     }
 
     private func prepareLayerScales(_ layer: CALayer, scale: CGFloat) {
-        layer.contentsScale = scale
-        layer.rasterizationScale = scale
-        if layer.delegate is UILabel || String(describing: type(of: layer)) == "CGDrawingLayer" {
-            layer.setNeedsDisplay()
-            layer.displayIfNeeded()
+        let scaleChanged = abs(layer.contentsScale - scale) > 0.001
+            || abs(layer.rasterizationScale - scale) > 0.001
+        if scaleChanged {
+            layer.contentsScale = scale
+            layer.rasterizationScale = scale
+            if layer.delegate is UILabel || layer.delegate is UITextField
+                || String(describing: type(of: layer)) == "CGDrawingLayer"
+            {
+                layer.setNeedsDisplay()
+                layer.displayIfNeeded()
+            }
         }
         layer.sublayers?.forEach { prepareLayerScales($0, scale: scale) }
     }

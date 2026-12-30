@@ -27,6 +27,233 @@ struct CanvasAppsManifest {
     priv apps: Vec<CanvasAppManifestEntry>,
 }
 
+/// Response payload for `GET /api/changes?since=<rev>`.
+@derive(std.Json)
+pub struct ChangesResponse {
+    pub rev: u64,
+    pub build_id: str,
+    pub changed_screens: Vec<str>,
+    pub full_reload: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ChangesGraphFragment {
+    priv screen_site_id: str = "",
+    priv state_id: str = "",
+    priv device_profile_id: str = "",
+    priv appearance: str = "",
+    priv dynamic_type_size: str = "",
+    priv scenario_id: str = "",
+    priv content_hash: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ChangesGraphDocument {
+    priv build_id: str = "",
+    priv rendered_fragments: Vec<ChangesGraphFragment> = [],
+}
+
+/// Per-fragment content-hash snapshot used to compute incremental board deltas.
+pub struct ChangesSnapshot {
+    pub build_id: str,
+    pub fragment_hashes: Map<str, str>,
+}
+
+/// Incremental change between two snapshots.
+pub struct ChangesDelta {
+    pub changed: bool,
+    pub changed_screens: Vec<str>,
+    pub full_reload: bool,
+}
+
+struct ChangesTracker {
+    initialized: bool,
+    rev: u64,
+    build_id: str,
+    snapshot: ChangesSnapshot,
+    last_changed_screens: Vec<str>,
+    last_full_reload: bool,
+}
+
+fn empty_changes_snapshot() -> ChangesSnapshot {
+    ChangesSnapshot { build_id: "", fragment_hashes: Map.new<str, str>() }
+}
+
+fn new_changes_tracker() -> ChangesTracker {
+    ChangesTracker {
+        initialized: false,
+        rev: 0u64,
+        build_id: "",
+        snapshot: empty_changes_snapshot(),
+        last_changed_screens: [],
+        last_full_reload: false,
+    }
+}
+
+fn changes_fragment_key(f: ChangesGraphFragment) -> str {
+    "${f.screen_site_id}|${f.state_id}|${f.device_profile_id}|${f.appearance}|${f.dynamic_type_size}|${f.scenario_id}"
+}
+
+fn changes_key_screen_site(key: str) -> str {
+    let parts = key.split("|")
+    if parts.is_empty() { key.clone() } else { parts[0].clone() }
+}
+
+/// Parse the incremental-diff subset of `canvas_graph.json`.
+pub fn changes_snapshot_from_json(raw: str) -> ChangesSnapshot {
+    let decoded: Option<ChangesGraphDocument> = try std.json.decode<ChangesGraphDocument>(raw)
+    let doc = decoded ?? ChangesGraphDocument { build_id: "", rendered_fragments: [] }
+    let hashes = Map.new<str, str>()
+    for f in doc.rendered_fragments {
+        let key = changes_fragment_key(f)
+        hashes.insert(key, f.content_hash.clone())
+    }
+    ChangesSnapshot { build_id: doc.build_id.clone(), fragment_hashes: hashes }
+}
+
+/// Compare per-fragment content hashes and build IDs, returning only changed screens.
+pub fn diff_changes(previous: ChangesSnapshot, current: ChangesSnapshot) -> ChangesDelta {
+    let changed_screens: Vec<str> = []
+    let structural = false
+    let hashes_changed = false
+    for (key, cur_hash) in current.fragment_hashes.entries() {
+        let site = changes_key_screen_site(key)
+        let prev_hash = previous.fragment_hashes.lookup(key.clone())
+        if prev_hash is .Some(ph) {
+            if ph != cur_hash {
+                hashes_changed = true
+                if !changed_screens.contains(site) { changed_screens.push(site) }
+            }
+        } else {
+            structural = true
+            hashes_changed = true
+            if !changed_screens.contains(site) { changed_screens.push(site) }
+        }
+    }
+    for (key, _) in previous.fragment_hashes.entries() {
+        if current.fragment_hashes.lookup(key.clone()).is_none() {
+            structural = true
+            hashes_changed = true
+            let site = changes_key_screen_site(key)
+            if !changed_screens.contains(site) { changed_screens.push(site) }
+        }
+    }
+    let build_changed = previous.build_id != current.build_id
+    let changed = build_changed || hashes_changed
+    let full_reload = structural || (build_changed && changed_screens.is_empty())
+    ChangesDelta { changed: changed, changed_screens: changed_screens, full_reload: full_reload }
+}
+
+fn query_param(req: http.Request, name: str) -> Option<str> {
+    let raw: str = try {
+        std.text.from_utf8_slice(req.query())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    for part in raw.split("&") {
+        let pair = part.split("=")
+        if !pair.is_empty() && pair[0] == name {
+            if pair.len() > 1u64 {
+                return .Some(pair[1].clone())
+            }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+fn asset_cache_control(req: http.Request) -> str {
+    let hashed = match query_param(req, "h") {
+        .Some(value) => !value.is_empty(),
+        .None => false,
+    }
+    if hashed { "public, max-age=31536000, immutable" } else { "no-store" }
+}
+
+fn changes_graph_path(config: ServeConfig) -> str {
+    let dir = if config.artifacts_dir.is_empty() { config.project_dir.clone() } else { config.artifacts_dir.clone() }
+    std.path.join(dir, "canvas_graph.json")
+}
+
+fn handle_changes(
+    req: http.Request,
+    config: ServeConfig,
+    tracker: std.sync.Shared<std.sync.Mutex<ChangesTracker>>,
+) -> http.Response needs { std.sys.Fs } {
+    let since = match query_param(req, "since") {
+        .Some(raw) => try {
+            std.num.parse_u64(raw)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        },
+        .None => 0u64,
+    }
+    let path = changes_graph_path(config)
+    let current_opt: Option<ChangesSnapshot> = try {
+        if std.sys.Fs.exists(path)? {
+            let raw = std.sys.Fs.read_text(path)?
+            .Some(changes_snapshot_from_json(raw))
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let response = std.sync.Shared.with_mutex<ChangesTracker, ChangesResponse>(tracker, |mut t: ChangesTracker| -> ChangesResponse {
+        if !t.initialized {
+            t.initialized = true
+            t.rev = 1u64
+            if current_opt is .Some(cur) {
+                t.build_id = cur.build_id.clone()
+                t.snapshot = empty_changes_snapshot()
+                t.snapshot.build_id = cur.build_id.clone()
+                for (key, hash) in cur.fragment_hashes.entries() {
+                    t.snapshot.fragment_hashes.insert(key.clone(), hash.clone())
+                }
+            }
+            t.last_changed_screens = []
+            t.last_full_reload = false
+            return ChangesResponse { rev: t.rev, build_id: t.build_id.clone(), changed_screens: [], full_reload: false }
+        }
+        if current_opt is .Some(cur) {
+            let delta = diff_changes(t.snapshot, cur)
+            if delta.changed {
+                t.rev = t.rev + 1u64
+                t.build_id = cur.build_id.clone()
+                t.snapshot = empty_changes_snapshot()
+                t.snapshot.build_id = cur.build_id.clone()
+                for (key, hash) in cur.fragment_hashes.entries() {
+                    t.snapshot.fragment_hashes.insert(key.clone(), hash.clone())
+                }
+                t.last_changed_screens = delta.changed_screens.clone()
+                t.last_full_reload = delta.full_reload
+            }
+        }
+        if since >= t.rev {
+            ChangesResponse { rev: t.rev, build_id: t.build_id.clone(), changed_screens: [], full_reload: false }
+        } else if since + 1u64 == t.rev {
+            ChangesResponse {
+                rev: t.rev,
+                build_id: t.build_id.clone(),
+                changed_screens: t.last_changed_screens.clone(),
+                full_reload: t.last_full_reload,
+            }
+        } else {
+            ChangesResponse {
+                rev: t.rev,
+                build_id: t.build_id.clone(),
+                changed_screens: t.last_changed_screens.clone(),
+                full_reload: true,
+            }
+        }
+    })
+    json_ok(200u16, response)
+}
+
 /// Generic JSON error response body.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -340,7 +567,7 @@ fn handle_copy_unlock(req: http.Request, project_dir: str) -> http.Response need
     json_ok(200u16, CopyUnlockResponse { unlocked: unlocked })
 }
 
-fn handle_copy_edit(req: http.Request, project_dir: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+fn handle_copy_edit(req: http.Request, project_dir: str, artifacts_dir: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let decoded = decode_json_body<EditCopyRequest>(req)
     let payload = match decoded {
         .Ok(value) => value,
@@ -373,18 +600,24 @@ fn handle_copy_edit(req: http.Request, project_dir: str) -> http.Response needs 
         if after_opt is .Some(after_program) {
             let diff = compare_programs(program, after_program)
             report.semantic_changed = diff.changed
-            let catalog_path = std.path.join(project_dir, "copy_catalog.json")
-            let catalog_exists = try {
-                std.sys.Fs.exists(catalog_path)?
-            } catch {
-                std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+            let snapshot = render_copy_catalog_json(after_program)
+            let catalog_dirs: Vec<str> = [project_dir.clone()]
+            if !artifacts_dir.is_empty() && artifacts_dir != project_dir {
+                catalog_dirs.push(artifacts_dir.clone())
             }
-            if catalog_exists {
-                let snapshot = render_copy_catalog_json(after_program)
-                try {
-                    std.sys.write_text(catalog_path, snapshot)?
+            for dir in catalog_dirs {
+                let catalog_path = std.path.join(dir, "copy_catalog.json")
+                let catalog_exists = try {
+                    std.sys.Fs.exists(catalog_path)?
                 } catch {
                     std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+                }
+                if catalog_exists {
+                    try {
+                        std.sys.write_text(catalog_path, snapshot)?
+                    } catch {
+                        std.sys.IoError { path, kind } => return json_error(500u16, "${path}: ${std.sys.IoKind.message(kind)}"),
+                    }
                 }
             }
         }
@@ -462,13 +695,14 @@ fn handle_prefixed_asset(req: http.Request, prefix: str, root_dir: str) -> http.
     } else {
         path
     }
+    let cache_control = asset_cache_control(req)
     http.serve_file(
         std.path.OsPath.from_str(root_dir),
         sub,
         req,
         http.FileOptions {
             index: .None,
-            cache_control: .Some("no-store"),
+            cache_control: .Some(cache_control),
         },
     )
 }
@@ -479,13 +713,14 @@ fn handle_static_asset(req: http.Request, canvas_dir: str) -> http.Response need
     } catch {
         std.Malformed { at: _ } => "/",
     }
+    let cache_control = asset_cache_control(req)
     http.serve_file(
         std.path.OsPath.from_str(canvas_dir),
         path,
         req,
         http.FileOptions {
             index: .Some("index.html"),
-            cache_control: .Some("no-store"),
+            cache_control: .Some(cache_control),
         },
     )
 }
@@ -521,10 +756,10 @@ fn authorize_write(req: http.Request, config: ServeConfig) -> Option<http.Respon
     .None
 }
 
-/// Dispatch one routed HTTP request against the viewer APIs, bundle artifacts, or canvas static tree.
-pub fn handle_viewer_request_with_config(
+fn handle_viewer_request_with_tracker(
     mut req: http.Request,
     config: ServeConfig,
+    changes_tracker: std.sync.Shared<std.sync.Mutex<ChangesTracker>>,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     if http.unmatched_response(req) is .Some(answer) {
         return answer
@@ -543,17 +778,29 @@ pub fn handle_viewer_request_with_config(
         14u32 => handle_comments_resolve(req, config.project_dir),
         15u32 => handle_comments_delete(req, config.project_dir),
         16u32 => handle_copy_list(config.project_dir),
-        17u32 => handle_copy_edit(req, config.project_dir),
+        17u32 => handle_copy_edit(req, config.project_dir, config.artifacts_dir),
         18u32 => handle_copy_unlock(req, config.project_dir),
         19u32 => handle_copy_locks(config.project_dir),
-        20u32 => handle_copy_edit(req, config.project_dir),
+        20u32 => handle_copy_edit(req, config.project_dir, config.artifacts_dir),
         22u32 => handle_apps_manifest(config.app_name, config.before_dir, config.before_name, config.extra_apps),
         23u32 => handle_events(),
         24u32 => handle_prefixed_asset(req, "/artifacts", config.artifacts_dir),
         25u32 => handle_prefixed_asset(req, "/before", config.before_dir),
         26u32 => handle_extra_asset(req, config.extra_apps),
+        27u32 => handle_changes(req, config, changes_tracker),
         _ => handle_static_asset(req, config.canvas_dir),
     }
+}
+
+/// Dispatch one routed HTTP request against the viewer APIs, bundle artifacts, or canvas static tree.
+pub fn handle_viewer_request_with_config(
+    mut req: http.Request,
+    config: ServeConfig,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let tracker = std.sync.Shared.new_mutex<ChangesTracker>(new_changes_tracker())
+    let answer = handle_viewer_request_with_tracker(mut req, config, tracker)
+    std.sync.Shared.release_mutex(move tracker)
+    answer
 }
 
 /// Dispatch one routed HTTP request against the viewer APIs or canvas static tree.
@@ -574,6 +821,7 @@ pub fn handle_viewer_request(
 
 /// HTTP App layer serving the Stebe spatial canvas, rendered bundles, and live review APIs.
 pub layer SpatialCanvasServer(config: ServeConfig): http.App needs { std.sys.Fs, std.sys.Clock } {
+    let changes_tracker: std.sync.Shared<std.sync.Mutex<ChangesTracker>> = std.sync.Shared.new_mutex<ChangesTracker>(new_changes_tracker())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/api/health", 10u32)?
         b.add(http.Method.Get, "/api/graph", 11u32)?
@@ -588,6 +836,7 @@ pub layer SpatialCanvasServer(config: ServeConfig): http.App needs { std.sys.Fs,
         b.add(http.Method.Post, "/api/copy-edit", 20u32)?
         b.add(http.Method.Get, "/apps.json", 22u32)?
         b.add(http.Method.Get, "/api/events", 23u32)?
+        b.add(http.Method.Get, "/api/changes", 27u32)?
         b.add(http.Method.Get, "/artifacts/*file", 24u32)?
         b.add(http.Method.Get, "/before/*file", 25u32)?
         b.add(http.Method.Get, "/extra/*file", 26u32)?
@@ -595,7 +844,7 @@ pub layer SpatialCanvasServer(config: ServeConfig): http.App needs { std.sys.Fs,
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        handle_viewer_request_with_config(mut req, config)
+        handle_viewer_request_with_tracker(mut req, config, changes_tracker)
     }
 }
 

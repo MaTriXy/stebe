@@ -566,3 +566,113 @@ test "build_canvas_bundle_graph emits CanvasReusableComponent objects and transi
     assert encoded.contains("\"usedInScreenSiteIds\":[")
     assert bundle.transition_edges.len() >= 2u64
 }
+
+test "build_canvas_bundle_graph emits per-screen content-hashed asset URLs" {
+    let src = std.text.join([
+        "module HashUrls;",
+        "export copydeck C { title = \"Home\"; }",
+        "export struct HomeView: View {",
+        "    var body: some View { Text(C.title) }",
+        "}",
+        "export struct OtherView: View {",
+        "    var body: some View { Text(C.title) }",
+        "}",
+        "export screenflow RootFlow() {",
+        "    initial state ready;",
+        "    at ready { show HomeView() { } }",
+        "}",
+        "export screenflow OtherFlow() {",
+        "    initial state ready;",
+        "    at ready { show OtherView() { } }",
+        "}",
+        "",
+    ], "\n")
+    let out = stebe.core.compile_program([stebe.core.SourceFileInput { path: "HashUrls.stebe", source: src }])
+    assert !out.diagnostics.has_errors()
+    let manifest = r#"[
+      {"screen_site_id":"RootFlow.ready","state_id":"ready","device_profile_id":"iphone-17-pro","appearance":"light","dynamic_type_size":"default","scenario_id":"preview","element_boxes_json_path":"RootFlow.ready.element_boxes.json","reference_png_path":"RootFlow.ready.reference.png","content_hash":"a075f7c09ccb3d70888a9e588e3403ba21c42ffa5864fe4f63e7a4f837c2cd1c"},
+      {"screen_site_id":"OtherFlow.ready","state_id":"ready","device_profile_id":"iphone-17-pro","appearance":"light","dynamic_type_size":"default","scenario_id":"preview","element_boxes_json_path":"OtherFlow.ready.element_boxes.json","reference_png_path":"OtherFlow.ready.reference.png","content_hash":""}
+    ]"#
+    let bundle = build_canvas_bundle_graph(out.program, "build-7", manifest, false)
+    assert bundle.rendered_fragments.len() == 2u64
+    assert bundle.rendered_fragments[0].content_hash == "a075f7c09ccb3d70888a9e588e3403ba21c42ffa5864fe4f63e7a4f837c2cd1c"
+    assert bundle.rendered_fragments[0].reference_png_path == "renders/RootFlow.ready.reference.png?h=a075f7c09ccb"
+    assert bundle.rendered_fragments[0].thumbnail_png_path == "renders/RootFlow.ready.reference.png?h=a075f7c09ccb"
+    assert bundle.rendered_fragments[0].element_boxes_json_path == "renders/RootFlow.ready.element_boxes.json"
+    assert bundle.rendered_fragments[1].content_hash == ""
+    assert bundle.rendered_fragments[1].reference_png_path == "renders/OtherFlow.ready.reference.png?v=build-7"
+    let encoded = std.json.encode(bundle)
+    assert encoded.contains("\"contentHash\":\"a075f7c09ccb3d70888a9e588e3403ba21c42ffa5864fe4f63e7a4f837c2cd1c\"")
+    assert encoded.contains("\"referencePngPath\":\"renders/RootFlow.ready.reference.png?h=a075f7c09ccb\"")
+}
+
+test "diff_changes reports incremental per-screen hash deltas and structural reloads" {
+    let base = r#"{"buildId":"b1","renderedFragments":[{"screenSiteId":"A","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h1"},{"screenSiteId":"B","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h2"}]}"#
+    let snapped = changes_snapshot_from_json(base)
+    let idle = diff_changes(snapped, changes_snapshot_from_json(base))
+    assert !idle.changed
+    assert !idle.full_reload
+    assert idle.changed_screens.is_empty()
+
+    let one_changed = r#"{"buildId":"b2","renderedFragments":[{"screenSiteId":"A","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h1-next"},{"screenSiteId":"B","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h2"}]}"#
+    let delta = diff_changes(snapped, changes_snapshot_from_json(one_changed))
+    assert delta.changed
+    assert !delta.full_reload
+    assert delta.changed_screens.len() == 1u64
+    assert delta.changed_screens[0] == "A"
+
+    let added = r#"{"buildId":"b3","renderedFragments":[{"screenSiteId":"A","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h1"},{"screenSiteId":"B","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h2"},{"screenSiteId":"C","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h3"}]}"#
+    let structural = diff_changes(snapped, changes_snapshot_from_json(added))
+    assert structural.changed
+    assert structural.full_reload
+    assert structural.changed_screens.contains("C")
+
+    let no_screen_changes = r#"{"buildId":"b4","renderedFragments":[{"screenSiteId":"A","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h1"},{"screenSiteId":"B","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h2"}]}"#
+    let rebuild = diff_changes(snapped, changes_snapshot_from_json(no_screen_changes))
+    assert rebuild.changed
+    assert rebuild.full_reload
+    assert rebuild.changed_screens.is_empty()
+}
+
+test "server serves immutable hashed assets and /api/changes reports per-screen diffs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, SpatialCanvasServer(ServeConfig { project_dir: "/project", canvas_dir: "/canvas", artifacts_dir: "/artifacts", before_dir: "", app_name: "", before_name: "" }) } {
+        std.sys.Fs.make_dir_all("/artifacts/renders")?
+        std.sys.write_text("/artifacts/renders/one.reference.png", "png-bytes")?
+        let hashed = http.call(http.Method.Get, "/artifacts/renders/one.reference.png?h=a075f7c09ccb")
+        assert hashed.status == 200u16
+        assert (hashed.header("Cache-Control") ?? "") == "public, max-age=31536000, immutable"
+        let plain = http.call(http.Method.Get, "/artifacts/renders/one.reference.png")
+        assert plain.status == 200u16
+        assert (plain.header("Cache-Control") ?? "") == "no-store"
+
+        let graph_v1 = r#"{"buildId":"b1","renderedFragments":[{"screenSiteId":"A","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h1"},{"screenSiteId":"B","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h2"}]}"#
+        std.sys.write_text("/artifacts/canvas_graph.json", graph_v1)?
+        let first = http.call(http.Method.Get, "/api/changes?since=0")
+        assert first.status == 200u16
+        let first_text = response_body_text(first)
+        assert first_text.contains("\"rev\":1")
+        assert first_text.contains("\"build_id\":\"b1\"")
+        assert first_text.contains("\"changed_screens\":[]")
+        assert first_text.contains("\"full_reload\":false")
+
+        let idle = response_body_text(http.call(http.Method.Get, "/api/changes?since=1"))
+        assert idle.contains("\"rev\":1")
+        assert idle.contains("\"changed_screens\":[]")
+
+        let graph_v2 = r#"{"buildId":"b2","renderedFragments":[{"screenSiteId":"A","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h1-next"},{"screenSiteId":"B","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h2"}]}"#
+        std.sys.write_text("/artifacts/canvas_graph.json", graph_v2)?
+        let changed_text = response_body_text(http.call(http.Method.Get, "/api/changes?since=1"))
+        assert changed_text.contains("\"rev\":2")
+        assert changed_text.contains("\"build_id\":\"b2\"")
+        assert changed_text.contains("\"changed_screens\":[\"A\"]")
+        assert changed_text.contains("\"full_reload\":false")
+
+        let graph_v3 = r#"{"buildId":"b3","renderedFragments":[{"screenSiteId":"A","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h1-next"},{"screenSiteId":"B","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h2"},{"screenSiteId":"C","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h3"}]}"#
+        std.sys.write_text("/artifacts/canvas_graph.json", graph_v3)?
+        let structural_text = response_body_text(http.call(http.Method.Get, "/api/changes?since=2"))
+        assert structural_text.contains("\"rev\":3")
+        assert structural_text.contains("\"build_id\":\"b3\"")
+        assert structural_text.contains("\"full_reload\":true")
+        assert structural_text.contains("\"C\"")
+    }
+}

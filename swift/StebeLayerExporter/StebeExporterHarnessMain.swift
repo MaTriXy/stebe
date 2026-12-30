@@ -8,9 +8,11 @@
 
 import CryptoKit
 import Foundation
+import ImageIO
 import Observation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 public struct ExporterSessionPlan {
     public let compiledManifestData: Data?
@@ -28,6 +30,7 @@ public enum StebeExporterJobRegistry {
     public nonisolated(unsafe) static var asyncRenderJobsProvider: (@MainActor () async -> [ScreenRenderJob])?
     public nonisolated(unsafe) static var compiledManifestProvider: (@MainActor () -> Data?)?
     public nonisolated(unsafe) static var defaultOutputDirectoryPath: String = "/tmp/stebe-layer-export"
+    public nonisolated(unsafe) static var catalogReloadHook: (@MainActor (_ copyCatalogPath: String?, _ tokenCatalogPath: String?) -> Void)?
     public nonisolated(unsafe) static var componentBoundsRootWrapper: (@MainActor (AnyView, @escaping @MainActor ([ResolvedComponentInstanceBounds]) -> Void) -> AnyView)?
     public nonisolated(unsafe) static var preferenceCollectorWrapper: (@MainActor (AnyView, LiveCaptureCollectorBox) -> AnyView)?
 
@@ -176,6 +179,32 @@ private final class ExportSummaryCollector: @unchecked Sendable {
         defer { lock.unlock() }
         return entries.sorted { $0.0 < $1.0 }.map { $0.1 }
     }
+
+    func reset() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+}
+
+private func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+// Direct ImageIO PNG encoding avoids UIImage orientation/scale wrapper conversions.
+private func directPNGData(from image: CGImage) -> Data? {
+    let data = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(
+        data, UTType.png.identifier as CFString, 1, nil
+    ) else { return nil }
+    let options: [CFString: Any] = [
+        kCGImagePropertyPNGDictionary: [
+            kCGImagePropertyPNGCompressionFilter: 0x08,
+        ],
+    ]
+    CGImageDestinationAddImage(destination, image, options as CFDictionary)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return data as Data
 }
 
 // Downsample the native frame once, before PNG encoding. Overview images
@@ -191,9 +220,330 @@ private func thumbnailPNG(_ image: CGImage) throws -> Data {
     ) else { throw CocoaError(.fileWriteUnknown) }
     context.interpolationQuality = .high
     context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-    guard let result = context.makeImage(), let data = UIImage(cgImage: result).pngData()
-    else { throw CocoaError(.fileWriteUnknown) }
+    guard let result = context.makeImage() else { throw CocoaError(.fileWriteUnknown) }
+    if let data = directPNGData(from: result) { return data }
+    guard let data = UIImage(cgImage: result).pngData() else { throw CocoaError(.fileWriteUnknown) }
     return data
+}
+
+private struct DaemonLaunchConfig {
+    let endpointPath: String
+    let hostHash: String
+
+    static func parseArguments() -> DaemonLaunchConfig? {
+        let args = CommandLine.arguments
+        guard let flagIndex = args.firstIndex(of: "--daemon") else { return nil }
+        guard flagIndex + 1 < args.count else {
+            fputs("stebe-layer-exporter: --daemon requires <endpoint_json_path>\n", stderr)
+            exit(1)
+        }
+        var hostHash = ""
+        if let hashIndex = args.firstIndex(of: "--host-hash"), hashIndex + 1 < args.count {
+            hostHash = args[hashIndex + 1]
+        }
+        return DaemonLaunchConfig(endpointPath: args[flagIndex + 1], hostHash: hostHash)
+    }
+}
+
+private struct ManifestEntryKey: Hashable {
+    let screenSiteId: String
+    let stateId: String
+    let appearance: String
+    let deviceProfileId: String
+    let dynamicTypeSize: String
+
+    init(_ entry: ExportedScreenArtifactSummary) {
+        self.screenSiteId = entry.screen_site_id
+        self.stateId = entry.state_id
+        self.appearance = entry.appearance
+        self.deviceProfileId = entry.device_profile_id
+        self.dynamicTypeSize = entry.dynamic_type_size
+    }
+}
+
+private struct DaemonRenderRequest: Codable, Sendable {
+    let token: String?
+    let output_dir: String?
+    let copy_catalog_path: String?
+    let token_catalog_path: String?
+    let only_screens: [String]?
+    let appearances: [String]?
+    let device: String?
+    let dynamic_type: String?
+    let shutdown: Bool?
+}
+
+private struct DaemonRenderOutcome: Sendable {
+    let ok: Bool
+    let rendered: Int
+    let elapsedMs: Int
+    let error: String?
+
+    static func failure(_ error: String) -> DaemonRenderOutcome {
+        DaemonRenderOutcome(ok: false, rendered: 0, elapsedMs: 0, error: error)
+    }
+}
+
+private final class DaemonOutcomeBox: @unchecked Sendable {
+    var outcome: DaemonRenderOutcome = .failure("daemon_unavailable")
+}
+
+private final class StebeDaemonServer: @unchecked Sendable {
+    private let endpointPath: String
+    private let hostHash: String
+    private let token: String
+    private let listenerFd: Int32
+    private let port: Int
+    private let idleTimeout: TimeInterval = 300
+    private let queue = DispatchQueue(label: "stebe.daemon.listener")
+    private var lastActivity: Date
+    nonisolated(unsafe) private weak var delegate: StebeExporterSceneDelegate?
+
+    init(endpointPath: String, hostHash: String, delegate: StebeExporterSceneDelegate) throws {
+        self.endpointPath = endpointPath
+        self.hostHash = hostHash
+        self.delegate = delegate
+        self.token = StebeDaemonServer.generateToken()
+        self.lastActivity = Date()
+        signal(SIGPIPE, SIG_IGN)
+
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindResult = withUnsafePointer(to: &address) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            close(fd)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        guard listen(fd, 16) == 0 else {
+            close(fd)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        var boundAddress = sockaddr_in()
+        var boundLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddress) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &boundLength)
+            }
+        }
+        self.listenerFd = fd
+        self.port = Int(UInt16(bigEndian: boundAddress.sin_port))
+        try self.writeEndpointFileAtomically()
+    }
+
+    func start() {
+        queue.async { [self] in
+            self.acceptLoop()
+        }
+    }
+
+    private static func generateToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        for index in bytes.indices {
+            bytes[index] = UInt8.random(in: 0...255)
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func writeEndpointFileAtomically() throws {
+        let endpointUrl = URL(fileURLWithPath: endpointPath)
+        try FileManager.default.createDirectory(
+            at: endpointUrl.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let payload: [String: Any] = [
+            "port": port,
+            "token": token,
+            "pid": Int(getpid()),
+            "host_hash": hostHash,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        let tempPath = "\(endpointPath).tmp.\(getpid())"
+        let fd = open(tempPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        var closed = false
+        defer {
+            if !closed { close(fd) }
+        }
+        guard fchmod(fd, 0o600) == 0 else {
+            unlink(tempPath)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        var writeError = false
+        data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var offset = 0
+            while offset < data.count {
+                let written = write(fd, base.advanced(by: offset), data.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    writeError = true
+                    return
+                }
+                offset += written
+            }
+        }
+        if writeError {
+            unlink(tempPath)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        fsync(fd)
+        close(fd)
+        closed = true
+        if rename(tempPath, endpointPath) != 0 {
+            unlink(tempPath)
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+
+    private func cleanupEndpoint() {
+        unlink(endpointPath)
+    }
+
+    private func acceptLoop() {
+        while true {
+            let idleFor = Date().timeIntervalSince(lastActivity)
+            if idleFor >= idleTimeout {
+                cleanupEndpoint()
+                exit(0)
+            }
+            var descriptor = pollfd(fd: listenerFd, events: Int16(POLLIN), revents: 0)
+            let timeoutMs = Int32(min(500, max(50, Int((idleTimeout - idleFor) * 1000))))
+            let pollResult = poll(&descriptor, 1, timeoutMs)
+            if pollResult < 0 {
+                if errno == EINTR { continue }
+                cleanupEndpoint()
+                exit(1)
+            }
+            if pollResult == 0 || (descriptor.revents & Int16(POLLIN)) == 0 {
+                continue
+            }
+            var clientAddress = sockaddr_in()
+            var clientLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFd = withUnsafeMutablePointer(to: &clientAddress) { pointer -> Int32 in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    accept(listenerFd, $0, &clientLength)
+                }
+            }
+            if clientFd < 0 {
+                if errno == EINTR { continue }
+                continue
+            }
+            handleConnection(clientFd)
+            close(clientFd)
+        }
+    }
+
+    private func handleConnection(_ fd: Int32) {
+        guard let line = readRequestLine(fd),
+              let data = line.data(using: .utf8),
+              let request = try? JSONDecoder().decode(DaemonRenderRequest.self, from: data)
+        else {
+            sendResponse(fd, "{\"ok\":false,\"error\":\"invalid_request\"}\n")
+            return
+        }
+        guard let providedToken = request.token, constantTimeEquals(providedToken, token) else {
+            sendResponse(fd, "{\"ok\":false,\"error\":\"unauthorized\"}\n")
+            return
+        }
+        if request.shutdown == true {
+            sendResponse(fd, "{\"ok\":true,\"rendered\":0,\"elapsed_ms\":0}\n")
+            cleanupEndpoint()
+            exit(0)
+        }
+        guard let outputDir = request.output_dir, !outputDir.isEmpty else {
+            sendResponse(fd, "{\"ok\":false,\"error\":\"missing_output_dir\"}\n")
+            return
+        }
+        lastActivity = Date()
+        let delegate = self.delegate
+        let box = DaemonOutcomeBox()
+        let sem = DispatchSemaphore(value: 0)
+        Task { @MainActor in
+            if let delegate {
+                box.outcome = await delegate.handleDaemonRequest(request)
+            } else {
+                box.outcome = DaemonRenderOutcome.failure("daemon_unavailable")
+            }
+            sem.signal()
+        }
+        sem.wait()
+        let outcome = box.outcome
+        lastActivity = Date()
+        sendResponse(fd, encodeResponse(outcome))
+    }
+
+    private func readRequestLine(_ fd: Int32) -> String? {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let maxBytes = 1 << 20
+        while data.count < maxBytes {
+            let count = recv(fd, &buffer, buffer.count, 0)
+            if count > 0 {
+                data.append(buffer, count: count)
+                if let newlineIndex = data.firstIndex(of: 0x0A) {
+                    return String(data: data[..<newlineIndex], encoding: .utf8)
+                }
+            } else if count == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        if data.isEmpty { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func sendResponse(_ fd: Int32, _ response: String) {
+        let data = Data(response.utf8)
+        data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var offset = 0
+            while offset < data.count {
+                let sent = send(fd, base.advanced(by: offset), data.count - offset, 0)
+                if sent <= 0 {
+                    if sent < 0 && errno == EINTR { continue }
+                    return
+                }
+                offset += sent
+            }
+        }
+    }
+
+    private func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let left = Array(lhs.utf8)
+        let right = Array(rhs.utf8)
+        guard left.count == right.count else { return false }
+        var difference: UInt8 = 0
+        for index in left.indices {
+            difference |= left[index] ^ right[index]
+        }
+        return difference == 0
+    }
+
+    private func encodeResponse(_ outcome: DaemonRenderOutcome) -> String {
+        if outcome.ok {
+            return "{\"ok\":true,\"rendered\":\(outcome.rendered),\"elapsed_ms\":\(outcome.elapsedMs)}\n"
+        }
+        let message = (outcome.error ?? "render_failed")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+        return "{\"ok\":false,\"error\":\"\(message)\"}\n"
+    }
 }
 
 @MainActor
@@ -211,6 +561,8 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
     private var activeMountedStateGroupKey: String = ""
     private let envBox = LiveVariantEnvironmentBox()
     private var captureCollector = LiveCaptureCollectorBox()
+    private var daemonServer: StebeDaemonServer?
+    private var isDaemonMode = false
 
     public func scene(
         _ scene: UIScene,
@@ -225,15 +577,6 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
             fputs("stebe-layer-exporter: expected UIWindowScene\n", stderr)
             exit(1)
         }
-
-        outputDirectoryUrl = resolveOutputDirectoryUrl()
-        do {
-            try FileManager.default.createDirectory(at: outputDirectoryUrl, withIntermediateDirectories: true)
-        } catch {
-            fputs("stebe-layer-exporter: failed to create output dir \(outputDirectoryUrl.path): \(error)\n", stderr)
-            exit(1)
-        }
-        exporter.assetOutputDirectoryUrl = outputDirectoryUrl.appendingPathComponent("assets", isDirectory: true)
 
         UIView.setAnimationsEnabled(false)
 
@@ -253,26 +596,59 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         self.phoneWindow = window
         self.runStartTime = Date()
 
+        if let daemonConfig = DaemonLaunchConfig.parseArguments() {
+            self.isDaemonMode = true
+            startDaemon(config: daemonConfig)
+            return
+        }
+
+        outputDirectoryUrl = resolveOutputDirectoryUrl()
+        do {
+            try FileManager.default.createDirectory(at: outputDirectoryUrl, withIntermediateDirectories: true)
+        } catch {
+            fputs("stebe-layer-exporter: failed to create output dir \(outputDirectoryUrl.path): \(error)\n", stderr)
+            exit(1)
+        }
+        exporter.assetOutputDirectoryUrl = outputDirectoryUrl.appendingPathComponent("assets", isDirectory: true)
+
+        reloadCatalogsFromEnvironment()
+        self.pendingJobs = loadJobsFromRegistry()
+
+        executeLoadedJobsAndExit()
+    }
+
+    private func reloadCatalogsFromEnvironment() {
+        let env = ProcessInfo.processInfo.environment
+        reloadCatalogs(
+            copyCatalogPath: env["STEBE_COPY_CATALOG_PATH"],
+            tokenCatalogPath: env["STEBE_TOKEN_CATALOG_PATH"]
+        )
+    }
+
+    private func reloadCatalogs(copyCatalogPath: String?, tokenCatalogPath: String?) {
+        StebeExporterJobRegistry.catalogReloadHook?(copyCatalogPath, tokenCatalogPath)
+    }
+
+    private func loadJobsFromRegistry() -> [ScreenRenderJob] {
+        self.compiledManifestData = StebeExporterJobRegistry.compiledManifestProvider?()
         if let asyncProvider = StebeExporterJobRegistry.asyncRenderJobsProvider {
-            self.compiledManifestData = StebeExporterJobRegistry.compiledManifestProvider?()
             var loadedJobs: [ScreenRenderJob]? = nil
             Task { @MainActor in
                 loadedJobs = await asyncProvider()
             }
-            while loadedJobs == nil {
-                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+            let deadline = Date(timeIntervalSinceNow: 120)
+            while loadedJobs == nil && Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
             }
-            self.pendingJobs = loadedJobs ?? []
+            return loadedJobs ?? []
         } else if let planner = StebeExporterJobRegistry.sessionPlanner {
+            guard let window = phoneWindow else { return [] }
             let plan = planner(window)
             self.compiledManifestData = plan.compiledManifestData
-            self.pendingJobs = plan.renderJobs
+            return plan.renderJobs
         } else {
-            self.compiledManifestData = StebeExporterJobRegistry.compiledManifestProvider?()
-            self.pendingJobs = StebeExporterJobRegistry.renderJobsProvider?() ?? []
+            return StebeExporterJobRegistry.renderJobsProvider?() ?? []
         }
-
-        executeLoadedJobsAndExit()
     }
 
     private func executeLoadedJobsAndExit() {
@@ -281,6 +657,26 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
             exit(1)
         }
 
+        let allScreenSiteIds = Set(pendingJobs.map { $0.screenSiteId })
+        var filteredByOnlyScreens = false
+        if let rawOnlyScreens = ProcessInfo.processInfo.environment["STEBE_ONLY_SCREENS"] {
+            let requested = rawOnlyScreens
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !requested.isEmpty {
+                let unknown = requested.filter { !allScreenSiteIds.contains($0) }
+                if !unknown.isEmpty {
+                    fputs("E_CAPTURE_FILTER_UNKNOWN: \(unknown.joined(separator: ", "))\n", stderr)
+                    exit(1)
+                }
+                let allowed = Set(requested)
+                self.pendingJobs = self.pendingJobs.filter { allowed.contains($0.screenSiteId) }
+                filteredByOnlyScreens = true
+            }
+        }
+
+        var shardFiltered = false
         if let shardSpec = ProcessInfo.processInfo.environment["STEBE_JOB_SHARD"],
            let slashIdx = shardSpec.firstIndex(of: "/"),
            let shardIdx = Int(shardSpec[..<slashIdx]),
@@ -292,10 +688,24 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                 filtered.append(job)
             }
             self.pendingJobs = filtered
+            shardFiltered = true
         }
 
+        if pendingJobs.isEmpty {
+            fputs("stebe-layer-exporter: no render jobs matched filter\n", stderr)
+            exit(1)
+        }
+
+        let summaries = runJobsAndWaitForIO()
+        let mergeManifest = filteredByOnlyScreens && !shardFiltered
+        finishRunAndExit(summaries: summaries, allScreenSiteIds: allScreenSiteIds, mergeExistingManifest: mergeManifest)
+    }
+
+    private func runJobsAndWaitForIO() -> [ExportedScreenArtifactSummary] {
+        summaryCollector.reset()
         runAllJobsSynchronously()
-        finishRunAndExit()
+        ioGroup.wait()
+        return summaryCollector.orderedSummaries()
     }
 
     private func resolveOutputDirectoryUrl() -> URL {
@@ -443,24 +853,31 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                 let needsFreshMount = (stateGroupKey != activeMountedStateGroupKey) || (window.rootViewController == nil)
 
                 if needsFreshMount {
+                    let hadPresentedRoot = window.rootViewController?.presentedViewController != nil
+                    var hadOtherPresentedWindow = false
                     if let rootVC = window.rootViewController {
                         rootVC.dismiss(animated: false)
                     }
                     for otherWindow in window.windowScene?.windows ?? [] where otherWindow !== window && !otherWindow.isHidden {
                         let cls = String(describing: type(of: otherWindow))
                         if cls.contains("RemoteKeyboard") || cls.contains("TextEffects") { continue }
+                        if otherWindow.rootViewController?.presentedViewController != nil {
+                            hadOtherPresentedWindow = true
+                        }
                         otherWindow.rootViewController?.dismiss(animated: false)
                     }
                     CATransaction.flush()
-                    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.006))
+                    if hadPresentedRoot || hadOtherPresentedWindow {
+                        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.004))
+                    }
                     window.rootViewController = nil
                     #if !targetEnvironment(simulator)
                     InvisibleCatalystHost.resetIsolatedAppStorageDefaults()
                     #endif
                     let clearDeadline = Date(timeIntervalSinceNow: 0.35)
-                    repeat {
-                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
-                    } while hasActiveModalPresentation(on: window) && Date() < clearDeadline
+                    while hasActiveModalPresentation(on: window) && Date() < clearDeadline {
+                        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
+                    }
 
                     applyWindowVariantTraits(job, on: window)
                     captureCollector = LiveCaptureCollectorBox()
@@ -494,7 +911,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     } else if job.nativeOnly && expectsModal {
                         let deadline = Date(timeIntervalSinceNow: max(0.15, job.settleDelaySeconds))
                         while !hasActiveModalPresentation(on: window) && Date() < deadline {
-                            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+                            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
                         }
                         applyWindowVariantTraits(job, on: window)
                         settleHierarchyLayout(on: window, duration: 0.018)
@@ -572,7 +989,8 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                 if let preEncodedPng {
                     pngData = preEncodedPng
                 } else if let cgImage {
-                    pngData = UIImage(cgImage: cgImage, scale: imageScale, orientation: .up).pngData()
+                    pngData = directPNGData(from: cgImage)
+                        ?? UIImage(cgImage: cgImage, scale: imageScale, orientation: .up).pngData()
                 } else {
                     pngData = nil
                 }
@@ -587,7 +1005,9 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
                 for extra in extraImages {
                     let extraUrl = outDir.appendingPathComponent(extra.filename)
-                    if let extraData = UIImage(cgImage: extra.cgImage, scale: extra.scale, orientation: .up).pngData() {
+                    if let extraData = directPNGData(from: extra.cgImage)
+                        ?? UIImage(cgImage: extra.cgImage, scale: extra.scale, orientation: .up).pngData()
+                    {
                         try extraData.write(to: extraUrl, options: .atomic)
                     }
                 }
@@ -597,14 +1017,14 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     contentHash = existingHash
                 } else {
                     let hashInput = pngData ?? Data(stem.utf8)
-                    let digest = SHA256.hash(data: hashInput)
-                    contentHash = digest.map { String(format: "%02x", $0) }.joined()
+                    contentHash = sha256Hex(hashInput)
                 }
 
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
                 let jsonData = try encoder.encode(elementBoxes)
                 try jsonData.write(to: jsonUrl, options: .atomic)
+                let elementBoxesSha256 = sha256Hex(jsonData)
 
                 let summary = ExportedScreenArtifactSummary(
                     screen_site_id: screenSiteId,
@@ -620,6 +1040,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     thumbnail_png_path: pngData != nil ? thumbnailFilename : "",
                     missing_expected_texts: missingExpectedTexts,
                     content_hash: contentHash,
+                    elementBoxesSha256: elementBoxesSha256,
                     html_byte_count: writeHtml ? fragmentHtml.utf8.count : 0,
                     element_box_count: elementBoxes.elements.count,
                     vector_text_count: vectorTextCount,
@@ -635,10 +1056,58 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         }
     }
 
-    private func finishRunAndExit() {
-        ioGroup.wait()
-        let orderedSummaries = summaryCollector.orderedSummaries()
+    private func writeManifest(
+        renderedSummaries: [ExportedScreenArtifactSummary],
+        allScreenSiteIds: Set<String>,
+        mergeExisting: Bool
+    ) throws {
+        let manifestFilename = ProcessInfo.processInfo.environment["STEBE_MANIFEST_FILENAME"] ?? "render_manifest.json"
+        let manifestUrl = outputDirectoryUrl.appendingPathComponent(manifestFilename)
+        let entriesToWrite: [ExportedScreenArtifactSummary]
+        if mergeExisting {
+            var existing: [ExportedScreenArtifactSummary] = []
+            if let data = try? Data(contentsOf: manifestUrl) {
+                existing = (try? JSONDecoder().decode([ExportedScreenArtifactSummary].self, from: data)) ?? []
+            }
+            var renderedByKey: [ManifestEntryKey: ExportedScreenArtifactSummary] = [:]
+            for summary in renderedSummaries {
+                renderedByKey[ManifestEntryKey(summary)] = summary
+            }
+            var merged: [ExportedScreenArtifactSummary] = []
+            var seenKeys = Set<ManifestEntryKey>()
+            var replacedKeys = Set<ManifestEntryKey>()
+            for entry in existing {
+                guard allScreenSiteIds.contains(entry.screen_site_id) else { continue }
+                let key = ManifestEntryKey(entry)
+                if let replacement = renderedByKey[key] {
+                    if replacedKeys.insert(key).inserted {
+                        merged.append(replacement)
+                    }
+                } else if seenKeys.insert(key).inserted {
+                    merged.append(entry)
+                }
+            }
+            for summary in renderedSummaries {
+                let key = ManifestEntryKey(summary)
+                if replacedKeys.insert(key).inserted {
+                    merged.append(summary)
+                }
+            }
+            entriesToWrite = merged
+        } else {
+            entriesToWrite = renderedSummaries
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(entriesToWrite)
+        try data.write(to: manifestUrl, options: .atomic)
+    }
 
+    private func finishRunAndExit(
+        summaries: [ExportedScreenArtifactSummary],
+        allScreenSiteIds: Set<String>,
+        mergeExistingManifest: Bool
+    ) {
         if let manifestData = compiledManifestData {
             let compiledManifestUrl = outputDirectoryUrl.appendingPathComponent("derived_runtime_manifest.json")
             do {
@@ -649,25 +1118,225 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
             }
         }
 
-        let manifestFilename = ProcessInfo.processInfo.environment["STEBE_MANIFEST_FILENAME"] ?? "render_manifest.json"
-        let manifestUrl = outputDirectoryUrl.appendingPathComponent(manifestFilename)
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(orderedSummaries)
-            try data.write(to: manifestUrl, options: .atomic)
+            try writeManifest(
+                renderedSummaries: summaries,
+                allScreenSiteIds: allScreenSiteIds,
+                mergeExisting: mergeExistingManifest
+            )
         } catch {
             fputs("stebe-layer-exporter: failed writing render_manifest.json: \(error)\n", stderr)
             exit(1)
         }
 
         let totalMs = Int(Date().timeIntervalSince(runStartTime) * 1000)
-        print("stebe-layer-exporter: exported \(orderedSummaries.count) screen(s) to \(outputDirectoryUrl.path) in \(totalMs)ms")
+        print("stebe-layer-exporter: exported \(summaries.count) screen(s) to \(outputDirectoryUrl.path) in \(totalMs)ms")
         #if targetEnvironment(simulator)
         let doneUrl = outputDirectoryUrl.appendingPathComponent("_stebe_export_done")
         try? Data("ok\n".utf8).write(to: doneUrl, options: .atomic)
         #endif
         exit(0)
+    }
+
+    // MARK: - Resident warm daemon
+
+    private func startDaemon(config: DaemonLaunchConfig) {
+        do {
+            let server = try StebeDaemonServer(
+                endpointPath: config.endpointPath,
+                hostHash: config.hostHash,
+                delegate: self
+            )
+            self.daemonServer = server
+            server.start()
+        } catch {
+            fputs("stebe-layer-exporter: failed to start daemon: \(error)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private func teardownMountedHierarchy() {
+        guard let window = phoneWindow else { return }
+        let hadPresentedRoot = window.rootViewController?.presentedViewController != nil
+        var hadOtherPresentedWindow = false
+        if let rootVC = window.rootViewController {
+            rootVC.dismiss(animated: false)
+        }
+        for otherWindow in window.windowScene?.windows ?? [] where otherWindow !== window && !otherWindow.isHidden {
+            let cls = String(describing: type(of: otherWindow))
+            if cls.contains("RemoteKeyboard") || cls.contains("TextEffects") { continue }
+            if otherWindow.rootViewController?.presentedViewController != nil {
+                hadOtherPresentedWindow = true
+            }
+            otherWindow.rootViewController?.dismiss(animated: false)
+        }
+        CATransaction.flush()
+        if hadPresentedRoot || hadOtherPresentedWindow {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.004))
+        }
+        window.rootViewController = nil
+        #if !targetEnvironment(simulator)
+        InvisibleCatalystHost.resetIsolatedAppStorageDefaults()
+        #endif
+        let clearDeadline = Date(timeIntervalSinceNow: 0.35)
+        while hasActiveModalPresentation(on: window) && Date() < clearDeadline {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
+        }
+        captureCollector = LiveCaptureCollectorBox()
+        activeMountedStateGroupKey = ""
+    }
+
+    private func knownDeviceProfile(profileId: String) -> RenderDeviceProfile? {
+        let profiles: [RenderDeviceProfile] = [
+            .iphone17Pro, .iphone12Mini, .iphone13Mini, .iphoneSe3rdGen, .componentSpecimen
+        ]
+        return profiles.first { $0.profileId == profileId }
+    }
+
+    private func retarget(
+        _ job: ScreenRenderJob,
+        appearance: RenderAppearanceMode? = nil,
+        deviceProfile: RenderDeviceProfile? = nil,
+        dynamicTypePreset: RenderDynamicTypePreset? = nil
+    ) -> ScreenRenderJob {
+        ScreenRenderJob(
+            screenSiteId: job.screenSiteId,
+            stateId: job.stateId,
+            scenarioId: job.scenarioId,
+            deviceProfile: deviceProfile ?? job.deviceProfile,
+            appearance: appearance ?? job.appearance,
+            dynamicTypePreset: dynamicTypePreset ?? job.dynamicTypePreset,
+            settleDelaySeconds: job.settleDelaySeconds,
+            captureReferencePng: job.captureReferencePng,
+            nativeOnly: job.nativeOnly,
+            expectedTextCount: job.expectedTextCount,
+            expectedSheetDepth: job.expectedSheetDepth,
+            viewBuilder: job.viewBuilder,
+            afterMountHook: job.afterMountHook
+        )
+    }
+
+    private func loadJobsFromRegistryAsync() async -> [ScreenRenderJob] {
+        self.compiledManifestData = StebeExporterJobRegistry.compiledManifestProvider?()
+        if let asyncProvider = StebeExporterJobRegistry.asyncRenderJobsProvider {
+            return await asyncProvider()
+        } else if let planner = StebeExporterJobRegistry.sessionPlanner {
+            guard let window = phoneWindow else { return [] }
+            let plan = planner(window)
+            self.compiledManifestData = plan.compiledManifestData
+            return plan.renderJobs
+        } else {
+            return StebeExporterJobRegistry.renderJobsProvider?() ?? []
+        }
+    }
+
+    fileprivate func handleDaemonRequest(_ request: DaemonRenderRequest) async -> DaemonRenderOutcome {
+        let startedAt = Date()
+        guard let outputDir = request.output_dir, !outputDir.isEmpty else {
+            return .failure("missing_output_dir")
+        }
+        let outUrl = URL(fileURLWithPath: outputDir, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: outUrl, withIntermediateDirectories: true)
+        } catch {
+            return .failure("output_dir_create_failed")
+        }
+        self.outputDirectoryUrl = outUrl
+        self.exporter.assetOutputDirectoryUrl = outUrl.appendingPathComponent("assets", isDirectory: true)
+        self.runStartTime = startedAt
+        teardownMountedHierarchy()
+        summaryCollector.reset()
+        reloadCatalogs(
+            copyCatalogPath: request.copy_catalog_path,
+            tokenCatalogPath: request.token_catalog_path
+        )
+
+        var builtJobs = await loadJobsFromRegistryAsync()
+        if builtJobs.isEmpty {
+            return .failure("no_render_jobs")
+        }
+        let allScreenSiteIds = Set(builtJobs.map { $0.screenSiteId })
+
+        if let appearanceValues = request.appearances, !appearanceValues.isEmpty {
+            var desired: [RenderAppearanceMode] = []
+            for raw in appearanceValues {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard let mode = RenderAppearanceMode(rawValue: trimmed) else {
+                    return .failure("unknown_appearance:\(raw)")
+                }
+                if !desired.contains(mode) { desired.append(mode) }
+            }
+            let allowed = Set(desired)
+            var filtered = builtJobs.filter { allowed.contains($0.appearance) }
+            for mode in desired where !builtJobs.contains(where: { $0.appearance == mode }) {
+                var seenBase = Set<String>()
+                for job in builtJobs {
+                    let baseKey = "\(job.scenarioId)|\(job.screenSiteId)|\(job.stateId)|\(job.deviceProfile.profileId)|\(job.dynamicTypePreset.rawValue)"
+                    if seenBase.insert(baseKey).inserted {
+                        filtered.append(retarget(job, appearance: mode))
+                    }
+                }
+            }
+            builtJobs = filtered
+        }
+
+        if let deviceRaw = request.device?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceRaw.isEmpty {
+            guard let profile = knownDeviceProfile(profileId: deviceRaw) else {
+                return .failure("unknown_device:\(deviceRaw)")
+            }
+            builtJobs = builtJobs.map { retarget($0, deviceProfile: profile) }
+        }
+
+        if let dynamicTypeRaw = request.dynamic_type?.trimmingCharacters(in: .whitespacesAndNewlines), !dynamicTypeRaw.isEmpty {
+            let normalized = dynamicTypeRaw.lowercased()
+            let preset: RenderDynamicTypePreset
+            if normalized == "large" {
+                preset = .default
+            } else if let parsed = RenderDynamicTypePreset(rawValue: normalized) {
+                preset = parsed
+            } else {
+                return .failure("unknown_dynamic_type:\(dynamicTypeRaw)")
+            }
+            builtJobs = builtJobs.map { retarget($0, dynamicTypePreset: preset) }
+        }
+
+        if let onlyScreens = request.only_screens, !onlyScreens.isEmpty {
+            let requested = onlyScreens
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let unknown = requested.filter { !allScreenSiteIds.contains($0) }
+            if !unknown.isEmpty {
+                return .failure("unknown_screen:\(unknown.joined(separator: ","))")
+            }
+            let allowed = Set(requested)
+            builtJobs = builtJobs.filter { allowed.contains($0.screenSiteId) }
+        }
+
+        if builtJobs.isEmpty {
+            return .failure("no_matching_jobs")
+        }
+        self.pendingJobs = builtJobs
+        let summaries = runJobsAndWaitForIO()
+
+        if let manifestData = compiledManifestData {
+            let compiledManifestUrl = outUrl.appendingPathComponent("derived_runtime_manifest.json")
+            do {
+                try manifestData.write(to: compiledManifestUrl, options: .atomic)
+            } catch {
+                return .failure("derived_manifest_write_failed")
+            }
+        }
+        do {
+            try writeManifest(
+                renderedSummaries: summaries,
+                allScreenSiteIds: allScreenSiteIds,
+                mergeExisting: true
+            )
+        } catch {
+            return .failure("manifest_write_failed")
+        }
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+        return DaemonRenderOutcome(ok: true, rendered: summaries.count, elapsedMs: elapsedMs, error: nil)
     }
 }
 

@@ -94,7 +94,9 @@ pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, 
             for st in sf.states {
                 if st.rendered_view is .Some(vn) {
                     if views.lookup(vn) is .Some(vd) {
-                        if view_nodes_hide_back_button(vd.body) { hides_back = true }
+                        let visited_views = Set.new<str>()
+                        let _ = visited_views.insert(vn.clone())
+                        if view_nodes_hide_back_button(vd.body, views, mut visited_views) { hides_back = true }
                     }
                 }
             }
@@ -128,10 +130,24 @@ fn check_interflow_navigation_cycles(program: stebe.core.Program, mut sink: steb
             }
             for st in sf.states {
                 for tr in st.transitions {
-                    if tr.effect is stebe.core.TransitionEffect.Push { child_flow, .. } {
-                        if child_flow != sf.name {
-                            edges.push((child_flow.clone(), tr.span))
-                        }
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Push { child_flow, .. } => {
+                            if child_flow != sf.name {
+                                edges.push((child_flow.clone(), tr.span))
+                            }
+                        },
+                        stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            collect_outcome_cycle_edges(ok_target, sf.name, tr.span, mut edges)
+                            for arm in err_arms {
+                                collect_outcome_cycle_edges(arm.target, sf.name, tr.span, mut edges)
+                            }
+                        },
+                        stebe.core.TransitionEffect.Present { return_arms, .. } => {
+                            for arm in return_arms {
+                                collect_outcome_cycle_edges(arm.target, sf.name, tr.span, mut edges)
+                            }
+                        },
+                        _ => {},
                     }
                 }
             }
@@ -196,28 +212,60 @@ fn outcome_target_state(target: stebe.core.CallOutcomeTarget) -> Option<str> {
     if !found.is_empty() { .Some(found[0].clone()) } else { .None }
 }
 
-fn view_nodes_hide_back_button(nodes: [stebe.core.ViewExpr]) -> bool {
+fn collect_outcome_cycle_edges(
+    target: stebe.core.CallOutcomeTarget,
+    self_flow: str,
+    span: stebe.core.SpanId,
+    mut edges: Vec<(str, stebe.core.SpanId)>,
+) {
+    match target {
+        stebe.core.CallOutcomeTarget.Push { child_flow, .. } => {
+            if child_flow != self_flow {
+                edges.push((child_flow.clone(), span))
+            }
+        },
+        stebe.core.CallOutcomeTarget.Present { return_arms, .. } => {
+            for arm in return_arms { collect_outcome_cycle_edges(arm.target, self_flow, span, mut edges) }
+        },
+        stebe.core.CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            for ok_t in ok_target { collect_outcome_cycle_edges(ok_t, self_flow, span, mut edges) }
+            for arm in err_arms { collect_outcome_cycle_edges(arm.target, self_flow, span, mut edges) }
+        },
+        _ => {},
+    }
+}
+
+fn view_nodes_hide_back_button(
+    nodes: [stebe.core.ViewExpr],
+    views: Map<str, stebe.core.ViewDecl>,
+    mut visited: Set<str>,
+) -> bool {
     for n in nodes {
         match n {
-            stebe.core.ViewExpr.Control { children, extra_closures, modifiers, .. } => {
+            stebe.core.ViewExpr.Control { name, children, extra_closures, modifiers, .. } => {
                 for m in modifiers {
                     if m.name == "navigationBarBackButtonHidden" {
                         if m.args.is_empty() { return true }
                         if m.args[0].value is stebe.core.ViewValueExpr.BoolLit { value: true, .. } { return true }
                     }
-                    if view_nodes_hide_back_button(m.children) { return true }
+                    if view_nodes_hide_back_button(m.children, views, mut visited) { return true }
                 }
-                if view_nodes_hide_back_button(children) { return true }
-                for ec in extra_closures { if view_nodes_hide_back_button(ec.children) { return true } }
+                if views.lookup(name) is .Some(child_v) {
+                    if visited.insert(name.clone()) {
+                        if view_nodes_hide_back_button(child_v.body, views, mut visited) { return true }
+                    }
+                }
+                if view_nodes_hide_back_button(children, views, mut visited) { return true }
+                for ec in extra_closures { if view_nodes_hide_back_button(ec.children, views, mut visited) { return true } }
             },
             stebe.core.ViewExpr.If { then_branch, else_branch, .. } => {
-                if view_nodes_hide_back_button(then_branch) || view_nodes_hide_back_button(else_branch) { return true }
+                if view_nodes_hide_back_button(then_branch, views, mut visited) || view_nodes_hide_back_button(else_branch, views, mut visited) { return true }
             },
             stebe.core.ViewExpr.Switch { cases, .. } => {
-                for c in cases { if view_nodes_hide_back_button(c.body) { return true } }
+                for c in cases { if view_nodes_hide_back_button(c.body, views, mut visited) { return true } }
             },
             stebe.core.ViewExpr.ForEach { body, .. } => {
-                if view_nodes_hide_back_button(body) { return true }
+                if view_nodes_hide_back_button(body, views, mut visited) { return true }
             },
             _ => {},
         }

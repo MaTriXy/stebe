@@ -9,8 +9,42 @@ pub struct EmittedSwiftFile {
 pub struct EmitResult {
     pub files: Vec<EmittedSwiftFile>
     pub copy_catalog_json: str
+    pub design_tokens_json: str
     pub storyboard_host_swift: str
     pub blocked_by_holes: u64
+}
+
+@derive(std.Json)
+priv struct CopyCatalogDocumentJson {
+    schema_version: u64
+    decks: Map<str, Map<str, str>>
+}
+
+@derive(Copy, Eq, std.Json)
+priv enum DesignTokenCatalogKind {
+    Color
+    Number
+    Icon
+    Font
+}
+
+@derive(std.Json)
+priv struct DesignTokenSpecJson {
+    token_kind: DesignTokenCatalogKind
+    light: str
+    dark: str
+    value: i64
+    text: str
+    style: str
+    design: str
+    weight: str
+    width: str
+}
+
+@derive(std.Json)
+priv struct DesignTokensDocumentJson {
+    schema_version: u64
+    systems: Map<str, Map<str, DesignTokenSpecJson>>
 }
 
 // ---------- HIR -> SwiftUIAppIR lowering ----------
@@ -1780,6 +1814,169 @@ public enum StebeTitleDisplayMode: Sendable {
     case large
 }
 #endif
+
+#if STEBE_EXPORT_HOST
+public struct StebeRuntimeFontSpec: Sendable {
+    public let style: String
+    public let design: String
+    public let weight: String
+    public let width: String
+
+    public init(style: String, design: String, weight: String, width: String) {
+        self.style = style
+        self.design = design
+        self.weight = weight
+        self.width = width
+    }
+
+    public func makeFont() -> Font {
+        let textStyle: Font.TextStyle = switch style {
+        case "largeTitle": .largeTitle
+        case "title": .title
+        case "title2": .title2
+        case "title3": .title3
+        case "headline": .headline
+        case "subheadline": .subheadline
+        case "callout": .callout
+        case "footnote": .footnote
+        case "caption": .caption
+        case "caption2": .caption2
+        default: .body
+        }
+        if design.isEmpty && weight.isEmpty && width.isEmpty {
+            return .system(textStyle)
+        }
+        let fontDesign: Font.Design? = switch design {
+        case "rounded": .rounded
+        case "serif": .serif
+        case "monospaced": .monospaced
+        case "default": .default
+        default: nil
+        }
+        let fontWeight: Font.Weight? = switch weight {
+        case "ultraLight": .ultraLight
+        case "thin": .thin
+        case "light": .light
+        case "regular": .regular
+        case "medium": .medium
+        case "semibold": .semibold
+        case "bold": .bold
+        case "heavy": .heavy
+        case "black": .black
+        default: nil
+        }
+        var font = Font.system(textStyle, design: fontDesign, weight: fontWeight)
+        switch width {
+        case "compressed": font = font.width(.compressed)
+        case "condensed": font = font.width(.condensed)
+        case "expanded": font = font.width(.expanded)
+        case "standard": font = font.width(.standard)
+        default: break
+        }
+        return font
+    }
+}
+
+public final class StebeRuntimeTokenCatalog: @unchecked Sendable {
+    public static let shared = StebeRuntimeTokenCatalog()
+    private let lock = NSLock()
+    private var colors: [String: (UInt32, UInt32)] = [:]
+    private var numbers: [String: CGFloat] = [:]
+    private var icons: [String: String] = [:]
+    private var fonts: [String: StebeRuntimeFontSpec] = [:]
+
+    private init() {}
+
+    public func reset() {
+        lock.lock()
+        colors.removeAll()
+        numbers.removeAll()
+        icons.removeAll()
+        fonts.removeAll()
+        lock.unlock()
+    }
+
+    public func color(for key: String) -> (UInt32, UInt32)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return colors[key]
+    }
+
+    public func number(for key: String) -> CGFloat? {
+        lock.lock()
+        defer { lock.unlock() }
+        return numbers[key]
+    }
+
+    public func icon(for key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return icons[key]
+    }
+
+    public func font(for key: String) -> Font? {
+        lock.lock()
+        let spec = fonts[key]
+        lock.unlock()
+        return spec?.makeFont()
+    }
+
+    private static func parseHex(_ raw: String) -> UInt32? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hashChar = Character(UnicodeScalar(35))
+        let cleaned = trimmed.first == hashChar ? String(trimmed.dropFirst()) : trimmed
+        return UInt32(cleaned, radix: 16)
+    }
+
+    public func applyJSON(_ data: Data) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let systems = root["systems"] as? [String: [String: [String: Any]]] else { return }
+        var nextColors: [String: (UInt32, UInt32)] = [:]
+        var nextNumbers: [String: CGFloat] = [:]
+        var nextIcons: [String: String] = [:]
+        var nextFonts: [String: StebeRuntimeFontSpec] = [:]
+        for (sysName, tokens) in systems {
+            for (tokName, spec) in tokens {
+                let key = "\(sysName).\(tokName)"
+                let tokenKind = (spec["token_kind"] as? String ?? "").lowercased()
+                switch tokenKind {
+                case "color":
+                    if let lightStr = spec["light"] as? String, let light = Self.parseHex(lightStr) {
+                        let darkStr = (spec["dark"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? lightStr
+                        let dark = Self.parseHex(darkStr) ?? light
+                        nextColors[key] = (light, dark)
+                    }
+                case "number":
+                    if let n = spec["value"] as? NSNumber {
+                        nextNumbers[key] = CGFloat(truncating: n)
+                    }
+                case "icon":
+                    if let s = spec["text"] as? String {
+                        nextIcons[key] = s
+                    }
+                case "font":
+                    if let style = spec["style"] as? String, !style.isEmpty {
+                        nextFonts[key] = StebeRuntimeFontSpec(
+                            style: style,
+                            design: spec["design"] as? String ?? "",
+                            weight: spec["weight"] as? String ?? "",
+                            width: spec["width"] as? String ?? ""
+                        )
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        lock.lock()
+        self.colors = nextColors
+        self.numbers = nextNumbers
+        self.icons = nextIcons
+        self.fonts = nextFonts
+        lock.unlock()
+    }
+}
+#endif
 "#)
     out.to_str() ?? ""
 }
@@ -2615,52 +2812,77 @@ fn render_design_systems(file: FileIr, mut out: std.bytes.Bytes) {
 "#)
         for t in grp.tokens {
             let ident = swift_ident(t.name)
+            let token_key = "${grp.name}.${t.name}"
             match t.category {
                 stebe.core.TokenCategory.Color | stebe.core.TokenCategory.Surface => {
                     let light = hex_triplet(t.primary_value)
                     let dark = if t.dark_value is .Some(dv) { hex_triplet(dv) } else { light.clone() }
-                    out.push_str("    public static let ")
+                    out.push_str("    #if STEBE_EXPORT_HOST\n    public static var ")
+                    out.push_str(ident)
+                    out.push_str(": Color {\n        if let c = StebeRuntimeTokenCatalog.shared.color(for: ")
+                    push_swift_string(mut out, token_key)
+                    out.push_str(") { return stebeColor(light: c.0, dark: c.1) }\n        return stebeColor(light: 0x")
+                    out.push_str(light)
+                    out.push_str(", dark: 0x")
+                    out.push_str(dark)
+                    out.push_str(") // @stebe-token-default-color\n    }\n    #else\n    public static let ")
                     out.push_str(ident)
                     out.push_str(": Color = stebeColor(light: 0x")
                     out.push_str(light)
                     out.push_str(", dark: 0x")
                     out.push_str(dark)
-                    out.push_str(")\n")
+                    out.push_str(") // @stebe-token-prod\n    #endif\n")
                 },
                 stebe.core.TokenCategory.TypeStyle => {
-                    out.push_str("    public static let ")
-                    out.push_str(ident)
+                    let font_expr = std.bytes.Bytes.new()
                     if t.font_design.is_none() && t.font_weight.is_none() && t.font_width.is_none() {
-                        out.push_str(": Font = .")
-                        out.push_str(swift_font_style(t.primary_value))
+                        font_expr.push_str(".")
+                        font_expr.push_str(swift_font_style(t.primary_value))
                     } else {
-                        out.push_str(": Font = Font.system(.")
-                        out.push_str(swift_font_style(t.primary_value))
+                        font_expr.push_str("Font.system(.")
+                        font_expr.push_str(swift_font_style(t.primary_value))
                         if t.font_design is .Some(fd) {
-                            out.push_str(", design: .")
-                            out.push_str(fd)
+                            font_expr.push_str(", design: .")
+                            font_expr.push_str(fd)
                         }
                         if t.font_weight is .Some(fw) {
-                            out.push_str(", weight: .")
-                            out.push_str(fw)
+                            font_expr.push_str(", weight: .")
+                            font_expr.push_str(fw)
                         }
-                        out.push_byte(41u8)
+                        font_expr.push_byte(41u8)
                         if t.font_width is .Some(fwd) {
-                            out.push_str(".width(.")
-                            out.push_str(fwd)
-                            out.push_byte(41u8)
+                            font_expr.push_str(".width(.")
+                            font_expr.push_str(fwd)
+                            font_expr.push_byte(41u8)
                         }
                     }
-                    out.push_byte(10u8)
+                    let fstr = font_expr.to_str() ?? ".body"
+                    out.push_str("    #if STEBE_EXPORT_HOST\n    public static var ")
+                    out.push_str(ident)
+                    out.push_str(": Font {\n        if let f = StebeRuntimeTokenCatalog.shared.font(for: ")
+                    push_swift_string(mut out, token_key)
+                    out.push_str(") { return f }\n        return ")
+                    out.push_str(fstr)
+                    out.push_str(" // @stebe-token-default-font\n    }\n    #else\n    public static let ")
+                    out.push_str(ident)
+                    out.push_str(": Font = ")
+                    out.push_str(fstr)
+                    out.push_str(" // @stebe-token-prod\n    #endif\n")
                 },
                 stebe.core.TokenCategory.Space | stebe.core.TokenCategory.Radius
                     | stebe.core.TokenCategory.Stroke | stebe.core.TokenCategory.HitTarget => {
                     let value = t.numeric_value ?? 0i64
-                    out.push_str("    public static let ")
+                    out.push_str("    #if STEBE_EXPORT_HOST\n    public static var ")
+                    out.push_str(ident)
+                    out.push_str(": CGFloat {\n        if let n = StebeRuntimeTokenCatalog.shared.number(for: ")
+                    push_swift_string(mut out, token_key)
+                    out.push_str(") { return n }\n        return ")
+                    out.push_i64(value)
+                    out.push_str(" // @stebe-token-default-number\n    }\n    #else\n    public static let ")
                     out.push_str(ident)
                     out.push_str(": CGFloat = ")
                     out.push_i64(value)
-                    out.push_byte(10u8)
+                    out.push_str(" // @stebe-token-prod\n    #endif\n")
                 },
                 stebe.core.TokenCategory.Motion => {
                     out.push_str("    @MainActor public static var ")
@@ -2672,11 +2894,18 @@ fn render_design_systems(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str(") }\n")
                 },
                 stebe.core.TokenCategory.Icon => {
-                    out.push_str("    public static let ")
+                    let icon_val = swift_strip_quotes(t.primary_value)
+                    out.push_str("    #if STEBE_EXPORT_HOST\n    public static var ")
+                    out.push_str(ident)
+                    out.push_str(": String {\n        if let s = StebeRuntimeTokenCatalog.shared.icon(for: ")
+                    push_swift_string(mut out, token_key)
+                    out.push_str(") { return s }\n        return ")
+                    push_swift_string(mut out, icon_val)
+                    out.push_str(" // @stebe-token-default-icon\n    }\n    #else\n    public static let ")
                     out.push_str(ident)
                     out.push_str(": String = ")
-                    push_swift_string(mut out, swift_strip_quotes(t.primary_value))
-                    out.push_byte(10u8)
+                    push_swift_string(mut out, icon_val)
+                    out.push_str(" // @stebe-token-prod\n    #endif\n")
                 },
             }
         }
@@ -2699,6 +2928,24 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str(": String = ")
                 push_swift_string(mut out, e.template)
                 out.push_str(" // @stebe-copy-default\n")
+            } else if e.plural_one is .Some(one) {
+                let other = e.plural_other ?? e.template.clone()
+                out.push_str("    private var _tpl_")
+                out.push_str(swift_ident(e.key))
+                out.push_str("_one: String = ")
+                push_swift_string(mut out, one)
+                out.push_str(" // @stebe-copy-default\n")
+                out.push_str("    private var _tpl_")
+                out.push_str(swift_ident(e.key))
+                out.push_str("_other: String = ")
+                push_swift_string(mut out, other)
+                out.push_str(" // @stebe-copy-default\n")
+            } else {
+                out.push_str("    private var _tpl_")
+                out.push_str(swift_ident(e.key))
+                out.push_str(": String = ")
+                push_swift_string(mut out, e.template)
+                out.push_str(" // @stebe-copy-default\n")
             }
         }
         out.push_str("    public init() {}\n")
@@ -2717,26 +2964,25 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
                 pi = pi + 1u64
             }
             out.push_str(") -> String {\n")
-            if e.plural_one is .Some(one) {
-                let other = e.plural_other ?? e.template.clone()
+            if e.plural_one is .Some(_) {
                 let pname = swift_ident(e.params[0].clone())
                 let ptype = if e.param_types.len() > 0u64 { e.param_types[0].clone() } else { "Int" }
                 out.push_str("        let template = ")
                 if ptype == "Int" || ptype == "UInt64" || ptype == "Int64" {
                     out.push_str(pname)
-                    out.push_str(" == 1 ? ")
+                    out.push_str(" == 1 ? self._tpl_")
                 } else {
                     out.push_str("String(describing: ")
                     out.push_str(pname)
-                    out.push_str(") == \"1\" ? ")
+                    out.push_str(") == \"1\" ? self._tpl_")
                 }
-                push_swift_string(mut out, one)
-                out.push_str(" : ")
-                push_swift_string(mut out, other)
-                out.push_byte(10u8)
+                out.push_str(swift_ident(e.key))
+                out.push_str("_one : self._tpl_")
+                out.push_str(swift_ident(e.key))
+                out.push_str("_other\n")
             } else {
-                out.push_str("        let template = ")
-                push_swift_string(mut out, e.template)
+                out.push_str("        let template = self._tpl_")
+                out.push_str(swift_ident(e.key))
                 out.push_byte(10u8)
             }
             out.push_str("        var rendered = template\n")
@@ -2749,12 +2995,58 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
             }
             out.push_str("        return rendered\n    }\n")
         }
+        out.push_str("    public func resetCatalog() {\n")
+        for e in cd.entries {
+            if e.params.is_empty() {
+                out.push_str("        self.")
+                out.push_str(swift_ident(e.key))
+                out.push_str(" = ")
+                push_swift_string(mut out, e.template)
+                out.push_str(" // @stebe-copy-default-assign\n")
+            } else if e.plural_one is .Some(one) {
+                let other = e.plural_other ?? e.template.clone()
+                out.push_str("        self._tpl_")
+                out.push_str(swift_ident(e.key))
+                out.push_str("_one = ")
+                push_swift_string(mut out, one)
+                out.push_str(" // @stebe-copy-default-assign\n")
+                out.push_str("        self._tpl_")
+                out.push_str(swift_ident(e.key))
+                out.push_str("_other = ")
+                push_swift_string(mut out, other)
+                out.push_str(" // @stebe-copy-default-assign\n")
+            } else {
+                out.push_str("        self._tpl_")
+                out.push_str(swift_ident(e.key))
+                out.push_str(" = ")
+                push_swift_string(mut out, e.template)
+                out.push_str(" // @stebe-copy-default-assign\n")
+            }
+        }
+        out.push_str("    }\n")
         out.push_str("    public func applyCatalog(_ entries: [String: String]) {\n")
         for e in cd.entries {
             if e.params.is_empty() {
                 out.push_str("        if let v = entries[")
                 push_swift_string(mut out, e.key)
                 out.push_str("] { self.")
+                out.push_str(swift_ident(e.key))
+                out.push_str(" = v }\n")
+            } else if e.plural_one is .Some(_) {
+                out.push_str("        if let v = entries[")
+                push_swift_string(mut out, "${e.key}#one")
+                out.push_str("] { self._tpl_")
+                out.push_str(swift_ident(e.key))
+                out.push_str("_one = v }\n")
+                out.push_str("        if let v = entries[")
+                push_swift_string(mut out, "${e.key}#other")
+                out.push_str("] { self._tpl_")
+                out.push_str(swift_ident(e.key))
+                out.push_str("_other = v }\n")
+            } else {
+                out.push_str("        if let v = entries[")
+                push_swift_string(mut out, e.key)
+                out.push_str("] { self._tpl_")
                 out.push_str(swift_ident(e.key))
                 out.push_str(" = v }\n")
             }
@@ -6217,11 +6509,27 @@ fn render_modal_modifier(
     out.push_str("            default:\n                EmptyView()\n            }\n        }\n")
 }
 
-fn render_swift_file(file: FileIr) -> str {
-    let out = std.bytes.Bytes.new()
+fn swift_file_header(mut out: std.bytes.Bytes) {
     out.push_str("// Generated by Stebe compiler (SwiftUI + Foundation state machine).\n")
     out.push_str("import SwiftUI\nimport Foundation\nimport Observation\n")
     out.push_str("#if canImport(UIKit)\nimport UIKit\n#endif\n\n")
+}
+
+fn module_has_shared_decls(file: FileIr) -> bool {
+    !file.tokens.is_empty()
+        || !file.palettes.is_empty()
+        || !file.copy_decks.is_empty()
+        || !file.view_styles.is_empty()
+        || !file.failures.is_empty()
+        || !file.extra_failures.is_empty()
+        || !file.enums.is_empty()
+        || !file.data_stores.is_empty()
+        || !file.capabilities.is_empty()
+}
+
+fn render_module_shared_swift_file(file: FileIr) -> str {
+    let out = std.bytes.Bytes.new()
+    swift_file_header(mut out)
     render_design_systems(file, mut out)
     render_palettes(file, mut out)
     render_copy_decks(file, mut out)
@@ -6231,8 +6539,24 @@ fn render_swift_file(file: FileIr) -> str {
     for en in file.enums.clone() { render_enum_decl(en, mut out) }
     for st in file.data_stores.clone() { render_interface(st, mut out) }
     for cap in file.capabilities.clone() { render_interface(cap, mut out) }
-    render_views(file, mut out)
-    render_machines(file, mut out)
+    out.to_str() ?? ""
+}
+
+fn render_single_view_swift_file(file: FileIr, v: ViewStructIr) -> str {
+    let out = std.bytes.Bytes.new()
+    swift_file_header(mut out)
+    let one = file.clone()
+    one.views = [v.clone()]
+    render_views(one, mut out)
+    out.to_str() ?? ""
+}
+
+fn render_single_machine_swift_file(file: FileIr, m: MachineIr) -> str {
+    let out = std.bytes.Bytes.new()
+    swift_file_header(mut out)
+    let one = file.clone()
+    one.machines = [m.clone()]
+    render_machines(one, mut out)
     out.to_str() ?? ""
 }
 
@@ -6630,15 +6954,20 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     out.push_str("        }\n")
     out.push_str("        return [.light, .dark]\n")
     out.push_str("    }\n\n")
-    out.push_str("    @MainActor\n    private static func buildJobs() async -> [ScreenRenderJob] {\n")
-    out.push_str("        let appearances = resolvedAppearances()\n")
-    out.push_str("        let env = ProcessInfo.processInfo.environment\n")
-    out.push_str("        let profiles: [RenderDeviceProfile] = [.iphone17Pro, .iphone12Mini, .iphone13Mini, .iphoneSe3rdGen]\n")
-    out.push_str("        let requestedDevice = env[\"STEBE_STORYBOARD_DEVICE\"] ?? RenderDeviceProfile.iphone17Pro.profileId\n")
-    out.push_str("        let textSize = RenderDynamicTypePreset.requested\n")
-    out.push_str("        let device = profiles.first(where: { $$0.profileId == requestedDevice }) ?? .iphone17Pro\n")
+    out.push_str("    @MainActor private static var catalogsLoadedViaHook = false\n\n")
+    out.push_str("    @MainActor\n    private static func reloadCatalogs(copyPath: String?, tokenPath: String?) {\n")
+    out.push_str("        catalogsLoadedViaHook = true\n")
+    out.push_str("        StebeRuntimeTokenCatalog.shared.reset()\n")
+    out.push_str("        if let tokenPath, !tokenPath.isEmpty, let tokData = FileManager.default.contents(atPath: tokenPath) {\n")
+    out.push_str("            StebeRuntimeTokenCatalog.shared.applyJSON(tokData)\n")
+    out.push_str("        }\n")
+    for cdn in all_copy_deck_names {
+        out.push_str("        ")
+        out.push_str(swift_ident(cdn))
+        out.push_str(".shared.resetCatalog()\n")
+    }
     if !all_copy_deck_names.is_empty() {
-        out.push_str("        if let catPath = env[\"STEBE_COPY_CATALOG_PATH\"], let catData = FileManager.default.contents(atPath: catPath),\n")
+        out.push_str("        if let copyPath, !copyPath.isEmpty, let catData = FileManager.default.contents(atPath: copyPath),\n")
         out.push_str("           let json = try? JSONSerialization.jsonObject(with: catData) as? [String: Any],\n")
         out.push_str("           let decks = json[\"decks\"] as? [String: [String: String]] {\n")
         for cdn in all_copy_deck_names {
@@ -6650,6 +6979,17 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
         }
         out.push_str("        }\n")
     }
+    out.push_str("    }\n\n")
+    out.push_str("    @MainActor\n    private static func buildJobs() async -> [ScreenRenderJob] {\n")
+    out.push_str("        let appearances = resolvedAppearances()\n")
+    out.push_str("        let env = ProcessInfo.processInfo.environment\n")
+    out.push_str("        let profiles: [RenderDeviceProfile] = [.iphone17Pro, .iphone12Mini, .iphone13Mini, .iphoneSe3rdGen]\n")
+    out.push_str("        let requestedDevice = env[\"STEBE_STORYBOARD_DEVICE\"] ?? RenderDeviceProfile.iphone17Pro.profileId\n")
+    out.push_str("        let textSize = RenderDynamicTypePreset.requested\n")
+    out.push_str("        let device = profiles.first(where: { $$0.profileId == requestedDevice }) ?? .iphone17Pro\n")
+    out.push_str("        if !Self.catalogsLoadedViaHook {\n")
+    out.push_str("            Self.reloadCatalogs(copyPath: env[\"STEBE_COPY_CATALOG_PATH\"], tokenPath: env[\"STEBE_TOKEN_CATALOG_PATH\"])\n")
+    out.push_str("        }\n")
     for iface in all_ifaces.clone() {
         out.push_str("        let ")
         out.push_str(lower_camel(iface))
@@ -6944,6 +7284,9 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     out.push_str("        return jobs\n")
     out.push_str("    }\n\n")
     out.push_str("    static func main() {\n")
+    out.push_str("        StebeExporterJobRegistry.catalogReloadHook = { copyPath, tokenPath in\n")
+    out.push_str("            Self.reloadCatalogs(copyPath: copyPath, tokenPath: tokenPath)\n")
+    out.push_str("        }\n")
     out.push_str("        StebeExporterLauncher.runHeadlessExportAsync {\n")
     out.push_str("            await Self.buildJobs()\n")
     out.push_str("        }\n")
@@ -6978,9 +7321,8 @@ pub fn emit_verified_program(
 
     let files: Vec<EmittedSwiftFile> = []
     let hole_count: u64 = 0u64
-    let copy_json = std.bytes.Bytes.new()
-    copy_json.push_str("{\"schema_version\":1,\"decks\":{")
-    let first_deck = true
+    let copy_decks_map = Map.new<str, Map<str, str>>()
+    let design_systems_map = Map.new<str, Map<str, DesignTokenSpecJson>>()
 
     let loc_table: Option<SourceLocTable> = .Some(SourceLocTable {
         spans: program.spans.clone(),
@@ -6997,29 +7339,108 @@ pub fn emit_verified_program(
         ir.all_flow_params = all_flow_params.clone()
         ir.all_flow_alerts = all_flow_alerts.clone()
         ir.proto_field_constraints = all_field_constraints.clone()
-        let swift_src = render_swift_file(ir)
-        files.push(EmittedSwiftFile { file_name: ir.file_name, contents: swift_src })
+        if module_has_shared_decls(ir) {
+            files.push(EmittedSwiftFile {
+                file_name: ir.file_name.clone(),
+                contents: render_module_shared_swift_file(ir),
+            })
+        }
+        for v in ir.views {
+            files.push(EmittedSwiftFile {
+                file_name: "View_${swift_ident(v.name)}.swift",
+                contents: render_single_view_swift_file(ir, v),
+            })
+        }
+        for mach in ir.machines {
+            files.push(EmittedSwiftFile {
+                file_name: "Flow_${swift_ident(mach.name)}.swift",
+                contents: render_single_machine_swift_file(ir, mach),
+            })
+        }
 
         for cd in m.copy_decks {
-            if !first_deck { copy_json.push_byte(44u8) }
-            first_deck = false
-            copy_json.push_byte(34u8)
-            copy_json.push_str(cd.name)
-            copy_json.push_str("\":{")
-            let first_entry = true
+            let entries_map = Map.new<str, str>()
             for e in cd.entries {
-                if !first_entry { copy_json.push_byte(44u8) }
-                first_entry = false
-                copy_json.push_byte(34u8)
-                copy_json.push_str(e.key)
-                copy_json.push_str("\":\"")
-                copy_json.push_str(e.template)
-                copy_json.push_byte(34u8)
+                if e.plural_one is .Some(one) {
+                    let other = if e.plural_other is .Some(po) { po.clone() } else { e.template.clone() }
+                    entries_map.insert("${e.key}#one", one.clone())
+                    entries_map.insert("${e.key}#other", other)
+                } else {
+                    entries_map.insert(e.key.clone(), e.template.clone())
+                }
             }
-            copy_json.push_byte(125u8)
+            copy_decks_map.insert(cd.name.clone(), entries_map)
+        }
+        for ds in m.design_systems {
+            let tok_map = Map.new<str, DesignTokenSpecJson>()
+            for t in ds.entries {
+                match t.category {
+                    stebe.core.TokenCategory.Color | stebe.core.TokenCategory.Surface => {
+                        let light = hex_triplet(t.primary_value)
+                        let dark = if t.dark_value is .Some(dv) { hex_triplet(dv) } else { light.clone() }
+                        tok_map.insert(t.name.clone(), DesignTokenSpecJson {
+                            token_kind: DesignTokenCatalogKind.Color,
+                            light: light,
+                            dark: dark,
+                            value: 0i64,
+                            text: "",
+                            style: "",
+                            design: "",
+                            weight: "",
+                            width: "",
+                        })
+                    },
+                    stebe.core.TokenCategory.Space | stebe.core.TokenCategory.Radius
+                        | stebe.core.TokenCategory.Stroke | stebe.core.TokenCategory.HitTarget => {
+                        tok_map.insert(t.name.clone(), DesignTokenSpecJson {
+                            token_kind: DesignTokenCatalogKind.Number,
+                            light: "",
+                            dark: "",
+                            value: t.numeric_value ?? 0i64,
+                            text: "",
+                            style: "",
+                            design: "",
+                            weight: "",
+                            width: "",
+                        })
+                    },
+                    stebe.core.TokenCategory.Icon => {
+                        tok_map.insert(t.name.clone(), DesignTokenSpecJson {
+                            token_kind: DesignTokenCatalogKind.Icon,
+                            light: "",
+                            dark: "",
+                            value: 0i64,
+                            text: swift_strip_quotes(t.primary_value),
+                            style: "",
+                            design: "",
+                            weight: "",
+                            width: "",
+                        })
+                    },
+                    stebe.core.TokenCategory.TypeStyle => {
+                        let fd_str = if t.font_design is .Some(fd) { fd.clone() } else { "" }
+                        let fw_str = if t.font_weight is .Some(fw) { fw.clone() } else { "" }
+                        let fwd_str = if t.font_width is .Some(fwd) { fwd.clone() } else { "" }
+                        tok_map.insert(t.name.clone(), DesignTokenSpecJson {
+                            token_kind: DesignTokenCatalogKind.Font,
+                            light: "",
+                            dark: "",
+                            value: 0i64,
+                            text: "",
+                            style: swift_font_style(t.primary_value),
+                            design: fd_str,
+                            weight: fw_str,
+                            width: fwd_str,
+                        })
+                    },
+                    stebe.core.TokenCategory.Motion => {},
+                }
+            }
+            design_systems_map.insert(ds.name.clone(), tok_map)
         }
     }
-    copy_json.push_str("}}\n")
+    let copy_catalog_json = "${std.json.encode(CopyCatalogDocumentJson { schema_version: 1u64, decks: copy_decks_map })}\n"
+    let design_tokens_json = "${std.json.encode(DesignTokensDocumentJson { schema_version: 1u64, systems: design_systems_map })}\n"
 
     files.push(EmittedSwiftFile { file_name: "StebeRuntime.swift", contents: render_runtime_support_file() })
 
@@ -7044,7 +7465,8 @@ pub fn emit_verified_program(
     if hole_count > 0u64 {
         return EmitResult {
             files: [],
-            copy_catalog_json: copy_json.to_str() ?? "{}\n",
+            copy_catalog_json: copy_catalog_json,
+            design_tokens_json: design_tokens_json,
             storyboard_host_swift: "",
             blocked_by_holes: hole_count,
         }
@@ -7052,7 +7474,8 @@ pub fn emit_verified_program(
 
     EmitResult {
         files: files,
-        copy_catalog_json: copy_json.to_str() ?? "{}\n",
+        copy_catalog_json: copy_catalog_json,
+        design_tokens_json: design_tokens_json,
         storyboard_host_swift: storyboard_host_src,
         blocked_by_holes: 0u64,
     }

@@ -3,7 +3,8 @@ import {
 } from './protobuf_bundle_decoder.js'
 
 async function request(url, signal) {
-  const versioned = new URL(url, document.baseURI).searchParams.has('b')
+  const params = new URL(url, document.baseURI).searchParams
+  const versioned = params.has('h') || params.has('v') || params.has('b')
   const response = await fetch(url, { signal, cache: versioned ? 'default' : 'no-cache' })
   if (response.status === 404 || response.headers.get('content-type')?.includes('text/html')) return null
   if (!response.ok) throw Error('Could not load ' + url + ' (' + response.status + ')')
@@ -38,6 +39,38 @@ function directory(path) {
   return url
 }
 
+const SCREEN_DIMENSIONS = ['screenSiteId', 'stateId', 'deviceProfileId', 'appearance', 'dynamicTypeSize', 'scenarioId']
+const screenKey = ref => JSON.stringify(SCREEN_DIMENSIONS.map(k => ref?.[k] || ''))
+const matchesRecord = (record, ref) => SCREEN_DIMENSIONS.every(k => !record[k] || record[k] === ref[k])
+
+async function readGraphAt(root, signal) {
+  const jsonRes = await request(new URL('canvas_graph.json', root), signal)
+  if (jsonRes) {
+    return {
+      graph: await jsonRes.json(),
+      layoutFailed: jsonRes.headers.get('X-Stebe-Build-Status') === 'failed-layout',
+    }
+  }
+  const response = await request(new URL('application_screen_graph.pb', root), signal)
+  if (!response) return null
+  return {
+    graph: decodeApplicationScreenGraph(await response.arrayBuffer()),
+    layoutFailed: response.headers.get('X-Stebe-Build-Status') === 'failed-layout',
+  }
+}
+
+function makeAsset(graph, root) {
+  return (path, relativeTo = root) => {
+    if (!path) return ''
+    const url = new URL(path, relativeTo)
+    if (!url.href.startsWith(root.href)) throw Error('Asset outside application bundle')
+    if (!url.searchParams.has('h') && !url.searchParams.has('v') && !url.searchParams.has('b') && graph.buildId) {
+      url.searchParams.set('v', graph.buildId)
+    }
+    return url.href
+  }
+}
+
 function camelCaseKey(k) {
   return k.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase())
 }
@@ -70,32 +103,16 @@ async function measurementJson(url, signal) {
 
 export async function loadBundle(basePath, preference, signal, params = new URLSearchParams(), live = false) {
   let root = directory(basePath || (live ? './artifacts' : '.'))
-  let layoutFailed = false
-  async function readGraph() {
-    const jsonRes = await request(new URL('canvas_graph.json', root), signal)
-    if (jsonRes) {
-      layoutFailed = jsonRes.headers.get('X-Stebe-Build-Status') === 'failed-layout'
-      return await jsonRes.json()
-    }
-    const response = await request(new URL('application_screen_graph.pb', root), signal)
-    if (!response) return null
-    layoutFailed = response.headers.get('X-Stebe-Build-Status') === 'failed-layout'
-    return decodeApplicationScreenGraph(await response.arrayBuffer())
-  }
-  let graph = await readGraph()
-  if (!graph && !basePath && !live) {
+  let loaded = await readGraphAt(root, signal)
+  if (!loaded?.graph && !basePath && !live) {
     root = directory('./artifacts')
-    graph = await readGraph()
+    loaded = await readGraphAt(root, signal)
     live = true
   }
+  const graph = loaded?.graph
+  const layoutFailed = loaded?.layoutFailed || false
   if (!graph?.screenSites.length) throw Error('No compiled screen graph found.')
-  const asset = (path, relativeTo = root) => {
-    if (!path) return ''
-    const url = new URL(path, relativeTo)
-    if (!url.href.startsWith(root.href)) throw Error('Asset outside application bundle')
-    if (graph.buildId) url.searchParams.set('b', graph.buildId)
-    return url.href
-  }
+  const asset = makeAsset(graph, root)
   const appearances = new Set(graph.renderedFragments.map(f => f.appearance))
   const appearance = graph.lockedAppearance ||
     (appearances.has(preference) ? preference : appearances.has('light') ? 'light' : [...appearances][0])
@@ -185,6 +202,74 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
     measurements, layoutFailed, errorCount: outdated ? 0 : audit?.errorCount || 0,
     auditError: outdated ? 'Audit is from a different build.' : !audit ? 'Layout audit unavailable.' : '',
   }
+}
+
+// Patch only the screens whose content hash changed, keeping camera and selection state in the app.
+export async function patchBundle(model, basePath, changedScreens, signal) {
+  if (!model?.graph) return null
+  const root = directory(basePath || (model.live ? './artifacts' : '.'))
+  const loaded = await readGraphAt(root, signal)
+  const graph = loaded?.graph
+  if (!graph?.screenSites?.length) return null
+  const asset = makeAsset(graph, root)
+  const changed = new Set(changedScreens || [])
+  const nextFragments = new Map(graph.renderedFragments.map(f => [screenKey(f), f]))
+  const oldFragments = new Map((model.graph.renderedFragments || []).map(f => [screenKey(f), f]))
+  const sites = new Map(graph.screenSites.map(s => [s.screenSiteId, s]))
+  const updated = []
+  for (const screen of model.screens) {
+    const key = screenKey(screen.ref)
+    const nextRef = nextFragments.get(key)
+    if (!nextRef) continue
+    const oldRef = oldFragments.get(key) || screen.ref
+    const imageChanged = (nextRef.contentHash || '') !== (oldRef?.contentHash || '') ||
+      nextRef.referencePngPath !== oldRef?.referencePngPath ||
+      nextRef.thumbnailPngPath !== oldRef?.thumbnailPngPath
+    const boxChanged = nextRef.elementBoxesJsonPath !== oldRef?.elementBoxesJsonPath ||
+      nextRef.elementBoxesPbPath !== oldRef?.elementBoxesPbPath
+    screen.ref = nextRef
+    const site = sites.get(nextRef.screenSiteId)
+    if (site) screen.site = site
+    screen.image = asset(nextRef.referencePngPath)
+    screen.thumbnail = asset(nextRef.thumbnailPngPath)
+    const boxPath = nextRef.elementBoxesJsonPath || nextRef.elementBoxesPbPath
+    screen.asset = path => asset(path, path.includes('/') ? root : (boxPath ? asset(boxPath) : root))
+    if (changed.has(nextRef.screenSiteId) || imageChanged || boxChanged) updated.push(screen)
+  }
+  for (const screen of updated) {
+    const { ref, device } = screen
+    if (ref.elementBoxesJsonPath) {
+      const boxes = await measurementJson(asset(ref.elementBoxesJsonPath), signal)
+      if (boxes && (ref.screenSiteId ? matchesRecord(ref, boxes) : boxes.appearance === ref.appearance)) screen.boxes = boxes
+    } else if (ref.elementBoxesPbPath) {
+      const boxes = await measurement(asset(ref.elementBoxesPbPath), decodeRenderedScreenElementBoxes, signal)
+      if (boxes && (ref.screenSiteId ? matchesRecord(ref, boxes) : boxes.appearance === ref.appearance)) screen.boxes = boxes
+    }
+    screen.width = screen.boxes?.logicalWidthPt || device?.logicalWidthPt || screen.width || 402
+    screen.height = screen.boxes?.logicalHeightPt || device?.logicalHeightPt || screen.height || 874
+    screen.scrolls = screen.boxes?.scrollRegions?.filter(r => r.viewportFramePt && r.maxOffsetYPt > 0 &&
+      (r.fullContentPngPath || r.offsetFrames?.some(f => f.framePngPath))) || []
+  }
+  model.graph = graph
+  model.layoutFailed = loaded?.layoutFailed || false
+  const audit = graph.layoutAuditJsonPath
+    ? await measurementJson(asset(graph.layoutAuditJsonPath), signal)
+    : await measurement(asset(graph.layoutAuditPbPath || 'layout_audit.pb'), decodeLayoutAuditReport, signal)
+  const outdated = audit?.buildId && graph.buildId && audit.buildId !== graph.buildId
+  const measurements = new Map()
+  for (const screen of model.screens) screen.audit = undefined
+  if (audit && !outdated) {
+    for (const record of audit.screens) {
+      if (record.appearance !== model.appearance) continue
+      measurements.set(JSON.stringify([record.screenSiteId, record.stateId]), record)
+      const targets = model.screens.filter(s => matchesRecord(record, s.ref))
+      if (targets.length === 1) targets[0].audit = record
+    }
+  }
+  model.measurements = measurements
+  model.errorCount = outdated ? 0 : audit?.errorCount || 0
+  model.auditError = outdated ? 'Audit is from a different build.' : !audit ? 'Layout audit unavailable.' : ''
+  return { updated, graph }
 }
 
 // A journey is an ordered list of transitions, including returns and self-loops.

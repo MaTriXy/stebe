@@ -1,5 +1,6 @@
-/// Pure-Blood native Mac Catalyst storyboard capture, Mach-O retagging, and content-addressed caching.
-/// Replaces all bash/Python storyboard helper scripts with zero non-Blood tooling.
+/// Pure-Blood native Mac Catalyst storyboard capture, Mach-O retagging, incremental host build,
+/// warm resident daemon client, and content-addressed caching.
+/// Zero non-Blood helper tooling.
 namespace stebe.driver
 
 fn read_u32_le(data: [u8], off: u64) -> u32 {
@@ -35,7 +36,7 @@ fn blake3_hex_prefix(mut hasher: std.hash.Blake3, chars: u64) -> str {
 }
 
 fn hash_file_list(tag: str, paths: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let h = std.hash.Blake3.derive_key("stebe.storyboard.cache.v4")
+    let h = std.hash.Blake3.derive_key("stebe.storyboard.cache.v6")
     h.update(tag)
     for p in paths {
         h.update(p)
@@ -126,18 +127,246 @@ fn copy_dir_contents(src_dir: str, dst_dir: str) -> bool needs { std.sys.Fs } fa
     true
 }
 
+@derive(std.Json)
+priv struct DaemonEndpointJson {
+    host_hash: str
+    pid: u64
+    port: u16
+    token: str
+}
+
+@derive(std.Json)
+priv struct DaemonRenderRequestJson {
+    token: str
+    output_dir: str
+    copy_catalog_path: Option<str>
+    token_catalog_path: Option<str>
+    only_screens: Option<Vec<str>>
+    appearances: Option<Vec<str>>
+    device: Option<str>
+    dynamic_type: Option<str>
+    shutdown: bool
+}
+
+@derive(std.Json)
+priv struct DaemonRenderResponseJson {
+    ok: bool
+    rendered: u64 = 0u64
+    elapsed_ms: u64 = 0u64
+    error: Option<str> = .None
+}
+
+fn parse_appearances_opt(raw: str) -> Option<Vec<str>> {
+    if raw.trim().is_empty() { return .None }
+    let parts = std.text.split(raw, ",")
+    let out: Vec<str> = []
+    for p in parts {
+        let t = p.trim().lower()
+        if !t.is_empty() { out.push(t) }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+fn try_daemon_render(
+    endpoint_path: str,
+    expected_host_hash: str,
+    renders_dir: str,
+    copy_cat_path: Option<str>,
+    token_cat_path: Option<str>,
+    only_screens: Vec<str>,
+    app_env: str,
+    dev_env: str,
+    dt_env: str,
+) -> bool needs { std.sys.Fs, std.sys.Net } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(endpoint_path)
+    let text = match text_opt {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let ep_opt: Option<DaemonEndpointJson> = try std.json.decode<DaemonEndpointJson>(text)
+    let ep = match ep_opt {
+        .Some(e) => e,
+        .None => return false,
+    }
+    if ep.host_hash != expected_host_hash || ep.port == 0u16 || ep.token.is_empty() {
+        return false
+    }
+    let fd_opt: Option<std.os.Fd> = try std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(ep.port),
+        .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }),
+    )
+    let fd = match fd_opt {
+        .Some(f) => f,
+        .None => return false,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = DaemonRenderRequestJson {
+        token: ep.token.clone(),
+        output_dir: renders_dir.clone(),
+        copy_catalog_path: copy_cat_path.clone(),
+        token_catalog_path: token_cat_path.clone(),
+        only_screens: if only_screens.is_empty() { .None } else { .Some(only_screens.clone()) },
+        appearances: parse_appearances_opt(app_env),
+        device: if dev_env.trim().is_empty() { .None } else { .Some(dev_env.trim().clone()) },
+        dynamic_type: if dt_env.trim().is_empty() { .None } else { .Some(dt_env.trim().clone()) },
+        shutdown: false,
+    }
+    let line = "${std.json.encode(req)}\n"
+    let sent: Option<bool> = try {
+        let _ = std.sys.Net.send(fd, std.bytes.of_str(line))?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if sent.is_none() { return false }
+
+    let rx = std.bytes.Bytes.new()
+    let loops: u64 = 0u64
+    while loops < 64u64 {
+        let n_opt: Option<u64> = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
+        let n = n_opt ?? 0u64
+        if n == 0u64 { break }
+        let cur = rx.to_str() ?? ""
+        if cur.contains("\n") { break }
+        loops = loops + 1u64
+    }
+    let resp_str = (rx.to_str() ?? "").trim().clone()
+    if resp_str.is_empty() { return false }
+    let resp_opt: Option<DaemonRenderResponseJson> = try std.json.decode<DaemonRenderResponseJson>(resp_str)
+    if resp_opt is .Some(resp) {
+        return resp.ok
+    }
+    false
+}
+
+fn shutdown_daemon_if_running(endpoint_path: str) -> bool needs { std.sys.Fs, std.sys.Net } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(endpoint_path)
+    let text = match text_opt {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let ep_opt: Option<DaemonEndpointJson> = try std.json.decode<DaemonEndpointJson>(text)
+    let ep = match ep_opt {
+        .Some(e) => e,
+        .None => return false,
+    }
+    if ep.port == 0u16 || ep.token.is_empty() { return false }
+    let sent_shutdown = false
+    let fd_opt: Option<std.os.Fd> = try std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(ep.port),
+        .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }),
+    )
+    match fd_opt {
+        .Some(fd) => {
+            defer std.sys.Net.close_quiet(move fd)
+            let req = DaemonRenderRequestJson {
+                token: ep.token.clone(),
+                output_dir: "",
+                copy_catalog_path: .None,
+                token_catalog_path: .None,
+                only_screens: .None,
+                appearances: .None,
+                device: .None,
+                dynamic_type: .None,
+                shutdown: true,
+            }
+            let line = "${std.json.encode(req)}\n"
+            sent_shutdown = try {
+                let _ = std.sys.Net.send(fd, std.bytes.of_str(line))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .None => {},
+    }
+    let removed = try {
+        std.sys.Fs.remove(endpoint_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    sent_shutdown || removed
+}
+
+priv struct DaemonSpawnConfig {
+    host_bin: str
+    dylib_path: str
+    endpoint_path: str
+    host_hash: str
+}
+
+fn spawn_catalyst_daemon(config: DaemonSpawnConfig) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let ep_pre_exists: Option<bool> = try std.sys.Fs.exists(config.endpoint_path)
+    if ep_pre_exists ?? false {
+        let removed_stale = try {
+            std.sys.Fs.remove(config.endpoint_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !removed_stale { return false }
+    }
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "DYLD_INSERT_LIBRARIES=${config.dylib_path}")
+    std.sys.arg(mut cmd, config.host_bin)
+    std.sys.arg(mut cmd, "--daemon")
+    std.sys.arg(mut cmd, config.endpoint_path)
+    std.sys.arg(mut cmd, "--host-hash")
+    std.sys.arg(mut cmd, config.host_hash)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child_opt: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, opts)
+    let child = match child_opt {
+        .Some(c) => c,
+        .None => return false,
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: failed_child, .. }) => {
+            std.sys.IoChild.abort(move failed_child)
+            return false
+        },
+    }
+    let wait_i: u64 = 0u64
+    while wait_i < 80u64 {
+        let ep_now_exists: Option<bool> = try std.sys.Fs.exists(config.endpoint_path)
+        if ep_now_exists ?? false {
+            let txt: Option<str> = try std.sys.Fs.read_text(config.endpoint_path)
+            if txt is .Some(t) {
+                let parsed: Option<DaemonEndpointJson> = try std.json.decode<DaemonEndpointJson>(t)
+                if parsed is .Some(ep) && ep.host_hash == config.host_hash && ep.port > 0u16 {
+                    return true
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50i64))
+        wait_i = wait_i + 1u64
+    }
+    false
+}
+
 /// Typed capture request preventing transposed path arguments.
 pub struct StoryboardCaptureRequest {
     pub swift_dir: str
     pub storyboard_host: str
     pub out_dir: str
     pub exporter_dir: str
+    pub only_screens: Vec<str>
+    pub use_daemon: bool
 }
 
 /// Compile, cache, and run the headless Mac Catalyst storyboard capture host in pure Blood.
 pub fn run_catalyst_storyboard(
     req: StoryboardCaptureRequest,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let swift_dir = req.swift_dir
     let storyboard_host = req.storyboard_host
     let out_dir = req.out_dir
@@ -146,15 +375,17 @@ pub fn run_catalyst_storyboard(
     std.sys.Fs.make_dir_all(renders_dir)?
 
     let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let cache_root = std.path.join(tmp_root, "stebe-storyboard-cache-v4")
+    let cache_root = std.path.join(tmp_root, "stebe-storyboard-cache-v5")
     let dylib_cache = std.path.join(cache_root, "dylib")
     let core_cache = std.path.join(cache_root, "core")
     let host_cache = std.path.join(cache_root, "hosts")
     let render_cache = std.path.join(cache_root, "renders")
+    let daemon_cache = std.path.join(cache_root, "daemons")
     std.sys.Fs.make_dir_all(dylib_cache)?
     std.sys.Fs.make_dir_all(core_cache)?
     std.sys.Fs.make_dir_all(host_cache)?
     std.sys.Fs.make_dir_all(render_cache)?
+    std.sys.Fs.make_dir_all(daemon_cache)?
 
     let sdk_path = xcrun_stdout(["--sdk", "iphoneos", "--show-sdk-path"])?
     let sdk_ver = std.sys.Env.var("STEBE_IOS_SDK_VERSION") ?? ""
@@ -175,12 +406,17 @@ pub fn run_catalyst_storyboard(
     let bridge_swift = std.path.join(exporter_dir, "StebeComponentBoundsBridge.swift")
     let info_plist = std.path.join(exporter_dir, "Info.plist")
 
-    let app_inputs: Vec<str> = []
+    let swift_names: Vec<str> = []
     let swift_entries = std.sys.Fs.list(swift_dir)?
     for e in swift_entries {
         if e.name.ends_with(".swift") && e.name != "Application.swift" {
-            app_inputs.push(std.path.join(swift_dir, e.name))
+            swift_names.push(e.name.clone())
         }
+    }
+    swift_names.sort()
+    let app_inputs: Vec<str> = []
+    for name in swift_names {
+        app_inputs.push(std.path.join(swift_dir, name))
     }
     app_inputs.push(bridge_swift)
     app_inputs.push(storyboard_host.clone())
@@ -188,9 +424,9 @@ pub fn run_catalyst_storyboard(
     let host_hash_inputs = app_inputs.clone()
     host_hash_inputs.push(info_plist.clone())
 
-    let dylib_hash = hash_file_list("storyboard-dylib-v5:${sdk_ver}:", [dylib_src.clone()])?
-    let core_hash = hash_file_list("storyboard-core-v5:${sdk_ver}:", exp_files)?
-    let host_hash = hash_file_list("storyboard-host-v5:${sdk_ver}:${dylib_hash}:${core_hash}:", host_hash_inputs)?
+    let dylib_hash = hash_file_list("storyboard-dylib-v6:${sdk_ver}:", [dylib_src.clone()])?
+    let core_hash = hash_file_list("storyboard-core-v6:${sdk_ver}:", exp_files)?
+    let host_hash = hash_file_list("storyboard-host-v6:${sdk_ver}:${dylib_hash}:${core_hash}:", host_hash_inputs)?
 
     let dylib_path = std.path.join(dylib_cache, "DynamicTypeAndCoreText-${dylib_hash}.dylib")
     let core_dir = std.path.join(core_cache, core_hash)
@@ -245,7 +481,7 @@ pub fn run_catalyst_storyboard(
         if !run_checked_cmd(sc, "StebeLayerExporterCore swiftc")? { return false }
     }
 
-    // 3. Compile & cache app Swift + StebeStoryboardHost against core_obj
+    // 3. Incrementally compile & cache app Swift + StebeStoryboardHost against core_obj
     if !std.sys.Fs.exists(host_bin)? {
         let contents_dir = std.path.join(app_bundle, "Contents")
         let macos_dir = std.path.join(contents_dir, "MacOS")
@@ -255,7 +491,9 @@ pub fn run_catalyst_storyboard(
         let plist_bytes = std.sys.Fs.read(info_plist)?
         std.sys.Fs.write(std.path.join(contents_dir, "Info.plist"), plist_bytes)?
 
-        let raw_bin = std.path.join(host_dir, "StebeLayerExporterHostRaw")
+        let sb_inc_dir = std.path.join(std.path.join(out_dir, "swift-build"), "storyboard")
+        std.sys.Fs.make_dir_all(sb_inc_dir)?
+        let raw_bin = std.path.join(sb_inc_dir, "StebeLayerExporterHostRaw")
         let hs = std.sys.command("/usr/bin/xcrun")
         for a in [
             "--sdk", "iphoneos", "swiftc",
@@ -270,6 +508,13 @@ pub fn run_catalyst_storyboard(
             "-Xlinker", "-stack_size", "-Xlinker", "0x2000000",
             "-module-name", "StebeStoryboardHost",
         ] { std.sys.arg(mut hs, a) }
+        if stebe.swift.write_swift_output_file_map(sb_inc_dir, app_inputs, true) is .Some(ofm_path) {
+            std.sys.arg(mut hs, "-incremental")
+            std.sys.arg(mut hs, "-enable-batch-mode")
+            std.sys.arg(mut hs, "-enable-incremental-file-hashing")
+            std.sys.arg(mut hs, "-output-file-map")
+            std.sys.arg(mut hs, ofm_path)
+        }
         for ai in app_inputs { std.sys.arg(mut hs, ai) }
         std.sys.arg(mut hs, core_obj)
         std.sys.arg(mut hs, "-o")
@@ -287,39 +532,91 @@ pub fn run_catalyst_storyboard(
         if !run_checked_cmd(cs, "codesign StebeStoryboardHost.app")? { return false }
     }
 
-    // 4. Content-addressed render cache (incorporates copy_catalog.json so Tier 0 copy edits reuse compiled host_bin!)
+    // 4. Content-addressed full-render cache (incorporates BOTH copy_catalog.json and design_tokens.json!)
     let dev_env = std.sys.Env.var("STEBE_STORYBOARD_DEVICE") ?? ""
     let app_env = std.sys.Env.var("STEBE_STORYBOARD_APPEARANCES") ?? ""
     let dt_env = std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
     let no_cache = (std.sys.Env.var("STEBE_NO_RENDER_CACHE") ?? "0") == "1"
     let copy_cat_path = std.path.join(req.out_dir, "copy_catalog.json")
-    let copy_cat_hash = if std.sys.Fs.exists(copy_cat_path)? {
+    let has_copy_cat = std.sys.Fs.exists(copy_cat_path)?
+    let copy_cat_hash = if has_copy_cat {
         let ch = std.hash.Blake3.derive_key("stebe.copy.catalog.v1")
         ch.update(std.sys.Fs.read(copy_cat_path)?)
         blake3_hex_prefix(mut ch, 16u64)
     } else {
         ""
     }
-    let rh = std.hash.Blake3.derive_key("stebe.storyboard.renders.v5")
-    rh.update("${host_hash}:${copy_cat_hash}:${dev_env}:${app_env}:${dt_env}")
+    let token_cat_path = std.path.join(req.out_dir, "design_tokens.json")
+    let has_token_cat = std.sys.Fs.exists(token_cat_path)?
+    let token_cat_hash = if has_token_cat {
+        let th = std.hash.Blake3.derive_key("stebe.token.catalog.v1")
+        th.update(std.sys.Fs.read(token_cat_path)?)
+        blake3_hex_prefix(mut th, 16u64)
+    } else {
+        ""
+    }
+    let manifest_exists = std.sys.Fs.exists(std.path.join(renders_dir, "render_manifest.json"))?
+    let effective_only_screens: Vec<str> = if manifest_exists { req.only_screens.clone() } else { [] }
+
+    let rh = std.hash.Blake3.derive_key("stebe.storyboard.renders.v6")
+    rh.update("${host_hash}:${copy_cat_hash}:${token_cat_hash}:${dev_env}:${app_env}:${dt_env}")
     let render_key = blake3_hex_prefix(mut rh, 24u64)
     let cached_renders = std.path.join(render_cache, render_key)
     let complete_marker = std.path.join(cached_renders, ".complete")
-    if !no_cache && std.sys.Fs.exists(complete_marker)? && std.sys.Fs.exists(std.path.join(cached_renders, "render_manifest.json"))? {
+    if !no_cache && effective_only_screens.is_empty() && std.sys.Fs.exists(complete_marker)? && std.sys.Fs.exists(std.path.join(cached_renders, "render_manifest.json"))? {
         return copy_dir_contents(cached_renders, renders_dir)?
     }
 
-    // 5. Run headless Mac Catalyst storyboard host directly
-    let run = std.sys.command("/usr/bin/env")
-    std.sys.arg(mut run, "STEBE_EXPORT_OUTPUT_DIR=${renders_dir}")
-    if std.sys.Fs.exists(copy_cat_path)? {
-        std.sys.arg(mut run, "STEBE_COPY_CATALOG_PATH=${copy_cat_path}")
+    // 5. Try warm resident Catalyst daemon first (avoids ~0.7s Catalyst boot on Tier 0 & incremental edits!)
+    let use_daemon = req.use_daemon && (std.sys.Env.var("STEBE_NO_DAEMON") ?? "0") != "1"
+    let copy_opt: Option<str> = if has_copy_cat { .Some(copy_cat_path.clone()) } else { .None }
+    let token_opt: Option<str> = if has_token_cat { .Some(token_cat_path.clone()) } else { .None }
+    let rendered_via_daemon = false
+    if use_daemon {
+        let endpoint_path = std.path.join(daemon_cache, "${host_hash}.json")
+        let last_ep_marker = std.path.join(out_dir, ".stebe_daemon_endpoint")
+        let prev_ep_opt: Option<str> = try std.sys.Fs.read_text(last_ep_marker)
+        if prev_ep_opt is .Some(prev_ep) {
+            let trimmed_prev = prev_ep.trim().clone()
+            if !trimmed_prev.is_empty() && trimmed_prev != endpoint_path {
+                let _ = shutdown_daemon_if_running(trimmed_prev)
+            }
+        }
+        if try_daemon_render(endpoint_path, host_hash, renders_dir, copy_opt, token_opt, effective_only_screens, app_env, dev_env, dt_env) {
+            rendered_via_daemon = true
+            let _ = stebe.swift.write_if_changed_text(last_ep_marker, endpoint_path)?
+        } else if spawn_catalyst_daemon(DaemonSpawnConfig {
+            host_bin: host_bin.clone(),
+            dylib_path: dylib_path.clone(),
+            endpoint_path: endpoint_path.clone(),
+            host_hash: host_hash.clone(),
+        }) {
+            if try_daemon_render(endpoint_path, host_hash, renders_dir, copy_opt, token_opt, effective_only_screens, app_env, dev_env, dt_env) {
+                rendered_via_daemon = true
+                let _ = stebe.swift.write_if_changed_text(last_ep_marker, endpoint_path)?
+            }
+        }
     }
-    std.sys.arg(mut run, "DYLD_INSERT_LIBRARIES=${dylib_path}")
-    std.sys.arg(mut run, host_bin)
-    if !run_checked_cmd(run, "native storyboard capture")? { return false }
 
-    if !no_cache && std.sys.Fs.exists(std.path.join(renders_dir, "render_manifest.json"))? {
+    // 6. Fallback to one-shot headless Catalyst capture
+    if !rendered_via_daemon {
+        let run = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut run, "STEBE_EXPORT_OUTPUT_DIR=${renders_dir}")
+        if has_copy_cat {
+            std.sys.arg(mut run, "STEBE_COPY_CATALOG_PATH=${copy_cat_path}")
+        }
+        if has_token_cat {
+            std.sys.arg(mut run, "STEBE_TOKEN_CATALOG_PATH=${token_cat_path}")
+        }
+        if !effective_only_screens.is_empty() {
+            std.sys.arg(mut run, "STEBE_ONLY_SCREENS=${std.text.join(effective_only_screens, ",")}")
+        }
+        std.sys.arg(mut run, "DYLD_INSERT_LIBRARIES=${dylib_path}")
+        std.sys.arg(mut run, host_bin)
+        if !run_checked_cmd(run, "native storyboard capture")? { return false }
+    }
+
+    if !no_cache && effective_only_screens.is_empty() && std.sys.Fs.exists(std.path.join(renders_dir, "render_manifest.json"))? {
         if copy_dir_contents(renders_dir, cached_renders)? {
             std.sys.write_text(complete_marker, "ok")?
         }

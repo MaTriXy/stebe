@@ -14,6 +14,8 @@ pub struct RenderManifestEntry {
     pub element_boxes_json_path: str,
     @std.Json(omit_empty)
     pub reference_png_path: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub content_hash: str = "",
 }
 
 @derive(std.Json)
@@ -126,6 +128,7 @@ pub struct CanvasRenderedFragment {
     pub element_boxes_json_path: str,
     pub reference_png_path: str,
     pub thumbnail_png_path: str,
+    pub content_hash: str,
 }
 
 @derive(std.Json)
@@ -227,6 +230,15 @@ fn clean_screen_title(flow_name: str, state_name: str, view_name: Option<str>) -
     } else {
         "${base} · ${st}"
     }
+}
+
+fn versioned_render_asset(path: str, content_hash: str, build_id: str) -> str {
+    if path.is_empty() { return "" }
+    if content_hash.is_empty() {
+        return "${path}?v=${build_id}"
+    }
+    let prefix = if content_hash.len() > 12u64 { content_hash[0..12u64].clone() } else { content_hash.clone() }
+    "${path}?h=${prefix}"
 }
 
 fn canvas_loc(src: CompilerSourceLocation) -> CanvasSourceLocation {
@@ -351,6 +363,7 @@ pub fn build_canvas_bundle_graph(
             .Some(p) => if p.starts_with("renders/") { p.clone() } else { "renders/${p}" },
             .None => "",
         }
+        let versioned_png = versioned_render_asset(png, me.content_hash, build_id)
         let boxes = if me.element_boxes_json_path.starts_with("renders/") {
             me.element_boxes_json_path.clone()
         } else {
@@ -368,8 +381,9 @@ pub fn build_canvas_bundle_graph(
             dynamic_type_size: if me.dynamic_type_size.is_empty() { "large" } else { me.dynamic_type_size.clone() },
             scenario_id: scen,
             element_boxes_json_path: boxes,
-            reference_png_path: png.clone(),
-            thumbnail_png_path: png,
+            reference_png_path: versioned_png.clone(),
+            thumbnail_png_path: versioned_png,
+            content_hash: me.content_hash.clone(),
         })
     }
     if scenarios.is_empty() { scenarios.push("preview") }

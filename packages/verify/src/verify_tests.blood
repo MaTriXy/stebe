@@ -711,4 +711,54 @@ test "pushed read-only screenflow uses native iOS back button unless back button
     let (v_hid, s_hid) = verify_program(c_hid.program)
     assert s_hid.contains_code(stebe.core.DiagnosticCode.DeadlockState)
     for v in move v_hid { v.release() }
+
+    // Hiding the back button inside a reusable child view must also be caught
+    let child_hidden = std.text.join([
+        "module ChildBackHidden;",
+        "export copydeck C { open = \"Open\"; detail = \"Read Only\"; }",
+        "export struct ChromeChild: View {",
+        "    var body: some View { Text(C.detail).navigationBarBackButtonHidden(true) }",
+        "}",
+        "export struct ListView: View {",
+        "    emits { Open; }",
+        "    var body: some View { Button(C.open, action: emit Open) }",
+        "}",
+        "export struct DetailView: View {",
+        "    var body: some View { ChromeChild() }",
+        "}",
+        "export screenflow DetailFlow() {",
+        "    initial state viewing;",
+        "    at viewing { show DetailView() {} }",
+        "}",
+        "export screenflow ListFlow() {",
+        "    initial state ready;",
+        "    at ready { show ListView() { Open -> push DetailFlow(); } }",
+        "}",
+        "",
+    ], "\n")
+    let c_ch = stebe.core.compile_program([stebe.core.SourceFileInput { path: "ChildBackHidden.stebe", source: child_hidden }])
+    let (v_ch, s_ch) = verify_program(c_ch.program)
+    assert s_ch.contains_code(stebe.core.DiagnosticCode.DeadlockState)
+    for v in move v_ch { v.release() }
+
+    // Inter-flow push cycle via Call -> Ok -> push must also be caught
+    let call_cycle = std.text.join([
+        "module CallPushCycle;",
+        "export copydeck C { go = \"Go\"; }",
+        "export datastore CycleStore { command check(); }",
+        "export struct V: View { emits { Go; } var body: some View { Button(C.go, action: emit Go) } }",
+        "export screenflow FlowA() needs { CycleStore } {",
+        "    initial state a;",
+        "    at a { show V() { Go -> call CycleStore.check() { Ok -> push FlowB(); }; } }",
+        "}",
+        "export screenflow FlowB() needs { CycleStore } {",
+        "    initial state b;",
+        "    at b { show V() { Go -> call CycleStore.check() { Ok -> push FlowA(); }; } }",
+        "}",
+        "",
+    ], "\n")
+    let c_cc = stebe.core.compile_program([stebe.core.SourceFileInput { path: "CallPushCycle.stebe", source: call_cycle }])
+    let (v_cc, s_cc) = verify_program(c_cc.program)
+    assert s_cc.contains_code(stebe.core.DiagnosticCode.NavigationCycle)
+    for v in move v_cc { v.release() }
 }

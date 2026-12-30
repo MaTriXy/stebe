@@ -948,6 +948,108 @@ test "if let pile.first, withAnimation in onEnded, refreshable, combined transit
     assert out_date.diagnostics.contains_code(DiagnosticCode.ViewSideEffectForbidden)
 }
 
+test "semantic digest tracks all semantic fields and dirty screen planner computes exact transitive closure" {
+    let base = std.text.join([
+        "module DirtyDemo;",
+        "export designsystem DDesign {",
+        "    color accent #0055CC #66AAFF;",
+        "    space gutter 16;",
+        "}",
+        "export viewstyle AccentTitle {",
+        "    color: accent;",
+        "}",
+        "export copydeck DCopy {",
+        "    homeTitle = \"Home\";",
+        "    detailTitle = \"Details\";",
+        "    open = \"Open\";",
+        "}",
+        "export struct BadgeView: View {",
+        "    var body: some View {",
+        "        Text(DCopy.detailTitle)",
+        "            .viewstyle(AccentTitle)",
+        "            .padding(DDesign.gutter)",
+        "    }",
+        "}",
+        "export struct HomeView: View {",
+        "    emits { Open; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Text(DCopy.homeTitle)",
+        "            Button(DCopy.open, action: emit Open)",
+        "        }",
+        "    }",
+        "}",
+        "export struct DetailView: View {",
+        "    var body: some View {",
+        "        BadgeView()",
+        "    }",
+        "}",
+        "export screenflow DetailFlow() {",
+        "    initial state viewing;",
+        "    at viewing { show DetailView() {} }",
+        "}",
+        "export screenflow HomeFlow() {",
+        "    initial state ready;",
+        "    at ready { show HomeView() { Open -> push DetailFlow(); } }",
+        "}",
+        "export guarantee HomeContracts {",
+        "    at HomeFlow.ready offers HomeView.Open direct;",
+        "}",
+        "",
+    ], "\n")
+    let c0 = compile_program([SourceFileInput { path: "DirtyDemo.stebe", source: base.clone() }])
+    assert !c0.diagnostics.has_errors()
+    let snap0 = compute_decl_digest_snapshot(c0.program)
+
+    // 1. No-op recompile produces NoOp tier and 0 dirty screens
+    let p_noop = compute_dirty_screens(snap0, c0.program)
+    assert p_noop.edit_tier == EditTier.NoOp
+    assert !p_noop.all_screens_dirty
+    assert p_noop.dirty_screen_sites.is_empty()
+
+    // 2. Editing a copy key used only inside child BadgeView dirties ONLY DetailFlow.viewing (DataCatalogOnly)
+    let c_copy = compile_program([SourceFileInput {
+        path: "DirtyDemo.stebe",
+        source: base.replace("detailTitle = \"Details\";", "detailTitle = \"Summary\";"),
+    }])
+    assert c_copy.program.semantic_digest.to_hex() != c0.program.semantic_digest.to_hex()
+    let p_copy = compute_dirty_screens(snap0, c_copy.program)
+    assert p_copy.edit_tier == EditTier.DataCatalogOnly
+    assert !p_copy.all_screens_dirty
+    assert p_copy.dirty_screen_sites.len() == 1u64
+    assert p_copy.dirty_screen_sites[0] == "DetailFlow.viewing"
+
+    // 3. Editing a numeric space token changes semantic_digest and dirties ONLY DetailFlow.viewing (DataCatalogOnly)
+    let c_tok = compile_program([SourceFileInput {
+        path: "DirtyDemo.stebe",
+        source: base.replace("space gutter 16;", "space gutter 20;"),
+    }])
+    assert c_tok.program.semantic_digest.to_hex() != c0.program.semantic_digest.to_hex()
+    let p_tok = compute_dirty_screens(snap0, c_tok.program)
+    assert p_tok.edit_tier == EditTier.DataCatalogOnly
+    assert !p_tok.all_screens_dirty
+    assert p_tok.dirty_screen_sites.len() == 1u64
+    assert p_tok.dirty_screen_sites[0] == "DetailFlow.viewing"
+
+    // 4. Editing HomeView body dirties ONLY HomeFlow.ready (ViewBodyOnly)
+    let c_view = compile_program([SourceFileInput {
+        path: "DirtyDemo.stebe",
+        source: base.replace("Text(DCopy.homeTitle)", "Text(DCopy.homeTitle)\n            Spacer()"),
+    }])
+    let p_view = compute_dirty_screens(snap0, c_view.program)
+    assert p_view.edit_tier == EditTier.ViewBodyOnly
+    assert !p_view.all_screens_dirty
+    assert p_view.dirty_screen_sites.len() == 1u64
+    assert p_view.dirty_screen_sites[0] == "HomeFlow.ready"
+
+    // 5. Editing a guarantee changes semantic_digest
+    let c_g = compile_program([SourceFileInput {
+        path: "DirtyDemo.stebe",
+        source: base.replace("offers HomeView.Open direct;", "offers HomeView.Open menu;"),
+    }])
+    assert c_g.program.semantic_digest.to_hex() != c0.program.semantic_digest.to_hex()
+}
+
 /// Benchmark pure compilation of the canonical FieldTasks module.
 pub fn bench_compile_field_tasks(mut b: std.perf.Bencher) -> u64 {
     let src = sample_valid_source()

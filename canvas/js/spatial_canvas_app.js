@@ -1,6 +1,6 @@
 import { locationState, restore } from './navigation.js'
 import { $, button, count, escape, icon, mobile } from './ui.js'
-import { discoverApps, journeys, loadBundle } from './bundle.js'
+import { discoverApps, journeys, loadBundle, patchBundle } from './bundle.js'
 import { storyboard } from './storyboard.js'
 import { context, outlineRows, renderAppHeader } from './overview.js'
 import { gallery, indexInspections, redline } from './inspection.js'
@@ -16,6 +16,7 @@ const app = $('#app'), panel = $('#panel'), outline = $('#outline'), notice = $(
 const profile = $('#profile')
 const query = new URLSearchParams(location.search)
 let catalog, model, pending, events, live
+let changesRev = 0, changesTimer = null, changesBusy = false
 let railOpen = true, preference = query.get('theme') || 'light'
 const initial = () => ({mode:'', expanded:new Set(), focus:null, journey:null, step:0, selected:null, component:null, sheet:''})
 let state = initial(), previous
@@ -81,7 +82,62 @@ function watch() {
   })
 }
 
-async function load(params = new URLSearchParams(location.search)) {
+async function syncRevision() {
+  try {
+    const response = await fetch(`./api/changes?since=${Number.MAX_SAFE_INTEGER}`, { cache: 'no-store' })
+    if (!response.ok) return
+    const data = await response.json()
+    if (typeof data.rev === 'number') changesRev = data.rev
+  } catch {}
+}
+
+async function applyScreenPatch(changedScreens) {
+  if (!model) return
+  const basePath = model.basePath || catalog?.apps.find(a => a.id === app.value)?.basePath || ''
+  const result = await patchBundle(model, basePath, changedScreens, new AbortController().signal)
+  if (!result) return
+  const cam = camera()
+  model.journeys = journeys(model)
+  indexInspections(model)
+  if (state.journey) state.journey = model.journeys.find(j => j.id === state.journey.id) || null
+  if (state.component) state.component = model.components.find(c => c.name === state.component.name) || model.components[0] || null
+  if (state.selected) state.selected = model.issues.find(i => i.number === state.selected.number) || null
+  showBuildStatus()
+  draw(cam)
+}
+
+async function reloadPreservingCamera() {
+  if (!model) return
+  const cam = camera()
+  const saved = {...state, expanded: new Set(state.expanded)}
+  await load(new URLSearchParams(location.search), { camera: cam, state: saved })
+}
+
+async function pollChanges() {
+  if (!model || changesBusy || document.visibilityState !== 'visible') return
+  if (!(catalog?.live || model?.live)) return
+  changesBusy = true
+  try {
+    const response = await fetch(`./api/changes?since=${changesRev}`, { cache: 'no-store' })
+    if (!response.ok) return
+    const data = await response.json()
+    if (typeof data.rev === 'number') changesRev = data.rev
+    if (data.full_reload) await reloadPreservingCamera()
+    else if (data.changed_screens?.length) await applyScreenPatch(data.changed_screens)
+  } catch (error) {
+    console.warn(error)
+  } finally {
+    changesBusy = false
+  }
+}
+
+function startPolling() {
+  if (changesTimer) return
+  changesTimer = setInterval(() => { if (document.visibilityState === 'visible') pollChanges() }, 1500)
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollChanges() })
+}
+
+async function load(params = new URLSearchParams(location.search), options = {}) {
   pending?.abort()
   const controller = pending = new AbortController()
   const entry = catalog?.apps.find(a => a.id === app.value)
@@ -94,6 +150,7 @@ async function load(params = new URLSearchParams(location.search)) {
     if (controller.signal.aborted) return
     if (selected && next.graph.buildId !== selected.buildId) throw Error('Profile changed. Reload the preview.')
     next.profile = selected
+    next.basePath = selected?.basePath || entry?.basePath || ''
     next.tree = storyboard(next)
     next.order = next.tree.order
     next.journeys = journeys(next)
@@ -112,9 +169,28 @@ async function load(params = new URLSearchParams(location.search)) {
     renderAppHeader(model, entry)
     showBuildStatus()
     notice.hidden = true
-    state = initial()
-    restore(params,model,state,focusInspection)
-    draw()
+    if (options.state) {
+      state = options.state
+      const focusSite = state.focus?.site?.screenSiteId
+      const focusState = state.focus?.ref?.stateId
+      if (focusSite) {
+        state.focus = model.screens.find(s => s.site.screenSiteId === focusSite && (!focusState || s.ref.stateId === focusState)) ||
+          model.screens.find(s => s.site.screenSiteId === focusSite) || null
+      }
+      if (state.branch) state.branch = model.screens.find(s => s.site.screenSiteId === state.branch.site.screenSiteId) || null
+      if (state.region) state.region = model.screens.find(s => s.site.screenSiteId === state.region.site.screenSiteId) || null
+      if (state.journey) state.journey = model.journeys.find(j => j.id === state.journey.id) || null
+      if (state.component) state.component = model.components.find(c => c.name === state.component.name) || null
+      if (state.selected) state.selected = model.issues.find(i => i.number === state.selected.number) || null
+      const expandedSites = new Set([...options.state.expanded].map(s => s?.site?.screenSiteId).filter(Boolean))
+      state.expanded = new Set(model.screens.filter(s => expandedSites.has(s.site?.screenSiteId)))
+    } else {
+      state = initial()
+      restore(params,model,state,focusInspection)
+    }
+    draw(options.camera)
+    await syncRevision()
+    startPolling()
   } catch (error) {
     if (!controller.signal.aborted) fail(error)
   } finally {
@@ -180,7 +256,7 @@ function renderPanel() {
   }
 }
 
-function draw() {
+function draw(cam) {
   if (!model) return
   $('#tree').setAttribute('aria-pressed',!state.mode && !state.journey)
   $('#audit').setAttribute('aria-pressed',state.mode==='redline')
@@ -203,7 +279,7 @@ function draw() {
   renderOutline()
   renderPanel()
   context(model,state)
-  drawCanvas(model,state,review)
+  drawCanvas(model,cam ? {...state, camera: cam} : state,review)
   prepareFrames()
   state.camera = null
   observePreviews()

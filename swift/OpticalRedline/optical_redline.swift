@@ -11,9 +11,11 @@
 //   - Visual redline overlay PNG (layout.png)
 //   - Structured Protobuf-compatible JSON report (--report-json -> layout_audit.pb via stebe.v1.LayoutAuditReport)
 //
-// Usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>] [--expected-screens <path>]
+// Usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>] [--expected-screens <path>] [--expected-appearances <csv>] [--cache-file <path>] [--no-contact-sheet]
 
 import AppKit
+import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -106,6 +108,23 @@ struct ScreenBoxes: Decodable {
     let observed_text_count: UInt32?
 }
 
+struct FlexibleManifestString: Decodable {
+    let value: String
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let string = try? container.decode(String.self) {
+            value = string
+        } else if let int = try? container.decode(Int.self) {
+            value = String(int)
+        } else if let double = try? container.decode(Double.self) {
+            value = String(double)
+        } else {
+            value = ""
+        }
+    }
+}
+
 struct ManifestEntry: Decodable {
     let screen_site_id: String
     let state_id: String?
@@ -115,9 +134,12 @@ struct ManifestEntry: Decodable {
     let scenario_id: String?
     let element_boxes_json_path: String
     let reference_png_path: String?
+    let capture_schema_version: FlexibleManifestString?
+    let content_hash: String?
+    let element_boxes_sha256: String?
 }
 
-struct ExpectedScreenSpec: Decodable {
+struct ExpectedScreenSpec: Codable {
     let screen_site_id: String
     let state_id: String?
     let expected_text_count: UInt32?
@@ -183,14 +205,14 @@ struct LayoutAuditReportJSON: Encodable {
 
 // MARK: - Internal Audit Models
 
-enum CoverageStatus: String {
+enum CoverageStatus: String, Codable {
     case complete = "MEASUREMENT_COVERAGE_STATUS_COMPLETE"
     case incomplete = "MEASUREMENT_COVERAGE_STATUS_INCOMPLETE"
     case blind = "MEASUREMENT_COVERAGE_STATUS_BLIND"
 }
 
-struct OpticalFinding {
-    enum Severity: String {
+struct OpticalFinding: Codable {
+    enum Severity: String, Codable {
         case error = "ERROR"
         case warn = "WARN"
 
@@ -216,7 +238,7 @@ struct OpticalFinding {
     var humanLabel = ""
 }
 
-struct Rail {
+struct Rail: Codable {
     let x: Double
     let count: Int
     let minY: Double
@@ -224,7 +246,7 @@ struct Rail {
     let memberNodeIds: [String]
 }
 
-struct ScreenAudit {
+struct ScreenAudit: Codable {
     let screenId: String
     let screenSiteId: String
     let stateId: String
@@ -236,7 +258,7 @@ struct ScreenAudit {
     let subtitleLine: String
     let widthPt: Double
     let heightPt: Double
-    let pngPath: URL
+    var pngPath: URL
     let coverageStatus: CoverageStatus
     let coverageNote: String
     let scrollableClearedCount: Int
@@ -483,9 +505,15 @@ private struct TextContrast {
     }
 }
 
-func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScreenSpec? = nil) throws -> ScreenAudit {
-    let boxData = try Data(contentsOf: baseDir.appendingPathComponent(entry.element_boxes_json_path))
-    let screen = try JSONDecoder().decode(ScreenBoxes.self, from: boxData)
+func auditScreen(
+    _ entry: ManifestEntry,
+    baseDir: URL,
+    expectedSpec: ExpectedScreenSpec? = nil,
+    prefetchedBoxData: Data? = nil,
+    prefetchedScreen: ScreenBoxes? = nil
+) throws -> ScreenAudit {
+    let boxData = try prefetchedBoxData ?? Data(contentsOf: baseDir.appendingPathComponent(entry.element_boxes_json_path))
+    let screen = try prefetchedScreen ?? JSONDecoder().decode(ScreenBoxes.self, from: boxData)
     let W = screen.logical_width_pt
     let H = screen.logical_height_pt
     var findings: [OpticalFinding] = []
@@ -924,12 +952,15 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         }
     }
 
-    if let file = entry.reference_png_path,
+    let contrastCandidates = textBoxes.filter { label in
+        label.step == 0 && label.design_token_names?.isEmpty == false
+            && (label.swift_component_name == "CGDrawingLayer" || label.swift_component_name == "_UILabelLayer")
+    }
+    if !contrastCandidates.isEmpty, let file = entry.reference_png_path,
        let pixels = TextContrast(baseDir.appendingPathComponent(file), width: W, height: H) {
-        for label in textBoxes where label.step == 0 && label.design_token_names?.isEmpty == false {
+        for label in contrastCandidates {
             // Accessibility frames and SwiftUI layout anchors describe
             // control or proposal bounds. Only measure painted layers.
-            guard label.swift_component_name == "CGDrawingLayer" || label.swift_component_name == "_UILabelLayer" else { continue }
             // The first viewport cannot measure the unobscured colour
             // of a row under a floating bar, or a native input's placeholder.
             if let parent = elementById[label.parent_node_id ?? ""], label.copy_key?.isEmpty == false,
@@ -955,28 +986,31 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
     // A lazy stack can publish all of its anchors and still paint a blank
     // screen. Inspect the delivered scroll pixels in content coordinates.
     // A pinned header has a separate image and never travels with the list.
-    for region in scrollRegions {
-        guard let file = region.full_content_png_path, !file.isEmpty,
-              let offsets = region.offset_frames, let extent = region.max_offset_y_pt,
-              let pixels = TextContrast(baseDir.appendingPathComponent(file), width: W, height: H + extent)
-        else { continue }
-        for label in textBoxes where label.step > 0 && label.swift_component_name == "SwiftUI.Text" {
-            guard let frame = offsets.first(where: { $0.step_index == label.step }),
-                  let offset = frame.offset_y_pt, let owner = label.component_instance_id, !owner.isEmpty else { continue }
-            if let header = frame.pinned_instance_id, !header.isEmpty,
-               owner == header || owner.hasPrefix(header + "/") { continue }
-            let r = label.frame_pt
-            let content = RectPt(x: r.x, y: r.y + offset, width: r.width, height: r.height)
-            guard r.height >= (label.font_size_pt ?? 0), pixels.lowRange(in: content) == 1 else { continue }
-            if coverageStatus == .complete { coverageStatus = .incomplete }
-            findings.append(OpticalFinding(
-                severity: .error, code: "E_CAPTURE_BLIND", rect: r,
-                affectedNodeId: label.node_id, affectedComponentName: componentName(label),
-                detail: "\(context(label)) · no visible text pixels for “\(label.text.prefix(48))”",
-                measuredValue: "uniform luminance", expectedValue: "visible text at the measured position",
-                fix: "check that the row is mounted and its text is visible at this scroll position",
-                scrollStepIndex: label.step, humanLabel: label.text
-            ))
+    let hasScrollStepText = textBoxes.contains { $0.step > 0 && $0.swift_component_name == "SwiftUI.Text" }
+    if hasScrollStepText {
+        for region in scrollRegions {
+            guard let file = region.full_content_png_path, !file.isEmpty,
+                  let offsets = region.offset_frames, let extent = region.max_offset_y_pt,
+                  let pixels = TextContrast(baseDir.appendingPathComponent(file), width: W, height: H + extent)
+            else { continue }
+            for label in textBoxes where label.step > 0 && label.swift_component_name == "SwiftUI.Text" {
+                guard let frame = offsets.first(where: { $0.step_index == label.step }),
+                      let offset = frame.offset_y_pt, let owner = label.component_instance_id, !owner.isEmpty else { continue }
+                if let header = frame.pinned_instance_id, !header.isEmpty,
+                   owner == header || owner.hasPrefix(header + "/") { continue }
+                let r = label.frame_pt
+                let content = RectPt(x: r.x, y: r.y + offset, width: r.width, height: r.height)
+                guard r.height >= (label.font_size_pt ?? 0), pixels.lowRange(in: content) == 1 else { continue }
+                if coverageStatus == .complete { coverageStatus = .incomplete }
+                findings.append(OpticalFinding(
+                    severity: .error, code: "E_CAPTURE_BLIND", rect: r,
+                    affectedNodeId: label.node_id, affectedComponentName: componentName(label),
+                    detail: "\(context(label)) · no visible text pixels for “\(label.text.prefix(48))”",
+                    measuredValue: "uniform luminance", expectedValue: "visible text at the measured position",
+                    fix: "check that the row is mounted and its text is visible at this scroll position",
+                    scrollStepIndex: label.step, humanLabel: label.text
+                ))
+            }
         }
     }
 
@@ -1729,6 +1763,8 @@ var positionalArgs: [String] = []
 var reportJsonPath: String? = nil
 var expectedScreensPath: String? = nil
 var expectedAppearancesFlag: String? = nil
+var cacheFilePath: String? = nil
+var noContactSheet = false
 var buildId: String = ""
 
 var argIdx = 1
@@ -1747,6 +1783,12 @@ while argIdx < allArgs.count {
     } else if arg == "--expected-appearances" && argIdx + 1 < allArgs.count {
         expectedAppearancesFlag = allArgs[argIdx + 1]
         argIdx += 2
+    } else if arg == "--cache-file" && argIdx + 1 < allArgs.count {
+        cacheFilePath = allArgs[argIdx + 1]
+        argIdx += 2
+    } else if arg == "--no-contact-sheet" {
+        noContactSheet = true
+        argIdx += 1
     } else {
         positionalArgs.append(arg)
         argIdx += 1
@@ -1754,7 +1796,7 @@ while argIdx < allArgs.count {
 }
 
 guard positionalArgs.count >= 2 else {
-    fputs("usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>] [--expected-screens <path>] [--expected-appearances <csv>]\n", stderr)
+    fputs("usage: optical-redline <export_dir> <output_png> [cols] [--report-json <path>] [--build-id <id>] [--expected-screens <path>] [--expected-appearances <csv>] [--cache-file <path>] [--no-contact-sheet]\n", stderr)
     exit(2)
 }
 let exportDir = URL(fileURLWithPath: positionalArgs[0])
@@ -1804,7 +1846,45 @@ if let flagApps = expectedAppearancesFlag, !flagApps.isEmpty {
 }
 
 let manifestData = try Data(contentsOf: exportDir.appendingPathComponent("render_manifest.json"))
-let manifest = try JSONDecoder().decode([ManifestEntry].self, from: manifestData)
+
+func loadRenderManifest(_ data: Data) throws -> (entries: [ManifestEntry], captureSchemaVersion: String?) {
+    let decoder = JSONDecoder()
+    if let entries = try? decoder.decode([ManifestEntry].self, from: data) {
+        let entryVersion = entries.compactMap {
+            $0.capture_schema_version?.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.first { !$0.isEmpty }
+        return (entries, entryVersion)
+    }
+    if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        var topVersion: String? = nil
+        for key in ["capture_schema_version", "captureSchemaVersion", "schema_version"] {
+            if let string = object[key] as? String, !string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                topVersion = string.trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+            if let number = object[key] as? NSNumber {
+                topVersion = number.stringValue
+                break
+            }
+        }
+        for key in ["screens", "entries", "manifest", "renders", "render_manifest_entries"] {
+            if let rawEntries = object[key] as? [Any] {
+                let entriesData = try JSONSerialization.data(withJSONObject: rawEntries)
+                let entries = try decoder.decode([ManifestEntry].self, from: entriesData)
+                let entryVersion = entries.compactMap {
+                    $0.capture_schema_version?.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                }.first { !$0.isEmpty }
+                return (entries, topVersion ?? entryVersion)
+            }
+        }
+    }
+    let entries = try decoder.decode([ManifestEntry].self, from: data)
+    return (entries, nil)
+}
+
+let loadedManifest = try loadRenderManifest(manifestData)
+let manifest = loadedManifest.entries
+let manifestCaptureSchemaVersion = loadedManifest.captureSchemaVersion
 
 func isNonEmptyFile(_ url: URL, fm: FileManager) -> Bool {
     guard fm.fileExists(atPath: url.path),
@@ -1860,6 +1940,113 @@ func makeMissingCaptureAudit(
     )
 }
 
+let redlineVersion = "redline-v4"
+
+struct CachedRedlineScreen: Codable {
+    let redline_version: String
+    let capture_schema_version: String
+    let screen_id: String
+    let reference_png_path: String
+    let element_boxes_json_path: String
+    let content_hash: String
+    let element_boxes_sha256: String
+    let scroll_image_hashes: [String: String]
+    let expected_screens_hash: String
+    let audit: ScreenAudit
+}
+
+struct RedlineCacheFile: Codable {
+    let schema_version: UInt32
+    let redline_version: String
+    var screens: [String: CachedRedlineScreen]
+}
+
+struct ScreenCacheLookup {
+    let identity: String
+    let redlineVersion: String
+    let captureSchemaVersion: String
+    let referencePngPath: String
+    let elementBoxesJsonPath: String
+    let contentHash: String
+    let elementBoxesSHA: String
+    let scrollImageHashes: [String: String]
+    let expectedScreensHash: String
+
+    func matches(_ cached: CachedRedlineScreen) -> Bool {
+        cached.redline_version == redlineVersion
+            && cached.capture_schema_version == captureSchemaVersion
+            && cached.screen_id == identity
+            && cached.reference_png_path == referencePngPath
+            && cached.element_boxes_json_path == elementBoxesJsonPath
+            && cached.content_hash == contentHash
+            && cached.element_boxes_sha256 == elementBoxesSHA
+            && cached.scroll_image_hashes == scrollImageHashes
+            && cached.expected_screens_hash == expectedScreensHash
+    }
+}
+
+func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+func normalizedAppearance(_ value: String?) -> String {
+    let raw = (value ?? "light").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return raw.isEmpty ? "light" : raw
+}
+
+func screenIdentity(_ entry: ManifestEntry) -> String {
+    let state = (entry.state_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return [
+        entry.screen_site_id,
+        state,
+        entry.device_profile_id ?? "",
+        normalizedAppearance(entry.appearance),
+        entry.dynamic_type_size ?? "",
+        entry.scenario_id ?? ""
+    ].joined(separator: "|")
+}
+
+func scrollImageHashes(for screen: ScreenBoxes, baseDir: URL) -> [String: String] {
+    var hashes: [String: String] = [:]
+    for region in screen.scroll_regions ?? [] {
+        guard let rawPath = region.full_content_png_path?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPath.isEmpty, hashes[rawPath] == nil else { continue }
+        let url = baseDir.appendingPathComponent(rawPath)
+        if let data = try? Data(contentsOf: url) {
+            hashes[rawPath] = sha256Hex(data)
+        } else {
+            hashes[rawPath] = "missing"
+        }
+    }
+    return hashes
+}
+
+func expectedScreensHash(_ spec: ExpectedScreenSpec?) -> String {
+    guard let spec else { return "none" }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    guard let data = try? encoder.encode(spec) else { return "unencodable" }
+    return sha256Hex(data)
+}
+
+func writeRedlineCacheAtomically(_ cache: RedlineCacheFile, to url: URL) throws {
+    let fm = FileManager.default
+    let dir = url.deletingLastPathComponent()
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let data = try encoder.encode(cache)
+    let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(ProcessInfo.processInfo.processIdentifier)")
+    try data.write(to: tmp)
+    if rename(tmp.path, url.path) != 0 {
+        let code = errno
+        try? fm.removeItem(at: tmp)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
+            NSLocalizedDescriptionKey: "atomic cache rename failed: \(String(cString: strerror(code)))"
+        ])
+    }
+}
+
 var audits: [ScreenAudit] = []
 var totalErrors = 0
 var totalWarns = 0
@@ -1892,6 +2079,16 @@ func emitScreenAudit(_ a: ScreenAudit) {
     }
 }
 
+let manifestIdentities = Set(manifest.map { screenIdentity($0) })
+var nextCacheScreens: [String: CachedRedlineScreen] = [:]
+let cacheURL = cacheFilePath.map { URL(fileURLWithPath: $0) }
+if let cacheURL, let cacheData = try? Data(contentsOf: cacheURL),
+   let decodedCache = try? JSONDecoder().decode(RedlineCacheFile.self, from: cacheData),
+   decodedCache.schema_version == 1,
+   decodedCache.redline_version == redlineVersion {
+    nextCacheScreens = decodedCache.screens
+}
+
 for entry in manifest {
     let refPng = (entry.reference_png_path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let entryState = (entry.state_id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1902,8 +2099,8 @@ for entry in manifest {
     let boxesUrl = exportDir.appendingPathComponent(entry.element_boxes_json_path)
     let boxesValid = isNonEmptyFile(boxesUrl, fm: fm)
 
-    let entryApp = (entry.appearance ?? "light").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let normApp = entryApp.isEmpty ? "light" : entryApp
+    let entryApp = normalizedAppearance(entry.appearance)
+    let normApp = entryApp
     let captureKey = "\(entry.screen_site_id)|\(normApp)"
     let captureStateKey = "\(entry.screen_site_id)|\(entryState)|\(normApp)"
 
@@ -1934,7 +2131,59 @@ for entry in manifest {
         continue
     }
 
-    let a = try auditScreen(entry, baseDir: exportDir, expectedSpec: matchedSpec)
+    let identity = screenIdentity(entry)
+    var a: ScreenAudit
+    if cacheURL != nil {
+        let boxData = try Data(contentsOf: boxesUrl)
+        let boxesScreen = try JSONDecoder().decode(ScreenBoxes.self, from: boxData)
+        let entrySchema = entry.capture_schema_version?.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let captureSchema = "\(manifestCaptureSchemaVersion ?? "unversioned")|\((entrySchema?.isEmpty == false ? entrySchema! : "inherit"))"
+        let contentHash: String
+        if let manifestHash = entry.content_hash?.trimmingCharacters(in: .whitespacesAndNewlines), !manifestHash.isEmpty {
+            contentHash = manifestHash
+        } else if let pngUrl {
+            contentHash = sha256Hex(try Data(contentsOf: pngUrl))
+        } else {
+            contentHash = "missing"
+        }
+        let boxesSHA: String
+        if let manifestBoxesHash = entry.element_boxes_sha256?.trimmingCharacters(in: .whitespacesAndNewlines), !manifestBoxesHash.isEmpty {
+            boxesSHA = manifestBoxesHash
+        } else {
+            boxesSHA = sha256Hex(boxData)
+        }
+        let lookup = ScreenCacheLookup(
+            identity: identity,
+            redlineVersion: redlineVersion,
+            captureSchemaVersion: captureSchema,
+            referencePngPath: refPng,
+            elementBoxesJsonPath: entry.element_boxes_json_path,
+            contentHash: contentHash,
+            elementBoxesSHA: boxesSHA,
+            scrollImageHashes: scrollImageHashes(for: boxesScreen, baseDir: exportDir),
+            expectedScreensHash: expectedScreensHash(matchedSpec)
+        )
+        if let cached = nextCacheScreens[identity], lookup.matches(cached) {
+            a = cached.audit
+            if let pngUrl { a.pngPath = pngUrl }
+        } else {
+            a = try auditScreen(entry, baseDir: exportDir, expectedSpec: matchedSpec, prefetchedBoxData: boxData, prefetchedScreen: boxesScreen)
+            nextCacheScreens[identity] = CachedRedlineScreen(
+                redline_version: redlineVersion,
+                capture_schema_version: captureSchema,
+                screen_id: identity,
+                reference_png_path: refPng,
+                element_boxes_json_path: entry.element_boxes_json_path,
+                content_hash: contentHash,
+                element_boxes_sha256: boxesSHA,
+                scroll_image_hashes: lookup.scrollImageHashes,
+                expected_screens_hash: lookup.expectedScreensHash,
+                audit: a
+            )
+        }
+    } else {
+        a = try auditScreen(entry, baseDir: exportDir, expectedSpec: matchedSpec)
+    }
     validCapturedKeys.insert(captureKey)
     validCapturedKeys.insert(captureStateKey)
     emitScreenAudit(a)
@@ -2067,6 +2316,19 @@ func detectPostTapLayoutJumps(
     }
 }
 
+if let cacheURL {
+    var pruned: [String: CachedRedlineScreen] = [:]
+    for (identity, cached) in nextCacheScreens where manifestIdentities.contains(identity) {
+        pruned[identity] = cached
+    }
+    let cacheToWrite = RedlineCacheFile(schema_version: 1, redline_version: redlineVersion, screens: pruned)
+    do {
+        try writeRedlineCacheAtomically(cacheToWrite, to: cacheURL)
+    } catch {
+        fputs("optical-redline: warning: could not write cache \(cacheURL.path): \(error)\n", stderr)
+    }
+}
+
 detectPostTapLayoutJumps(manifest: manifest, baseDir: exportDir, audits: &audits, totalWarns: &totalWarns)
 
 if let reportJsonPath {
@@ -2077,9 +2339,14 @@ if let reportJsonPath {
     try jsonData.write(to: URL(fileURLWithPath: reportJsonPath), options: .atomic)
 }
 
-try renderRedlineSheet(audits, cols: cols, destPath: outPng)
-print("OPTICAL REDLINE COMPLETE: \(audits.count) screens (\(skippedNoPng) variants without reference PNG skipped), \(totalErrors) errors, \(totalWarns) warnings -> \(outPng)")
+let renderContactSheet = !noContactSheet && outPng != "-"
+if renderContactSheet {
+    try renderRedlineSheet(audits, cols: cols, destPath: outPng)
+}
+let outputSuffix = renderContactSheet ? outPng : "(contact sheet skipped)"
+print("OPTICAL REDLINE COMPLETE: \(audits.count) screens (\(skippedNoPng) variants without reference PNG skipped), \(totalErrors) errors, \(totalWarns) warnings -> \(outputSuffix)")
 if totalErrors > 0 {
-    fputs("error[E_OPTICAL_REDLINE]: optical audit failed with \(totalErrors) error(s) across \(audits.count) screen(s); inspect layout.txt and \(outPng)\n", stderr)
+    let artifactHint = renderContactSheet ? "inspect layout.txt and \(outPng)" : "inspect layout.txt"
+    fputs("error[E_OPTICAL_REDLINE]: optical audit failed with \(totalErrors) error(s) across \(audits.count) screen(s); \(artifactHint)\n", stderr)
     exit(1)
 }

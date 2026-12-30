@@ -1,0 +1,712 @@
+/// Compiler-owned per-declaration digest snapshots and exact transitive dirty-screen planner.
+/// Drives Tier-0 copy/token hot-reloads and dirty-only storyboard capture with zero false negatives.
+namespace stebe.core
+
+/// Closed classification of the minimal incremental rebuild tier required for a program edit.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum EditTier {
+    /// Zero semantic changes across code, copy, tokens, proto, or worlds.
+    NoOp
+    /// Only copy text/plural values or design token values changed (zero Swift recompilation required!).
+    DataCatalogOnly
+    /// Only pure View bodies changed with identical interfaces (incremental Swift compile + dirty-only capture).
+    ViewBodyOnly
+    /// Flow logic, signatures, stores, proto schemas, worlds, or added/removed screens changed.
+    Structural
+}
+
+/// Persisted per-declaration semantic digest snapshot for incremental dirty-set computation.
+@derive(std.Json)
+pub struct DeclDigestSnapshot {
+    pub schema_version: u64
+    pub full_semantic_digest: str
+    pub structural_digest: str
+    pub copy_values: Map<str, str>
+    pub token_values: Map<str, str>
+    pub view_styles: Map<str, str>
+    pub view_interfaces: Map<str, str>
+    pub view_bodies: Map<str, str>
+    pub flow_states: Map<str, str>
+    pub screen_sites: Vec<str>
+}
+
+/// Exact compiler-derived dirty-screen set for incremental rendering and optical redline.
+@derive(std.Json)
+pub struct DirtyScreenPlan {
+    pub edit_tier: EditTier
+    pub all_screens_dirty: bool
+    pub dirty_screen_sites: Vec<str>
+    pub changed_copy_keys: Vec<str>
+    pub changed_tokens: Vec<str>
+    pub changed_views: Vec<str>
+    pub changed_flow_states: Vec<str>
+}
+
+priv fn hash_copy_entry_value(e: CopyEntryDecl) -> str {
+    let b = DigestBuilder.for_domain("stebe.decl.copyval.v1")
+    b.push_str(e.key)
+    b.push_str(e.template)
+    b.push_str(e.plural_one ?? "")
+    b.push_str(e.plural_other ?? "")
+    b.finish().to_hex()
+}
+
+priv fn hash_token_entry_value(e: DesignTokenEntry) -> str {
+    let b = DigestBuilder.for_domain("stebe.decl.tokenval.v1")
+    b.push_str(e.name)
+    b.push_str("${e.category}")
+    b.push_str(e.primary_value)
+    b.push_str(e.dark_value ?? "")
+    b.push_str(e.reduced_motion ?? "")
+    if e.numeric_value is .Some(nv) { b.push_u64(1u64); b.push_str("${nv}") } else { b.push_u64(0u64) }
+    b.push_str(e.font_weight ?? "")
+    b.push_str(e.font_width ?? "")
+    b.push_str(e.font_design ?? "")
+    b.finish().to_hex()
+}
+
+priv fn hash_viewstyle_decl(vs: ViewStyleDecl) -> str {
+    let b = DigestBuilder.for_domain("stebe.decl.viewstyle.v1")
+    b.push_str(vs.name)
+    b.push_str(vs.type_token ?? "")
+    b.push_str(vs.color_token ?? "")
+    b.push_str(vs.fill_token ?? "")
+    b.push_str(vs.radius_token ?? "")
+    b.push_str(vs.min_hit_token ?? "")
+    b.finish().to_hex()
+}
+
+priv fn hash_view_interface(v: ViewDecl) -> str {
+    let b = DigestBuilder.for_domain("stebe.decl.viewiface.v1")
+    b.push_str(v.name)
+    b.push_str("${v.conformance}")
+    for tp in v.type_params { b.push_str(tp) }
+    for inp in v.inputs {
+        b.push_str(inp.name)
+        b.push_str(inp.type_name)
+        b.push_bool(inp.is_binding)
+        b.push_bool(inp.is_commit)
+        b.push_bool(inp.is_view_builder)
+    }
+    for ev in v.emits {
+        b.push_str(ev.name)
+        b.push_str(ev.payload_type ?? "")
+    }
+    b.finish().to_hex()
+}
+
+priv fn hash_view_body(v: ViewDecl) -> str {
+    let b = DigestBuilder.for_domain("stebe.decl.viewbody.v1")
+    b.push_str(v.name)
+    for ls in v.local_states {
+        b.push_str("${ls.attr}")
+        b.push_str(ls.name)
+        b.push_str(ls.type_name)
+        b.push_str(ls.default_raw)
+    }
+    for rm in v.raw_members { b.push_str(rm.raw_swift) }
+    hash_view_nodes(v.body, mut b)
+    b.finish().to_hex()
+}
+
+priv fn hash_flow_state(sf: ScreenflowDecl, st: FlowStateDecl) -> str {
+    let b = DigestBuilder.for_domain("stebe.decl.flowstate.v1")
+    b.push_str(sf.name)
+    b.push_str(st.name)
+    b.push_bool(st.is_initial)
+    b.push_bool(st.is_terminal)
+    b.push_str(st.rendered_view ?? "")
+    hash_call_args(st.rendered_view_args, mut b)
+    if st.after_ms is .Some(ms) { b.push_u64(1u64); b.push_u64(ms) } else { b.push_u64(0u64) }
+    b.push_str(st.after_target ?? "")
+    b.push_u64(st.transitions.len())
+    for tr in st.transitions {
+        b.push_str(tr.trigger_event)
+        b.push_str(tr.payload_binding ?? "")
+        b.push_bool(tr.is_user_controlled)
+        hash_transition_effect(tr.effect, mut b)
+    }
+    b.finish().to_hex()
+}
+
+/// Structural digest excluding copy values, design token values, and pure view bodies.
+/// Identical across copy-only, token-only, and pure view-body edits.
+priv fn compute_structural_digest(program: Program) -> str {
+    let b = DigestBuilder.for_domain("stebe.program.structural.v1")
+    b.push_u64(program.modules.len())
+    for m in program.modules {
+        b.push_str(m.name)
+        for imp in m.imports { b.push_str(imp) }
+        for ds in m.design_systems {
+            b.push_str(ds.name)
+            for e in ds.entries {
+                b.push_str(e.name)
+                b.push_str("${e.category}")
+            }
+        }
+        for pal in m.palettes {
+            b.push_str(pal.name)
+            b.push_str(pal.enum_name)
+            for c in pal.cases {
+                b.push_str(c.case_name); b.push_str(c.fill_light); b.push_str(c.fill_dark)
+                b.push_str(c.ink_light); b.push_str(c.ink_dark); b.push_str(c.label)
+            }
+        }
+        for vs in m.view_styles { b.push_str(hash_viewstyle_decl(vs)) }
+        for cd in m.copy_decks {
+            b.push_str(cd.name)
+            for e in cd.entries {
+                b.push_str(e.key)
+                for p in e.params { b.push_str(p.name); b.push_str(p.type_name) }
+                b.push_bool(e.plural_one.is_some())
+            }
+        }
+        for f in m.failures { b.push_str(f.name); for c in f.cases { b.push_str(c) } }
+        for en in m.enums { b.push_str(en.name); for c in en.cases { b.push_str(c) } }
+        for st in m.data_stores {
+            b.push_str(st.name)
+            for nc in st.needs_caps { b.push_str(nc) }
+            for mem in st.members {
+                b.push_str("${mem.kind}"); b.push_str(mem.name); b.push_str(mem.return_type ?? "")
+                for p in mem.params { b.push_str(p.name); b.push_str(p.type_name); b.push_bool(p.is_commit) }
+                for ft in mem.failure_types { b.push_str(ft) }
+            }
+        }
+        for cap in m.capabilities {
+            b.push_str(cap.name)
+            for mem in cap.members {
+                b.push_str("${mem.kind}"); b.push_str(mem.name); b.push_str(mem.return_type ?? "")
+                for p in mem.params { b.push_str(p.name); b.push_str(p.type_name) }
+                for ft in mem.failure_types { b.push_str(ft) }
+            }
+        }
+        for v in m.views { b.push_str(hash_view_interface(v)) }
+        for sf in m.screenflows {
+            b.push_str(sf.name)
+            for p in sf.params { b.push_str(p.name); b.push_str(p.type_name) }
+            b.push_str(sf.return_type ?? "")
+            for ni in sf.needs_interfaces { b.push_str(ni) }
+            for loc in sf.locals {
+                b.push_str(loc.name); b.push_str(loc.type_name)
+                if loc.init_expr is .Some(ie) { hash_value_expr(ie, mut b) }
+            }
+            if sf.dirty_dismiss is .Some(dd) {
+                match dd {
+                    DirtyDismissPolicy.Block => b.push_u64(1u64),
+                    DirtyDismissPolicy.Discard => b.push_u64(2u64),
+                    DirtyDismissPolicy.Confirm { alert_flow, args, return_arms, .. } => {
+                        b.push_u64(3u64); b.push_str(alert_flow); hash_call_args(args, mut b); hash_return_arms(return_arms, mut b)
+                    },
+                }
+            }
+            for tb in sf.tab_decls {
+                b.push_str(tb.name); b.push_str(tb.child_flow)
+                if tb.title_expr is .Some(te) { hash_value_expr(te, mut b) }
+                if tb.icon_expr is .Some(ie) { hash_value_expr(ie, mut b) }
+                hash_call_args(tb.args, mut b)
+            }
+            for st in sf.states { b.push_str(hash_flow_state(sf, st)) }
+        }
+        for g in m.guarantees {
+            b.push_str(g.name)
+            for cl in g.clauses {
+                b.push_str("${cl.kind}"); b.push_str(cl.scope_flow); b.push_str(cl.scope_state ?? ""); b.push_str(cl.subject)
+            }
+        }
+        for app in m.applications {
+            b.push_str(app.name); b.push_str(app.root_flow)
+            for w in app.worlds {
+                b.push_str(w.name); b.push_str(w.parent_world ?? ""); b.push_str(w.seed_name ?? "")
+                for pb in w.providers { b.push_str(pb.interface_name); b.push_str(pb.provider_name) }
+            }
+        }
+    }
+    for sc in program.proto_schemas {
+        b.push_str(sc.package_name)
+        for msg in sc.messages {
+            b.push_str(msg.name)
+            for f in msg.fields {
+                b.push_str(f.name); b.push_str("${f.field_type}"); b.push_str("${f.cardinality}"); b.push_bool(f.required)
+            }
+        }
+        for en in sc.enums {
+            b.push_str(en.name)
+            for ev in en.values { b.push_str(ev.name); b.push_str("${ev.number}") }
+        }
+    }
+    for fx in program.sample_fixtures {
+        b.push_str(fx.sample_name); b.push_str(fx.message_name)
+        b.push_u64(fx.fields.len())
+        for fld in fx.fields { b.push_str(fld.name); hash_proto_sample_value(fld.value, mut b) }
+    }
+    b.finish().to_hex()
+}
+
+/// Snapshot per-declaration semantic digests for `program`.
+pub fn compute_decl_digest_snapshot(program: Program) -> DeclDigestSnapshot {
+    let copy_values = Map.new<str, str>()
+    let token_values = Map.new<str, str>()
+    let view_styles = Map.new<str, str>()
+    let view_interfaces = Map.new<str, str>()
+    let view_bodies = Map.new<str, str>()
+    let flow_states = Map.new<str, str>()
+    let screen_sites: Vec<str> = []
+
+    for m in program.modules {
+        for cd in m.copy_decks {
+            for e in cd.entries {
+                copy_values.insert("${cd.name}.${e.key}", hash_copy_entry_value(e))
+            }
+        }
+        for ds in m.design_systems {
+            for e in ds.entries {
+                token_values.insert("${ds.name}.${e.name}", hash_token_entry_value(e))
+            }
+        }
+        for vs in m.view_styles {
+            view_styles.insert(vs.name.clone(), hash_viewstyle_decl(vs))
+        }
+        for v in m.views {
+            view_interfaces.insert(v.name.clone(), hash_view_interface(v))
+            view_bodies.insert(v.name.clone(), hash_view_body(v))
+        }
+        for sf in m.screenflows {
+            for st in sf.states {
+                let site = "${sf.name}.${st.name}"
+                flow_states.insert(site.clone(), hash_flow_state(sf, st))
+                if st.rendered_view.is_some() {
+                    screen_sites.push(site)
+                }
+            }
+        }
+    }
+    screen_sites.sort()
+
+    DeclDigestSnapshot {
+        schema_version: 1u64,
+        full_semantic_digest: program.semantic_digest.to_hex(),
+        structural_digest: compute_structural_digest(program),
+        copy_values: copy_values,
+        token_values: token_values,
+        view_styles: view_styles,
+        view_interfaces: view_interfaces,
+        view_bodies: view_bodies,
+        flow_states: flow_states,
+        screen_sites: screen_sites,
+    }
+}
+
+priv fn collect_expr_symbols(
+    val: ViewValueExpr,
+    copy_decks: Set<str>,
+    token_owners: Map<str, str>,
+    mut copy_refs: Set<str>,
+    mut token_refs: Set<str>,
+) {
+    match val {
+        ViewValueExpr.MemberPath { segments, .. } => {
+            if segments.len() >= 2u64 {
+                let owner = segments[0]
+                let member = segments[1]
+                if copy_decks.contains(owner) {
+                    let _ = copy_refs.insert("${owner}.${member}")
+                }
+                if token_owners.lookup(member) is .Some(ds_name) {
+                    let _ = token_refs.insert("${ds_name}.${member}")
+                }
+            }
+        },
+        ViewValueExpr.Call { callee, args, .. } => {
+            if callee.len() >= 2u64 {
+                let owner = callee[0]
+                let member = callee[1]
+                if copy_decks.contains(owner) {
+                    let _ = copy_refs.insert("${owner}.${member}")
+                }
+                if token_owners.lookup(member) is .Some(ds_name) {
+                    let _ = token_refs.insert("${ds_name}.${member}")
+                }
+            }
+            for a in args { collect_expr_symbols(a.value, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+        },
+        ViewValueExpr.EmitAction { args, .. } => {
+            for a in args { collect_expr_symbols(a.value, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+        },
+        ViewValueExpr.Unary { operands, .. } => {
+            for op in operands { collect_expr_symbols(op, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+        },
+        ViewValueExpr.Binary { operands, .. } => {
+            for op in operands { collect_expr_symbols(op, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+        },
+        ViewValueExpr.Ternary { parts, .. } => {
+            for pt in parts { collect_expr_symbols(pt, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+        },
+        ViewValueExpr.PostfixCall { base, args, value_closure, gesture_closure, .. } => {
+            for b in base { collect_expr_symbols(b, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+            for a in args { collect_expr_symbols(a.value, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+            if value_closure is .Some(vc) {
+                for vb in vc.body { collect_expr_symbols(vb, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+            }
+            if gesture_closure is .Some(gc) {
+                collect_gesture_symbols(gc.stmts, copy_decks, token_owners, mut copy_refs, mut token_refs)
+            }
+        },
+        ViewValueExpr.Closure { closure, .. } => {
+            for vb in closure.body { collect_expr_symbols(vb, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+        },
+        ViewValueExpr.ArrayLit { elements, .. } => {
+            for el in elements { collect_expr_symbols(el, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_gesture_symbols(
+    stmts: [GestureStmt],
+    copy_decks: Set<str>,
+    token_owners: Map<str, str>,
+    mut copy_refs: Set<str>,
+    mut token_refs: Set<str>,
+) {
+    for st in stmts {
+        match st {
+            GestureStmt.Emit { args, .. } => {
+                for a in args { collect_expr_symbols(a.value, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+            },
+            GestureStmt.InvokeAction { args, .. } => {
+                for a in args { collect_expr_symbols(a.value, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+            },
+            GestureStmt.WithAnimation { animation, body, .. } => {
+                for a in animation { collect_expr_symbols(a, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+                collect_gesture_symbols(body, copy_decks, token_owners, mut copy_refs, mut token_refs)
+            },
+            GestureStmt.If { condition, then_stmts, else_stmts, .. } => {
+                collect_expr_symbols(condition, copy_decks, token_owners, mut copy_refs, mut token_refs)
+                collect_gesture_symbols(then_stmts, copy_decks, token_owners, mut copy_refs, mut token_refs)
+                collect_gesture_symbols(else_stmts, copy_decks, token_owners, mut copy_refs, mut token_refs)
+            },
+            GestureStmt.RawVisual { .. } => {},
+        }
+    }
+}
+
+priv fn collect_view_node_deps(
+    nodes: [ViewExpr],
+    known_views: Set<str>,
+    copy_decks: Set<str>,
+    token_owners: Map<str, str>,
+    mut child_views: Set<str>,
+    mut view_styles: Set<str>,
+    mut copy_refs: Set<str>,
+    mut token_refs: Set<str>,
+) {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { name, args, children, extra_closures, modifiers, .. } => {
+                if known_views.contains(name) {
+                    let _ = child_views.insert(name.clone())
+                }
+                for a in args { collect_expr_symbols(a.value, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+                for m in modifiers {
+                    if m.name == "viewstyle" && !m.args.is_empty() {
+                        if m.args[0].value is ViewValueExpr.Ident { name: vsn, .. } {
+                            let _ = view_styles.insert(vsn.clone())
+                        }
+                    }
+                    for ma in m.args { collect_expr_symbols(ma.value, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+                    if m.gesture_closure is .Some(gc) {
+                        collect_gesture_symbols(gc.stmts, copy_decks, token_owners, mut copy_refs, mut token_refs)
+                    }
+                    collect_view_node_deps(m.children, known_views, copy_decks, token_owners, mut child_views, mut view_styles, mut copy_refs, mut token_refs)
+                }
+                collect_view_node_deps(children, known_views, copy_decks, token_owners, mut child_views, mut view_styles, mut copy_refs, mut token_refs)
+                for ec in extra_closures {
+                    collect_view_node_deps(ec.children, known_views, copy_decks, token_owners, mut child_views, mut view_styles, mut copy_refs, mut token_refs)
+                }
+            },
+            ViewExpr.If { condition, guards, then_branch, else_branch, .. } => {
+                collect_expr_symbols(condition, copy_decks, token_owners, mut copy_refs, mut token_refs)
+                for g in guards { collect_expr_symbols(g, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+                collect_view_node_deps(then_branch, known_views, copy_decks, token_owners, mut child_views, mut view_styles, mut copy_refs, mut token_refs)
+                collect_view_node_deps(else_branch, known_views, copy_decks, token_owners, mut child_views, mut view_styles, mut copy_refs, mut token_refs)
+            },
+            ViewExpr.LetBinding { value, .. } => {
+                collect_expr_symbols(value, copy_decks, token_owners, mut copy_refs, mut token_refs)
+            },
+            ViewExpr.Switch { subject, cases, .. } => {
+                collect_expr_symbols(subject, copy_decks, token_owners, mut copy_refs, mut token_refs)
+                for c in cases {
+                    collect_view_node_deps(c.body, known_views, copy_decks, token_owners, mut child_views, mut view_styles, mut copy_refs, mut token_refs)
+                }
+            },
+            ViewExpr.ForEach { collection, body, modifiers, .. } => {
+                collect_expr_symbols(collection, copy_decks, token_owners, mut copy_refs, mut token_refs)
+                collect_view_node_deps(body, known_views, copy_decks, token_owners, mut child_views, mut view_styles, mut copy_refs, mut token_refs)
+                for m in modifiers {
+                    for ma in m.args { collect_expr_symbols(ma.value, copy_decks, token_owners, mut copy_refs, mut token_refs) }
+                    if m.gesture_closure is .Some(gc) {
+                        collect_gesture_symbols(gc.stmts, copy_decks, token_owners, mut copy_refs, mut token_refs)
+                    }
+                    collect_view_node_deps(m.children, known_views, copy_decks, token_owners, mut child_views, mut view_styles, mut copy_refs, mut token_refs)
+                }
+            },
+            ViewExpr.Hole { .. } => {},
+        }
+    }
+}
+
+priv fn map_changed_keys(prev: Map<str, str>, cur: Map<str, str>) -> Vec<str> {
+    let changed: Vec<str> = []
+    for entry in cur.entries() {
+        let (k, v) = entry
+        if prev.lookup(k) != .Some(v.clone()) {
+            changed.push(k.clone())
+        }
+    }
+    for entry in prev.entries() {
+        let (k, _) = entry
+        if cur.lookup(k).is_none() && !changed.contains(k) {
+            changed.push(k.clone())
+        }
+    }
+    changed.sort()
+    changed
+}
+
+/// Compute the exact sound minimal dirty-screen plan between a persisted previous snapshot and `cur_program`.
+pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> DirtyScreenPlan {
+    let cur = compute_decl_digest_snapshot(cur_program)
+    if prev.schema_version == cur.schema_version && prev.full_semantic_digest == cur.full_semantic_digest {
+        return DirtyScreenPlan {
+            edit_tier: EditTier.NoOp,
+            all_screens_dirty: false,
+            dirty_screen_sites: [],
+            changed_copy_keys: [],
+            changed_tokens: [],
+            changed_views: [],
+            changed_flow_states: [],
+        }
+    }
+
+    let changed_copy = map_changed_keys(prev.copy_values, cur.copy_values)
+    let changed_tokens = map_changed_keys(prev.token_values, cur.token_values)
+    let changed_styles = map_changed_keys(prev.view_styles, cur.view_styles)
+    let changed_view_ifaces = map_changed_keys(prev.view_interfaces, cur.view_interfaces)
+    let changed_view_bodies = map_changed_keys(prev.view_bodies, cur.view_bodies)
+    let changed_flow_states = map_changed_keys(prev.flow_states, cur.flow_states)
+
+    let structural_same = prev.schema_version == cur.schema_version
+        && prev.structural_digest == cur.structural_digest
+        && prev.screen_sites == cur.screen_sites
+        && changed_view_ifaces.is_empty()
+        && changed_styles.is_empty()
+        && changed_flow_states.is_empty()
+
+    if !structural_same {
+        return DirtyScreenPlan {
+            edit_tier: EditTier.Structural,
+            all_screens_dirty: true,
+            dirty_screen_sites: cur.screen_sites,
+            changed_copy_keys: changed_copy,
+            changed_tokens: changed_tokens,
+            changed_views: changed_view_bodies,
+            changed_flow_states: changed_flow_states,
+        }
+    }
+
+    let edit_tier = if changed_view_bodies.is_empty() {
+        EditTier.DataCatalogOnly
+    } else {
+        EditTier.ViewBodyOnly
+    }
+
+    // Build exact compiler-owned dependency graph:
+    // copy_key / token -> viewstyle -> view -> parent views (transitive closure) -> screen sites (including tabs & alerts)
+    let known_views = Set.new<str>()
+    let copy_decks = Set.new<str>()
+    let token_owners = Map.new<str, str>()
+    let style_tokens = Map.new<str, Vec<str>>()
+    for m in cur_program.modules {
+        for v in m.views { let _ = known_views.insert(v.name.clone()) }
+        for cd in m.copy_decks { let _ = copy_decks.insert(cd.name.clone()) }
+        for ds in m.design_systems {
+            for e in ds.entries { token_owners.insert(e.name.clone(), ds.name.clone()) }
+        }
+    }
+    for m in cur_program.modules {
+        for vs in m.view_styles {
+            let toks: Vec<str> = []
+            for maybe_tok in [vs.type_token.clone(), vs.color_token.clone(), vs.fill_token.clone(), vs.radius_token.clone(), vs.min_hit_token.clone()] {
+                if maybe_tok is .Some(tk) {
+                    if token_owners.lookup(tk) is .Some(ds_name) {
+                        toks.push("${ds_name}.${tk}")
+                    }
+                }
+            }
+            style_tokens.insert(vs.name.clone(), toks)
+        }
+    }
+
+    let dirty_copy_set = Set.new<str>()
+    for ck in changed_copy { let _ = dirty_copy_set.insert(ck.clone()) }
+    let dirty_token_set = Set.new<str>()
+    for tk in changed_tokens { let _ = dirty_token_set.insert(tk.clone()) }
+    let dirty_style_set = Set.new<str>()
+    for entry in style_tokens.entries() {
+        let (sname, toks) = entry
+        for tk in toks {
+            if dirty_token_set.contains(tk) { let _ = dirty_style_set.insert(sname.clone()) }
+        }
+    }
+
+    let dirty_views = Set.new<str>()
+    for vn in changed_view_bodies { let _ = dirty_views.insert(vn.clone()) }
+    let view_children = Map.new<str, Vec<str>>()
+    for m in cur_program.modules {
+        for v in m.views {
+            let cviews = Set.new<str>()
+            let vstyles = Set.new<str>()
+            let crefs = Set.new<str>()
+            let trefs = Set.new<str>()
+            collect_view_node_deps(v.body, known_views, copy_decks, token_owners, mut cviews, mut vstyles, mut crefs, mut trefs)
+            let cv_list: Vec<str> = []
+            for cv in cviews.items_view() { cv_list.push(cv.clone()) }
+            view_children.insert(v.name.clone(), cv_list)
+            for cr in crefs.items_view() { if dirty_copy_set.contains(cr) { let _ = dirty_views.insert(v.name.clone()) } }
+            for tr in trefs.items_view() { if dirty_token_set.contains(tr) { let _ = dirty_views.insert(v.name.clone()) } }
+            for vs in vstyles.items_view() { if dirty_style_set.contains(vs) { let _ = dirty_views.insert(v.name.clone()) } }
+            // Check raw Swift members conservatively for any changed copy/token identifier
+            for rm in v.raw_members {
+                for ck in changed_copy {
+                    if rm.raw_swift.contains(ck) { let _ = dirty_views.insert(v.name.clone()) }
+                }
+                for tk in changed_tokens {
+                    if rm.raw_swift.contains(tk) { let _ = dirty_views.insert(v.name.clone()) }
+                }
+            }
+        }
+    }
+
+    // Least-fixpoint upward propagation through custom child View composition
+    let propagated = true
+    while propagated {
+        propagated = false
+        for entry in view_children.entries() {
+            let (parent_v, children) = entry
+            if dirty_views.contains(parent_v) { continue }
+            for ch in children {
+                if dirty_views.contains(ch) {
+                    let _ = dirty_views.insert(parent_v.clone())
+                    propagated = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Map dirty views + tab bar copy/tokens + flow args to exact screen sites!
+    let dirty_sites_set = Set.new<str>()
+    let dirty_tab_child_flows = Set.new<str>()
+    for m in cur_program.modules {
+        for sf in m.screenflows {
+            // If a tab title/icon references a dirty copy key or token, every screen inside every tab child flow displays that tab bar!
+            let tab_bar_dirty = false
+            for tb in sf.tab_decls {
+                let crefs = Set.new<str>()
+                let trefs = Set.new<str>()
+                if tb.title_expr is .Some(te) { collect_expr_symbols(te, copy_decks, token_owners, mut crefs, mut trefs) }
+                if tb.icon_expr is .Some(ie) { collect_expr_symbols(ie, copy_decks, token_owners, mut crefs, mut trefs) }
+                for cr in crefs.items_view() { if dirty_copy_set.contains(cr) { tab_bar_dirty = true } }
+                for tr in trefs.items_view() { if dirty_token_set.contains(tr) { tab_bar_dirty = true } }
+            }
+            if tab_bar_dirty {
+                for tb in sf.tab_decls { let _ = dirty_tab_child_flows.insert(tb.child_flow.clone()) }
+            }
+        }
+    }
+
+    // Any alert/sheet presented over a dirty host screen also shows that host behind it; mark presented alerts whose host is dirty too.
+    let alert_presenters = Map.new<str, Vec<str>>()
+    for m in cur_program.modules {
+        for sf in m.screenflows {
+            for st in sf.states {
+                let site = "${sf.name}.${st.name}"
+                let site_dirty = dirty_tab_child_flows.contains(sf.name)
+                if st.rendered_view is .Some(vn) {
+                    if dirty_views.contains(vn) { site_dirty = true }
+                }
+                let arg_crefs = Set.new<str>()
+                let arg_trefs = Set.new<str>()
+                for a in st.rendered_view_args {
+                    collect_expr_symbols(a.value, copy_decks, token_owners, mut arg_crefs, mut arg_trefs)
+                }
+                for cr in arg_crefs.items_view() { if dirty_copy_set.contains(cr) { site_dirty = true } }
+                for tr in arg_trefs.items_view() { if dirty_token_set.contains(tr) { site_dirty = true } }
+                if site_dirty && st.rendered_view.is_some() {
+                    let _ = dirty_sites_set.insert(site.clone())
+                }
+                for tr in st.transitions {
+                    if tr.effect is TransitionEffect.Present { child_flow, .. } {
+                        let list = alert_presenters.lookup(child_flow) ?? []
+                        list.push(site.clone())
+                        alert_presenters.insert(child_flow.clone(), list)
+                    }
+                }
+            }
+        }
+    }
+    // If a presenter screen is dirty, mark alert flows presented on top of it as dirty too
+    for m in cur_program.modules {
+        for sf in m.screenflows {
+            if alert_presenters.lookup(sf.name) is .Some(presenters) {
+                for ps in presenters {
+                    if dirty_sites_set.contains(ps) {
+                        for st in sf.states {
+                            if st.rendered_view.is_some() {
+                                let _ = dirty_sites_set.insert("${sf.name}.${st.name}")
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let dirty_sites: Vec<str> = []
+    for ds in dirty_sites_set.items_view() { dirty_sites.push(ds.clone()) }
+    dirty_sites.sort()
+
+    // Surface/canvas token changes affect every screen's background even if inherited implicitly
+    let touches_surface_token = false
+    for m in cur_program.modules {
+        for ds in m.design_systems {
+            for e in ds.entries {
+                if e.category == TokenCategory.Surface && dirty_token_set.contains("${ds.name}.${e.name}") {
+                    touches_surface_token = true
+                }
+            }
+        }
+    }
+    if touches_surface_token {
+        return DirtyScreenPlan {
+            edit_tier: edit_tier,
+            all_screens_dirty: true,
+            dirty_screen_sites: cur.screen_sites,
+            changed_copy_keys: changed_copy,
+            changed_tokens: changed_tokens,
+            changed_views: changed_view_bodies,
+            changed_flow_states: changed_flow_states,
+        }
+    }
+
+    DirtyScreenPlan {
+        edit_tier: edit_tier,
+        all_screens_dirty: false,
+        dirty_screen_sites: dirty_sites,
+        changed_copy_keys: changed_copy,
+        changed_tokens: changed_tokens,
+        changed_views: changed_view_bodies,
+        changed_flow_states: changed_flow_states,
+    }
+}

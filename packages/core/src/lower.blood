@@ -62,8 +62,8 @@ priv fn compile_program_internal(
     // 2. Unified design system, palette, copy deck, view purity, proto field resolution, screenflow & application soundness
     let resolved_worlds = check_all_modules(modules, schemas, spans, mut sink)
 
-    // 3. Span-free 256-bit semantic program digest
-    let digest = compute_program_semantic_digest(modules)
+    // 3. Complete span-free 256-bit semantic program digest (modules + proto schemas + sampledata fixtures)
+    let digest = compute_program_semantic_digest_with_contracts(modules, schemas, fixtures)
 
     let program = Program {
         modules: modules,
@@ -3923,59 +3923,150 @@ fn check_application_soundness(
 
 /// Compute a canonical 256-bit span-free semantic digest of the resolved Program.
 pub fn compute_program_semantic_digest(modules: [ModuleHir]) -> ContentDigest {
-    let b = DigestBuilder.for_domain("stebe.program.semantic.v1")
+    compute_program_semantic_digest_with_contracts(modules, [], [])
+}
+
+fn hash_proto_sample_value(v: ProtoSampleValue, mut b: DigestBuilder) {
+    match v {
+        ProtoSampleValue.Text { value } => { b.push_u64(1u64); b.push_str(value) },
+        ProtoSampleValue.Number { raw } => { b.push_u64(2u64); b.push_str(raw) },
+        ProtoSampleValue.Ident { name } => { b.push_u64(3u64); b.push_str(name) },
+        ProtoSampleValue.Record { fields } => {
+            b.push_u64(4u64); b.push_u64(fields.len())
+            for f in fields { b.push_str(f.name); hash_proto_sample_value(f.value, mut b) }
+        },
+        ProtoSampleValue.List { items } => {
+            b.push_u64(5u64); b.push_u64(items.len())
+            for it in items { hash_proto_sample_value(it, mut b) }
+        },
+        ProtoSampleValue.Unknown => b.push_u64(6u64),
+    }
+}
+
+pub fn compute_program_semantic_digest_with_contracts(
+    modules: [ModuleHir],
+    schemas: [ProtoSchema],
+    fixtures: [ProtoSampleFixture],
+) -> ContentDigest {
+    let b = DigestBuilder.for_domain("stebe.program.semantic.v2")
     b.push_u64(modules.len())
     for m in modules {
         b.push_digest(compute_module_interface_digest(m))
         b.push_digest(compute_module_body_digest(m))
     }
+    b.push_u64(schemas.len())
+    for sc in schemas {
+        b.push_str(sc.package_name)
+        b.push_u64(sc.messages.len())
+        for msg in sc.messages {
+            b.push_str(msg.name)
+            b.push_u64(msg.fields.len())
+            for f in msg.fields {
+                b.push_str(f.name)
+                b.push_str("${f.field_type}")
+                b.push_str("${f.cardinality}")
+                b.push_bool(f.required)
+                if f.min_len is .Some(v) { b.push_u64(1u64); b.push_u64(v) } else { b.push_u64(0u64) }
+                if f.max_len is .Some(v) { b.push_u64(1u64); b.push_u64(v) } else { b.push_u64(0u64) }
+            }
+        }
+        b.push_u64(sc.enums.len())
+        for en in sc.enums {
+            b.push_str(en.name)
+            for ev in en.values { b.push_str(ev.name); b.push_str("${ev.number}") }
+        }
+    }
+    b.push_u64(fixtures.len())
+    for fx in fixtures {
+        b.push_str(fx.sample_name)
+        b.push_str(fx.message_name)
+        b.push_u64(fx.fields.len())
+        for fld in fx.fields {
+            b.push_str(fld.name)
+            hash_proto_sample_value(fld.value, mut b)
+        }
+    }
     b.finish()
 }
 
-/// Interface-only 256-bit digest (signatures, token names, copy keys, state names).
+/// Interface-only 256-bit digest (signatures, token names/categories, copy keys/params, stores, capabilities, views, flows).
 pub fn compute_module_interface_digest(m: ModuleHir) -> ContentDigest {
-    let b = DigestBuilder.for_domain("stebe.module.interface.v1")
+    let b = DigestBuilder.for_domain("stebe.module.interface.v2")
     b.push_str(m.name)
     b.push_u64(m.imports.len())
     for imp in m.imports { b.push_str(imp) }
+    b.push_u64(m.proto_imports.len())
+    for pi in m.proto_imports { b.push_str(pi) }
+    b.push_u64(m.sample_data.len())
+    for sd in m.sample_data { b.push_str(sd.name); b.push_str(sd.proto_message); b.push_str(sd.file_path) }
     b.push_u64(m.design_systems.len())
     for ds in m.design_systems {
         b.push_str(ds.name)
-        for e in ds.entries { b.push_str(e.name) }
+        b.push_bool(ds.is_exported)
+        for e in ds.entries { b.push_str(e.name); b.push_str("${e.category}") }
+    }
+    b.push_u64(m.view_styles.len())
+    for vs in m.view_styles {
+        b.push_str(vs.name); b.push_bool(vs.is_exported)
     }
     b.push_u64(m.copy_decks.len())
     for cd in m.copy_decks {
         b.push_str(cd.name)
+        b.push_bool(cd.is_exported)
         for e in cd.entries {
             b.push_str(e.key)
             b.push_u64(e.params.len())
+            for p in e.params { b.push_str(p.name); b.push_str(p.type_name) }
+            b.push_bool(e.plural_one.is_some())
         }
     }
     b.push_u64(m.failures.len())
     for f in m.failures {
-        b.push_str(f.name)
+        b.push_str(f.name); b.push_bool(f.is_exported)
         for c in f.cases { b.push_str(c) }
     }
-    b.push_u64(m.views.len())
+    b.push_u64(m.enums.len())
     for en in m.enums {
-        b.push_str(en.name)
+        b.push_str(en.name); b.push_bool(en.is_exported)
         for c in en.cases { b.push_str(c) }
     }
+    b.push_u64(m.data_stores.len())
+    for st in m.data_stores {
+        b.push_str(st.name); b.push_bool(st.is_exported)
+        for nc in st.needs_caps { b.push_str(nc) }
+        for mem in st.members {
+            b.push_str("${mem.kind}"); b.push_str(mem.name); b.push_str(mem.return_type ?? "")
+            for p in mem.params { b.push_str(p.name); b.push_str(p.type_name); b.push_bool(p.is_commit) }
+            for ft in mem.failure_types { b.push_str(ft) }
+        }
+    }
+    b.push_u64(m.capabilities.len())
+    for cap in m.capabilities {
+        b.push_str(cap.name); b.push_bool(cap.is_exported)
+        for mem in cap.members {
+            b.push_str("${mem.kind}"); b.push_str(mem.name); b.push_str(mem.return_type ?? "")
+            for p in mem.params { b.push_str(p.name); b.push_str(p.type_name) }
+            for ft in mem.failure_types { b.push_str(ft) }
+        }
+    }
+    b.push_u64(m.views.len())
     for v in m.views {
-        b.push_str(v.name)
+        b.push_str(v.name); b.push_bool(v.is_exported); b.push_str("${v.conformance}")
         for tp in v.type_params { b.push_str(tp) }
         for inp in v.inputs {
             b.push_str(inp.name)
             b.push_str(inp.type_name)
+            b.push_bool(inp.is_binding)
             b.push_bool(inp.is_view_builder)
         }
-        for inp in v.inputs { b.push_str(inp.name); b.push_str(inp.type_name) }
-        for ev in v.emits { b.push_str(ev.name) }
+        for ev in v.emits { b.push_str(ev.name); b.push_str(ev.payload_type ?? "") }
     }
     b.push_u64(m.screenflows.len())
     for sf in m.screenflows {
-        b.push_str(sf.name)
+        b.push_str(sf.name); b.push_bool(sf.is_exported)
+        for p in sf.params { b.push_str(p.name); b.push_str(p.type_name) }
         b.push_str(sf.return_type ?? "")
+        for ni in sf.needs_interfaces { b.push_str(ni) }
         if sf.dirty_dismiss is .Some(dd) {
             match dd {
                 DirtyDismissPolicy.Block => b.push_u64(1u64),
@@ -3985,7 +4076,7 @@ pub fn compute_module_interface_digest(m: ModuleHir) -> ContentDigest {
                 },
             }
         }
-        for st in sf.states { b.push_str(st.name); b.push_bool(st.is_initial) }
+        for st in sf.states { b.push_str(st.name); b.push_bool(st.is_initial); b.push_bool(st.is_terminal) }
     }
     b.finish()
 }
@@ -4267,17 +4358,31 @@ fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
     }
 }
 
-/// Body + value 256-bit digest (every semantic HIR node: tokens, copy, full view trees, and transition effects; span-free).
+/// Body + value 256-bit digest (every semantic HIR node: tokens, styles, copy, views, flows, guarantees, apps; span-free).
 pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
-    let b = DigestBuilder.for_domain("stebe.module.body.v2")
+    let b = DigestBuilder.for_domain("stebe.module.body.v3")
     b.push_str(m.name)
     for ds in m.design_systems {
         for e in ds.entries {
             b.push_str(e.name)
+            b.push_str("${e.category}")
             b.push_str(e.primary_value)
             b.push_str(e.dark_value ?? "")
             b.push_str(e.reduced_motion ?? "")
+            if e.numeric_value is .Some(nv) { b.push_u64(1u64); b.push_str("${nv}") } else { b.push_u64(0u64) }
+            if e.type_rank is .Some(tr) { b.push_u64(1u64); b.push_u64(tr) } else { b.push_u64(0u64) }
+            b.push_str(e.font_weight ?? "")
+            b.push_str(e.font_width ?? "")
+            b.push_str(e.font_design ?? "")
         }
+    }
+    for vs in m.view_styles {
+        b.push_str(vs.name)
+        b.push_str(vs.type_token ?? "")
+        b.push_str(vs.color_token ?? "")
+        b.push_str(vs.fill_token ?? "")
+        b.push_str(vs.radius_token ?? "")
+        b.push_str(vs.min_hit_token ?? "")
     }
     for cd in m.copy_decks {
         for e in cd.entries {
@@ -4309,9 +4414,11 @@ pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
         for inp in v.inputs {
             b.push_str(inp.name)
             b.push_str(inp.type_name)
+            b.push_bool(inp.is_binding)
             b.push_bool(inp.is_view_builder)
         }
         for ls in v.local_states {
+            b.push_str("${ls.attr}")
             b.push_str(ls.name)
             b.push_str(ls.type_name)
             b.push_str(ls.default_raw)
@@ -4323,7 +4430,9 @@ pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
     }
     for sf in m.screenflows {
         b.push_str(sf.name)
+        for p in sf.params { b.push_str(p.name); b.push_str(p.type_name) }
         b.push_str(sf.return_type ?? "")
+        for ni in sf.needs_interfaces { b.push_str(ni) }
         if sf.dirty_dismiss is .Some(dd) {
             match dd {
                 DirtyDismissPolicy.Block => b.push_u64(1u64),
@@ -4341,12 +4450,19 @@ pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
         for tab in sf.tab_decls {
             b.push_str(tab.name)
             b.push_str(tab.child_flow)
+            if tab.title_expr is .Some(te) { hash_value_expr(te, mut b) }
+            if tab.icon_expr is .Some(ie) { hash_value_expr(ie, mut b) }
             hash_call_args(tab.args, mut b)
         }
         for st in sf.states {
             b.push_str(st.name)
+            b.push_bool(st.is_initial)
+            b.push_bool(st.is_terminal)
+            b.push_str(st.payload_type ?? "")
             b.push_str(st.rendered_view ?? "")
             hash_call_args(st.rendered_view_args, mut b)
+            if st.after_ms is .Some(ms) { b.push_u64(1u64); b.push_u64(ms) } else { b.push_u64(0u64) }
+            b.push_str(st.after_target ?? "")
             b.push_u64(st.transitions.len())
             for tr in st.transitions {
                 b.push_str(tr.trigger_event)
@@ -4354,6 +4470,16 @@ pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
                 b.push_bool(tr.is_user_controlled)
                 hash_transition_effect(tr.effect, mut b)
             }
+        }
+    }
+    for g in m.guarantees {
+        b.push_str(g.name)
+        for cl in g.clauses {
+            b.push_str("${cl.kind}")
+            b.push_str(cl.scope_flow)
+            b.push_str(cl.scope_state ?? "")
+            b.push_str(cl.subject)
+            b.push_str("${cl.access_mode}")
         }
     }
     for app in m.applications {

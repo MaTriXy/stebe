@@ -93,6 +93,77 @@ priv fn resolve_ios_simulator_sdk() -> ProcessRunResult needs { std.sys.Process 
     run_tool_process(cmd)
 }
 
+fn hex_nibble_ios(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+fn short_path_hash(path: str) -> str {
+    let h = std.hash.Blake3.derive_key("stebe.swift.ofm.v1")
+    h.update(path)
+    let raw = h.finish()
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b = raw[i]
+        out.push_byte(hex_nibble_ios(b >> 4u8))
+        out.push_byte(hex_nibble_ios(b & 15u8))
+        i = i + 1u64
+    }
+    out.to_str() ?? "src"
+}
+
+/// Write UTF-8 text to disk only when the file does not exist or its bytes differ, preserving mtime.
+pub fn write_if_changed_text(path: str, contents: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        let existing_opt: Option<str> = try std.sys.Fs.read_text(path)
+        if existing_opt is .Some(existing) && existing == contents {
+            return false
+        }
+    }
+    std.sys.write_text(path, contents)?
+    true
+}
+
+/// Generate a Swift driver `-output-file-map` JSON file inside `incremental_dir` for incremental builds.
+pub fn write_swift_output_file_map(
+    incremental_dir: str,
+    sources: [str],
+    emit_objects: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    if incremental_dir.is_empty() { return .None }
+    let mk: Option<bool> = try {
+        let _ = std.sys.Fs.make_dir_all(incremental_dir)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if mk.is_none() { return .None }
+    let ofm = Map.new<str, Map<str, str>>()
+    let master = Map.new<str, str>()
+    master.insert("swift-dependencies", std.path.join(incremental_dir, "master.swiftdeps"))
+    ofm.insert("", master)
+    for src in sources {
+        let key = short_path_hash(src)
+        let entry = Map.new<str, str>()
+        if emit_objects {
+            entry.insert("object", std.path.join(incremental_dir, "${key}.o"))
+        }
+        entry.insert("swift-dependencies", std.path.join(incremental_dir, "${key}.swiftdeps"))
+        entry.insert("dependencies", std.path.join(incremental_dir, "${key}.d"))
+        ofm.insert(src.clone(), entry)
+    }
+    let ofm_path = std.path.join(incremental_dir, "ofm.json")
+    let encoded = "${std.json.encode(ofm)}\n"
+    let wrote: Option<bool> = try {
+        let _ = write_if_changed_text(ofm_path, encoded)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if wrote.is_none() { return .None }
+    .Some(ofm_path)
+}
+
 /// Typed configuration for iOS Simulator Swift typechecking.
 @derive(Eq)
 pub struct TypecheckConfig {
@@ -103,6 +174,7 @@ pub struct TypecheckConfig {
     pub defines: Vec<str>
     pub include_paths: Vec<str>
     pub working_directory: str
+    pub incremental_dir: str
     pub timeout_ms: u64
 }
 
@@ -116,6 +188,7 @@ pub fn TypecheckConfig.ios_simulator(module_name: str) -> TypecheckConfig {
         defines: Vec.new<str>(),
         include_paths: Vec.new<str>(),
         working_directory: "",
+        incremental_dir: "",
         timeout_ms: 0u64,
     }
 }
@@ -139,7 +212,7 @@ pub struct TypecheckResult {
 }
 
 /// Typecheck Swift sources for arm64 iOS 27 Simulator using real `xcrun swiftc`.
-pub fn typecheck_swift_sources(sources: Vec<str>, config: TypecheckConfig) -> TypecheckResult needs { std.sys.Process } {
+pub fn typecheck_swift_sources(sources: Vec<str>, config: TypecheckConfig) -> TypecheckResult needs { std.sys.Process, std.sys.Fs } {
     let start_ns = std.perf.now_ns()
     let target = "arm64-apple-ios${config.deployment_target}-simulator"
     let source_count = sources.len()
@@ -211,6 +284,13 @@ pub fn typecheck_swift_sources(sources: Vec<str>, config: TypecheckConfig) -> Ty
     }
     std.sys.arg(mut cmd, "-module-name")
     std.sys.arg(mut cmd, config.module_name)
+    if write_swift_output_file_map(config.incremental_dir, sources, false) is .Some(ofm_path) {
+        std.sys.arg(mut cmd, "-incremental")
+        std.sys.arg(mut cmd, "-enable-batch-mode")
+        std.sys.arg(mut cmd, "-enable-incremental-file-hashing")
+        std.sys.arg(mut cmd, "-output-file-map")
+        std.sys.arg(mut cmd, ofm_path)
+    }
     std.sys.arg(mut cmd, "-typecheck")
     for source in sources {
         std.sys.arg(mut cmd, source)
@@ -312,6 +392,8 @@ pub struct OpticalRedlineRequest {
     pub build_id: str
     pub expected_screens_path: str
     pub expected_appearances: str
+    pub cache_file_path: str
+    pub skip_contact_sheet: bool
     pub timeout_ms: u64
 }
 
@@ -330,6 +412,8 @@ pub fn OpticalRedlineRequest.standard(
         build_id: "",
         expected_screens_path: "",
         expected_appearances: "",
+        cache_file_path: "",
+        skip_contact_sheet: false,
         timeout_ms: 0u64,
     }
 }
@@ -373,6 +457,13 @@ pub fn run_optical_redline(request: OpticalRedlineRequest) -> OpticalRedlineResu
         std.sys.arg(mut cmd, "--expected-appearances")
         std.sys.arg(mut cmd, request.expected_appearances)
     }
+    if !request.cache_file_path.is_empty() {
+        std.sys.arg(mut cmd, "--cache-file")
+        std.sys.arg(mut cmd, request.cache_file_path)
+    }
+    if request.skip_contact_sheet {
+        std.sys.arg(mut cmd, "--no-contact-sheet")
+    }
     if request.timeout_ms > 0u64 {
         std.sys.timeout(mut cmd, request.timeout_ms * 1000000u64)
     }
@@ -407,6 +498,7 @@ pub struct IosSimAppRequest {
     pub include_paths: Vec<str>
     pub extra_flags: Vec<str>
     pub working_directory: str
+    pub incremental_dir: str
     pub timeout_ms: u64
 }
 
@@ -429,6 +521,7 @@ pub fn IosSimAppRequest.ios27(
         include_paths: Vec.new<str>(),
         extra_flags: Vec.new<str>(),
         working_directory: "",
+        incremental_dir: "",
         timeout_ms: 0u64,
     }
 }
@@ -614,7 +707,7 @@ pub fn build_ios_sim_app(request: IosSimAppRequest) -> IosSimAppResult needs { s
     let usage_xml = derive_ios_usage_descriptions(request.swift_sources, request.module_name)
     let plist = ios_sim_info_plist(request, usage_xml)
     let write_failure: Option<str> = try {
-        let _ = std.sys.Fs.write(plist_path, std.bytes.of_str(plist))?
+        let _ = write_if_changed_text(plist_path, plist)?
         std.Option.None
     } catch {
         std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
@@ -690,6 +783,13 @@ pub fn build_ios_sim_app(request: IosSimAppRequest) -> IosSimAppResult needs { s
     std.sys.arg(mut cmd, "-Onone")
     std.sys.arg(mut cmd, "-module-name")
     std.sys.arg(mut cmd, request.module_name)
+    if write_swift_output_file_map(request.incremental_dir, request.swift_sources, true) is .Some(ofm_path) {
+        std.sys.arg(mut cmd, "-incremental")
+        std.sys.arg(mut cmd, "-enable-batch-mode")
+        std.sys.arg(mut cmd, "-enable-incremental-file-hashing")
+        std.sys.arg(mut cmd, "-output-file-map")
+        std.sys.arg(mut cmd, ofm_path)
+    }
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, executable_path)
     for source in request.swift_sources {
