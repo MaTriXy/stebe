@@ -61,7 +61,9 @@ export screenflow ReminderComposerFlow(defaultListId: Id<ReminderList>?) needs {
         }
     }
     at saving {
-        show ReminderProgressView(message: ReminderCopy.savingReminderLabel) {
+        show ReminderProgressView(message: ReminderCopy.savingReminderLabel, hasQueueFailure: RemindersStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry RemindersStore.catalog;
+            DiscardQueue -> discard RemindersStore.catalog;
         }
     }
     at saveFailed {
@@ -99,7 +101,9 @@ export screenflow ReminderAddListFlow() needs { RemindersStore } {
         }
     }
     at saving {
-        show ReminderProgressView(message: ReminderCopy.savingListLabel) {
+        show ReminderProgressView(message: ReminderCopy.savingListLabel, hasQueueFailure: RemindersStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry RemindersStore.catalog;
+            DiscardQueue -> discard RemindersStore.catalog;
         }
     }
     at saveFailed {
@@ -170,7 +174,9 @@ export screenflow ReminderInspectorFlow(reminderId: Id<ReminderItem>) needs { Re
         }
     }
     at saving {
-        show ReminderProgressView(message: ReminderCopy.savingReminderLabel) {
+        show ReminderProgressView(message: ReminderCopy.savingReminderLabel, hasQueueFailure: RemindersStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry RemindersStore.catalog;
+            DiscardQueue -> discard RemindersStore.catalog;
         }
     }
     at saveFailed {
@@ -184,7 +190,9 @@ export screenflow ReminderInspectorFlow(reminderId: Id<ReminderItem>) needs { Re
         }
     }
     at deleting {
-        show ReminderProgressView(message: ReminderCopy.deletingReminderLabel) {
+        show ReminderProgressView(message: ReminderCopy.deletingReminderLabel, hasQueueFailure: RemindersStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry RemindersStore.catalog;
+            DiscardQueue -> discard RemindersStore.catalog;
         }
     }
     at deleteOffline {
@@ -225,7 +233,9 @@ export screenflow ReminderSmartListDetailFlow(kind: SmartListKind) needs { Remin
         }
     }
     at refreshing {
-        show ReminderProgressView(message: ReminderCopy.refreshingLabel) {
+        show ReminderProgressView(message: ReminderCopy.refreshingLabel, hasQueueFailure: RemindersStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry RemindersStore.catalog;
+            DiscardQueue -> discard RemindersStore.catalog;
         }
     }
     at loadError {
@@ -266,7 +276,9 @@ export screenflow ReminderListDetailFlow(listId: Id<ReminderList>) needs { Remin
         }
     }
     at refreshing {
-        show ReminderProgressView(message: ReminderCopy.refreshingLabel) {
+        show ReminderProgressView(message: ReminderCopy.refreshingLabel, hasQueueFailure: RemindersStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry RemindersStore.catalog;
+            DiscardQueue -> discard RemindersStore.catalog;
         }
     }
     at loadError {
@@ -277,14 +289,15 @@ export screenflow ReminderListDetailFlow(listId: Id<ReminderList>) needs { Remin
     }
 }
 
-/// Root Reminders screenflow coordinating smart-list overview, replaceable search query slot, queue failure recovery, and offline recovery.
+/// Root Reminders screenflow coordinating initial load, smart-list overview, replaceable search query slot, queue failure recovery, and offline recovery.
 export screenflow RemindersRootFlow() needs { RemindersStore, ReminderClock } {
     local searchQuery: String;
-    initial state overview;
+    initial state loading;
+    state overview;
     state refreshing;
     state loadError;
-    on enter overview -> call RemindersStore.catalog.refresh() {
-        Ok -> stay;
+    on enter loading -> call RemindersStore.catalog.refresh() {
+        Ok -> become overview;
         Err(.offline) -> become loadError;
         Err(.storageFull) -> become loadError;
         Err(.syncConflict) -> become loadError;
@@ -295,6 +308,12 @@ export screenflow RemindersRootFlow() needs { RemindersStore, ReminderClock } {
         Err(.storageFull) -> become loadError;
         Err(.syncConflict) -> become loadError;
     };
+    at loading {
+        show ReminderProgressView(message: ReminderCopy.refreshingLabel, hasQueueFailure: RemindersStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry RemindersStore.catalog;
+            DiscardQueue -> discard RemindersStore.catalog;
+        }
+    }
     at overview {
         show ReminderSmartListsView(smartLists: RemindersStore.smartLists, lists: RemindersStore.lists, openReminders: RemindersStore.openReminders, searchResults: RemindersStore.searchResults.value, searchQuery: $searchQuery, todayCount: RemindersStore.todayReminders.count, scheduledCount: RemindersStore.scheduledReminders.count, allCount: RemindersStore.openReminderCount, flaggedCount: RemindersStore.flaggedReminders.count, isOffline: false, hasQueueFailure: RemindersStore.catalogQueue.hasFailure) {
             OpenToday -> push ReminderSmartListDetailFlow(kind: .today);
@@ -311,7 +330,9 @@ export screenflow RemindersRootFlow() needs { RemindersStore, ReminderClock } {
         }
     }
     at refreshing {
-        show ReminderProgressView(message: ReminderCopy.refreshingLabel) {
+        show ReminderProgressView(message: ReminderCopy.refreshingLabel, hasQueueFailure: RemindersStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry RemindersStore.catalog;
+            DiscardQueue -> discard RemindersStore.catalog;
         }
     }
     at loadError {

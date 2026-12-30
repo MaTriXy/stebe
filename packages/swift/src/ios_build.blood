@@ -393,6 +393,7 @@ pub struct OpticalRedlineRequest {
     pub expected_screens_path: str
     pub expected_appearances: str
     pub cache_file_path: str
+    pub auditor_key: str = ""
     pub skip_contact_sheet: bool
     pub timeout_ms: u64
 }
@@ -460,6 +461,10 @@ pub fn run_optical_redline(request: OpticalRedlineRequest) -> OpticalRedlineResu
     if !request.cache_file_path.is_empty() {
         std.sys.arg(mut cmd, "--cache-file")
         std.sys.arg(mut cmd, request.cache_file_path)
+    }
+    if !request.auditor_key.is_empty() {
+        std.sys.arg(mut cmd, "--auditor-key")
+        std.sys.arg(mut cmd, request.auditor_key)
     }
     if request.skip_contact_sheet {
         std.sys.arg(mut cmd, "--no-contact-sheet")
@@ -689,14 +694,16 @@ priv fn copy_bundle_resources(app_path: str, resources: [str]) -> Option<str> ne
 }
 
 /// Prepared iOS Simulator `swiftc` invocation ready to run in parallel with other targets.
+/// Does NOT mutate `output_app_path` until compilation succeeds so failed builds never corrupt a signed `.app`.
 pub struct PreparedIosSimAppCompile {
     pub request: IosSimAppRequest
     pub compile_cmd: std.sys.Command
+    pub staged_executable_path: str
     pub executable_path: str
     pub start_ns: u64
 }
 
-/// Prepare bundle directory, `Info.plist`, resources, and incremental `swiftc` command without blocking.
+/// Prepare incremental `swiftc` command targeting a staged executable path without touching `output_app_path`.
 pub fn prepare_ios_sim_app_compile(request: IosSimAppRequest) -> Result<PreparedIosSimAppCompile, IosSimAppResult> needs { std.sys.Process, std.sys.Fs } {
     let start_ns = std.perf.now_ns()
     let source_count = request.swift_sources.len()
@@ -706,39 +713,23 @@ pub fn prepare_ios_sim_app_compile(request: IosSimAppRequest) -> Result<Prepared
             "source list, module name, and output app path are required", "", "", 0u64, 0u64, "", false,
         ))
     }
-    let mkdir_failure: Option<str> = try {
-        let _ = std.sys.Fs.make_dir_all(request.output_app_path)?
-        std.Option.None
-    } catch {
-        std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
-    }
-    if mkdir_failure is .Some(reason) {
-        return .Err(ios_sim_app_failure_result(
-            request, start_ns, false, false, std.sys.Exit.Unknown, ToolFailureKind.FileSystem,
-            reason, "", "", 0u64, 0u64, "", false,
-        ))
-    }
     let executable_path = std.path.join(request.output_app_path, request.module_name)
-    let plist_path = std.path.join(request.output_app_path, "Info.plist")
-    let usage_xml = derive_ios_usage_descriptions(request.swift_sources, request.module_name)
-    let plist = ios_sim_info_plist(request, usage_xml)
-    let write_failure: Option<str> = try {
-        let _ = write_if_changed_text(plist_path, plist)?
-        std.Option.None
-    } catch {
-        std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
-    }
-    if write_failure is .Some(reason) {
-        return .Err(ios_sim_app_failure_result(
-            request, start_ns, false, false, std.sys.Exit.Unknown, ToolFailureKind.FileSystem,
-            reason, "", "", 0u64, 0u64, executable_path, false,
-        ))
-    }
-    if copy_bundle_resources(request.output_app_path, request.bundle_resources) is .Some(reason) {
-        return .Err(ios_sim_app_failure_result(
-            request, start_ns, false, false, std.sys.Exit.Unknown, ToolFailureKind.FileSystem,
-            reason, "", "", 0u64, 0u64, executable_path, false,
-        ))
+    let staged_executable_path = if !request.incremental_dir.is_empty() {
+        let mk_inc: Option<str> = try {
+            let _ = std.sys.Fs.make_dir_all(request.incremental_dir)?
+            std.Option.None
+        } catch {
+            std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+        }
+        if mk_inc is .Some(reason) {
+            return .Err(ios_sim_app_failure_result(
+                request, start_ns, false, false, std.sys.Exit.Unknown, ToolFailureKind.FileSystem,
+                reason, "", "", 0u64, 0u64, executable_path, false,
+            ))
+        }
+        std.path.join(request.incremental_dir, "${request.module_name}.staged")
+    } else {
+        "${request.output_app_path}.staged_bin"
     }
     let sdk_run = resolve_ios_simulator_sdk()
     if !sdk_run.succeeded {
@@ -791,23 +782,60 @@ pub fn prepare_ios_sim_app_compile(request: IosSimAppRequest) -> Result<Prepared
         std.sys.arg(mut cmd, ofm_path)
     }
     std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, executable_path)
+    std.sys.arg(mut cmd, staged_executable_path)
     for source in request.swift_sources {
         std.sys.arg(mut cmd, source)
     }
     .Ok(PreparedIosSimAppCompile {
         request: request.clone(),
         compile_cmd: cmd,
+        staged_executable_path: staged_executable_path,
         executable_path: executable_path,
         start_ns: start_ns,
     })
 }
 
-/// Sign an already-compiled `.app` bundle after a parallel or standalone `swiftc` invocation.
+priv fn install_staged_app_contents(prepared: PreparedIosSimAppCompile) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let mk_err: Option<str> = try {
+        let _ = std.sys.Fs.make_dir_all(prepared.request.output_app_path)?
+        std.Option.None
+    } catch {
+        std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+    }
+    if mk_err is .Some(r) { return .Some(r) }
+    let cp_bin: Option<str> = try {
+        let bin_bytes = std.sys.Fs.read(prepared.staged_executable_path)?
+        std.sys.Fs.write(prepared.executable_path, bin_bytes)?
+        std.Option.None
+    } catch {
+        std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+    }
+    if cp_bin is .Some(r) { return .Some(r) }
+    let ch = std.sys.command("/bin/chmod")
+    std.sys.arg(mut ch, "755")
+    std.sys.arg(mut ch, prepared.executable_path)
+    let ch_run = run_tool_process(ch)
+    if !ch_run.succeeded {
+        return .Some("chmod failed: ${ch_run.failure_message}")
+    }
+    let plist_path = std.path.join(prepared.request.output_app_path, "Info.plist")
+    let usage_xml = derive_ios_usage_descriptions(prepared.request.swift_sources, prepared.request.module_name)
+    let plist = ios_sim_info_plist(prepared.request, usage_xml)
+    let pl_err: Option<str> = try {
+        let _ = write_if_changed_text(plist_path, plist)?
+        std.Option.None
+    } catch {
+        std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+    }
+    if pl_err is .Some(r) { return .Some(r) }
+    copy_bundle_resources(prepared.request.output_app_path, prepared.request.bundle_resources)
+}
+
+/// Install staged binary, `Info.plist`, resources, and sign `.app` ONLY AFTER `swiftc` succeeds.
 pub fn finish_ios_sim_app_sign(
     prepared: PreparedIosSimAppCompile,
     compile_out: std.sys.Output,
-) -> IosSimAppResult needs { std.sys.Process } {
+) -> IosSimAppResult needs { std.sys.Process, std.sys.Fs } {
     let ok = compile_out.status is .Code { code: 0u8 }
     if !ok {
         let failure = if compile_out.timed_out { ToolFailureKind.TimedOut } else { ToolFailureKind.NonZero }
@@ -816,6 +844,13 @@ pub fn finish_ios_sim_app_sign(
             prepared.request, prepared.start_ns, true, compile_out.timed_out, compile_out.status,
             failure, msg, compile_out.stdout, compile_out.stderr, compile_out.elapsed_ms, 0u64,
             prepared.executable_path, false,
+        )
+    }
+    if install_staged_app_contents(prepared) is .Some(reason) {
+        return ios_sim_app_failure_result(
+            prepared.request, prepared.start_ns, true, false, compile_out.status,
+            ToolFailureKind.FileSystem, reason, compile_out.stdout, compile_out.stderr,
+            compile_out.elapsed_ms, 0u64, prepared.executable_path, false,
         )
     }
     let sign = std.sys.command("codesign")
@@ -914,6 +949,23 @@ pub fn build_ios_sim_app(request: IosSimAppRequest) -> IosSimAppResult needs { s
             compile_run.exit,
             compile_run.failure,
             compile_run.failure_message,
+            compile_run.stdout,
+            compile_run.stderr,
+            compile_run.elapsed_ms,
+            0u64,
+            prepared.executable_path,
+            false,
+        )
+    }
+    if install_staged_app_contents(prepared) is .Some(reason) {
+        return ios_sim_app_failure_result(
+            prepared.request,
+            prepared.start_ns,
+            true,
+            false,
+            compile_run.exit,
+            ToolFailureKind.FileSystem,
+            reason,
             compile_run.stdout,
             compile_run.stderr,
             compile_run.elapsed_ms,

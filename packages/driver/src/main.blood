@@ -593,6 +593,18 @@ priv fn abort_optional_shell(move child_opt: Option<std.sys.IoChild>) needs { st
     }
 }
 
+priv fn spawn_capture_child(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
 priv fn run_parallel_app_and_prewarmed_storyboard(
     prep_app: stebe.swift.PreparedIosSimAppCompile,
     sb_plan: PreparedStoryboardPlan,
@@ -603,57 +615,110 @@ priv fn run_parallel_app_and_prewarmed_storyboard(
     } else {
         .None
     }
-    let batch_cmds: Vec<std.sys.Command> = [prep_app.compile_cmd.clone()]
-    let has_preview_compile = sb_plan.compile_cmd.is_some()
-    if sb_plan.compile_cmd is .Some(pcmd) {
-        batch_cmds.push(pcmd.clone())
-    }
-    let batch_res: Result<Vec<std.sys.Output>, std.sys.IoError> = try {
-        .Ok(std.sys.run_batch(batch_cmds, 2u64)?)
+    let app_res_spawn: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(spawn_capture_child(prep_app.compile_cmd)?)
     } catch {
         e => .Err(e),
     }
-    let batch_outs = match batch_res {
-        .Ok(outs) => outs,
+    let app_child = match move app_res_spawn {
+        .Ok(c) => c,
         .Err(e) => {
             abort_optional_shell(move shell_child_opt)
             fail e
         },
     }
-    let app_compile_out = batch_outs[0].clone()
-    if has_preview_compile {
-        let prev_out = batch_outs[1].clone()
-        if !(prev_out.status is .Code { code: 0u8 }) {
-            abort_optional_shell(move shell_child_opt)
-            let (mapped_prev, _) = remap_swiftc_stderr_to_stebe(prev_out.stderr, program)
-            std.sys.Stdio.eprintln("error: Catalyst preview dylib compile failed:\n${mapped_prev}")
-            return (.None, false)
+    let prev_child_opt: Option<std.sys.IoChild> = if sb_plan.compile_cmd is .Some(pcmd) {
+        let prev_res_spawn: Result<std.sys.IoChild, std.sys.IoError> = try {
+            .Ok(spawn_capture_child(pcmd)?)
+        } catch {
+            e => .Err(e),
         }
+        match move prev_res_spawn {
+            .Ok(c) => .Some(move c),
+            .Err(e) => {
+                app_child.abort()
+                abort_optional_shell(move shell_child_opt)
+                fail e
+            },
+        }
+    } else {
+        .None
+    }
+
+    // 1. Wait for Catalyst preview `.dylib` compile FIRST so we can retag, sign, and trigger Catalyst rendering
+    //    WHILE the iOS Simulator `.app` finishes compiling and signing in parallel!
+    let preview_ok = true
+    if move prev_child_opt is .Some(pchild) {
+        let prev_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(pchild.close()?) } catch { e => .Err(e) }
+        match prev_res {
+            .Ok(prev_out) => {
+                if !(prev_out.status is .Code { code: 0u8 }) {
+                    app_child.abort()
+                    abort_optional_shell(move shell_child_opt)
+                    let (mapped_prev, _) = remap_swiftc_stderr_to_stebe(prev_out.stderr, program)
+                    std.sys.Stdio.eprintln("error: Catalyst preview dylib compile failed:\n${mapped_prev}")
+                    return (.None, false)
+                }
+                let fin_ok: bool = try {
+                    finish_storyboard_preview_dylib(sb_plan)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !fin_ok { preview_ok = false }
+            },
+            .Err(e) => {
+                app_child.abort()
+                abort_optional_shell(move shell_child_opt)
+                fail e
+            },
+        }
+    }
+
+    // 2. Dispatch the render command immediately so Catalyst renders in parallel with remaining `.app` compile + sign!
+    let dispatched_shell: Option<std.sys.IoChild> = if !sb_plan.cache_hit && preview_ok {
+        match move shell_child_opt {
+            .Some(ch) => {
+                if send_prewarmed_catalyst_command(mut ch, sb_plan) {
+                    .Some(move ch)
+                } else {
+                    ch.abort()
+                    preview_ok = false
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    } else {
+        abort_optional_shell(move shell_child_opt)
+        .None
+    }
+
+    // 3. Wait for iOS Simulator `.app` compile and stage+sign ONLY on success!
+    let app_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(app_child.close()?) } catch { e => .Err(e) }
+    let app_compile_out = match app_res {
+        .Ok(o) => o,
+        .Err(e) => {
+            abort_optional_shell(move dispatched_shell)
+            fail e
+        },
     }
     let built = stebe.swift.finish_ios_sim_app_sign(prep_app, app_compile_out)
     if !built.succeeded {
-        abort_optional_shell(move shell_child_opt)
+        abort_optional_shell(move dispatched_shell)
         let (mapped_err, _) = remap_swiftc_stderr_to_stebe(built.stderr, program)
         std.sys.Stdio.eprintln("error: iOS Simulator .app build failed (${built.elapsed_ms}ms):\n${mapped_err}")
         return (.None, false)
     }
     if sb_plan.cache_hit {
-        abort_optional_shell(move shell_child_opt)
+        abort_optional_shell(move dispatched_shell)
         return (.Some(built), true)
     }
-    if has_preview_compile {
-        let fin_ok: bool = try {
-            finish_storyboard_preview_dylib(sb_plan)?
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !fin_ok {
-            abort_optional_shell(move shell_child_opt)
-            return (.Some(built), false)
-        }
+    if !preview_ok {
+        abort_optional_shell(move dispatched_shell)
+        return (.Some(built), false)
     }
-    let captured = match move shell_child_opt {
-        .Some(ch) => drive_prewarmed_catalyst_shell(move ch, sb_plan)?,
+    let captured = match move dispatched_shell {
+        .Some(ch) => finish_prewarmed_catalyst_shell(move ch, sb_plan)?,
         .None => run_catalyst_storyboard_oneshot(sb_plan.req)?,
     }
     (.Some(built), captured)
@@ -773,19 +838,28 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     let app_up_to_date = !effective_app
         || (state.app_code_key == cur_code_key && state.app_data_key == cur_data_key && app_bin_exists && app_resources_exist)
     let tc_up_to_date = effective_app || state.typecheck_code_key == cur_code_key
+    let cached_audit_summary: Option<LayoutAuditSummaryJson> = if file_exists_bool(audit_path) {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(audit_path)
+        if raw_opt is .Some(raw) {
+            try std.json.decode<LayoutAuditSummaryJson>(raw)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let cached_audit_valid = if cached_audit_summary is .Some(s) { s.total_screens > 0u64 } else { false }
     let render_up_to_date = !effective_render
         || emitted.storyboard_host_swift.is_empty()
         || (state.render_key == cur_emitted_key
             && state.render_env_key == cur_render_env_key
             && file_exists_bool(manifest_path)
-            && file_exists_bool(audit_path)
+            && cached_audit_valid
             && (!emit_contact_sheet || file_exists_bool(std.path.join(out_dir, "layout.png"))))
 
     if emitted_up_to_date && app_up_to_date && tc_up_to_date && render_up_to_date {
-        if effective_render && !allow_layout_errors && file_exists_bool(audit_path) {
-            let audit_raw = std.sys.Fs.read_text(audit_path)?
-            let parsed_audit: Option<LayoutAuditSummaryJson> = try std.json.decode<LayoutAuditSummaryJson>(audit_raw)
-            if parsed_audit is .Some(summary) {
+        if effective_render && !allow_layout_errors {
+            if cached_audit_summary is .Some(summary) {
                 if summary.error_count > 0u64 || summary.incomplete_count > 0u64 {
                     std.sys.Stdio.eprintln("error: optical layout gate failed (${summary.error_count} error(s), ${summary.incomplete_count} incomplete screen(s))")
                     return 1u8
@@ -1018,6 +1092,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             expected_screens_path: "",
             expected_appearances: "light,dark",
             cache_file_path: std.path.join(out_dir, "redline_cache.json"),
+            auditor_key: redline_bin_hash.clone(),
             skip_contact_sheet: !emit_contact_sheet,
             timeout_ms: 120000u64,
         }

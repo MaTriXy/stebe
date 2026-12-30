@@ -1189,6 +1189,95 @@ test "explicit async model bans resting-state calls, requires serial queue failu
     let bad_group = owned_q.replace("enqueue QStore.edits.shortlist(id: id);", "enqueue QStore.wrong.shortlist(id: id);")
     let r_bad_g = compile_program([SourceFileInput { path: "QueueOwn.stebe", source: bad_group }])
     assert r_bad_g.diagnostics.contains_code(DiagnosticCode.InvalidSerialGroupRef)
+
+    // P0-4: Enqueueing a `commit Draft<T>` operation must be rejected at compile time (prevents double-commit).
+    let bad_draft_enqueue = std.text.join([
+        "module DraftEnqueueBan;",
+        "export copydeck DC { save = \"Save\"; cancel = \"Cancel\"; retry = \"Retry\"; drop = \"Drop\"; }",
+        "export datastore DStore {",
+        "    serial edits {",
+        "        command save(commit draft: Draft<String>) fails { offline };",
+        "    }",
+        "}",
+        "export struct DV: View {",
+        "    emits { Save; Cancel; RetryQ; DropQ; }",
+        "    var body: some View { VStack { Button(DC.save, action: emit Save); Button(DC.cancel, action: emit Cancel); Button(DC.retry, action: emit RetryQ); Button(DC.drop, action: emit DropQ) } }",
+        "}",
+        "export screenflow DF() needs { DStore } {",
+        "    local draft: Draft<String>;",
+        "    on dirtyDismiss block;",
+        "    initial state editing;",
+        "    at editing {",
+        "        show DV() {",
+        "            Save -> enqueue DStore.edits.save(draft: draft);",
+        "            Cancel -> discard draft, return;",
+        "            RetryQ -> retry DStore.edits;",
+        "            DropQ -> discard DStore.edits;",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let r_bad_draft = compile_program([SourceFileInput { path: "DraftEnqueueBan.stebe", source: bad_draft_enqueue }])
+    assert r_bad_draft.diagnostics.contains_code(DiagnosticCode.DraftNotDischarged)
+
+    // P0-3: A waiting state that awaits a pausable `serial` group without exposing retry+discard must be rejected.
+    let deadlock_q = std.text.join([
+        "module QueueDeadlockBan;",
+        "export copydeck QC { go = \"Go\"; retry = \"Retry\"; drop = \"Drop\"; }",
+        "export datastore QStore {",
+        "    serial edits {",
+        "        command toggle(id: String) fails { offline };",
+        "        request refresh() fails { offline };",
+        "    }",
+        "}",
+        "export struct MainV: View {",
+        "    emits { Toggle(String); Refresh; RetryQ; DropQ; }",
+        "    var body: some View { VStack { Button(QC.go, action: emit Toggle(\"1\")); Button(QC.go, action: emit Refresh); Button(QC.retry, action: emit RetryQ); Button(QC.drop, action: emit DropQ) } }",
+        "}",
+        "export struct SpinV: View { var body: some View { Text(QC.go) } }",
+        "export screenflow QF() needs { QStore } {",
+        "    initial state ready;",
+        "    state refreshing;",
+        "    on enter refreshing -> call QStore.edits.refresh() { Ok -> become ready; Err(.offline) -> become ready; };",
+        "    at ready {",
+        "        show MainV() {",
+        "            Toggle(id) -> enqueue QStore.edits.toggle(id: id);",
+        "            Refresh -> become refreshing;",
+        "            RetryQ -> retry QStore.edits;",
+        "            DropQ -> discard QStore.edits;",
+        "        }",
+        "    }",
+        "    at refreshing { show SpinV() {} }",
+        "}",
+        "",
+    ], "\n")
+    let r_deadlock_q = compile_program([SourceFileInput { path: "QueueDeadlockBan.stebe", source: deadlock_q }])
+    assert r_deadlock_q.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // P1-6: Palette label passed as a flow `show` view argument must mark that exact screen dirty when changed!
+    let pal_before = std.text.join([
+        "module PalDirty;",
+        "export enum Tag { case warm; case cool; }",
+        "export palette TagPalette for Tag {",
+        "    case warm fill #C83226 #FF8A7A ink #FFFFFF #121212 label \"Warm\";",
+        "    case cool fill #1B3B6F #8BB4F0 ink #FFFFFF #101418 label \"Cool\";",
+        "}",
+        "export struct LabelV: View { let title: String var body: some View { Text(title) } }",
+        "export screenflow PF() {",
+        "    initial state main;",
+        "    at main { show LabelV(title: Tag.warm.paletteLabel) {} }",
+        "}",
+        "",
+    ], "\n")
+    let pal_after = pal_before.replace("label \"Warm\";", "label \"Hot\";")
+    let pb = compile_program([SourceFileInput { path: "PalDirty.stebe", source: pal_before }])
+    let pa = compile_program([SourceFileInput { path: "PalDirty.stebe", source: pal_after }])
+    assert !pb.diagnostics.has_errors()
+    assert !pa.diagnostics.has_errors()
+    let snap_b = compute_decl_digest_snapshot(pb.program)
+    let plan_p = compute_dirty_screens(snap_b, pa.program)
+    assert plan_p.dirty_screen_sites.contains("PF.main")
 }
 
 /// Benchmark pure compilation of the canonical FieldTasks module.

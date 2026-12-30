@@ -93,6 +93,38 @@ struct SyncUpsEndToEndRunner {
         expect(recording.machine.phase == .recording, "Expected chained checkingSpeech -> startingRecording -> .recording")
         let engId = Id<SyncUp>(rawValue: "eng")
         expect(previewStore.recordingSpeakerIndex(syncUpId: engId) == 0, "Expected speaker index 0 initially")
+
+        // 5a. Controllable clock proof: advancing clock by 73s during recording MUST persist durationSeconds == 73!
+        let timedClock = FixedMeetingClock(seconds: 1_800_000_000)
+        let timedStore = LiveSyncUpsStore(
+            persistence: InMemoryPersistence(seed: StebeSampleData.defaultSyncUps),
+            clock: timedClock,
+            speech: ScriptedSpeechRecognizer()
+        )
+        let timedRoot = SyncUpsRootFlowRuntime(syncUpsStore: timedStore, meetingClock: timedClock)
+        await timedRoot.runOnEnter()
+        timedRoot.dispatch(.openSyncUp(engId))
+        guard let tDetRoute = timedRoot.machine.navigationPath.last,
+              case .syncUpsDetailFlow(let tDetail) = timedRoot.makeChildRuntime(for: tDetRoute) else {
+            fail("Expected timed detail route")
+        }
+        tDetail.dispatch(.startMeeting)
+        guard let tRecRoute = tDetail.machine.navigationPath.last,
+              case .syncUpsRecordingFlow(let tRec) = tDetail.makeChildRuntime(for: tRecRoute) else {
+            fail("Expected timed recording route")
+        }
+        await tRec.runOnEnter()
+        expect(tRec.machine.phase == .recording, "Expected timed recording active")
+        timedClock.nowEpochSeconds += 73
+        tRec.dispatch(.endMeeting)
+        guard let tEndModal = tRec.machine.activeModal,
+              case .syncUpsEndMeetingAlertFlow(let tEndAlert) = tRec.makeModalRuntime(for: tEndModal) else {
+            fail("Expected timed end-meeting alert")
+        }
+        tEndAlert.dispatch(.saveAndEnd)
+        await tRec.waitForIdle()
+        let savedTimedMeetings = timedStore.meetings(syncUpId: engId)
+        expect(savedTimedMeetings.last?.durationSeconds == 73, "Expected saved meeting durationSeconds == 73, got \(savedTimedMeetings.last?.durationSeconds ?? -1)")
         let elapsedBefore = previewStore.recordingElapsedSeconds(syncUpId: engId)
         recording.dispatch(.nextSpeaker)
         expect(recording.machine.phase == .advancingSpeaker, "Expected NextSpeaker to enter explicit .advancingSpeaker state")

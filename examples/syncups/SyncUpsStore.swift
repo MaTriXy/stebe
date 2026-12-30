@@ -267,6 +267,12 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         guard catalog.syncUps.contains(where: { $0.id == proposed.syncUpId }) else {
             throw .teamRemoved
         }
+        if let started = startedEpochBySyncUp[proposed.syncUpId] {
+            proposed.durationSeconds = max(1, clock.nowEpochSeconds - started)
+            proposed.dateIso8601 = ISO8601DateFormatter().string(
+                from: Date(timeIntervalSince1970: TimeInterval(clock.nowEpochSeconds))
+            )
+        }
         if proposed.id.isEmpty {
             proposed.id = allocateMeetingId(in: catalog)
         }
@@ -278,6 +284,8 @@ public final class LiveSyncUpsStore: SyncUpsStore {
             throw .writeFailed
         }
         catalog = next
+        startedEpochBySyncUp.removeValue(forKey: proposed.syncUpId)
+        speakerIndices.removeValue(forKey: proposed.syncUpId)
     }
 
     public func deleteMeeting(meetingId: Id<Meeting>) async throws(SyncUpsStoreDeleteMeetingFailure) {

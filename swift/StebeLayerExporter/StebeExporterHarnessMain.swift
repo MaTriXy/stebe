@@ -982,7 +982,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                     hostingController.view.backgroundColor = .clear
                     window.rootViewController = hostingController
                     window.makeKeyAndVisible()
-                    settleHierarchyLayout(on: window, duration: job.nativeOnly ? 0.008 : 0.025)
+                    settleHierarchyLayout(on: window, duration: (expectsModal || !job.nativeOnly) ? 0.030 : 0.008)
 
                     if let hook = job.afterMountHook {
                         hook(window)

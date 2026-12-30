@@ -179,7 +179,13 @@ struct RemindersEndToEndRunner {
         await offlineRoot.runOnEnter()
         expect(offlineRoot.machine.phase == .loadError, "Expected .loadError on thrown .offline refresh")
         offlineRoot.dispatch(.dismissError)
-        expect(offlineRoot.machine.phase == .overview, "Expected dismissError to recover to .overview")
+        await offlineRoot.waitForIdle()
+        expect(offlineRoot.machine.phase == .overview, "Expected dismissError to stay in .overview even after waitForIdle (no bounce-back!)")
+        // Fallible readonly query searchResults reports typed .offline failure on offlineStore
+        offlineRoot.machine.searchQuery = "review"
+        offlineRoot.dispatch(.searchReminders)
+        await offlineStore.searchResults.waitUntilSettled()
+        expect(offlineStore.searchResults.failure == .offline, "Expected fallible readonly query searchResults to record typed .offline failure")
 
         let offlineInsp = ReminderInspectorFlowRuntime(reminderId: plantsId, remindersStore: offlineStore, reminderClock: clock)
         offlineInsp.machine.draft.value.title = "Unsaved Draft Title"
@@ -288,6 +294,7 @@ struct RemindersEndToEndRunner {
         cWorkDetail.dispatch(.toggleComplete(todayItem))
         await concurrentStore.catalogQueue.waitUntilIdle()
         expect(concurrentStore.catalogQueue.hasFailure, "Failed enqueued write MUST pause catalogQueue with hasFailure == true")
+        expect(concurrentStore.catalogQueue.failedError != nil, "Paused queue must preserve typed failedError")
         expect(!concurrentStore.reminder(id: shipId).isCompleted, "Failed write must not mark shipId completed")
         expect(!concurrentStore.reminder(id: todayItem).isCompleted, "Subsequent queued write MUST wait behind paused failure")
         // Retry via root's explicit RetryQueue event -> completes both!
@@ -297,10 +304,43 @@ struct RemindersEndToEndRunner {
         expect(concurrentStore.reminder(id: shipId).isCompleted, "RetryQueue must complete paused head write")
         expect(concurrentStore.reminder(id: todayItem).isCompleted, "RetryQueue must drain waiting write after head succeeds")
 
-        // 7c. Queue pause + DiscardQueue drops failed head and resumes later queued write!
+        // 7b2. Queue deadlock prevention proof: fail toggle -> navigate back -> tap Refresh (enters .refreshing) ->
+        //      dispatch DiscardQueue WHILE in .refreshing -> unblocks queue and finishes .refreshing -> .overview!
         slowPersistence.failNextSaveCount = 1
-        cWorkDetail.dispatch(.toggleComplete(shipId))     // fails (would un-complete shipId)
-        cWorkDetail.dispatch(.toggleComplete(todayItem))  // waits (un-completes todayItem)
+        cWorkDetail.dispatch(.toggleComplete(shipId))
+        await concurrentStore.catalogQueue.waitUntilIdle()
+        expect(concurrentStore.catalogQueue.hasFailure, "Expected paused queue before RefreshReminders")
+        cWorkDetail.dispatch(.backToOverview)
+        cRoot.dispatch(.refreshReminders)
+        expect(cRoot.machine.phase == .refreshing, "Expected RefreshReminders to enter .refreshing")
+        cRoot.dispatch(.discardQueue)
+        await cRoot.waitForIdle()
+        expect(!concurrentStore.catalogQueue.hasFailure, "DiscardQueue inside .refreshing must unpause catalogQueue")
+        expect(cRoot.machine.phase == .overview, "Expected .refreshing to unblock and finish in .overview after DiscardQueue")
+
+        // 7b3. Dirty-dismiss blocked while saving proof: delay write -> submit new reminder -> attemptDirtyDismiss during .saving -> blocked!
+        cRoot.dispatch(.createReminder)
+        guard let savingModal = cRoot.machine.activeModal,
+              case .reminderComposerFlow(let savingComp) = cRoot.makeModalRuntime(for: savingModal) else {
+            fail("Expected composer modal for in-flight dirty-dismiss proof")
+        }
+        savingComp.machine.draft.value.title = "In-flight save must not be discardable"
+        savingComp.dispatch(.saveReminder)
+        expect(savingComp.machine.phase == .saving, "Expected .saving phase")
+        savingComp.attemptDirtyDismiss()
+        expect(savingComp.machine.activeModal == nil, "CRITICAL: attemptDirtyDismiss MUST NOT open discard alert while .saving commit is in flight!")
+        await savingComp.waitForIdle()
+        expect(cRoot.machine.activeModal == nil, "Expected in-flight save to finish cleanly and close composer")
+
+        // 7c. Queue pause + DiscardQueue drops failed head and resumes later queued write!
+        cRoot.dispatch(.openList(workId))
+        guard let cWorkRoute2 = cRoot.machine.navigationPath.last,
+              case .reminderListDetailFlow(let cWorkDetail2) = cRoot.makeChildRuntime(for: cWorkRoute2) else {
+            fail("Expected work detail for discardQueue test")
+        }
+        slowPersistence.failNextSaveCount = 1
+        cWorkDetail2.dispatch(.toggleComplete(shipId))     // fails (would un-complete shipId)
+        cWorkDetail2.dispatch(.toggleComplete(todayItem))  // waits (un-completes todayItem)
         await concurrentStore.catalogQueue.waitUntilIdle()
         expect(concurrentStore.catalogQueue.hasFailure, "Expected queue paused before DiscardQueue")
         cRoot.dispatch(.discardQueue)

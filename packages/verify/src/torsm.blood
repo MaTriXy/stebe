@@ -709,10 +709,22 @@ priv fn verify_screenflow_with_roles(
     let uses_serial_queue = false
     for st in sf.states {
         for tr in st.transitions {
-            if tr.effect is stebe.core.TransitionEffect.Enqueue { .. } {
-                uses_serial_queue = true
-                break
+            match tr.effect {
+                stebe.core.TransitionEffect.Enqueue { .. } => { uses_serial_queue = true },
+                stebe.core.TransitionEffect.Present { return_arms, .. } => {
+                    for arm in return_arms {
+                        if outcome_uses_enqueue(arm.target) { uses_serial_queue = true }
+                    }
+                },
+                stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                    if outcome_uses_enqueue(ok_target) { uses_serial_queue = true }
+                    for arm in err_arms {
+                        if outcome_uses_enqueue(arm.target) { uses_serial_queue = true }
+                    }
+                },
+                _ => {},
             }
+            if uses_serial_queue { break }
         }
         if uses_serial_queue { break }
     }
@@ -722,12 +734,34 @@ priv fn verify_screenflow_with_roles(
         atl_recovery: if atl_ok { ProofVerdict.Proved { states: r_count, edges: edge_count } } else { ProofVerdict.Violated },
         modal_safety: if modal_ok { ProofVerdict.Proved { states: r_count, edges: edge_count } } else { ProofVerdict.Violated },
         async_queue_safety: if uses_serial_queue {
-            ProofVerdict.Bounded { states: r_count, max_states: 1024u64 }
+            ProofVerdict.Unknown
         } else {
             ProofVerdict.Unrepresentable
         },
         reachable_state_count: r_count,
         violations: violations,
+    }
+}
+
+priv fn outcome_uses_enqueue(target: stebe.core.CallOutcomeTarget) -> bool {
+    match target {
+        stebe.core.CallOutcomeTarget.Enqueue { .. } => true,
+        stebe.core.CallOutcomeTarget.Present { return_arms, .. } => {
+            for arm in return_arms {
+                if outcome_uses_enqueue(arm.target) { return true }
+            }
+            false
+        },
+        stebe.core.CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            for ok_t in ok_target {
+                if outcome_uses_enqueue(ok_t) { return true }
+            }
+            for arm in err_arms {
+                if outcome_uses_enqueue(arm.target) { return true }
+            }
+            false
+        },
+        _ => false,
     }
 }
 

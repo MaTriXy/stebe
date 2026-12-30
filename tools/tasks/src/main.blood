@@ -164,14 +164,16 @@ fn verify_incremental_soundness(
         return false
     }
 
-    // 3. Real swiftc failure + revert must restore clean emitted outputs (never falsely up-to-date over broken outputs).
+    // 3. Real swiftc failure + revert on FULL `.app` build must NEVER corrupt the signed `.app` bundle or leave stale broken resources!
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
+    let app_bundle = std.path.join(inc_out, "SyncUpsApplication.app")
     let store_path = std.path.join(inc_src, "SyncUpsStore.swift")
     let orig_store = std.sys.Fs.read_text(store_path)?
     let broken_design = edited_design.replace("loadingLabel = \"Fetching standups\";", "loadingLabel = \"BROKEN_MARKER\";")
     std.sys.write_text(design_path, broken_design)?
     std.sys.write_text(store_path, "${orig_store}\nlet brokenSwiftCompileError: Int = \"not_an_int\"\n")?
     let bad_cmd = std.sys.command(stebe_bin)
-    for a in ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app", "--no-render"] {
+    for a in ["build", inc_src.clone(), "--out", inc_out.clone()] {
         std.sys.arg(mut bad_cmd, a)
     }
     let bad_res = std.sys.Process.run_status(bad_cmd)?
@@ -181,16 +183,20 @@ fn verify_incremental_soundness(
     }
     std.sys.write_text(design_path, edited_design)?
     std.sys.write_text(store_path, orig_store)?
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app", "--no-render"])? { return false }
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
     let cat_text = std.sys.Fs.read_text(std.path.join(inc_out, "copy_catalog.json"))?
-    if cat_text.contains("BROKEN_MARKER") {
-        std.sys.Stdio.eprintln("error: build after fail+revert left stale broken copy_catalog.json")
+    let app_cat_text = std.sys.Fs.read_text(std.path.join(app_bundle, "copy_catalog.json"))?
+    if cat_text.contains("BROKEN_MARKER") || app_cat_text.contains("BROKEN_MARKER") {
+        std.sys.Stdio.eprintln("error: build after fail+revert left stale broken copy_catalog.json inside output or .app bundle")
+        return false
+    }
+    if !run_step("/usr/bin/codesign", ["--verify", "--strict", app_bundle.clone()])? {
+        std.sys.Stdio.eprintln("error: codesign --verify --strict failed on .app bundle after fail+revert")
         return false
     }
 
     // 4. Palette value edit must update BOTH rendered PNG and signed .app/design_tokens.json via data-only repackage!
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
-    let app_tokens_path = std.path.join(std.path.join(inc_out, "SyncUpsApplication.app"), "design_tokens.json")
+    let app_tokens_path = std.path.join(app_bundle, "design_tokens.json")
     let before_app_tokens = std.sys.Fs.read_text(app_tokens_path)?
     let ready_png = std.path.join(renders_dir, "SyncUpsRootFlow.ready__preview__iphone-17-pro__light__default__preview.reference.png")
     let before_ready_png = std.sys.Fs.read(ready_png)?
@@ -207,7 +213,21 @@ fn verify_incremental_soundness(
         std.sys.Stdio.eprintln("error: palette value edit failed to re-render SyncUpsRootFlow.ready")
         return false
     }
-    std.sys.Stdio.write_out("PASS: incremental build soundness (alerts, --no-render, fail+revert, palette data-only .app repackage) verified\n")?
+    if !run_step("/usr/bin/codesign", ["--verify", "--strict", app_bundle.clone()])? {
+        std.sys.Stdio.eprintln("error: codesign --verify --strict failed after data-only .app repackage")
+        return false
+    }
+
+    // 5. Malformed layout_audit.json must NEVER be accepted as up-to-date; build must re-audit and restore valid JSON!
+    let audit_path = std.path.join(inc_out, "layout_audit.json")
+    std.sys.write_text(audit_path, "{\"broken\":true}\n")?
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
+    let restored_audit = std.sys.Fs.read_text(audit_path)?
+    if !restored_audit.contains("\"total_screens\"") {
+        std.sys.Stdio.eprintln("error: build accepted malformed layout_audit.json as up-to-date instead of re-auditing")
+        return false
+    }
+    std.sys.Stdio.write_out("PASS: incremental build soundness (alerts, --no-render, fail+revert codesign, palette data-only .app repackage, malformed audit rejection) verified\n")?
     true
 }
 

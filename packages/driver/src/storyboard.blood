@@ -722,11 +722,11 @@ pub fn finish_storyboard_preview_dylib(plan: PreparedStoryboardPlan) -> bool nee
     ok
 }
 
-/// Send one render command to the prewarmed disposable shell, wait for completion, and update render cache.
-pub fn drive_prewarmed_catalyst_shell(
-    move child: std.sys.IoChild,
+/// Send the JSON render command to an already-booted disposable prewarmed Catalyst shell without waiting yet.
+pub fn send_prewarmed_catalyst_command(
+    mut child: std.sys.IoChild,
     plan: PreparedStoryboardPlan,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Stdio } {
     let cmd_payload = PrewarmRenderCommandJson {
         dylib_path: plan.preview_dylib.clone(),
         output_dir: plan.renders_dir.clone(),
@@ -745,10 +745,17 @@ pub fn drive_prewarmed_catalyst_shell(
         std.sys.IoError { .. } => .None,
     }
     if wrote.is_none() {
-        child.abort()
         std.sys.Stdio.eprintln("error: failed to write command to prewarmed Catalyst shell")
         return false
     }
+    true
+}
+
+/// Wait for a dispatched disposable prewarmed Catalyst shell to exit and update render cache.
+pub fn finish_prewarmed_catalyst_shell(
+    move child: std.sys.IoChild,
+    plan: PreparedStoryboardPlan,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let out = child.close()?
     if !(out.status is .Code { code: 0u8 }) {
         std.sys.Stdio.eprintln("error: native prewarmed storyboard capture failed:\n${out.stdout}\n${out.stderr}")
@@ -760,6 +767,18 @@ pub fn drive_prewarmed_catalyst_shell(
         }
     }
     true
+}
+
+/// Send one render command to the prewarmed disposable shell, wait for completion, and update render cache.
+pub fn drive_prewarmed_catalyst_shell(
+    move child: std.sys.IoChild,
+    plan: PreparedStoryboardPlan,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !send_prewarmed_catalyst_command(mut child, plan) {
+        child.abort()
+        return false
+    }
+    finish_prewarmed_catalyst_shell(move child, plan)?
 }
 
 /// Compile, cache, and run the headless Mac Catalyst storyboard capture host in pure Blood.

@@ -364,14 +364,43 @@ export struct ReminderCompletedView: View {
     }
 }
 
-/// Progress screen shown while an explicit saving, deleting, or refreshing state runs.
+/// Progress screen shown while an explicit saving, deleting, or refreshing state runs,
+/// surfacing paused-queue Retry/Discard recovery so the user can never deadlock behind a failed queued write.
 export struct ReminderProgressView: View {
     let message: String
+    let hasQueueFailure: Bool
+    emits {
+        RetryQueue;
+        DiscardQueue;
+    }
     var body: some View {
         VStack(spacing: ReminderDesign.m) {
-            ProgressView()
-            Text(message)
-            .viewstyle(ReminderRowMetaStyle)
+            if hasQueueFailure {
+                Text(ReminderCopy.queueErrorTitle)
+                .viewstyle(ReminderRowTitleStyle)
+                HStack(spacing: ReminderDesign.s) {
+                    Button(ReminderCopy.retryAction, emit: RetryQueue)
+                    .frame(minWidth: ReminderDesign.tap, minHeight: ReminderDesign.tap)
+                    .padding(.horizontal, ReminderDesign.m)
+                    .background(ReminderDesign.accent)
+                    .foregroundStyle(ReminderDesign.onAccent)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    Button(ReminderCopy.discardPendingAction, role: .destructive, emit: DiscardQueue)
+                    .frame(minWidth: ReminderDesign.tap, minHeight: ReminderDesign.tap)
+                    .padding(.horizontal, ReminderDesign.m)
+                    .background(ReminderDesign.card)
+                    .foregroundStyle(ReminderDesign.danger)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                }
+            } else {
+                ProgressView()
+                Text(message)
+                .viewstyle(ReminderRowMetaStyle)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(ReminderDesign.l)

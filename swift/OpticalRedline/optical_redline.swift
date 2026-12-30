@@ -1764,6 +1764,7 @@ var reportJsonPath: String? = nil
 var expectedScreensPath: String? = nil
 var expectedAppearancesFlag: String? = nil
 var cacheFilePath: String? = nil
+var auditorKeyFlag: String = ""
 var noContactSheet = false
 var buildId: String = ""
 
@@ -1785,6 +1786,9 @@ while argIdx < allArgs.count {
         argIdx += 2
     } else if arg == "--cache-file" && argIdx + 1 < allArgs.count {
         cacheFilePath = allArgs[argIdx + 1]
+        argIdx += 2
+    } else if arg == "--auditor-key" && argIdx + 1 < allArgs.count {
+        auditorKeyFlag = allArgs[argIdx + 1]
         argIdx += 2
     } else if arg == "--no-contact-sheet" {
         noContactSheet = true
@@ -1940,7 +1944,7 @@ func makeMissingCaptureAudit(
     )
 }
 
-let redlineVersion = "redline-v4"
+let redlineVersion = auditorKeyFlag.isEmpty ? "redline-v4" : "redline-v4:\(auditorKeyFlag)"
 
 struct CachedRedlineScreen: Codable {
     let redline_version: String

@@ -1588,6 +1588,7 @@ public final class StebeSerialQueue {
     public private(set) var pendingCount: Int = 0
     public private(set) var isRunning: Bool = false
     public private(set) var failedDescription: String? = nil
+    public private(set) var failedError: (any Error)? = nil
     public var hasFailure: Bool { failedDescription != nil }
 
     private var entries: [Entry] = []
@@ -1635,6 +1636,7 @@ public final class StebeSerialQueue {
         guard let failed = pausedFailedEntry else { return }
         pausedFailedEntry = nil
         failedDescription = nil
+        failedError = nil
         entries.insert(failed, at: 0)
         refreshCounts()
         drainIfIdle()
@@ -1644,6 +1646,7 @@ public final class StebeSerialQueue {
         guard pausedFailedEntry != nil else { return }
         pausedFailedEntry = nil
         failedDescription = nil
+        failedError = nil
         refreshCounts()
         drainIfIdle()
     }
@@ -1675,6 +1678,7 @@ public final class StebeSerialQueue {
                         onFailure(error)
                     } else {
                         self.pausedFailedEntry = next
+                        self.failedError = error
                         self.failedDescription = String(describing: error)
                         break
                     }
@@ -2138,7 +2142,7 @@ public struct StebeRuntimeMotionSpec: Sendable {
             return .easeInOut(duration: parseDurationSeconds(trimmed))
         } else if lower.hasPrefix("easein") {
             return .easeIn(duration: parseDurationSeconds(trimmed))
-        } else if lower.hasPrefix("easeout") {
+        } else if lower.hasPrefix("easeout") || lower.hasPrefix("dissolve") || lower.hasPrefix("fade") {
             return .easeOut(duration: parseDurationSeconds(trimmed))
         } else if lower.hasPrefix("spring") {
             if let dur = numberAfter(trimmed, key: "duration") {
@@ -6348,6 +6352,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("        notifyReturnIfNeeded()\n    }\n")
             if m.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { .. }) {
                 out.push_str("    public func attemptDirtyDismiss() {\n")
+                out.push_str("        guard !hasActiveTask, !machine.didReturn else { return }\n")
                 if has_live {
                     out.push_str("        machine.attemptDirtyDismiss(live: snapshotLiveStoreReads())\n")
                 } else {
@@ -6719,11 +6724,27 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     },
                     AsyncActionKind.RunQuery => {
                         let has_throws = if mem_opt is .Some(mem) { mem.failure_type_name.is_some() } else { false }
+                        let ft_opt: Option<str> = if mem_opt is .Some(mem) { mem.failure_type_name.clone() } else { .None }
+                        let ret_ty = if mem_opt is .Some(mem) {
+                            if mem.return_type is .Some(rt) { rt.clone() } else { "Void" }
+                        } else {
+                            "Void"
+                        }
                         out.push_str("            let store = self.")
                         out.push_str(lower_camel(act.store_name))
                         out.push_str("\n            store.")
                         out.push_str(swift_ident(act.operation_name))
-                        out.push_str(".run {\n                ")
+                        if ft_opt is .Some(ft) {
+                            out.push_str(".run { () async throws(")
+                            out.push_str(swift_ident(ft))
+                            out.push_str(") -> ")
+                            out.push_str(ret_ty)
+                            out.push_str(" in\n                ")
+                        } else {
+                            out.push_str(".run { () async -> ")
+                            out.push_str(ret_ty)
+                            out.push_str(" in\n                ")
+                        }
                         if has_throws { out.push_str("try await ") } else { out.push_str("await ") }
                         out.push_str("store.fetch")
                         out.push_str(cap_first(act.operation_name))
@@ -7062,7 +7083,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 dirty_expr.push_str(".isDirty")
                 di = di + 1u64
             }
-            let dirty_str = dirty_expr.to_str() ?? "false"
+            let dirty_str = "(${dirty_expr.to_str() ?? "false"}) || runtime.hasActiveTask"
             match m.dirty_dismiss {
                 .Some(stebe.core.DirtyDismissPolicy.Block) => {
                     out.push_str("        .interactiveDismissDisabled(")

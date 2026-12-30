@@ -930,8 +930,14 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
             for tb in sf.tab_decls {
                 let crefs = Set.new<str>()
                 let trefs = Set.new<str>()
-                if tb.title_expr is .Some(te) { collect_expr_symbols(te, copy_decks, token_owners, mut crefs, mut trefs) }
-                if tb.icon_expr is .Some(ie) { collect_expr_symbols(ie, copy_decks, token_owners, mut crefs, mut trefs) }
+                if tb.title_expr is .Some(te) {
+                    collect_expr_symbols(te, copy_decks, token_owners, mut crefs, mut trefs)
+                    if !changed_palettes.is_empty() && expr_uses_palette(te, dirty_palette_set) { tab_bar_dirty = true }
+                }
+                if tb.icon_expr is .Some(ie) {
+                    collect_expr_symbols(ie, copy_decks, token_owners, mut crefs, mut trefs)
+                    if !changed_palettes.is_empty() && expr_uses_palette(ie, dirty_palette_set) { tab_bar_dirty = true }
+                }
                 for cr in crefs.items_view() { if dirty_copy_set.contains(cr) { tab_bar_dirty = true } }
                 for tr in trefs.items_view() { if dirty_token_set.contains(tr) { tab_bar_dirty = true } }
             }
@@ -945,9 +951,17 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
     for fs in changed_flow_states { let _ = dirty_flow_state_set.insert(fs.clone()) }
     for m in cur_program.modules {
         for sf in m.screenflows {
+            let flow_local_palette_dirty = false
+            if !changed_palettes.is_empty() {
+                for loc in sf.locals {
+                    if loc.init_expr is .Some(ie) && expr_uses_palette(ie, dirty_palette_set) {
+                        flow_local_palette_dirty = true
+                    }
+                }
+            }
             for st in sf.states {
                 let site = "${sf.name}.${st.name}"
-                let site_dirty = dirty_tab_child_flows.contains(sf.name) || dirty_flow_state_set.contains(site)
+                let site_dirty = dirty_tab_child_flows.contains(sf.name) || dirty_flow_state_set.contains(site) || flow_local_palette_dirty
                 if st.rendered_view is .Some(vn) {
                     if dirty_views.contains(vn) { site_dirty = true }
                 }
@@ -955,6 +969,9 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
                 let arg_trefs = Set.new<str>()
                 for a in st.rendered_view_args {
                     collect_expr_symbols(a.value, copy_decks, token_owners, mut arg_crefs, mut arg_trefs)
+                    if !changed_palettes.is_empty() && expr_uses_palette(a.value, dirty_palette_set) {
+                        site_dirty = true
+                    }
                 }
                 for cr in arg_crefs.items_view() { if dirty_copy_set.contains(cr) { site_dirty = true } }
                 for tr in arg_trefs.items_view() { if dirty_token_set.contains(tr) { site_dirty = true } }

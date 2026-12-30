@@ -470,8 +470,8 @@ test "emits exact motion token params, modalEpoch authority, typed returns, and 
     assert emitted.design_tokens_json.contains("easeInOut(200ms)")
     assert root_flow_src.contains("public private(set) var modalEpoch: UInt64 = 0")
     assert root_flow_src.contains("if let expectedEpoch = epoch, expectedEpoch != modalEpoch { return }")
-    assert edit_flow_src.contains(".interactiveDismissDisabled(runtime.machine.draft.isDirty)")
-    assert confirm_flow_src.contains(".stebeDirtyDismissGuard(isDirty: runtime.machine.draft.isDirty, onAttemptDismiss: { runtime.attemptDirtyDismiss() })")
+    assert edit_flow_src.contains(".interactiveDismissDisabled((runtime.machine.draft.isDirty) || runtime.hasActiveTask)")
+    assert confirm_flow_src.contains(".stebeDirtyDismissGuard(isDirty: (runtime.machine.draft.isDirty) || runtime.hasActiveTask, onAttemptDismiss: { runtime.attemptDirtyDismiss() })")
 }
 
 test "emits valid Swift if case and lift preserves ViewModifier, honest multi_if hole, and struct-scope helper hole" {
@@ -628,7 +628,7 @@ test "emits StebeSerialQueue, StebeQuerySlot, runSerialized, and zero isCallInFl
         "        }",
         "    }",
         "}",
-        "export struct SavingV: View { var body: some View { Text(AC.save) } }",
+        "export struct SavingV: View { emits { RetryQ; DropQ; } var body: some View { VStack { Text(AC.save); Button(AC.retry, action: emit RetryQ); Button(AC.drop, action: emit DropQ) } } }",
         "export screenflow F() needs { AStore } {",
         "    initial state ready;",
         "    state saving;",
@@ -642,7 +642,7 @@ test "emits StebeSerialQueue, StebeQuerySlot, runSerialized, and zero isCallInFl
         "            Save -> become saving;",
         "        }",
         "    }",
-        "    at saving { show SavingV() {} }",
+        "    at saving { show SavingV() { RetryQ -> retry AStore.edits; DropQ -> discard AStore.edits; } }",
         "    on enter saving -> call AStore.edits.save() { Ok -> become ready; Err(.offline) -> become failed; };",
         "    at failed { show V() { Swipe(_) -> stay; Search(_) -> stay; RetryQ -> become ready; DropQ -> become ready; Save -> become saving; } }",
         "}",

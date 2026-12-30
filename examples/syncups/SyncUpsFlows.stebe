@@ -28,7 +28,9 @@ export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
         Err(.corruptFile) -> become loadError;
     };
     at loading {
-        show SyncUpsLoadingView() {
+        show SyncUpsLoadingView(hasQueueFailure: SyncUpsStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry SyncUpsStore.catalog;
+            DiscardQueue -> discard SyncUpsStore.catalog;
         }
     }
     at ready {
@@ -74,7 +76,9 @@ export screenflow SyncUpsDetailFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStore }
         }
     }
     at deleting {
-        show SyncUpsProgressView(message: SyncUpCopy.deletingLabel) {
+        show SyncUpsProgressView(message: SyncUpCopy.deletingLabel, hasQueueFailure: SyncUpsStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry SyncUpsStore.catalog;
+            DiscardQueue -> discard SyncUpsStore.catalog;
         }
     }
     at deleteFailed {
@@ -117,7 +121,9 @@ export screenflow SyncUpEditorFlow(syncUpId: Id<SyncUp>?) needs { SyncUpsStore }
         }
     }
     at saving {
-        show SyncUpsProgressView(message: SyncUpCopy.savingSyncUpLabel) {
+        show SyncUpsProgressView(message: SyncUpCopy.savingSyncUpLabel, hasQueueFailure: SyncUpsStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry SyncUpsStore.catalog;
+            DiscardQueue -> discard SyncUpsStore.catalog;
         }
     }
     at saveFailed {
@@ -173,7 +179,7 @@ export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStor
         }
     }
     at startingRecording {
-        show SyncUpsProgressView(message: SyncUpCopy.startingRecordingLabel) {
+        show SyncUpsActivityView(message: SyncUpCopy.startingRecordingLabel) {
         }
     }
     at recording {
@@ -187,15 +193,17 @@ export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStor
         }
     }
     at advancingSpeaker {
-        show SyncUpsProgressView(message: SyncUpCopy.nextSpeakerAction) {
+        show SyncUpsActivityView(message: SyncUpCopy.nextSpeakerAction) {
         }
     }
     at savingMeeting {
-        show SyncUpsProgressView(message: SyncUpCopy.savingLabel) {
+        show SyncUpsProgressView(message: SyncUpCopy.savingLabel, hasQueueFailure: SyncUpsStore.catalogQueue.hasFailure) {
+            RetryQueue -> retry SyncUpsStore.catalog;
+            DiscardQueue -> discard SyncUpsStore.catalog;
         }
     }
     at discardingMeeting {
-        show SyncUpsProgressView(message: SyncUpCopy.discardingLabel) {
+        show SyncUpsActivityView(message: SyncUpCopy.discardingLabel) {
         }
     }
     at unsaved {
@@ -206,7 +214,7 @@ export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStor
         }
     }
     at openingSettings {
-        show SyncUpsProgressView(message: SyncUpCopy.openingSettingsLabel) {
+        show SyncUpsActivityView(message: SyncUpCopy.openingSettingsLabel) {
         }
     }
     at speechDenied {

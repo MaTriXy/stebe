@@ -101,7 +101,7 @@ public final class SystemMeetingClock: MeetingClock {
 
 @MainActor
 public final class FixedMeetingClock: MeetingClock {
-    public let nowEpochSeconds: Int
+    public var nowEpochSeconds: Int
     public init(seconds: Int = 1_797_840_000) { self.nowEpochSeconds = seconds }
 }
 
