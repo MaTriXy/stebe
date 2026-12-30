@@ -1546,7 +1546,7 @@ test "explicit async model bans resting-state calls, requires serial queue failu
 
     // Removing `.disabled(isBusy)` from the reusable child view MUST be accepted!
     let child_valid_rec = child_disabled_rec.replace(".disabled(isBusy)", "")
-    let r_child_valid = compile_program([SourceFileInput { path: "ChildValidRecovery.stebe", source: child_valid_rec }])
+    let r_child_valid = compile_program([SourceFileInput { path: "ChildValidRecovery.stebe", source: child_valid_rec.clone() }])
     assert !r_child_valid.diagnostics.contains_code(DiagnosticCode.ParseError)
     assert !r_child_valid.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
 
@@ -1605,6 +1605,85 @@ test "explicit async model bans resting-state calls, requires serial queue failu
     let r_wrapper_valid = compile_program([SourceFileInput { path: "WrapperValidRecovery.stebe", source: wrapper_valid_rec }])
     assert !r_wrapper_valid.diagnostics.contains_code(DiagnosticCode.ParseError)
     assert !r_wrapper_valid.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // P0-3d (SwiftUI comma guards, case patterns, and let shadowing on `if` conditions): MUST reject all three!
+    let guard_rec = child_valid_rec.replace(
+        "if hasQueueFailure { RecoveryBar(isBusy: isBusy, onRetry: emit RetryQ, onDrop: emit DropQ) }",
+        "if hasQueueFailure, isBusy { RecoveryBar(isBusy: isBusy, onRetry: emit RetryQ, onDrop: emit DropQ) }",
+    )
+    let r_guard_rec = compile_program([SourceFileInput { path: "GuardQueueRecovery.stebe", source: guard_rec }])
+    assert !r_guard_rec.diagnostics.contains_code(DiagnosticCode.ParseError)
+    assert r_guard_rec.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    let case_false_rec = child_valid_rec.replace(
+        "if hasQueueFailure { RecoveryBar(isBusy: isBusy, onRetry: emit RetryQ, onDrop: emit DropQ) }",
+        "if case false = hasQueueFailure { RecoveryBar(isBusy: isBusy, onRetry: emit RetryQ, onDrop: emit DropQ) }",
+    )
+    let r_case_false = compile_program([SourceFileInput { path: "CaseFalseQueueRecovery.stebe", source: case_false_rec }])
+    assert !r_case_false.diagnostics.contains_code(DiagnosticCode.ParseError)
+    assert r_case_false.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    let let_shadow_rec = child_valid_rec.replace(
+        "if hasQueueFailure { RecoveryBar(isBusy: isBusy, onRetry: emit RetryQ, onDrop: emit DropQ) }",
+        "let hasQueueFailure = false\n            if hasQueueFailure { RecoveryBar(isBusy: isBusy, onRetry: emit RetryQ, onDrop: emit DropQ) }",
+    )
+    let r_let_shadow = compile_program([SourceFileInput { path: "LetShadowQueueRecovery.stebe", source: let_shadow_rec }])
+    assert !r_let_shadow.diagnostics.contains_code(DiagnosticCode.ParseError)
+    assert r_let_shadow.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // Two-level named Action prop forwarding MUST work cleanly without false E_UNWIRED_EVENT, and still catch disabled inner child!
+    let two_level_src = std.text.join([
+        "module TwoLevelActionRecovery;",
+        "export copydeck QC { title = \"Queue\"; retry = \"Retry\"; drop = \"Drop\"; bump = \"Bump\"; }",
+        "export datastore QStore {",
+        "    serial ops { command sync() fails { offline }; }",
+        "}",
+        "export struct InnerBar: View {",
+        "    let isBusy: Bool",
+        "    let onRetry: Action",
+        "    let onDrop: Action",
+        "    var body: some View {",
+        "        HStack { Button(QC.retry, action: onRetry); Button(QC.drop, action: onDrop) }",
+        "    }",
+        "}",
+        "export struct OuterBar: View {",
+        "    let isBusy: Bool",
+        "    let onRetry: Action",
+        "    let onDrop: Action",
+        "    var body: some View {",
+        "        InnerBar(isBusy: isBusy, onRetry: onRetry, onDrop: onDrop)",
+        "    }",
+        "}",
+        "export struct QV: View {",
+        "    let hasQueueFailure: Bool",
+        "    let isBusy: Bool",
+        "    emits { RetryQ; DropQ; Bump; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Text(QC.title)",
+        "            Button(QC.bump, action: emit Bump)",
+        "            if hasQueueFailure { OuterBar(isBusy: isBusy, onRetry: emit RetryQ, onDrop: emit DropQ) }",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow QF() needs { QStore } {",
+        "    initial state syncing;",
+        "    state done;",
+        "    on enter syncing -> call QStore.ops.sync() { Ok -> become done; Err(.offline) -> become done; };",
+        "    at syncing { show QV(hasQueueFailure: QStore.opsQueue.hasFailure, isBusy: QStore.opsQueue.isRunning) { RetryQ -> retry QStore.ops; DropQ -> discard QStore.ops; Bump -> enqueue QStore.ops.sync(); } }",
+        "    at done { show QV(hasQueueFailure: QStore.opsQueue.hasFailure, isBusy: QStore.opsQueue.isRunning) { RetryQ -> retry QStore.ops; DropQ -> discard QStore.ops; Bump -> enqueue QStore.ops.sync(); } }",
+        "}",
+        "",
+    ], "\n")
+    let r_two_ok = compile_program([SourceFileInput { path: "TwoLevelValid.stebe", source: two_level_src.clone() }])
+    assert !r_two_ok.diagnostics.has_errors()
+    let two_level_disabled = two_level_src.replace(
+        "HStack { Button(QC.retry, action: onRetry); Button(QC.drop, action: onDrop) }",
+        "HStack { Button(QC.retry, action: onRetry); Button(QC.drop, action: onDrop) }.disabled(isBusy)",
+    )
+    let r_two_bad = compile_program([SourceFileInput { path: "TwoLevelDisabled.stebe", source: two_level_disabled }])
+    assert !r_two_bad.diagnostics.contains_code(DiagnosticCode.ParseError)
+    assert r_two_bad.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
 
     // Invariant 4 (P1-4): Flow local initialized from a copy key marks that flow's screens dirty on copy edit!
     let loc_copy_before = std.text.join([

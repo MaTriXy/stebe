@@ -800,6 +800,70 @@ priv fn expr_is_queue_failure_flag(val: ViewValueExpr, store_name: str, group_na
     }
 }
 
+priv fn set_without_str(s: Set<str>, drop_key: str) -> Set<str> {
+    let out = Set.new<str>()
+    for k in s.items_view() {
+        if k != drop_key { let _ = out.insert(k.clone()) }
+    }
+    out
+}
+
+priv fn expr_guaranteed_true_when_paused(
+    val: ViewValueExpr,
+    paused_true_props: Set<str>,
+    store_name: str,
+    group_name: str,
+) -> bool {
+    match val {
+        ViewValueExpr.BoolLit { value: true, .. } => true,
+        ViewValueExpr.Ident { name, .. } => paused_true_props.contains(name),
+        ViewValueExpr.Binary { op, operands, .. } => {
+            if op == BinaryOp.And && operands.len() == 2u64 {
+                return expr_guaranteed_true_when_paused(operands[0], paused_true_props, store_name, group_name)
+                    && expr_guaranteed_true_when_paused(operands[1], paused_true_props, store_name, group_name)
+            }
+            if op == BinaryOp.Or && operands.len() == 2u64 {
+                return expr_guaranteed_true_when_paused(operands[0], paused_true_props, store_name, group_name)
+                    || expr_guaranteed_true_when_paused(operands[1], paused_true_props, store_name, group_name)
+            }
+            false
+        },
+        _ => expr_is_queue_failure_flag(val, store_name, group_name),
+    }
+}
+
+/// Shared condition-head analysis for SwiftUI `if` expressions (`if cond`, `if a, b`, `if case pat = expr`, `if let x = expr`).
+/// Returns `true` ONLY when the entire condition head (pattern, primary condition, and every comma guard) is guaranteed true while paused.
+priv fn if_condition_guaranteed_true_when_paused(
+    binding_name: Option<str>,
+    case_pattern: Option<str>,
+    condition: ViewValueExpr,
+    guards: [ViewValueExpr],
+    paused_true_props: Set<str>,
+    store_name: str,
+    group_name: str,
+) -> bool {
+    if binding_name.is_some() { return false }
+    if case_pattern is .Some(pat) {
+        let p = pat.trim()
+        if p == "true" {
+            if !expr_guaranteed_true_when_paused(condition, paused_true_props, store_name, group_name) {
+                return false
+            }
+        } else if p != "_" {
+            return false
+        }
+    } else if !expr_guaranteed_true_when_paused(condition, paused_true_props, store_name, group_name) {
+        return false
+    }
+    for g in guards {
+        if !expr_guaranteed_true_when_paused(g, paused_true_props, store_name, group_name) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn child_view_paused_true_props(
     child_view: ViewDecl,
     args: [ViewCallArg],
@@ -815,12 +879,7 @@ priv fn child_view_paused_true_props(
             .None => if idx < child_view.inputs.len() { .Some(child_view.inputs[idx].name.clone()) } else { .None },
         }
         if param_name_opt is .Some(pname) {
-            let guaranteed_true = match a.value {
-                ViewValueExpr.BoolLit { value: true, .. } => true,
-                ViewValueExpr.Ident { name, .. } => parent_paused_true.contains(name),
-                _ => expr_is_queue_failure_flag(a.value, store_name, group_name),
-            }
-            if guaranteed_true {
+            if expr_guaranteed_true_when_paused(a.value, parent_paused_true, store_name, group_name) {
                 let _ = out.insert(pname)
             }
         }
@@ -838,8 +897,16 @@ priv fn view_nodes_render_slot_when_paused(
     views: Map<str, ViewDecl>,
     visited: Set<str>,
 ) -> bool {
+    let active_paused = paused_true_props.clone()
     for node in nodes {
         match node {
+            ViewExpr.LetBinding { name, value, .. } => {
+                if expr_guaranteed_true_when_paused(value, active_paused, store_name, group_name) {
+                    let _ = active_paused.insert(name.clone())
+                } else {
+                    active_paused = set_without_str(active_paused, name)
+                }
+            },
             ViewExpr.Control { name, args, children, extra_closures, modifiers, .. } => {
                 let blocked = for m in modifiers {
                     if modifier_blocks_interaction_when_paused(m) {
@@ -854,8 +921,8 @@ priv fn view_nodes_render_slot_when_paused(
                     if !visited.contains(name) {
                         let next_visited = visited.clone()
                         let _ = next_visited.insert(name.clone())
-                        let child_paused = child_view_paused_true_props(child_view, args, paused_true_props, store_name, group_name)
-                        if !children.is_empty() && view_nodes_render_slot_when_paused(children, slot_name, paused_true_props, store_name, group_name, views, visited) {
+                        let child_paused = child_view_paused_true_props(child_view, args, active_paused, store_name, group_name)
+                        if !children.is_empty() && view_nodes_render_slot_when_paused(children, slot_name, active_paused, store_name, group_name, views, visited) {
                             for inp in child_view.inputs {
                                 if inp.is_view_builder {
                                     if view_nodes_render_slot_when_paused(child_view.body, inp.name, child_paused, store_name, group_name, views, next_visited) {
@@ -866,7 +933,7 @@ priv fn view_nodes_render_slot_when_paused(
                             }
                         }
                         for ec in extra_closures {
-                            if view_nodes_render_slot_when_paused(ec.children, slot_name, paused_true_props, store_name, group_name, views, visited) {
+                            if view_nodes_render_slot_when_paused(ec.children, slot_name, active_paused, store_name, group_name, views, visited) {
                                 if view_nodes_render_slot_when_paused(child_view.body, ec.label, child_paused, store_name, group_name, views, next_visited) {
                                     return true
                                 }
@@ -874,28 +941,30 @@ priv fn view_nodes_render_slot_when_paused(
                         }
                     }
                 } else {
-                    if view_nodes_render_slot_when_paused(children, slot_name, paused_true_props, store_name, group_name, views, visited) { return true }
+                    if view_nodes_render_slot_when_paused(children, slot_name, active_paused, store_name, group_name, views, visited) { return true }
                     for ec in extra_closures {
-                        if view_nodes_render_slot_when_paused(ec.children, slot_name, paused_true_props, store_name, group_name, views, visited) { return true }
+                        if view_nodes_render_slot_when_paused(ec.children, slot_name, active_paused, store_name, group_name, views, visited) { return true }
                     }
                 }
                 for m in modifiers {
                     if m.name != "contextMenu" && m.name != "swipeActions" {
-                        if view_nodes_render_slot_when_paused(m.children, slot_name, paused_true_props, store_name, group_name, views, visited) { return true }
+                        if view_nodes_render_slot_when_paused(m.children, slot_name, active_paused, store_name, group_name, views, visited) { return true }
                     }
                 }
             },
-            ViewExpr.If { condition, then_branch, else_branch, .. } => {
-                let known_true_when_paused = match condition {
-                    ViewValueExpr.BoolLit { value: true, .. } => true,
-                    ViewValueExpr.Ident { name, .. } => paused_true_props.contains(name),
-                    _ => expr_is_queue_failure_flag(condition, store_name, group_name),
+            ViewExpr.If { binding_name, case_pattern, condition, guards, then_branch, else_branch, .. } => {
+                let known_true_when_paused = if_condition_guaranteed_true_when_paused(
+                    binding_name, case_pattern, condition, guards, active_paused, store_name, group_name,
+                )
+                let then_paused = match binding_name {
+                    .Some(bn) => set_without_str(active_paused, bn),
+                    .None => active_paused.clone(),
                 }
                 if known_true_when_paused {
-                    if view_nodes_render_slot_when_paused(then_branch, slot_name, paused_true_props, store_name, group_name, views, visited) { return true }
+                    if view_nodes_render_slot_when_paused(then_branch, slot_name, then_paused, store_name, group_name, views, visited) { return true }
                 } else {
-                    if view_nodes_render_slot_when_paused(then_branch, slot_name, paused_true_props, store_name, group_name, views, visited)
-                        && view_nodes_render_slot_when_paused(else_branch, slot_name, paused_true_props, store_name, group_name, views, visited)
+                    if view_nodes_render_slot_when_paused(then_branch, slot_name, then_paused, store_name, group_name, views, visited)
+                        && view_nodes_render_slot_when_paused(else_branch, slot_name, active_paused, store_name, group_name, views, visited)
                     {
                         return true
                     }
@@ -917,8 +986,16 @@ priv fn view_nodes_emit_event_when_paused(
     views: Map<str, ViewDecl>,
     visited: Set<str>,
 ) -> bool {
+    let active_paused = paused_true_props.clone()
     for node in nodes {
         match node {
+            ViewExpr.LetBinding { name, value, .. } => {
+                if expr_guaranteed_true_when_paused(value, active_paused, store_name, group_name) {
+                    let _ = active_paused.insert(name.clone())
+                } else {
+                    active_paused = set_without_str(active_paused, name)
+                }
+            },
             ViewExpr.Control { name, args, children, extra_closures, modifiers, .. } => {
                 let blocked = for m in modifiers {
                     if modifier_blocks_interaction_when_paused(m) {
@@ -932,7 +1009,7 @@ priv fn view_nodes_emit_event_when_paused(
                     if !visited.contains(name) {
                         let next_visited = visited.clone()
                         let _ = next_visited.insert(name.clone())
-                        let child_paused = child_view_paused_true_props(child_view, args, paused_true_props, store_name, group_name)
+                        let child_paused = child_view_paused_true_props(child_view, args, active_paused, store_name, group_name)
                         let idx: u64 = 0u64
                         for a in args {
                             let forwards_target = if !is_action_prop {
@@ -954,7 +1031,7 @@ priv fn view_nodes_emit_event_when_paused(
                             }
                             idx = idx + 1u64
                         }
-                        if !children.is_empty() && view_nodes_emit_event_when_paused(children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) {
+                        if !children.is_empty() && view_nodes_emit_event_when_paused(children, target_name, is_action_prop, active_paused, store_name, group_name, views, visited) {
                             for inp in child_view.inputs {
                                 if inp.is_view_builder {
                                     if view_nodes_render_slot_when_paused(child_view.body, inp.name, child_paused, store_name, group_name, views, next_visited) {
@@ -965,7 +1042,7 @@ priv fn view_nodes_emit_event_when_paused(
                             }
                         }
                         for ec in extra_closures {
-                            if view_nodes_emit_event_when_paused(ec.children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) {
+                            if view_nodes_emit_event_when_paused(ec.children, target_name, is_action_prop, active_paused, store_name, group_name, views, visited) {
                                 if view_nodes_render_slot_when_paused(child_view.body, ec.label, child_paused, store_name, group_name, views, next_visited) {
                                     return true
                                 }
@@ -986,30 +1063,32 @@ priv fn view_nodes_emit_event_when_paused(
                             if a.value is ViewValueExpr.Call { callee, .. } && callee.len() == 1u64 && callee[0] == target_name { return true }
                         }
                     }
-                    if view_nodes_emit_event_when_paused(children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) { return true }
+                    if view_nodes_emit_event_when_paused(children, target_name, is_action_prop, active_paused, store_name, group_name, views, visited) { return true }
                     for ec in extra_closures {
-                        if view_nodes_emit_event_when_paused(ec.children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) { return true }
+                        if view_nodes_emit_event_when_paused(ec.children, target_name, is_action_prop, active_paused, store_name, group_name, views, visited) { return true }
                     }
                 }
                 for m in modifiers {
                     if m.name != "contextMenu" && m.name != "swipeActions" {
-                        if view_nodes_emit_event_when_paused(m.children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) { return true }
+                        if view_nodes_emit_event_when_paused(m.children, target_name, is_action_prop, active_paused, store_name, group_name, views, visited) { return true }
                     }
                 }
             },
-            ViewExpr.If { condition, then_branch, else_branch, .. } => {
-                let known_true_when_paused = match condition {
-                    ViewValueExpr.BoolLit { value: true, .. } => true,
-                    ViewValueExpr.Ident { name, .. } => paused_true_props.contains(name),
-                    _ => expr_is_queue_failure_flag(condition, store_name, group_name),
+            ViewExpr.If { binding_name, case_pattern, condition, guards, then_branch, else_branch, .. } => {
+                let known_true_when_paused = if_condition_guaranteed_true_when_paused(
+                    binding_name, case_pattern, condition, guards, active_paused, store_name, group_name,
+                )
+                let then_paused = match binding_name {
+                    .Some(bn) => set_without_str(active_paused, bn),
+                    .None => active_paused.clone(),
                 }
                 if known_true_when_paused {
-                    if view_nodes_emit_event_when_paused(then_branch, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) { return true }
+                    if view_nodes_emit_event_when_paused(then_branch, target_name, is_action_prop, then_paused, store_name, group_name, views, visited) { return true }
                 } else {
                     // If condition is NOT guaranteed true when paused, the control is only guaranteed reachable
                     // if BOTH branches emit it (i.e. independent of the condition).
-                    if view_nodes_emit_event_when_paused(then_branch, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited)
-                        && view_nodes_emit_event_when_paused(else_branch, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited)
+                    if view_nodes_emit_event_when_paused(then_branch, target_name, is_action_prop, then_paused, store_name, group_name, views, visited)
+                        && view_nodes_emit_event_when_paused(else_branch, target_name, is_action_prop, active_paused, store_name, group_name, views, visited)
                     {
                         return true
                     }
