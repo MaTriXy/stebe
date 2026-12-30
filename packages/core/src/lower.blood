@@ -582,7 +582,110 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
         }
     }
     check_alert_flow_views(modules, views, spans, mut sink)
+    check_serial_queue_ownership(modules, stores, spans, mut sink)
     resolved_worlds_out
+}
+
+priv fn collect_queue_ops_from_outcome(
+    target: CallOutcomeTarget,
+    span: SourceSpan,
+    mut enqueued: Map<str, SourceSpan>,
+    mut retried: Set<str>,
+    mut discarded: Set<str>,
+) {
+    match target {
+        CallOutcomeTarget.Enqueue { store_name, serial_group, .. } => {
+            let key = "${store_name}.${serial_group}"
+            if !enqueued.contains(key) { enqueued.insert(key, span) }
+        },
+        CallOutcomeTarget.RetryQueue { store_name, serial_group } => {
+            let _ = retried.insert("${store_name}.${serial_group}")
+        },
+        CallOutcomeTarget.DiscardQueue { store_name, serial_group } => {
+            let _ = discarded.insert("${store_name}.${serial_group}")
+        },
+        CallOutcomeTarget.Present { return_arms, .. } => {
+            for arm in return_arms {
+                collect_queue_ops_from_outcome(arm.target, span, mut enqueued, mut retried, mut discarded)
+            }
+        },
+        CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            for ok_t in ok_target {
+                collect_queue_ops_from_outcome(ok_t, span, mut enqueued, mut retried, mut discarded)
+            }
+            for arm in err_arms {
+                collect_queue_ops_from_outcome(arm.target, span, mut enqueued, mut retried, mut discarded)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn check_serial_queue_ownership(
+    modules: [ModuleHir],
+    stores: Map<str, DataStoreDecl>,
+    spans: SpanTable,
+    mut sink: DiagnosticSink,
+) {
+    let enqueued = Map.new<str, SourceSpan>()
+    let retried = Set.new<str>()
+    let discarded = Set.new<str>()
+    for m in modules {
+        for sf in m.screenflows {
+            for st in sf.states {
+                for tr in st.transitions {
+                    let sp = spans.get(tr.span)
+                    match tr.effect {
+                        TransitionEffect.Enqueue { store_name, serial_group, .. } => {
+                            let key = "${store_name}.${serial_group}"
+                            if !enqueued.contains(key) { enqueued.insert(key, sp) }
+                        },
+                        TransitionEffect.RetryQueue { store_name, serial_group } => {
+                            let _ = retried.insert("${store_name}.${serial_group}")
+                        },
+                        TransitionEffect.DiscardQueue { store_name, serial_group } => {
+                            let _ = discarded.insert("${store_name}.${serial_group}")
+                        },
+                        TransitionEffect.Present { return_arms, .. } => {
+                            for arm in return_arms {
+                                collect_queue_ops_from_outcome(arm.target, sp, mut enqueued, mut retried, mut discarded)
+                            }
+                        },
+                        TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            collect_queue_ops_from_outcome(ok_target, sp, mut enqueued, mut retried, mut discarded)
+                            for arm in err_arms {
+                                collect_queue_ops_from_outcome(arm.target, sp, mut enqueued, mut retried, mut discarded)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    for (key, sp) in enqueued.entries() {
+        let dot = try key.find(".")
+        if dot is .Ok(di) {
+            let sname = key[0..di].clone()
+            let gname = key[(di + 1u64)..key.len()].clone()
+            if stores.lookup(sname) is .Some(ds) {
+                let can_fail = for mem in ds.members {
+                    if mem.serial_group == .Some(gname.clone()) && !mem.failure_types.is_empty() {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if can_fail && (!retried.contains(key) || !discarded.contains(key)) {
+                    sink.push(
+                        DiagnosticCode.UnownedQueueFailure,
+                        sp,
+                        "Enqueued serial group `${sname}.${gname}` can fail, so at least one `screenflow` must own explicit `retry ${sname}.${gname};` and `discard ${sname}.${gname};` recovery.",
+                    )
+                }
+            }
+        }
+    }
 }
 
 fn check_alert_dialog_children(nodes: [ViewExpr], spans: SpanTable, mut has_cancel: bool, mut sink: DiagnosticSink) {
@@ -2637,18 +2740,22 @@ fn check_flow_value_expr(
                         )
                     }
                     let found_mem: Option<StoreMemberDecl> = .None
+                    let is_queue_prop = false
                     for m in members {
                         if m.name == mem_name { found_mem = .Some(m.clone()) }
+                        if m.serial_group is .Some(sg) && mem_name == "${sg}Queue" {
+                            is_queue_prop = true
+                        }
                     }
                     if found_mem is .Some(mem) {
-                        if !mem.params.is_empty() {
+                        if !mem.params.is_empty() && !mem.is_readonly {
                             sink.push(
                                 DiagnosticCode.UnresolvedSymbol,
                                 spans.get(span),
                                 "`${owner}.${mem_name}` requires ${mem.params.len()} argument(s); call it with `(...)`.",
                             )
                         }
-                    } else {
+                    } else if !is_queue_prop {
                         sink.push(
                             DiagnosticCode.UnresolvedSymbol,
                             spans.get(span),
@@ -3010,7 +3117,7 @@ priv fn check_call_outcome_target(
                 )
             }
         },
-        CallOutcomeTarget.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
+        CallOutcomeTarget.Call { store_name, serial_group, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
             check_symbol_visibility(store_name, current_module, access, span, mut sink)
             if !sf.needs_interfaces.contains(store_name) {
                 sink.push(
@@ -3028,6 +3135,14 @@ priv fn check_call_outcome_target(
                     }
                 }
                 if found_mem is .Some(mem) {
+                    if mem.serial_group != serial_group {
+                        let expected_ref = if mem.serial_group is .Some(sg) { "${store_name}.${sg}.${operation_name}" } else { "${store_name}.${operation_name}" }
+                        sink.push(
+                            DiagnosticCode.InvalidSerialGroupRef,
+                            span,
+                            "Serial group mismatch on `call`: expected `${expected_ref}` to match datastore declaration.",
+                        )
+                    }
                     check_call_arguments("call", "${store_name}.${operation_name}", mem.params, args, span, mut sink)
                     check_nominal_id_args("call", "${store_name}.${operation_name}", mem.params, args, tr_vars, span, mut sink)
                     for a in args {
@@ -3067,6 +3182,182 @@ priv fn check_call_outcome_target(
                 }
             }
         },
+        CallOutcomeTarget.Enqueue { store_name, serial_group, operation_name, args } => {
+            check_enqueue_op(store_name, serial_group, operation_name, args, sf, current_module, access, interfaces, flow_vars, tr_vars, proto_fields, spans, span, mut sink)
+        },
+        CallOutcomeTarget.RunQuery { store_name, query_name, args } => {
+            check_run_query_op(store_name, query_name, args, sf, current_module, access, interfaces, flow_vars, tr_vars, proto_fields, spans, span, mut sink)
+        },
+        CallOutcomeTarget.RetryQueue { store_name, serial_group } => {
+            check_queue_control_op("retry", store_name, serial_group, sf, current_module, access, interfaces, span, mut sink)
+        },
+        CallOutcomeTarget.DiscardQueue { store_name, serial_group } => {
+            check_queue_control_op("discard", store_name, serial_group, sf, current_module, access, interfaces, span, mut sink)
+        },
+    }
+}
+
+priv fn check_enqueue_op(
+    store_name: str,
+    serial_group: str,
+    operation_name: str,
+    args: [ViewCallArg],
+    sf: ScreenflowDecl,
+    current_module: str,
+    access: Map<str, SymbolAccess>,
+    interfaces: Map<str, Vec<StoreMemberDecl>>,
+    flow_vars: Map<str, str>,
+    tr_vars: Map<str, str>,
+    proto_fields: Map<str, Set<str>>,
+    spans: SpanTable,
+    span: SourceSpan,
+    mut sink: DiagnosticSink,
+) {
+    check_symbol_visibility(store_name, current_module, access, span, mut sink)
+    if !sf.needs_interfaces.contains(store_name) {
+        sink.push(
+            DiagnosticCode.MissingCapabilityProvider,
+            span,
+            "`enqueue ${store_name}.${serial_group}.${operation_name}` in `${sf.name}` requires `needs { ${store_name} }`.",
+        )
+    }
+    if serial_group.is_empty() {
+        sink.push(
+            DiagnosticCode.InvalidSerialGroupRef,
+            span,
+            "`enqueue` must name an explicit `serial` group (`enqueue ${store_name}.<group>.${operation_name}(...)`).",
+        )
+        return
+    }
+    if interfaces.lookup(store_name) is .Some(members) {
+        let found_mem: Option<StoreMemberDecl> = .None
+        for mem in members {
+            if mem.name == operation_name { found_mem = .Some(mem.clone()); break }
+        }
+        if found_mem is .Some(mem) {
+            if mem.serial_group != .Some(serial_group.clone()) {
+                sink.push(
+                    DiagnosticCode.InvalidSerialGroupRef,
+                    span,
+                    "Operation `${store_name}.${operation_name}` is not declared inside `serial ${serial_group}`.",
+                )
+            }
+            check_call_arguments("enqueue", "${store_name}.${serial_group}.${operation_name}", mem.params, args, span, mut sink)
+            check_nominal_id_args("enqueue", "${store_name}.${serial_group}.${operation_name}", mem.params, args, tr_vars, span, mut sink)
+            for a in args {
+                check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
+            }
+        } else {
+            sink.push(
+                DiagnosticCode.UnresolvedSymbol,
+                span,
+                "Interface `${store_name}` has no operation `${operation_name}`.",
+            )
+        }
+    } else {
+        sink.push(
+            DiagnosticCode.UnresolvedSymbol,
+            span,
+            "Unknown datastore `${store_name}` in `enqueue ${store_name}.${serial_group}.${operation_name}`.",
+        )
+    }
+}
+
+priv fn check_run_query_op(
+    store_name: str,
+    query_name: str,
+    args: [ViewCallArg],
+    sf: ScreenflowDecl,
+    current_module: str,
+    access: Map<str, SymbolAccess>,
+    interfaces: Map<str, Vec<StoreMemberDecl>>,
+    flow_vars: Map<str, str>,
+    tr_vars: Map<str, str>,
+    proto_fields: Map<str, Set<str>>,
+    spans: SpanTable,
+    span: SourceSpan,
+    mut sink: DiagnosticSink,
+) {
+    check_symbol_visibility(store_name, current_module, access, span, mut sink)
+    if !sf.needs_interfaces.contains(store_name) {
+        sink.push(
+            DiagnosticCode.MissingCapabilityProvider,
+            span,
+            "`query ${store_name}.${query_name}` in `${sf.name}` requires `needs { ${store_name} }`.",
+        )
+    }
+    if interfaces.lookup(store_name) is .Some(members) {
+        let found_mem: Option<StoreMemberDecl> = .None
+        for mem in members {
+            if mem.name == query_name { found_mem = .Some(mem.clone()); break }
+        }
+        if found_mem is .Some(mem) {
+            if !mem.is_readonly || mem.kind != StoreMemberKind.Query {
+                sink.push(
+                    DiagnosticCode.InvalidReadonlyQueryRef,
+                    span,
+                    "`query ${store_name}.${query_name}(...)` requires a `readonly query` declaration on `${store_name}`.",
+                )
+            }
+            check_call_arguments("query", "${store_name}.${query_name}", mem.params, args, span, mut sink)
+            check_nominal_id_args("query", "${store_name}.${query_name}", mem.params, args, tr_vars, span, mut sink)
+            for a in args {
+                check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
+            }
+        } else {
+            sink.push(
+                DiagnosticCode.UnresolvedSymbol,
+                span,
+                "Interface `${store_name}` has no readonly query `${query_name}`.",
+            )
+        }
+    } else {
+        sink.push(
+            DiagnosticCode.UnresolvedSymbol,
+            span,
+            "Unknown datastore `${store_name}` in `query ${store_name}.${query_name}`.",
+        )
+    }
+}
+
+priv fn check_queue_control_op(
+    verb: str,
+    store_name: str,
+    serial_group: str,
+    sf: ScreenflowDecl,
+    current_module: str,
+    access: Map<str, SymbolAccess>,
+    interfaces: Map<str, Vec<StoreMemberDecl>>,
+    span: SourceSpan,
+    mut sink: DiagnosticSink,
+) {
+    check_symbol_visibility(store_name, current_module, access, span, mut sink)
+    if !sf.needs_interfaces.contains(store_name) {
+        sink.push(
+            DiagnosticCode.MissingCapabilityProvider,
+            span,
+            "`${verb} ${store_name}.${serial_group}` in `${sf.name}` requires `needs { ${store_name} }`.",
+        )
+    }
+    if interfaces.lookup(store_name) is .Some(members) {
+        let has_group = for mem in members {
+            if mem.serial_group == .Some(serial_group.clone()) { break true }
+        } else {
+            false
+        }
+        if !has_group {
+            sink.push(
+                DiagnosticCode.InvalidSerialGroupRef,
+                span,
+                "Datastore `${store_name}` has no `serial ${serial_group}` group for `${verb} ${store_name}.${serial_group}`.",
+            )
+        }
+    } else {
+        sink.push(
+            DiagnosticCode.UnresolvedSymbol,
+            span,
+            "Unknown datastore `${store_name}` in `${verb} ${store_name}.${serial_group}`.",
+        )
     }
 }
 
@@ -3397,7 +3688,9 @@ fn check_screenflow_soundness(
                                         TransitionEffect.Present { args, .. } => {
                                             for a in args { if flow_expr_references_ident(a.value, one_pb) { break true } } else { false }
                                         },
-                                        TransitionEffect.Call { args, .. } => {
+                                        TransitionEffect.Call { args, .. }
+                                        | TransitionEffect.Enqueue { args, .. }
+                                        | TransitionEffect.RunQuery { args, .. } => {
                                             for a in args { if flow_expr_references_ident(a.value, one_pb) { break true } } else { false }
                                         },
                                         TransitionEffect.Update { args, .. } => {
@@ -3610,8 +3903,15 @@ fn check_screenflow_soundness(
                         )
                     }
                 },
-                TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
+                TransitionEffect.Call { store_name, serial_group, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
                     check_symbol_visibility(store_name, current_module, access, spans.get(tr.span), mut sink)
+                    if tr.is_user_controlled {
+                        sink.push(
+                            DiagnosticCode.ImplicitAsyncOverlap,
+                            spans.get(tr.span),
+                            "Direct user-event `call ${store_name}.${operation_name}` in `${sf.name}.${st.name}` has implicit overlap behaviour; transition to an explicit working state (`become saving;` + `on enter saving -> call ...`), use `enqueue ${store_name}.<group>.${operation_name}(...)`, or use `query ${store_name}.<slot>(...)`.",
+                        )
+                    }
                     if !sf.needs_interfaces.contains(store_name) {
                         sink.push(
                             DiagnosticCode.MissingCapabilityProvider,
@@ -3640,6 +3940,14 @@ fn check_screenflow_soundness(
                             }
                         }
                         if found_mem is .Some(mem) {
+                            if mem.serial_group != serial_group {
+                                let expected_ref = if mem.serial_group is .Some(sg) { "${store_name}.${sg}.${operation_name}" } else { "${store_name}.${operation_name}" }
+                                sink.push(
+                                    DiagnosticCode.InvalidSerialGroupRef,
+                                    spans.get(tr.span),
+                                    "Serial group mismatch on `call`: expected `${expected_ref}` to match datastore declaration.",
+                                )
+                            }
                             check_call_arguments("call", "${store_name}.${operation_name}", mem.params, args, spans.get(tr.span), mut sink)
                             check_nominal_id_args("call", "${store_name}.${operation_name}", mem.params, args, tr_vars, spans.get(tr.span), mut sink)
                             for a in args {
@@ -3709,6 +4017,18 @@ fn check_screenflow_soundness(
                             st.name, op_label, spans, spans.get(tr.span), mut sink,
                         )
                     }
+                },
+                TransitionEffect.Enqueue { store_name, serial_group, operation_name, args } => {
+                    check_enqueue_op(store_name, serial_group, operation_name, args, sf, current_module, access, interfaces, flow_vars, tr_vars, proto_fields, spans, spans.get(tr.span), mut sink)
+                },
+                TransitionEffect.RunQuery { store_name, query_name, args } => {
+                    check_run_query_op(store_name, query_name, args, sf, current_module, access, interfaces, flow_vars, tr_vars, proto_fields, spans, spans.get(tr.span), mut sink)
+                },
+                TransitionEffect.RetryQueue { store_name, serial_group } => {
+                    check_queue_control_op("retry", store_name, serial_group, sf, current_module, access, interfaces, spans.get(tr.span), mut sink)
+                },
+                TransitionEffect.DiscardQueue { store_name, serial_group } => {
+                    check_queue_control_op("discard", store_name, serial_group, sf, current_module, access, interfaces, spans.get(tr.span), mut sink)
                 },
                 _ => {},
             }
@@ -4034,8 +4354,10 @@ pub fn compute_module_interface_digest(m: ModuleHir) -> ContentDigest {
     for st in m.data_stores {
         b.push_str(st.name); b.push_bool(st.is_exported)
         for nc in st.needs_caps { b.push_str(nc) }
+        for sg in st.serial_groups { b.push_str(sg.name) }
         for mem in st.members {
             b.push_str("${mem.kind}"); b.push_str(mem.name); b.push_str(mem.return_type ?? "")
+            b.push_str(mem.serial_group ?? ""); b.push_bool(mem.is_readonly)
             for p in mem.params { b.push_str(p.name); b.push_str(p.type_name); b.push_bool(p.is_commit) }
             for ft in mem.failure_types { b.push_str(ft) }
         }
@@ -4296,14 +4618,34 @@ fn hash_call_outcome(target: CallOutcomeTarget, mut b: DigestBuilder) {
             hash_call_args(args, mut b)
             hash_return_arms(return_arms, mut b)
         },
-        CallOutcomeTarget.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
+        CallOutcomeTarget.Call { store_name, serial_group, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
             b.push_u64(10u64)
             b.push_str(store_name)
+            b.push_str(serial_group ?? "")
             b.push_str(operation_name)
             hash_call_args(args, mut b)
             for ok_t in ok_target { hash_call_outcome(ok_t, mut b) }
             for arm in err_arms { b.push_str(arm.case_name); hash_call_outcome(arm.target, mut b) }
             if has_wildcard_err { b.push_u64(1u64) } else { b.push_u64(0u64) }
+        },
+        CallOutcomeTarget.Enqueue { store_name, serial_group, operation_name, args } => {
+            b.push_u64(11u64)
+            b.push_str(store_name)
+            b.push_str(serial_group)
+            b.push_str(operation_name)
+            hash_call_args(args, mut b)
+        },
+        CallOutcomeTarget.RunQuery { store_name, query_name, args } => {
+            b.push_u64(12u64)
+            b.push_str(store_name)
+            b.push_str(query_name)
+            hash_call_args(args, mut b)
+        },
+        CallOutcomeTarget.RetryQueue { store_name, serial_group } => {
+            b.push_u64(13u64); b.push_str(store_name); b.push_str(serial_group)
+        },
+        CallOutcomeTarget.DiscardQueue { store_name, serial_group } => {
+            b.push_u64(14u64); b.push_str(store_name); b.push_str(serial_group)
         },
     }
 }
@@ -4329,9 +4671,10 @@ fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
             hash_call_args(args, mut b)
             hash_return_arms(return_arms, mut b)
         },
-        TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
+        TransitionEffect.Call { store_name, serial_group, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
             b.push_u64(8u64)
             b.push_str(store_name)
+            b.push_str(serial_group ?? "")
             b.push_str(operation_name)
             hash_call_args(args, mut b)
             hash_call_outcome(ok_target, mut b)
@@ -4341,6 +4684,25 @@ fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
                 b.push_str(arm.case_name)
                 hash_call_outcome(arm.target, mut b)
             }
+        },
+        TransitionEffect.Enqueue { store_name, serial_group, operation_name, args } => {
+            b.push_u64(13u64)
+            b.push_str(store_name)
+            b.push_str(serial_group)
+            b.push_str(operation_name)
+            hash_call_args(args, mut b)
+        },
+        TransitionEffect.RunQuery { store_name, query_name, args } => {
+            b.push_u64(14u64)
+            b.push_str(store_name)
+            b.push_str(query_name)
+            hash_call_args(args, mut b)
+        },
+        TransitionEffect.RetryQueue { store_name, serial_group } => {
+            b.push_u64(15u64); b.push_str(store_name); b.push_str(serial_group)
+        },
+        TransitionEffect.DiscardQueue { store_name, serial_group } => {
+            b.push_u64(16u64); b.push_str(store_name); b.push_str(serial_group)
         },
         TransitionEffect.Notify { child_flow } => { b.push_u64(9u64); b.push_str(child_flow) },
         TransitionEffect.DiscardDraft { draft_name, next_state, return_value } => {

@@ -15,6 +15,7 @@ public final class LiveSyncUpsStore: SyncUpsStore {
     private var speakerIndices: [Id<SyncUp>: Int] = [:]
     private var startedEpochBySyncUp: [Id<SyncUp>: Int] = [:]
     private var nextIdSequence: Int = 1
+    public let catalogQueue = StebeSerialQueue()
 
     public convenience init() {
         self.init(

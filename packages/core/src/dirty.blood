@@ -23,6 +23,7 @@ pub struct DeclDigestSnapshot {
     pub structural_digest: str
     pub copy_values: Map<str, str>
     pub token_values: Map<str, str>
+    pub palette_values: Map<str, str>
     pub view_styles: Map<str, str>
     pub view_interfaces: Map<str, str>
     pub view_bodies: Map<str, str>
@@ -109,6 +110,86 @@ priv fn hash_view_body(v: ViewDecl) -> str {
     b.finish().to_hex()
 }
 
+priv fn hash_palette_values(pal: PaletteDecl) -> str {
+    let b = DigestBuilder.for_domain("stebe.decl.paletteval.v1")
+    b.push_str(pal.name)
+    b.push_str(pal.enum_name)
+    for c in pal.cases {
+        b.push_str(c.case_name)
+        b.push_str(c.fill_light)
+        b.push_str(c.fill_dark)
+        b.push_str(c.ink_light)
+        b.push_str(c.ink_dark)
+        b.push_str(c.label)
+    }
+    b.finish().to_hex()
+}
+
+priv fn hash_outcome_topology(target: CallOutcomeTarget, mut b: DigestBuilder) {
+    match target {
+        CallOutcomeTarget.Become { target_state } => {
+            b.push_u64(1u64)
+            b.push_str(target_state)
+        },
+        CallOutcomeTarget.Present { style, child_flow, .. } => {
+            b.push_u64(2u64)
+            b.push_str("${style}")
+            b.push_str(child_flow)
+        },
+        CallOutcomeTarget.Push { child_flow, .. } => {
+            b.push_u64(3u64)
+            b.push_str(child_flow)
+        },
+        CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            b.push_u64(4u64)
+            for ok in ok_target { hash_outcome_topology(ok, mut b) }
+            b.push_u64(err_arms.len())
+            for arm in err_arms {
+                b.push_str(arm.case_name)
+                hash_outcome_topology(arm.target, mut b)
+            }
+        },
+        _ => b.push_u64(0u64),
+    }
+}
+
+priv fn hash_flow_state_structure(sf: ScreenflowDecl, st: FlowStateDecl, is_root_flow: bool, mut b: DigestBuilder) {
+    b.push_str(st.name)
+    b.push_bool(st.is_initial)
+    b.push_bool(st.is_terminal)
+    b.push_str(st.rendered_view ?? "")
+    for tr in st.transitions {
+        if is_root_flow && st.is_initial && tr.trigger_event == "enter" {
+            b.push_str("root_enter")
+            hash_transition_effect(tr.effect, mut b)
+        }
+        match tr.effect {
+            TransitionEffect.Push { child_flow, .. } => {
+                b.push_str("push:")
+                b.push_str(child_flow)
+            },
+            TransitionEffect.Present { style, child_flow, .. } => {
+                b.push_str("present:${style}:")
+                b.push_str(child_flow)
+            },
+            TransitionEffect.Become { target_state } => {
+                b.push_str("become:")
+                b.push_str(target_state)
+            },
+            TransitionEffect.Call { ok_target, err_arms, .. } => {
+                b.push_str("call_ok:")
+                hash_outcome_topology(ok_target, mut b)
+                b.push_u64(err_arms.len())
+                for arm in err_arms {
+                    b.push_str("call_err:${arm.case_name}:")
+                    hash_outcome_topology(arm.target, mut b)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 priv fn hash_flow_state(sf: ScreenflowDecl, st: FlowStateDecl) -> str {
     let b = DigestBuilder.for_domain("stebe.decl.flowstate.v1")
     b.push_str(sf.name)
@@ -129,10 +210,16 @@ priv fn hash_flow_state(sf: ScreenflowDecl, st: FlowStateDecl) -> str {
     b.finish().to_hex()
 }
 
-/// Structural digest excluding copy values, design token values, and pure view bodies.
-/// Identical across copy-only, token-only, and pure view-body edits.
+/// Structural digest excluding copy values, design token values, palette values,
+/// viewstyle slot remappings, pure view bodies, and local flow state transitions/args.
 priv fn compute_structural_digest(program: Program) -> str {
-    let b = DigestBuilder.for_domain("stebe.program.structural.v1")
+    let root_flow_name = ""
+    for pm in program.modules {
+        for app in pm.applications {
+            if root_flow_name.is_empty() { root_flow_name = app.root_flow.clone() }
+        }
+    }
+    let b = DigestBuilder.for_domain("stebe.program.structural.v2")
     b.push_u64(program.modules.len())
     for m in program.modules {
         b.push_str(m.name)
@@ -148,11 +235,17 @@ priv fn compute_structural_digest(program: Program) -> str {
             b.push_str(pal.name)
             b.push_str(pal.enum_name)
             for c in pal.cases {
-                b.push_str(c.case_name); b.push_str(c.fill_light); b.push_str(c.fill_dark)
-                b.push_str(c.ink_light); b.push_str(c.ink_dark); b.push_str(c.label)
+                b.push_str(c.case_name)
             }
         }
-        for vs in m.view_styles { b.push_str(vs.name) }
+        for vs in m.view_styles {
+            b.push_str(vs.name)
+            b.push_bool(vs.type_token.is_some())
+            b.push_bool(vs.color_token.is_some())
+            b.push_bool(vs.fill_token.is_some())
+            b.push_bool(vs.radius_token.is_some())
+            b.push_bool(vs.min_hit_token.is_some())
+        }
         for cd in m.copy_decks {
             b.push_str(cd.name)
             for e in cd.entries {
@@ -166,8 +259,10 @@ priv fn compute_structural_digest(program: Program) -> str {
         for st in m.data_stores {
             b.push_str(st.name)
             for nc in st.needs_caps { b.push_str(nc) }
+            for sg in st.serial_groups { b.push_str(sg.name) }
             for mem in st.members {
                 b.push_str("${mem.kind}"); b.push_str(mem.name); b.push_str(mem.return_type ?? "")
+                b.push_str(mem.serial_group ?? ""); b.push_bool(mem.is_readonly)
                 for p in mem.params { b.push_str(p.name); b.push_str(p.type_name); b.push_bool(p.is_commit) }
                 for ft in mem.failure_types { b.push_str(ft) }
             }
@@ -205,7 +300,8 @@ priv fn compute_structural_digest(program: Program) -> str {
                 if tb.icon_expr is .Some(ie) { hash_value_expr(ie, mut b) }
                 hash_call_args(tb.args, mut b)
             }
-            for st in sf.states { b.push_str(hash_flow_state(sf, st)) }
+            let is_root = sf.name == root_flow_name
+            for st in sf.states { hash_flow_state_structure(sf, st, is_root, mut b) }
         }
         for g in m.guarantees {
             b.push_str(g.name)
@@ -246,6 +342,7 @@ priv fn compute_structural_digest(program: Program) -> str {
 pub fn compute_decl_digest_snapshot(program: Program) -> DeclDigestSnapshot {
     let copy_values = Map.new<str, str>()
     let token_values = Map.new<str, str>()
+    let palette_values = Map.new<str, str>()
     let view_styles = Map.new<str, str>()
     let view_interfaces = Map.new<str, str>()
     let view_bodies = Map.new<str, str>()
@@ -262,6 +359,9 @@ pub fn compute_decl_digest_snapshot(program: Program) -> DeclDigestSnapshot {
             for e in ds.entries {
                 token_values.insert("${ds.name}.${e.name}", hash_token_entry_value(e))
             }
+        }
+        for pal in m.palettes {
+            palette_values.insert(pal.enum_name.clone(), hash_palette_values(pal))
         }
         for vs in m.view_styles {
             view_styles.insert(vs.name.clone(), hash_viewstyle_decl(vs))
@@ -283,11 +383,12 @@ pub fn compute_decl_digest_snapshot(program: Program) -> DeclDigestSnapshot {
     screen_sites.sort()
 
     DeclDigestSnapshot {
-        schema_version: 1u64,
+        schema_version: 2u64,
         full_semantic_digest: program.semantic_digest.to_hex(),
         structural_digest: compute_structural_digest(program),
         copy_values: copy_values,
         token_values: token_values,
+        palette_values: palette_values,
         view_styles: view_styles,
         view_interfaces: view_interfaces,
         view_bodies: view_bodies,
@@ -388,6 +489,115 @@ priv fn collect_gesture_symbols(
             GestureStmt.RawVisual { .. } => {},
         }
     }
+}
+
+priv fn expr_uses_palette(val: ViewValueExpr, palettes: Set<str>) -> bool {
+    match val {
+        ViewValueExpr.Ident { name, .. } => palettes.contains(name),
+        ViewValueExpr.MemberPath { segments, .. } => {
+            for seg in segments {
+                if palettes.contains(seg)
+                    || seg == "paletteFill"
+                    || seg == "paletteInk"
+                    || seg == "paletteLabel"
+                    || seg == "paletteCases"
+                {
+                    return true
+                }
+            }
+            false
+        },
+        ViewValueExpr.Call { callee, args, .. } => {
+            for seg in callee {
+                if palettes.contains(seg)
+                    || seg == "paletteFill"
+                    || seg == "paletteInk"
+                    || seg == "paletteLabel"
+                    || seg == "paletteCases"
+                {
+                    return true
+                }
+            }
+            for a in args { if expr_uses_palette(a.value, palettes) { return true } }
+            false
+        },
+        ViewValueExpr.EmitAction { args, .. } => {
+            for a in args { if expr_uses_palette(a.value, palettes) { return true } }
+            false
+        },
+        ViewValueExpr.Unary { operands, .. } => {
+            for op in operands { if expr_uses_palette(op, palettes) { return true } }
+            false
+        },
+        ViewValueExpr.Binary { operands, .. } => {
+            for op in operands { if expr_uses_palette(op, palettes) { return true } }
+            false
+        },
+        ViewValueExpr.Ternary { parts, .. } => {
+            for pt in parts { if expr_uses_palette(pt, palettes) { return true } }
+            false
+        },
+        ViewValueExpr.PostfixCall { base, args, value_closure, .. } => {
+            for b in base { if expr_uses_palette(b, palettes) { return true } }
+            for a in args { if expr_uses_palette(a.value, palettes) { return true } }
+            if value_closure is .Some(vc) {
+                for vb in vc.body { if expr_uses_palette(vb, palettes) { return true } }
+            }
+            false
+        },
+        ViewValueExpr.Closure { closure, .. } => {
+            for vb in closure.body { if expr_uses_palette(vb, palettes) { return true } }
+            false
+        },
+        ViewValueExpr.ArrayLit { elements, .. } => {
+            for el in elements { if expr_uses_palette(el, palettes) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn view_nodes_use_palette(nodes: [ViewExpr], palettes: Set<str>) -> bool {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { args, children, extra_closures, modifiers, .. } => {
+                for a in args { if expr_uses_palette(a.value, palettes) { return true } }
+                for m in modifiers {
+                    for ma in m.args { if expr_uses_palette(ma.value, palettes) { return true } }
+                    if view_nodes_use_palette(m.children, palettes) { return true }
+                }
+                if view_nodes_use_palette(children, palettes) { return true }
+                for ec in extra_closures {
+                    if view_nodes_use_palette(ec.children, palettes) { return true }
+                }
+            },
+            ViewExpr.If { condition, guards, then_branch, else_branch, .. } => {
+                if expr_uses_palette(condition, palettes) { return true }
+                for g in guards { if expr_uses_palette(g, palettes) { return true } }
+                if view_nodes_use_palette(then_branch, palettes) { return true }
+                if view_nodes_use_palette(else_branch, palettes) { return true }
+            },
+            ViewExpr.LetBinding { value, .. } => {
+                if expr_uses_palette(value, palettes) { return true }
+            },
+            ViewExpr.Switch { subject, cases, .. } => {
+                if expr_uses_palette(subject, palettes) { return true }
+                for c in cases {
+                    if view_nodes_use_palette(c.body, palettes) { return true }
+                }
+            },
+            ViewExpr.ForEach { collection, body, modifiers, .. } => {
+                if expr_uses_palette(collection, palettes) { return true }
+                if view_nodes_use_palette(body, palettes) { return true }
+                for m in modifiers {
+                    for ma in m.args { if expr_uses_palette(ma.value, palettes) { return true } }
+                    if view_nodes_use_palette(m.children, palettes) { return true }
+                }
+            },
+            ViewExpr.Hole { .. } => {},
+        }
+    }
+    false
 }
 
 priv fn collect_view_node_deps(
@@ -569,6 +779,7 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
 
     let changed_copy = map_changed_keys(prev.copy_values, cur.copy_values)
     let changed_tokens = map_changed_keys(prev.token_values, cur.token_values)
+    let changed_palettes = map_changed_keys(prev.palette_values, cur.palette_values)
     let changed_styles = map_changed_keys(prev.view_styles, cur.view_styles)
     let changed_view_ifaces = map_changed_keys(prev.view_interfaces, cur.view_interfaces)
     let changed_view_bodies = map_changed_keys(prev.view_bodies, cur.view_bodies)
@@ -578,13 +789,14 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
         && prev.structural_digest == cur.structural_digest
         && prev.screen_sites == cur.screen_sites
         && changed_view_ifaces.is_empty()
-        && changed_flow_states.is_empty()
 
     // Fail closed if full_semantic_digest changed for any untracked reason (e.g. proto, sampledata, world, guarantee).
     let any_tracked_leaf_change = !changed_copy.is_empty()
         || !changed_tokens.is_empty()
+        || !changed_palettes.is_empty()
         || !changed_styles.is_empty()
         || !changed_view_bodies.is_empty()
+        || !changed_flow_states.is_empty()
 
     if !structural_same || !any_tracked_leaf_change {
         return DirtyScreenPlan {
@@ -598,7 +810,7 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
         }
     }
 
-    let edit_tier = if changed_view_bodies.is_empty() && changed_styles.is_empty() {
+    let edit_tier = if changed_view_bodies.is_empty() && changed_flow_states.is_empty() {
         EditTier.DataCatalogOnly
     } else {
         EditTier.ViewBodyOnly
@@ -646,6 +858,8 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
 
     let dirty_views = Set.new<str>()
     for vn in changed_view_bodies { let _ = dirty_views.insert(vn.clone()) }
+    let dirty_palette_set = Set.new<str>()
+    for pe in changed_palettes { let _ = dirty_palette_set.insert(pe.clone()) }
     let view_children = Map.new<str, Vec<str>>()
     for m in cur_program.modules {
         for v in m.views {
@@ -653,6 +867,7 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
             let vstyles = Set.new<str>()
             let crefs = Set.new<str>()
             let trefs = Set.new<str>()
+            let uses_palette = false
             collect_view_node_deps(v.body, known_views, copy_decks, token_owners, mut cviews, mut vstyles, mut crefs, mut trefs)
             let cv_list: Vec<str> = []
             for cv in cviews.items_view() { cv_list.push(cv.clone()) }
@@ -660,13 +875,29 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
             for cr in crefs.items_view() { if dirty_copy_set.contains(cr) { let _ = dirty_views.insert(v.name.clone()) } }
             for tr in trefs.items_view() { if dirty_token_set.contains(tr) { let _ = dirty_views.insert(v.name.clone()) } }
             for vs in vstyles.items_view() { if dirty_style_set.contains(vs) { let _ = dirty_views.insert(v.name.clone()) } }
-            // Check raw Swift members conservatively for any changed copy/token identifier
+            if !changed_palettes.is_empty() {
+                for inp in v.inputs {
+                    for pe in changed_palettes {
+                        if inp.type_name.contains(pe) { uses_palette = true }
+                    }
+                }
+                if !uses_palette && view_nodes_use_palette(v.body, dirty_palette_set) {
+                    uses_palette = true
+                }
+                if uses_palette { let _ = dirty_views.insert(v.name.clone()) }
+            }
+            // Check raw Swift members conservatively for any changed copy/token/palette identifier
             for rm in v.raw_members {
                 for ck in changed_copy {
                     if rm.raw_swift.contains(ck) { let _ = dirty_views.insert(v.name.clone()) }
                 }
                 for tk in changed_tokens {
                     if rm.raw_swift.contains(tk) { let _ = dirty_views.insert(v.name.clone()) }
+                }
+                for pe in changed_palettes {
+                    if rm.raw_swift.contains(pe) || rm.raw_swift.contains("paletteFill") || rm.raw_swift.contains("paletteInk") || rm.raw_swift.contains("paletteLabel") {
+                        let _ = dirty_views.insert(v.name.clone())
+                    }
                 }
             }
         }
@@ -710,11 +941,13 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
         }
     }
 
+    let dirty_flow_state_set = Set.new<str>()
+    for fs in changed_flow_states { let _ = dirty_flow_state_set.insert(fs.clone()) }
     for m in cur_program.modules {
         for sf in m.screenflows {
             for st in sf.states {
                 let site = "${sf.name}.${st.name}"
-                let site_dirty = dirty_tab_child_flows.contains(sf.name)
+                let site_dirty = dirty_tab_child_flows.contains(sf.name) || dirty_flow_state_set.contains(site)
                 if st.rendered_view is .Some(vn) {
                     if dirty_views.contains(vn) { site_dirty = true }
                 }

@@ -280,6 +280,8 @@ fn outcome_wins(target: stebe.core.CallOutcomeTarget, state_idx: Map<str, u64>, 
         stebe.core.CallOutcomeTarget.ResetToRoot => true,
         stebe.core.CallOutcomeTarget.SelectTab { .. } => true,
         stebe.core.CallOutcomeTarget.Stay => false,
+        stebe.core.CallOutcomeTarget.Enqueue { .. } | stebe.core.CallOutcomeTarget.RunQuery { .. }
+        | stebe.core.CallOutcomeTarget.RetryQueue { .. } | stebe.core.CallOutcomeTarget.DiscardQueue { .. } => false,
         stebe.core.CallOutcomeTarget.Push { .. } => true,
         stebe.core.CallOutcomeTarget.Present { .. } => true,
         stebe.core.CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
@@ -488,7 +490,11 @@ priv fn verify_screenflow_with_roles(
                         stebe.core.CallOutcomeTarget.Become { .. } => false,
                         stebe.core.CallOutcomeTarget.Push { .. } => false,
                         stebe.core.CallOutcomeTarget.Present { .. } => false,
-                        stebe.core.CallOutcomeTarget.Call { .. } => false,
+                        stebe.core.CallOutcomeTarget.Call { .. }
+                        | stebe.core.CallOutcomeTarget.Enqueue { .. }
+                        | stebe.core.CallOutcomeTarget.RunQuery { .. }
+                        | stebe.core.CallOutcomeTarget.RetryQueue { .. }
+                        | stebe.core.CallOutcomeTarget.DiscardQueue { .. } => false,
                     }
                     if is_silent {
                         let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.SilentFailure)
@@ -561,7 +567,11 @@ priv fn verify_screenflow_with_roles(
                                     break
                                 }
                             },
-                            stebe.core.TransitionEffect.Update { .. } => {
+                            stebe.core.TransitionEffect.Update { .. }
+                            | stebe.core.TransitionEffect.Enqueue { .. }
+                            | stebe.core.TransitionEffect.RunQuery { .. }
+                            | stebe.core.TransitionEffect.RetryQueue { .. }
+                            | stebe.core.TransitionEffect.DiscardQueue { .. } => {
                                 winning[j] = true
                                 break
                             },
@@ -636,6 +646,17 @@ priv fn verify_screenflow_with_roles(
                                 changed = true
                             }
                         },
+                        stebe.core.TransitionEffect.Present { return_arms, .. } => {
+                            if tr.is_user_controlled {
+                                for arm in return_arms {
+                                    if outcome_wins(arm.target, state_idx, winning) {
+                                        winning[u] = true
+                                        changed = true
+                                        break
+                                    }
+                                }
+                            }
+                        },
                         _ => {},
                     }
                 }
@@ -685,11 +706,26 @@ priv fn verify_screenflow_with_roles(
         }
     }
 
+    let uses_serial_queue = false
+    for st in sf.states {
+        for tr in st.transitions {
+            if tr.effect is stebe.core.TransitionEffect.Enqueue { .. } {
+                uses_serial_queue = true
+                break
+            }
+        }
+        if uses_serial_queue { break }
+    }
     ScreenflowProofReport {
         flow_name: sf.name.clone(),
         reachability: ProofVerdict.Proved { states: r_count, edges: edge_count },
         atl_recovery: if atl_ok { ProofVerdict.Proved { states: r_count, edges: edge_count } } else { ProofVerdict.Violated },
         modal_safety: if modal_ok { ProofVerdict.Proved { states: r_count, edges: edge_count } } else { ProofVerdict.Violated },
+        async_queue_safety: if uses_serial_queue {
+            ProofVerdict.Bounded { states: r_count, max_states: 1024u64 }
+        } else {
+            ProofVerdict.Unrepresentable
+        },
         reachable_state_count: r_count,
         violations: violations,
     }

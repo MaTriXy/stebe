@@ -1,27 +1,28 @@
 module SyncUpsFlows;
 
+import SyncUpsDesign;
 import SyncUpsDomain;
 import SyncUpsViews;
 
-/// Explicit typed outcome returned by the end-meeting confirmation alert flow.
+/// Explicit typed decision returned by the end-meeting confirmation alert flow.
 export enum EndMeetingResult {
-    case saved;
-    case discarded;
-    case resumed;
+    case save;
+    case discard;
+    case resume;
 }
 
-/// Explicit typed outcome returned by the delete sync-up confirmation alert flow.
+/// Explicit typed decision returned by the delete sync-up confirmation alert flow.
 export enum DeleteSyncUpResult {
-    case deleted;
+    case confirmDelete;
     case cancelled;
 }
 
-/// Root catalogue screenflow with initial load, refresh failures, and modal presentation.
+/// Root catalogue screenflow with initial load, queue recovery, and modal presentation.
 export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
     initial state loading;
     state ready;
     state loadError;
-    on enter loading -> call SyncUpsStore.load() {
+    on enter loading -> call SyncUpsStore.catalog.load() {
         Ok -> become ready;
         Err(.unreadable) -> become loadError;
         Err(.corruptFile) -> become loadError;
@@ -31,59 +32,79 @@ export screenflow SyncUpsRootFlow() needs { SyncUpsStore } {
         }
     }
     at ready {
-        show SyncUpsListView(syncUps: SyncUpsStore.syncUps) {
+        show SyncUpsListView(syncUps: SyncUpsStore.syncUps, hasQueueFailure: SyncUpsStore.catalogQueue.hasFailure) {
             OpenSyncUp(syncUpId) -> push SyncUpsDetailFlow(syncUpId: syncUpId);
             AddSyncUp -> present sheet SyncUpEditorFlow(syncUpId: nil);
             EditSyncUp(syncUpId) -> present sheet SyncUpEditorFlow(syncUpId: syncUpId);
+            RetryQueue -> retry SyncUpsStore.catalog;
+            DiscardQueue -> discard SyncUpsStore.catalog;
         }
     }
     at loadError {
         show SyncUpsLoadErrorView() {
-            RetryLoad -> call SyncUpsStore.load() {
-                Ok -> become ready;
-                Err(.unreadable) -> become loadError;
-                Err(.corruptFile) -> become loadError;
-            };
+            RetryLoad -> become loading;
             DismissError -> become ready;
         }
     }
 }
 
-/// Detail screenflow for one sync-up with meetings, attendees, editing, recording, and delete alerts.
+/// Detail screenflow for one sync-up with explicit deleting state and serialized meeting deletion.
 export screenflow SyncUpsDetailFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStore } {
     initial state detail;
+    state deleting;
+    state deleteFailed;
+    on enter deleting -> call SyncUpsStore.catalog.deleteSyncUp(syncUpId) {
+        Ok -> pop;
+        Err(.alreadyRemoved) -> become deleteFailed;
+        Err(.writeFailed) -> become deleteFailed;
+    };
     at detail {
         show SyncUpsDetailView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), meetings: SyncUpsStore.meetings(syncUpId: syncUpId)) {
             StartMeeting -> push SyncUpsRecordingFlow(syncUpId: syncUpId);
             EditSyncUp -> present sheet SyncUpEditorFlow(syncUpId: syncUpId);
-            DeleteSyncUp -> present alert SyncUpsDeleteAlertFlow(syncUpId: syncUpId) {
-                .deleted -> pop;
+            DeleteSyncUp -> present alert SyncUpsDeleteAlertFlow() {
+                .confirmDelete -> become deleting;
                 .cancelled -> stay;
             };
             OpenMeeting(meetingId) -> push SyncUpsTranscriptFlow(meetingId: meetingId);
-            DeleteMeeting(meetingId) -> present alert SyncUpsDeleteMeetingAlertFlow(meetingId: meetingId);
+            DeleteMeeting(meetingId) -> present alert SyncUpsDeleteMeetingAlertFlow(meetingId: meetingId) {
+                .some(confirmedMeetingId) -> enqueue SyncUpsStore.catalog.deleteMeeting(confirmedMeetingId);
+                .none -> stay;
+            };
+        }
+    }
+    at deleting {
+        show SyncUpsProgressView(message: SyncUpCopy.deletingLabel) {
+        }
+    }
+    at deleteFailed {
+        show SyncUpsDeleteErrorView() {
+            RetryDelete -> become deleting;
+            DismissDeleteError -> become detail;
         }
     }
 }
 
-/// Sheet screenflow owning an affine Draft<SyncUp> initialized from an existing record or blank for creation.
+/// Sheet screenflow owning an affine Draft<SyncUp> with an explicit `saving` state (zero double-submit).
 export screenflow SyncUpEditorFlow(syncUpId: Id<SyncUp>?) needs { SyncUpsStore } {
     local draft: Draft<SyncUp> = SyncUpsStore.draftSyncUp(syncUpId: syncUpId);
     local newAttendeeName: String;
     on dirtyDismiss block;
     initial state editing;
     state invalidTitle;
+    state saving;
     state saveFailed;
+    on enter saving -> call SyncUpsStore.catalog.saveSyncUp(draft: draft) {
+        Ok -> return;
+        Err(.storageFull) -> become saveFailed;
+        Err(.invalidTitle) -> become invalidTitle;
+        Err(.writeFailed) -> become saveFailed;
+    };
     at editing {
         show SyncUpEditorView(draftTitle: $draft.title, draftDurationMinutes: $draft.durationMinutes, draftTheme: $draft.theme, draftAttendees: draft.attendees, newAttendeeName: $newAttendeeName, showValidationError: false) {
             AddAttendee -> update draft = SyncUpsStore.draftAddingAttendee(draft: draft, name: newAttendeeName), clear newAttendeeName;
             RemoveAttendee(attendeeId) -> update draft = SyncUpsStore.draftRemovingAttendee(draft: draft, attendeeId: attendeeId);
-            SaveSyncUp -> call SyncUpsStore.saveSyncUp(draft: draft) {
-                Ok -> return;
-                Err(.storageFull) -> become saveFailed;
-                Err(.invalidTitle) -> become invalidTitle;
-                Err(.writeFailed) -> become saveFailed;
-            };
+            SaveSyncUp -> become saving;
             CancelEdit -> discard draft, return;
         }
     }
@@ -91,118 +112,131 @@ export screenflow SyncUpEditorFlow(syncUpId: Id<SyncUp>?) needs { SyncUpsStore }
         show SyncUpEditorView(draftTitle: $draft.title, draftDurationMinutes: $draft.durationMinutes, draftTheme: $draft.theme, draftAttendees: draft.attendees, newAttendeeName: $newAttendeeName, showValidationError: true) {
             AddAttendee -> update draft = SyncUpsStore.draftAddingAttendee(draft: draft, name: newAttendeeName), clear newAttendeeName;
             RemoveAttendee(attendeeId) -> update draft = SyncUpsStore.draftRemovingAttendee(draft: draft, attendeeId: attendeeId);
-            SaveSyncUp -> call SyncUpsStore.saveSyncUp(draft: draft) {
-                Ok -> return;
-                Err(.storageFull) -> become saveFailed;
-                Err(.invalidTitle) -> stay;
-                Err(.writeFailed) -> become saveFailed;
-            };
+            SaveSyncUp -> become saving;
             CancelEdit -> discard draft, return;
+        }
+    }
+    at saving {
+        show SyncUpsProgressView(message: SyncUpCopy.savingSyncUpLabel) {
         }
     }
     at saveFailed {
         show SyncUpsSaveFailedView() {
-            RetrySaveSyncUp -> call SyncUpsStore.saveSyncUp(draft: draft) {
-                Ok -> return;
-                Err(.storageFull) -> stay;
-                Err(.invalidTitle) -> become invalidTitle;
-                Err(.writeFailed) -> stay;
-            };
+            RetrySaveSyncUp -> become saving;
             DiscardEdits -> discard draft, return;
         }
     }
 }
 
-/// Active meeting recording screenflow with speech permission check, live timer, and end-meeting alert.
+/// Active meeting recording screenflow with explicit working states for speech check, recording start, speaker advance, and meeting save.
 export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStore, MeetingClock } {
+    local meetingDraft: Draft<Meeting> = SyncUpsStore.draftMeeting(syncUpId: syncUpId);
     initial state checkingSpeech;
+    state startingRecording;
     state recording;
+    state advancingSpeaker;
+    state savingMeeting;
+    state discardingMeeting;
+    state unsaved;
+    state openingSettings;
     state speechDenied;
     state speechRestricted;
     state orphaned;
     on enter checkingSpeech -> call SyncUpsStore.requestSpeechPermission() {
-        Ok -> become recording;
+        Ok -> become startingRecording;
         Err(.denied) -> become speechDenied;
         Err(.restricted) -> become speechRestricted;
     };
-    on enter recording -> call SyncUpsStore.startRecording(syncUpId: syncUpId) {
-        Ok -> stay;
+    on enter startingRecording -> call SyncUpsStore.startRecording(syncUpId: syncUpId) {
+        Ok -> become recording;
         Err(.teamRemoved) -> become orphaned;
+    };
+    on enter advancingSpeaker -> call SyncUpsStore.advanceSpeaker(syncUpId: syncUpId) {
+        Ok -> become recording;
+        Err(.teamRemoved) -> become orphaned;
+    };
+    on enter savingMeeting -> call SyncUpsStore.catalog.appendMeeting(draft: meetingDraft) {
+        Ok -> pop;
+        Err(.teamRemoved) -> become orphaned;
+        Err(.writeFailed) -> become unsaved;
+    };
+    on enter discardingMeeting -> call SyncUpsStore.discardRecording(syncUpId: syncUpId) {
+        Ok -> discard meetingDraft, pop;
+        Err(.teamRemoved) -> become orphaned;
+    };
+    on enter openingSettings -> call SyncUpsStore.openSettings() {
+        Ok -> discard meetingDraft, pop;
+        Err(.unavailable) -> become speechDenied;
     };
     at checkingSpeech {
         show SyncUpsAuthorizingSpeechView() {
         }
     }
+    at startingRecording {
+        show SyncUpsProgressView(message: SyncUpCopy.startingRecordingLabel) {
+        }
+    }
     at recording {
         show SyncUpsMeetingView(syncUp: SyncUpsStore.syncUp(syncUpId: syncUpId), clockAnchorDate: SyncUpsStore.recordingAnchorDate(syncUpId: syncUpId), startedEpochSeconds: SyncUpsStore.recordingStartedEpochSeconds(syncUpId: syncUpId), elapsedSeconds: SyncUpsStore.recordingElapsedSeconds(syncUpId: syncUpId), remainingSeconds: SyncUpsStore.recordingRemainingSeconds(syncUpId: syncUpId), speakerIndex: SyncUpsStore.recordingSpeakerIndex(syncUpId: syncUpId), speakerTotal: SyncUpsStore.recordingSpeakerTotal(syncUpId: syncUpId), speakerName: SyncUpsStore.recordingSpeakerName(syncUpId: syncUpId), hasMoreSpeakers: SyncUpsStore.recordingHasMoreSpeakers(syncUpId: syncUpId)) {
-            EndMeeting -> present alert SyncUpsEndMeetingAlertFlow(syncUpId: syncUpId) {
-                .saved -> pop;
-                .discarded -> pop;
-                .resumed -> stay;
+            EndMeeting -> present alert SyncUpsEndMeetingAlertFlow() {
+                .save -> become savingMeeting;
+                .discard -> become discardingMeeting;
+                .resume -> stay;
             };
-            NextSpeaker -> call SyncUpsStore.advanceSpeaker(syncUpId: syncUpId) {
-                Ok -> stay;
-                Err(.teamRemoved) -> become orphaned;
-            };
+            NextSpeaker -> become advancingSpeaker;
         }
     }
-    at speechDenied {
-        show SyncUpsSpeechDeniedView() {
-            ContinueWithoutSpeech -> become recording;
-            OpenSettings -> call SyncUpsStore.openSettings() {
-                Ok -> pop;
-                Err(.unavailable) -> stay;
-            };
-            CancelSpeech -> pop;
+    at advancingSpeaker {
+        show SyncUpsProgressView(message: SyncUpCopy.nextSpeakerAction) {
         }
     }
-    at speechRestricted {
-        show SyncUpsSpeechRestrictedView() {
-            ContinueWithoutSpeech -> become recording;
-            CancelSpeech -> pop;
+    at savingMeeting {
+        show SyncUpsProgressView(message: SyncUpCopy.savingLabel) {
         }
     }
-    at orphaned {
-        show SyncUpsOrphanedView() {
-            DiscardRecording -> pop;
-        }
-    }
-}
-
-/// End-meeting confirmation alert returning explicit closed `EndMeetingResult` enum.
-export screenflow SyncUpsEndMeetingAlertFlow(syncUpId: Id<SyncUp>) -> EndMeetingResult needs { SyncUpsStore } {
-    local draft: Draft<Meeting> = SyncUpsStore.draftMeeting(syncUpId: syncUpId);
-    initial state confirming;
-    state unsaved;
-    state orphaned;
-    at confirming {
-        show SyncUpsEndMeetingConfirmView() {
-            SaveAndEnd -> call SyncUpsStore.appendMeeting(draft: draft) {
-                Ok -> return .saved;
-                Err(.teamRemoved) -> become orphaned;
-                Err(.writeFailed) -> become unsaved;
-            };
-            DiscardMeeting -> call SyncUpsStore.discardRecording(syncUpId: syncUpId) {
-                Ok -> discard draft, return .discarded;
-                Err(.teamRemoved) -> become orphaned;
-            };
-            ResumeMeeting -> discard draft, return .resumed;
+    at discardingMeeting {
+        show SyncUpsProgressView(message: SyncUpCopy.discardingLabel) {
         }
     }
     at unsaved {
         show SyncUpsUnsavedView() {
-            RetrySave -> call SyncUpsStore.appendMeeting(draft: draft) {
-                Ok -> return .saved;
-                Err(.teamRemoved) -> become orphaned;
-                Err(.writeFailed) -> stay;
-            };
-            DiscardRecording -> discard draft, return .discarded;
-            ResumeMeeting -> discard draft, return .resumed;
+            RetrySave -> become savingMeeting;
+            DiscardRecording -> discard meetingDraft, pop;
+            ResumeMeeting -> become recording;
+        }
+    }
+    at openingSettings {
+        show SyncUpsProgressView(message: SyncUpCopy.openingSettingsLabel) {
+        }
+    }
+    at speechDenied {
+        show SyncUpsSpeechDeniedView() {
+            ContinueWithoutSpeech -> become startingRecording;
+            OpenSettings -> become openingSettings;
+            CancelSpeech -> discard meetingDraft, pop;
+        }
+    }
+    at speechRestricted {
+        show SyncUpsSpeechRestrictedView() {
+            ContinueWithoutSpeech -> become startingRecording;
+            CancelSpeech -> discard meetingDraft, pop;
         }
     }
     at orphaned {
-        show SyncUpsOrphanedAlertView() {
-            DiscardRecording -> discard draft, return .discarded;
+        show SyncUpsOrphanedView() {
+            DiscardRecording -> discard meetingDraft, pop;
+        }
+    }
+}
+
+/// Pure end-meeting confirmation alert returning explicit closed `EndMeetingResult` decision.
+export screenflow SyncUpsEndMeetingAlertFlow() -> EndMeetingResult {
+    initial state confirming;
+    at confirming {
+        show SyncUpsEndMeetingConfirmView() {
+            SaveAndEnd -> return .save;
+            DiscardMeeting -> return .discard;
+            ResumeMeeting -> return .resume;
         }
     }
 }
@@ -217,44 +251,24 @@ export screenflow SyncUpsTranscriptFlow(meetingId: Id<Meeting>) needs { SyncUpsS
     }
 }
 
-/// Delete confirmation alert flow returning explicit closed `DeleteSyncUpResult` enum.
-export screenflow SyncUpsDeleteAlertFlow(syncUpId: Id<SyncUp>) -> DeleteSyncUpResult needs { SyncUpsStore } {
+/// Pure delete confirmation alert flow returning explicit closed `DeleteSyncUpResult` decision.
+export screenflow SyncUpsDeleteAlertFlow() -> DeleteSyncUpResult {
     initial state confirming;
-    state deleteFailed;
     at confirming {
         show SyncUpsDeleteConfirmView() {
-            DeleteConfirmed -> call SyncUpsStore.deleteSyncUp(syncUpId) {
-                Ok -> return .deleted;
-                Err(.alreadyRemoved) -> become deleteFailed;
-                Err(.writeFailed) -> become deleteFailed;
-            };
+            DeleteConfirmed -> return .confirmDelete;
             DeleteCancelled -> return .cancelled;
-        }
-    }
-    at deleteFailed {
-        show SyncUpsDeleteErrorView() {
-            DismissDeleteError -> return .cancelled;
         }
     }
 }
 
-/// Delete confirmation alert flow for a past meeting with exhaustive failure recovery.
-export screenflow SyncUpsDeleteMeetingAlertFlow(meetingId: Id<Meeting>) needs { SyncUpsStore } {
+/// Pure delete confirmation alert flow for a past meeting returning `Id<Meeting>?`.
+export screenflow SyncUpsDeleteMeetingAlertFlow(meetingId: Id<Meeting>) -> Id<Meeting>? {
     initial state confirming;
-    state deleteFailed;
     at confirming {
         show SyncUpsDeleteMeetingConfirmView() {
-            DeleteMeetingConfirmed -> call SyncUpsStore.deleteMeeting(meetingId) {
-                Ok -> return;
-                Err(.alreadyRemoved) -> become deleteFailed;
-                Err(.writeFailed) -> become deleteFailed;
-            };
-            DeleteMeetingCancelled -> return;
-        }
-    }
-    at deleteFailed {
-        show SyncUpsDeleteErrorView() {
-            DismissDeleteError -> return;
+            DeleteMeetingConfirmed -> return meetingId;
+            DeleteMeetingCancelled -> return nil;
         }
     }
 }

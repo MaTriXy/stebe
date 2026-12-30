@@ -1745,53 +1745,92 @@ fn Parser.parse_failure(mut p: Parser, is_exported: bool, doc: Option<str>, mut 
     }
 }
 
-fn Parser.parse_interface_members(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> Vec<StoreMemberDecl> {
-    let members: Vec<StoreMemberDecl> = []
-    if !p.eat(TokenKind.LBrace) { return members }
-    while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
-        if p.eat(TokenKind.Semicolon) { continue }
-        let mtok = p.bump()
-        let kind = if mtok.kind == TokenKind.KwQuery { StoreMemberKind.Query }
-            else if mtok.kind == TokenKind.KwCommand { StoreMemberKind.Command }
-            else { StoreMemberKind.Request }
-        let (mname, _) = p.expect_ident_like(mut sink)
-        let has_parens = p.peek().kind == TokenKind.LParen
-        let params = if has_parens {
-            p.parse_param_list(mut spans, mut sink)
-        } else {
-            []
-        }
-        let ret: Option<str> = .None
-        if p.eat(TokenKind.Colon) || p.eat(TokenKind.Arrow) {
-            ret = .Some(p.parse_type_text())
-        }
-        let fail_tys: Vec<str> = []
-        if p.eat(TokenKind.KwFails) {
-            if p.eat(TokenKind.LBrace) {
-                while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
-                    let (ft, _) = p.expect_ident_like(mut sink)
-                    if !ft.is_empty() { fail_tys.push(ft) }
-                    let _ = p.eat(TokenKind.Comma)
-                }
-                let _ = p.eat(TokenKind.RBrace)
-            } else {
+fn Parser.parse_one_interface_member(
+    mut p: Parser,
+    serial_group: Option<str>,
+    mut spans: SpanTable,
+    mut sink: DiagnosticSink,
+) -> StoreMemberDecl {
+    let start_tok = p.peek()
+    let is_readonly = p.eat(TokenKind.KwReadonly)
+    let mtok = p.bump()
+    let kind = if mtok.kind == TokenKind.KwQuery { StoreMemberKind.Query }
+        else if mtok.kind == TokenKind.KwCommand { StoreMemberKind.Command }
+        else { StoreMemberKind.Request }
+    let (mname, _) = p.expect_ident_like(mut sink)
+    let has_parens = p.peek().kind == TokenKind.LParen
+    let params = if has_parens {
+        p.parse_param_list(mut spans, mut sink)
+    } else {
+        []
+    }
+    let ret: Option<str> = .None
+    if p.eat(TokenKind.Colon) || p.eat(TokenKind.Arrow) {
+        ret = .Some(p.parse_type_text())
+    }
+    let fail_tys: Vec<str> = []
+    if p.eat(TokenKind.KwFails) {
+        if p.eat(TokenKind.LBrace) {
+            while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
                 let (ft, _) = p.expect_ident_like(mut sink)
                 if !ft.is_empty() { fail_tys.push(ft) }
+                let _ = p.eat(TokenKind.Comma)
             }
+            let _ = p.eat(TokenKind.RBrace)
+        } else {
+            let (ft, _) = p.expect_ident_like(mut sink)
+            if !ft.is_empty() { fail_tys.push(ft) }
         }
-        let end_b = p.peek().start
-        let _ = p.eat(TokenKind.Semicolon)
-        members.push(StoreMemberDecl {
-            kind: kind,
-            name: mname,
-            params: params,
-            has_parens: has_parens,
-            return_type: ret,
-            failure_types: fail_tys,
-            span: p.span_of(mtok.start, end_b, mut spans),
-        })
+    }
+    let end_b = p.peek().start
+    let _ = p.eat(TokenKind.Semicolon)
+    StoreMemberDecl {
+        kind: kind,
+        name: mname,
+        params: params,
+        has_parens: has_parens,
+        return_type: ret,
+        failure_types: fail_tys,
+        serial_group: serial_group.clone(),
+        is_readonly: is_readonly,
+        span: p.span_of(start_tok.start, end_b, mut spans),
+    }
+}
+
+fn Parser.parse_datastore_body(
+    mut p: Parser,
+    mut spans: SpanTable,
+    mut sink: DiagnosticSink,
+) -> (Vec<StoreMemberDecl>, Vec<SerialGroupDecl>) {
+    let members: Vec<StoreMemberDecl> = []
+    let groups: Vec<SerialGroupDecl> = []
+    if !p.eat(TokenKind.LBrace) { return (members, groups) }
+    while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+        if p.eat(TokenKind.Semicolon) { continue }
+        if p.peek().kind == TokenKind.KwSerial {
+            let stok = p.bump()
+            let (gname, _) = p.expect_ident_like(mut sink)
+            if p.eat(TokenKind.LBrace) {
+                while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                    if p.eat(TokenKind.Semicolon) { continue }
+                    members.push(p.parse_one_interface_member(.Some(gname.clone()), mut spans, mut sink))
+                }
+                let _ = p.eat(TokenKind.RBrace)
+            }
+            groups.push(SerialGroupDecl {
+                name: gname,
+                span: p.span_of(stok.start, p.last_end, mut spans),
+            })
+            continue
+        }
+        members.push(p.parse_one_interface_member(.None, mut spans, mut sink))
     }
     let _ = p.eat(TokenKind.RBrace)
+    (members, groups)
+}
+
+fn Parser.parse_interface_members(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> Vec<StoreMemberDecl> {
+    let (members, _) = p.parse_datastore_body(mut spans, mut sink)
     members
 }
 
@@ -2163,6 +2202,10 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
     if tok.kind == TokenKind.KwDiscard {
         let _ = p.bump()
         let (dname, _) = p.expect_ident_like(mut sink)
+        if p.eat(TokenKind.Dot) {
+            let (gname, _) = p.expect_ident_like(mut sink)
+            return TransitionEffect.DiscardQueue { store_name: dname, serial_group: gname }
+        }
         let next_s: Option<str> = .None
         let ret_val: Option<ViewValueExpr> = .None
         if p.eat(TokenKind.Comma) {
@@ -2174,6 +2217,62 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
             }
         }
         return TransitionEffect.DiscardDraft { draft_name: dname, next_state: next_s, return_value: ret_val }
+    }
+    if tok.kind == TokenKind.KwEnqueue {
+        let _ = p.bump()
+        let (sname, _) = p.expect_ident_like(mut sink)
+        let gname = ""
+        let op = ""
+        if p.eat(TokenKind.Dot) {
+            let (seg1, _) = p.expect_ident_like(mut sink)
+            if p.eat(TokenKind.Dot) {
+                gname = seg1
+                let (seg2, _) = p.expect_ident_like(mut sink)
+                op = seg2
+            } else {
+                op = seg1
+            }
+        }
+        let eargs = if p.peek().kind == TokenKind.LParen {
+            p.parse_call_args(mut spans, mut sink)
+        } else {
+            []
+        }
+        return TransitionEffect.Enqueue {
+            store_name: sname,
+            serial_group: gname,
+            operation_name: op,
+            args: eargs,
+        }
+    }
+    if tok.kind == TokenKind.KwRetry {
+        let _ = p.bump()
+        let (sname, _) = p.expect_ident_like(mut sink)
+        let gname = ""
+        if p.eat(TokenKind.Dot) {
+            let (g, _) = p.expect_ident_like(mut sink)
+            gname = g
+        }
+        return TransitionEffect.RetryQueue { store_name: sname, serial_group: gname }
+    }
+    if tok.kind == TokenKind.KwQuery {
+        let _ = p.bump()
+        let (sname, _) = p.expect_ident_like(mut sink)
+        let qname = ""
+        if p.eat(TokenKind.Dot) {
+            let (q, _) = p.expect_ident_like(mut sink)
+            qname = q
+        }
+        let qargs = if p.peek().kind == TokenKind.LParen {
+            p.parse_call_args(mut spans, mut sink)
+        } else {
+            []
+        }
+        return TransitionEffect.RunQuery {
+            store_name: sname,
+            query_name: qname,
+            args: qargs,
+        }
     }
     if tok.kind == TokenKind.Ident && token_text(p.source, tok) == "update" {
         let _ = p.bump()
@@ -2240,10 +2339,17 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
     if tok.kind == TokenKind.KwCall {
         let _ = p.bump()
         let (sname, _) = p.expect_ident_like(mut sink)
+        let sgroup: Option<str> = .None
         let op = ""
         if p.eat(TokenKind.Dot) {
-            let (o, _) = p.expect_ident_like(mut sink)
-            op = o
+            let (seg1, _) = p.expect_ident_like(mut sink)
+            if p.eat(TokenKind.Dot) {
+                sgroup = .Some(seg1)
+                let (seg2, _) = p.expect_ident_like(mut sink)
+                op = seg2
+            } else {
+                op = seg1
+            }
         }
         let call_args = if p.peek().kind == TokenKind.LParen {
             p.parse_call_args(mut spans, mut sink)
@@ -2309,6 +2415,7 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
         }
         return TransitionEffect.Call {
             store_name: sname,
+            serial_group: sgroup,
             operation_name: op,
             args: call_args,
             ok_target: ok_target,
@@ -2320,7 +2427,7 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
     sink.push(
         DiagnosticCode.ParseError,
         SourceSpan { file: p.file, start: bad.start, end: bad.end },
-        "Expected transition effect (`become`, `stay`, `push`, `pop`, `present`, `call`, `return`, `discard`, `resetToRoot`), found `${token_text(p.source, bad)}`.",
+        "Expected transition effect (`become`, `stay`, `push`, `pop`, `present`, `call`, `enqueue`, `query`, `retry`, `return`, `discard`, `resetToRoot`), found `${token_text(p.source, bad)}`.",
     )
     TransitionEffect.Stay
 }
@@ -2418,13 +2525,33 @@ fn effect_to_call_outcome(eff: TransitionEffect, span: SourceSpan, mut sink: Dia
             args: args.clone(),
             return_arms: return_arms.clone(),
         },
-        TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => CallOutcomeTarget.Call {
+        TransitionEffect.Call { store_name, serial_group, operation_name, args, ok_target, err_arms, has_wildcard_err } => CallOutcomeTarget.Call {
             store_name: store_name.clone(),
+            serial_group: serial_group.clone(),
             operation_name: operation_name.clone(),
             args: args.clone(),
             ok_target: [ok_target.clone()],
             err_arms: err_arms.clone(),
             has_wildcard_err: has_wildcard_err,
+        },
+        TransitionEffect.Enqueue { store_name, serial_group, operation_name, args } => CallOutcomeTarget.Enqueue {
+            store_name: store_name.clone(),
+            serial_group: serial_group.clone(),
+            operation_name: operation_name.clone(),
+            args: args.clone(),
+        },
+        TransitionEffect.RunQuery { store_name, query_name, args } => CallOutcomeTarget.RunQuery {
+            store_name: store_name.clone(),
+            query_name: query_name.clone(),
+            args: args.clone(),
+        },
+        TransitionEffect.RetryQueue { store_name, serial_group } => CallOutcomeTarget.RetryQueue {
+            store_name: store_name.clone(),
+            serial_group: serial_group.clone(),
+        },
+        TransitionEffect.DiscardQueue { store_name, serial_group } => CallOutcomeTarget.DiscardQueue {
+            store_name: store_name.clone(),
+            serial_group: serial_group.clone(),
         },
         _ => {
             sink.push(
@@ -3005,12 +3132,13 @@ pub fn parse_file(
                 }
                 let _ = p.eat(TokenKind.RBrace)
             }
-            let members = p.parse_interface_members(mut spans, mut sink)
+            let (members, serial_groups) = p.parse_datastore_body(mut spans, mut sink)
             data_stores.push(DataStoreDecl {
                 name: dname,
                 is_exported: is_exported,
                 doc: doc,
                 needs_caps: needs_c,
+                serial_groups: serial_groups,
                 members: members,
                 span: p.span_of(dt.start, p.last_end, mut spans),
             })

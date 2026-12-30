@@ -107,25 +107,31 @@ export struct ReminderRowView: View {
     }
 }
 
-/// Smart-list overview grid with custom lists, offline banner, and primary creation actions.
+/// Smart-list overview grid with search, custom lists, queue/offline recovery banners, and primary creation actions.
 export struct ReminderSmartListsView: View {
     let smartLists: [ReminderSmartList]
     let lists: [ReminderList]
     let openReminders: [ReminderItem]
+    let searchResults: [ReminderItem]
+    @Binding var searchQuery: String
     let todayCount: Int
     let scheduledCount: Int
     let allCount: Int
     let flaggedCount: Int
     let isOffline: Bool
+    let hasQueueFailure: Bool
     emits {
         OpenToday;
         OpenScheduled;
         OpenAll;
         OpenFlagged;
         OpenList(Id<ReminderList>) from lists;
+        SearchReminders;
         CreateReminder;
         AddList;
         RefreshReminders;
+        RetryQueue;
+        DiscardQueue;
     }
     func openCountForList(_ listId: Id<ReminderList>) -> Int {
         openReminders.filter { $0.listId == listId }.count
@@ -133,6 +139,61 @@ export struct ReminderSmartListsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: ReminderDesign.l) {
+                HStack(spacing: ReminderDesign.s) {
+                    TextField(ReminderCopy.searchPrompt, text: $searchQuery, purpose: .search)
+                    .padding(ReminderDesign.s)
+                    .background(ReminderDesign.card)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                    Button(ReminderCopy.searchAction, emit: SearchReminders)
+                    .frame(minWidth: ReminderDesign.tap, minHeight: ReminderDesign.tap)
+                    .padding(.horizontal, ReminderDesign.m)
+                    .background(ReminderDesign.card)
+                    .foregroundStyle(ReminderDesign.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                }
+                if hasQueueFailure {
+                    VStack(alignment: .leading, spacing: ReminderDesign.s) {
+                        Text(ReminderCopy.queueErrorTitle)
+                        .viewstyle(ReminderRowTitleStyle)
+                        HStack(spacing: ReminderDesign.s) {
+                            Button(ReminderCopy.retryAction, emit: RetryQueue)
+                            .frame(minWidth: ReminderDesign.tap, minHeight: ReminderDesign.tap)
+                            .padding(.horizontal, ReminderDesign.m)
+                            .background(ReminderDesign.accent)
+                            .foregroundStyle(ReminderDesign.onAccent)
+                            .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            Button(ReminderCopy.discardPendingAction, role: .destructive, emit: DiscardQueue)
+                            .frame(minWidth: ReminderDesign.tap, minHeight: ReminderDesign.tap)
+                            .padding(.horizontal, ReminderDesign.m)
+                            .background(ReminderDesign.card)
+                            .foregroundStyle(ReminderDesign.danger)
+                            .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(ReminderDesign.m)
+                    .background(ReminderDesign.card)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                }
+                if !searchResults.isEmpty {
+                    VStack(alignment: .leading, spacing: ReminderDesign.s) {
+                        Text(ReminderCopy.searchResultsTitle)
+                        .viewstyle(ReminderRowTitleStyle)
+                        ForEach(searchResults, id: \.id) { item in
+                            Text(item.title)
+                            .viewstyle(ReminderRowMetaStyle)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(ReminderDesign.m)
+                    .background(ReminderDesign.card)
+                    .clipShape(RoundedRectangle(cornerRadius: ReminderDesign.cardRadius))
+                }
                 if isOffline {
                     HStack(spacing: ReminderDesign.s) {
                         Image(systemName: ReminderDesign.offline)
@@ -300,6 +361,20 @@ export struct ReminderCompletedView: View {
                 Button(ReminderCopy.refreshAction, emit: RefreshReminders)
             }
         }
+    }
+}
+
+/// Progress screen shown while an explicit saving, deleting, or refreshing state runs.
+export struct ReminderProgressView: View {
+    let message: String
+    var body: some View {
+        VStack(spacing: ReminderDesign.m) {
+            ProgressView()
+            Text(message)
+            .viewstyle(ReminderRowMetaStyle)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(ReminderDesign.l)
     }
 }
 

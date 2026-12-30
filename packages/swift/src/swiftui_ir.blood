@@ -161,10 +161,30 @@ pub enum MachineEffectIr {
     }
     Call {
         store_name: str
+        serial_group: Option<str> = .None
         operation_name: str
         args: Vec<ArgIr>
         ok_target: stebe.core.CallOutcomeTarget
         err_arms: Vec<CallErrArmIr>
+    }
+    Enqueue {
+        store_name: str
+        serial_group: str
+        operation_name: str
+        args: Vec<ArgIr>
+    }
+    RunQuery {
+        store_name: str
+        query_name: str
+        args: Vec<ArgIr>
+    }
+    RetryQueue {
+        store_name: str
+        serial_group: str
+    }
+    DiscardQueue {
+        store_name: str
+        serial_group: str
     }
     Notify { child_flow: str }
     SelectTab { host_flow: Option<str> = .None, tab_name: str }
@@ -282,10 +302,13 @@ pub struct InterfaceMemberIr {
     pub return_type: Option<str> = .None
     pub failure_types: Vec<str> = []
     pub failure_type_name: Option<str> = .None
+    pub serial_group: Option<str> = .None
+    pub is_readonly: bool = false
 }
 
 pub struct InterfaceIr {
     pub name: str
+    pub serial_groups: Vec<str> = []
     pub members: Vec<InterfaceMemberIr> = []
 }
 

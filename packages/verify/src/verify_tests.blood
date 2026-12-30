@@ -60,7 +60,13 @@ fn apply_outcome_to_state(
             let next_draft = if commits_draft { false } else { s.draft_alive }
             CompiledFlowState { phase_idx: s.phase_idx, draft_alive: next_draft, did_return: true, modal_depth: 0u8 }
         },
-        stebe.core.CallOutcomeTarget.Present { .. } | stebe.core.CallOutcomeTarget.Push { .. } | stebe.core.CallOutcomeTarget.Call { .. } => s,
+        stebe.core.CallOutcomeTarget.Present { .. }
+        | stebe.core.CallOutcomeTarget.Push { .. }
+        | stebe.core.CallOutcomeTarget.Call { .. }
+        | stebe.core.CallOutcomeTarget.Enqueue { .. }
+        | stebe.core.CallOutcomeTarget.RunQuery { .. }
+        | stebe.core.CallOutcomeTarget.RetryQueue { .. }
+        | stebe.core.CallOutcomeTarget.DiscardQueue { .. } => s,
         stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => {
             if next_state is .Some(ns) {
                 let next_p = state_idx.lookup(ns) ?? s.phase_idx
@@ -121,7 +127,14 @@ impl verify.Model<CompiledFlowState, CompiledFlowOp> for CompiledFlowModel {
                 let st = m.sf.states[s.phase_idx]
                 let tr = st.transitions[trans_idx]
                 match tr.effect {
-                    stebe.core.TransitionEffect.Stay | stebe.core.TransitionEffect.Update { .. } | stebe.core.TransitionEffect.Push { .. } | stebe.core.TransitionEffect.Notify { .. } => .Some(s),
+                    stebe.core.TransitionEffect.Stay
+                    | stebe.core.TransitionEffect.Update { .. }
+                    | stebe.core.TransitionEffect.Push { .. }
+                    | stebe.core.TransitionEffect.Notify { .. }
+                    | stebe.core.TransitionEffect.Enqueue { .. }
+                    | stebe.core.TransitionEffect.RunQuery { .. }
+                    | stebe.core.TransitionEffect.RetryQueue { .. }
+                    | stebe.core.TransitionEffect.DiscardQueue { .. } => .Some(s),
                     stebe.core.TransitionEffect.Become { target_state } => {
                         let next_p = m.state_idx.lookup(target_state) ?? s.phase_idx
                         .Some(CompiledFlowState { phase_idx: next_p, draft_alive: s.draft_alive, did_return: false, modal_depth: s.modal_depth })
@@ -184,19 +197,25 @@ test "Real compiled Stebe ScreenflowDecl is exhaustively Proved by Blood pkg/ver
         "export datastore ItemStore { command save(commit draft: Draft<String>) fails { offline }; }",
         "export struct EditView: View { emits { Save; Cancel; } var body: some View { VStack { Button(C.save, emit: Save) Button(C.cancel, emit: Cancel) } } }",
         "export struct ErrView: View { emits { Retry; Cancel; } var body: some View { VStack { Button(C.retry, emit: Retry) Button(C.cancel, emit: Cancel) } } }",
+        "export struct SavingView: View { var body: some View { Text(C.save) } }",
         "export screenflow EditorFlow() needs { ItemStore } {",
         "    local draft: Draft<String>;",
         "    initial state editing;",
+        "    state saving;",
         "    state saveFailed;",
         "    at editing {",
         "        show EditView() {",
-        "            Save -> call ItemStore.save(draft: draft) { Ok -> return; Err(.offline) -> become saveFailed; };",
+        "            Save -> become saving;",
         "            Cancel -> discard draft, return;",
         "        }",
         "    }",
+        "    at saving {",
+        "        show SavingView() {}",
+        "    }",
+        "    on enter saving -> call ItemStore.save(draft: draft) { Ok -> return; Err(.offline) -> become saveFailed; };",
         "    at saveFailed {",
         "        show ErrView() {",
-        "            Retry -> call ItemStore.save(draft: draft) { Ok -> return; Err(.offline) -> stay; };",
+        "            Retry -> become saving;",
         "            Cancel -> discard draft, return;",
         "        }",
         "    }",

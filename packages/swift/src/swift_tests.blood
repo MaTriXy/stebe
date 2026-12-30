@@ -205,17 +205,25 @@ test "emitted Swift contains real design tokens, viewstyles, Observable copy, pr
         "/// Root flow.",
         "export screenflow DemoRootFlow() needs { DemoStore } {",
         "    initial state ready;",
+        "    state loading;",
         "    state offline;",
         "    at ready {",
         "        show DemoListView(items: DemoStore.items) {",
-        "            Refresh -> call DemoStore.refresh() {",
-        "                Ok -> stay;",
-        "                Err(.offline) -> become offline;",
-        "                Err(.timeout) -> become offline;",
-        "            };",
+        "            Refresh -> become loading;",
         "            OpenOffline -> become offline;",
         "        }",
         "    }",
+        "    at loading {",
+        "        show DemoListView(items: DemoStore.items) {",
+        "            Refresh -> stay;",
+        "            OpenOffline -> become offline;",
+        "        }",
+        "    }",
+        "    on enter loading -> call DemoStore.refresh() {",
+        "        Ok -> become ready;",
+        "        Err(.offline) -> become offline;",
+        "        Err(.timeout) -> become offline;",
+        "    };",
         "    at offline {",
         "        show DemoListView(items: DemoStore.items) {",
         "            Refresh -> become ready;",
@@ -269,16 +277,17 @@ test "emitted Swift contains real design tokens, viewstyles, Observable copy, pr
     let sample_data_src = emitted_file_contents(emitted.files, "StebeSampleData.swift")
     let app_src = emitted_file_contents(emitted.files, "Application.swift")
     assert module_src.contains("public enum DemoDesign")
-    assert module_src.contains("Color(uiColor: UIColor")
-    assert module_src.contains("stebeColor(light: 0x1A1A1A, dark: 0xF5F5F5)")
-    assert module_src.contains("StebeRuntimeTokenCatalog.shared.color(for: \"DemoDesign.ink\")")
-    assert module_src.contains("UIAccessibility.isReduceMotionEnabled")
-    assert module_src.contains("public static let titleStyle: Font = .title2")
-    assert module_src.contains("public static let tap: CGFloat = 44")
+    assert module_src.contains("StebeRuntimeTokenCatalog.shared.swiftUIColor(for: \"DemoDesign.ink\")")
+    assert module_src.contains("StebeRuntimeTokenCatalog.shared.font(for: \"DemoDesign.titleStyle\")")
+    assert module_src.contains("StebeRuntimeTokenCatalog.shared.number(for: \"DemoDesign.tap\")")
+    assert module_src.contains("StebeRuntimeTokenCatalog.shared.motion(for: \"DemoDesign.settle\")")
     assert emitted.design_tokens_json.contains("\"DemoDesign\"")
     assert emitted.design_tokens_json.contains("\"token_kind\":\"Color\"")
     assert emitted.design_tokens_json.contains("\"1A1A1A\"")
+    assert emitted.design_tokens_json.contains("\"DemoRowStyle\"")
+    assert runtime_src.contains("UIAccessibility.isReduceMotionEnabled")
     assert module_src.contains("public struct DemoRowStyle: ViewModifier")
+    assert module_src.contains("StebeRuntimeTokenCatalog.shared.styleFont(for: \"DemoRowStyle\")")
     assert runtime_src.contains("func viewstyle<Style: ViewModifier>")
     assert runtime_src.contains("public final class StebeRuntimeTokenCatalog")
     assert module_src.contains("@Observable")
@@ -295,7 +304,7 @@ test "emitted Swift contains real design tokens, viewstyles, Observable copy, pr
     assert module_src.contains("public protocol DemoClock: AnyObject, Sendable")
     assert flow_src.contains("public struct DemoRootFlowMachine: Sendable, Equatable")
     assert flow_src.contains("public private(set) var activeTicket: UInt64 = 0")
-    assert flow_src.contains("try await demoStore.refresh()")
+    assert flow_src.contains("try await self.demoStore.refresh()")
     assert flow_src.contains("case .offline:")
     assert flow_src.contains("case .timeout:")
     assert !flow_src.contains("completeRequest(ticket: ticket, succeeded: true)")
@@ -404,16 +413,21 @@ test "emits exact motion token params, modalEpoch authority, typed returns, and 
         "    local draft: Draft<String>;",
         "    on dirtyDismiss block;",
         "    initial state editing;",
+        "    state saving;",
         "    state failed;",
         "    at editing {",
         "        show EditV() {",
-        "            Save -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> become failed; };",
+        "            Save -> become saving;",
         "            Cancel -> discard draft, return;",
         "        }",
         "    }",
+        "    at saving {",
+        "        show EditV() { Save -> stay; Cancel -> discard draft, return; }",
+        "    }",
+        "    on enter saving -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> become failed; };",
         "    at failed {",
         "        show EditV() {",
-        "            Save -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> stay; };",
+        "            Save -> become saving;",
         "            Cancel -> discard draft, return;",
         "        }",
         "    }",
@@ -422,9 +436,12 @@ test "emits exact motion token params, modalEpoch authority, typed returns, and 
         "    local draft: Draft<String>;",
         "    on dirtyDismiss confirm(DiscardAlertFlow()) { .discard -> discard draft, return; .keep -> stay; };",
         "    initial state editing;",
+        "    state saving;",
         "    state failed;",
-        "    at editing { show EditV() { Save -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> become failed; }; Cancel -> discard draft, return; } }",
-        "    at failed { show EditV() { Save -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> stay; }; Cancel -> discard draft, return; } }",
+        "    at editing { show EditV() { Save -> become saving; Cancel -> discard draft, return; } }",
+        "    at saving { show EditV() { Save -> stay; Cancel -> discard draft, return; } }",
+        "    on enter saving -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> become failed; };",
+        "    at failed { show EditV() { Save -> become saving; Cancel -> discard draft, return; } }",
         "}",
         "export screenflow RootFlow() needs { MStore } {",
         "    initial state ready;",
@@ -447,8 +464,10 @@ test "emits exact motion token params, modalEpoch authority, typed returns, and 
     let confirm_flow_src = emitted_file_contents(emitted.files, "Flow_ConfirmEditFlow.swift")
     let root_flow_src = emitted_file_contents(emitted.files, "Flow_RootFlow.swift")
     assert swift_src.contains("public enum DiscardChoice: Equatable, Hashable, Sendable")
-    assert swift_src.contains(".spring(response: 0.22, dampingFraction: 0.78)")
-    assert swift_src.contains(".easeInOut(duration: 200 / 1000.0)")
+    assert swift_src.contains("StebeRuntimeTokenCatalog.shared.motion(for: \"MDesign.quick\")")
+    assert swift_src.contains("StebeRuntimeTokenCatalog.shared.motion(for: \"MDesign.fade\")")
+    assert emitted.design_tokens_json.contains("spring(response: 0.22, damping: 0.78)")
+    assert emitted.design_tokens_json.contains("easeInOut(200ms)")
     assert root_flow_src.contains("public private(set) var modalEpoch: UInt64 = 0")
     assert root_flow_src.contains("if let expectedEpoch = epoch, expectedEpoch != modalEpoch { return }")
     assert edit_flow_src.contains(".interactiveDismissDisabled(runtime.machine.draft.isDirty)")
@@ -545,6 +564,7 @@ test "emit live store reads at dispatch time, after timers, push/call in outcome
         "export screenflow PlanFlow() needs { MealStore } {",
         "    local rows: [String];",
         "    initial state ready;",
+        "    state checking;",
         "    state toast;",
         "    at ready {",
         "        show PlanView(rows: $$rows) {",
@@ -552,9 +572,13 @@ test "emit live store reads at dispatch time, after timers, push/call in outcome
         "                .some(w) -> call MealStore.commitMeal(weekId: w) { Ok -> become toast; };",
         "                .none -> stay;",
         "            };",
-        "            RunCheck -> call MealStore.checkReady() { Ok -> push DetailFlow(weekId: MealStore.activeWeekId); };",
+        "            RunCheck -> become checking;",
         "        }",
         "    }",
+        "    at checking {",
+        "        show ToastView() {}",
+        "    }",
+        "    on enter checking -> call MealStore.checkReady() { Ok -> push DetailFlow(weekId: MealStore.activeWeekId); };",
         "    at toast {",
         "        show ToastView() {}",
         "        after 5s -> become ready;",
@@ -578,6 +602,76 @@ test "emit live store reads at dispatch time, after timers, push/call in outcome
     assert plan_view_src.contains("ForEach($$rows, id: \\.hashValue) { $$row in")
     assert plan_flow_src.contains("navigationPath.append(.detailFlow(weekId: live.s0))")
     assert plan_flow_src.contains("pendingChainedEffect = .call(")
+    assert !plan_flow_src.contains("isCallInFlight")
+}
+
+test "emits StebeSerialQueue, StebeQuerySlot, runSerialized, and zero isCallInFlight" {
+    let src = std.text.join([
+        "module AsyncEmitDemo;",
+        "export copydeck AC { go = \"Go\"; retry = \"Retry\"; drop = \"Drop\"; save = \"Save\"; }",
+        "export datastore AStore {",
+        "    serial edits {",
+        "        command shortlist(id: String) fails { offline };",
+        "        command save() fails { offline };",
+        "    }",
+        "    readonly query searchResults(q: String) -> [String] fails { offline };",
+        "}",
+        "export struct V: View {",
+        "    emits { Swipe(String); Search(String); RetryQ; DropQ; Save; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Button(AC.go, action: emit Swipe(\"a\"))",
+        "            Button(AC.go, action: emit Search(\"a\"))",
+        "            Button(AC.retry, action: emit RetryQ)",
+        "            Button(AC.drop, action: emit DropQ)",
+        "            Button(AC.save, action: emit Save)",
+        "        }",
+        "    }",
+        "}",
+        "export struct SavingV: View { var body: some View { Text(AC.save) } }",
+        "export screenflow F() needs { AStore } {",
+        "    initial state ready;",
+        "    state saving;",
+        "    state failed;",
+        "    at ready {",
+        "        show V() {",
+        "            Swipe(id) -> enqueue AStore.edits.shortlist(id: id);",
+        "            Search(q) -> query AStore.searchResults(q: q);",
+        "            RetryQ -> retry AStore.edits;",
+        "            DropQ -> discard AStore.edits;",
+        "            Save -> become saving;",
+        "        }",
+        "    }",
+        "    at saving { show SavingV() {} }",
+        "    on enter saving -> call AStore.edits.save() { Ok -> become ready; Err(.offline) -> become failed; };",
+        "    at failed { show V() { Swipe(_) -> stay; Search(_) -> stay; RetryQ -> become ready; DropQ -> become ready; Save -> become saving; } }",
+        "}",
+        "export application AsyncApp {",
+        "    root: F();",
+        "    appworld live { AStore: LiveAStore; }",
+        "    appworld preview { AStore: PreviewAStore; }",
+        "}",
+        "",
+    ], "\n")
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "AsyncEmitDemo.stebe", source: src }])
+    assert !compiled.diagnostics.has_errors()
+    let (verified, vsink) = stebe.verify.verify_program(compiled.program)
+    assert !vsink.has_errors()
+    let emitted = emit_verified_program(compiled.program, move verified)
+    let mod_src = emitted_file_contents(emitted.files, "AsyncEmitDemo.swift")
+    let flow_src = emitted_file_contents(emitted.files, "Flow_F.swift")
+    let rt_src = emitted_file_contents(emitted.files, "StebeRuntime.swift")
+    assert rt_src.contains("public final class StebeSerialQueue")
+    assert rt_src.contains("public final class StebeQuerySlot<Value: Sendable, Failure: Error & Sendable>")
+    assert mod_src.contains("var editsQueue: StebeSerialQueue { get }")
+    assert mod_src.contains("var searchResults: StebeQuerySlot<[String], AStoreSearchResultsFailure> { get }")
+    assert mod_src.contains("func fetchSearchResults(q: String) async throws(AStoreSearchResultsFailure) -> [String]")
+    assert flow_src.contains("store.editsQueue.enqueue")
+    assert flow_src.contains("store.searchResults.run")
+    assert flow_src.contains("self.aStore.editsQueue.runSerialized")
+    assert flow_src.contains("self.aStore.editsQueue.retryFailed()")
+    assert flow_src.contains("self.aStore.editsQueue.discardFailed()")
+    assert !flow_src.contains("isCallInFlight")
 }
 
 

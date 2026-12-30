@@ -378,8 +378,431 @@ pub struct StoryboardCaptureRequest {
     pub use_daemon: bool
 }
 
+@derive(std.Json)
+priv struct PrewarmRenderCommandJson {
+    dylib_path: str
+    output_dir: str
+    copy_catalog_path: Option<str>
+    token_catalog_path: Option<str>
+    only_screens: Vec<str>
+    appearances: Option<str>
+    device: Option<str>
+    dynamic_type: Option<str>
+}
+
+pub struct PreparedStoryboardPlan {
+    pub cache_hit: bool
+    pub use_oneshot: bool
+    pub req: StoryboardCaptureRequest
+    pub renders_dir: str
+    pub dylib_path: str
+    pub shell_bin: str
+    pub raw_preview_dylib: str
+    pub preview_dylib: str
+    pub compile_cmd: Option<std.sys.Command>
+    pub shell_cmd: std.sys.Command
+    pub copy_cat_path: Option<str>
+    pub token_cat_path: Option<str>
+    pub effective_only_screens: Vec<str>
+    pub dev_env: str
+    pub app_env: str
+    pub dt_env: str
+    pub no_cache: bool
+    pub cached_renders: str
+    pub complete_marker: str
+}
+
+/// Prepare cached exporter core dylib + disposable prewarmed Catalyst shell + incremental preview dylib compile command.
+pub fn prepare_storyboard_prewarm_plan(
+    req: StoryboardCaptureRequest,
+) -> Option<PreparedStoryboardPlan> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let swift_dir = req.swift_dir
+    let storyboard_host = req.storyboard_host
+    let out_dir = req.out_dir
+    let exporter_dir = req.exporter_dir
+    let renders_dir = std.path.join(out_dir, "renders")
+    std.sys.Fs.make_dir_all(renders_dir)?
+
+    let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let cache_root = std.path.join(tmp_root, "stebe-storyboard-cache-v6")
+    let dylib_cache = std.path.join(cache_root, "dylib")
+    let core_cache = std.path.join(cache_root, "core-dylib")
+    let shell_cache = std.path.join(cache_root, "shell")
+    let preview_cache = std.path.join(cache_root, "previews")
+    let render_cache = std.path.join(cache_root, "renders")
+    std.sys.Fs.make_dir_all(dylib_cache)?
+    std.sys.Fs.make_dir_all(core_cache)?
+    std.sys.Fs.make_dir_all(shell_cache)?
+    std.sys.Fs.make_dir_all(preview_cache)?
+    std.sys.Fs.make_dir_all(render_cache)?
+
+    let sdk_path = xcrun_stdout(["--sdk", "iphoneos", "--show-sdk-path"])?
+    let sdk_ver = std.sys.Env.var("STEBE_IOS_SDK_VERSION") ?? ""
+    if sdk_ver.is_empty() {
+        sdk_ver = xcrun_stdout(["--sdk", "iphoneos", "--show-sdk-version"])?
+    }
+    let target_triple = "arm64-apple-ios${sdk_ver}"
+
+    let exp_files: Vec<str> = [
+        std.path.join(exporter_dir, "InvisibleCatalystHost.swift"),
+        std.path.join(exporter_dir, "IphoneSystemColourPalette.swift"),
+        std.path.join(exporter_dir, "RenderDynamicTypePreset.swift"),
+        std.path.join(exporter_dir, "ScrollObservation.swift"),
+        std.path.join(exporter_dir, "LiveLayerToHtmlFragmentExporter.swift"),
+        std.path.join(exporter_dir, "StebeExporterHarnessMain.swift"),
+        std.path.join(exporter_dir, "StebeComponentBoundsBridge.swift"),
+    ]
+    let dylib_src = std.path.join(exporter_dir, "IosCoreTextDynamicTypeInterposer.c")
+    let shell_main_swift = std.path.join(exporter_dir, "StebeCatalystShellMain.swift")
+    let info_plist = std.path.join(exporter_dir, "Info.plist")
+
+    let swift_names: Vec<str> = []
+    let swift_entries = std.sys.Fs.list(swift_dir)?
+    for e in swift_entries {
+        if e.name.ends_with(".swift") && e.name != "Application.swift" {
+            swift_names.push(e.name.clone())
+        }
+    }
+    swift_names.sort()
+    let app_inputs: Vec<str> = []
+    for name in swift_names {
+        app_inputs.push(std.path.join(swift_dir, name))
+    }
+    app_inputs.push(storyboard_host.clone())
+
+    let dylib_hash = hash_file_list("storyboard-dylib-v8:${sdk_ver}:", [dylib_src.clone()])?
+    let core_hash = hash_file_list("storyboard-coredylib-v8:${sdk_ver}:", exp_files)?
+    let shell_hash = hash_file_list("storyboard-shell-v8:${sdk_ver}:${core_hash}:", [shell_main_swift.clone(), info_plist.clone()])?
+    let preview_hash = hash_file_list("storyboard-preview-v8:${sdk_ver}:${dylib_hash}:${core_hash}:", app_inputs)?
+
+    let dylib_path = std.path.join(dylib_cache, "DynamicTypeAndCoreText-${dylib_hash}.dylib")
+    let core_dir = std.path.join(core_cache, core_hash)
+    let core_link_dir = std.path.join(core_dir, "link")
+    let core_link_dylib = std.path.join(core_link_dir, "libStebeLayerExporterCore.dylib")
+    let core_dylib = std.path.join(core_dir, "libStebeLayerExporterCore.dylib")
+    let shell_app = std.path.join(std.path.join(shell_cache, shell_hash), "StebeCatalystShell.app")
+    let shell_bin = std.path.join(std.path.join(std.path.join(shell_app, "Contents"), "MacOS"), "StebeLayerExporterHost")
+    let preview_dylib = std.path.join(preview_cache, "StebePreview-${preview_hash}.dylib")
+
+    // 1. Build & cache DynamicType + CoreText Catalyst interposer dylib
+    if !std.sys.Fs.exists(dylib_path)? {
+        let raw_dylib = "${dylib_path}.raw"
+        let cc = std.sys.command("/usr/bin/xcrun")
+        for a in [
+            "--sdk", "iphoneos", "clang",
+            "-isysroot", sdk_path.clone(),
+            "-target", target_triple.clone(),
+            "-dynamiclib", dylib_src.clone(),
+            "-framework", "CoreText",
+            "-framework", "CoreGraphics",
+            "-framework", "CoreFoundation",
+            "-Wl,-undefined,dynamic_lookup",
+            "-o", raw_dylib.clone(),
+        ] { std.sys.arg(mut cc, a) }
+        if !run_checked_cmd(cc, "catalyst interposer clang")? { return .None }
+        let ok = retag_ios_macho_to_catalyst(raw_dylib, dylib_path)?
+        if std.sys.Fs.exists(raw_dylib)? { std.sys.Fs.remove(raw_dylib)? }
+        if !ok { return .None }
+    }
+
+    // 2. Build & cache shared libStebeLayerExporterCore.dylib + .swiftmodule (includes StebeComponentBoundsBridge)
+    // Keep platform-2 iOS dylib in `link/` for ld and platform-6 Catalyst dylib in `core_dir` for runtime dyld @rpath!
+    if !std.sys.Fs.exists(core_dylib)? || !std.sys.Fs.exists(core_link_dylib)? {
+        std.sys.Fs.make_dir_all(core_dir)?
+        std.sys.Fs.make_dir_all(core_link_dir)?
+        let sc = std.sys.command("/usr/bin/xcrun")
+        for a in [
+            "--sdk", "iphoneos", "swiftc",
+            "-sdk", sdk_path.clone(),
+            "-target", target_triple.clone(),
+            "-swift-version", "6",
+            "-parse-as-library",
+            "-whole-module-optimization",
+            "-Onone",
+            "-D", "STEBE_EXPORT_HOST",
+            "-D", "STEBE_NATIVE_STORYBOARD_ONLY",
+            "-D", "STEBE_BUILDING_EXPORTER_CORE",
+            "-module-name", "StebeLayerExporterCore",
+            "-emit-module",
+            "-emit-module-path", std.path.join(core_dir, "StebeLayerExporterCore.swiftmodule"),
+            "-emit-library",
+            "-Xlinker", "-install_name",
+            "-Xlinker", "@rpath/libStebeLayerExporterCore.dylib",
+        ] { std.sys.arg(mut sc, a) }
+        for ef in exp_files { std.sys.arg(mut sc, ef) }
+        std.sys.arg(mut sc, "-o")
+        std.sys.arg(mut sc, core_link_dylib)
+        if !run_checked_cmd(sc, "libStebeLayerExporterCore.dylib swiftc")? { return .None }
+        let ok = retag_ios_macho_to_catalyst(core_link_dylib, core_dylib)?
+        if !ok { return .None }
+    }
+
+    // 3. Build & cache tiny fixed StebeCatalystShell.app (boots UIKit in parallel with Swift compiles)
+    if !std.sys.Fs.exists(shell_bin)? {
+        let contents_dir = std.path.join(shell_app, "Contents")
+        let macos_dir = std.path.join(contents_dir, "MacOS")
+        let res_dir = std.path.join(contents_dir, "Resources")
+        std.sys.Fs.make_dir_all(macos_dir)?
+        std.sys.Fs.make_dir_all(res_dir)?
+        let plist_bytes = std.sys.Fs.read(info_plist)?
+        std.sys.Fs.write(std.path.join(contents_dir, "Info.plist"), plist_bytes)?
+
+        let raw_shell = std.path.join(shell_cache, "${shell_hash}.raw")
+        let sh = std.sys.command("/usr/bin/xcrun")
+        for a in [
+            "--sdk", "iphoneos", "swiftc",
+            "-sdk", sdk_path.clone(),
+            "-target", target_triple.clone(),
+            "-swift-version", "6",
+            "-parse-as-library",
+            "-Onone",
+            "-I", core_dir.clone(),
+            "-L", core_link_dir.clone(),
+            "-lStebeLayerExporterCore",
+            "-Xlinker", "-rpath", "-Xlinker", core_dir.clone(),
+            "-Xlinker", "-stack_size", "-Xlinker", "0x2000000",
+            "-module-name", "StebeCatalystShell",
+            shell_main_swift.clone(),
+            "-o", raw_shell.clone(),
+        ] { std.sys.arg(mut sh, a) }
+        if !run_checked_cmd(sh, "StebeCatalystShell swiftc")? { return .None }
+        let ok = retag_ios_macho_to_catalyst(raw_shell, shell_bin)?
+        if std.sys.Fs.exists(raw_shell)? { std.sys.Fs.remove(raw_shell)? }
+        if !ok { return .None }
+
+        let cs = std.sys.command("/usr/bin/codesign")
+        std.sys.arg(mut cs, "-s")
+        std.sys.arg(mut cs, "-")
+        std.sys.arg(mut cs, "--force")
+        std.sys.arg(mut cs, shell_app)
+        if !run_checked_cmd(cs, "codesign StebeCatalystShell.app")? { return .None }
+    }
+
+    // 4. Content-addressed full-render cache check
+    let dev_env = std.sys.Env.var("STEBE_STORYBOARD_DEVICE") ?? ""
+    let app_env = std.sys.Env.var("STEBE_STORYBOARD_APPEARANCES") ?? ""
+    let dt_env = std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
+    let no_cache = (std.sys.Env.var("STEBE_NO_RENDER_CACHE") ?? "0") == "1"
+    let use_oneshot = (std.sys.Env.var("STEBE_USE_ONESHOT") ?? "0") == "1"
+
+    let copy_cat_path_str = std.path.join(req.out_dir, "copy_catalog.json")
+    let has_copy_cat = std.sys.Fs.exists(copy_cat_path_str)?
+    let copy_cat_hash = if has_copy_cat {
+        let ch = std.hash.Blake3.derive_key("stebe.copy.catalog.v1")
+        ch.update(std.sys.Fs.read(copy_cat_path_str)?)
+        blake3_hex_prefix(mut ch, 16u64)
+    } else { "" }
+    let token_cat_path_str = std.path.join(req.out_dir, "design_tokens.json")
+    let has_token_cat = std.sys.Fs.exists(token_cat_path_str)?
+    let token_cat_hash = if has_token_cat {
+        let th = std.hash.Blake3.derive_key("stebe.token.catalog.v2")
+        th.update(std.sys.Fs.read(token_cat_path_str)?)
+        blake3_hex_prefix(mut th, 16u64)
+    } else { "" }
+    let manifest_exists = std.sys.Fs.exists(std.path.join(renders_dir, "render_manifest.json"))?
+    let effective_only_screens: Vec<str> = if manifest_exists { req.only_screens.clone() } else { [] }
+
+    let rh = std.hash.Blake3.derive_key("stebe.storyboard.renders.v7")
+    rh.update("${preview_hash}:${copy_cat_hash}:${token_cat_hash}:${dev_env}:${app_env}:${dt_env}")
+    let render_key = blake3_hex_prefix(mut rh, 24u64)
+    let cached_renders = std.path.join(render_cache, render_key)
+    let complete_marker = std.path.join(cached_renders, ".complete")
+
+    let shell_cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut shell_cmd, "DYLD_INSERT_LIBRARIES=${dylib_path}")
+    std.sys.arg(mut shell_cmd, shell_bin)
+    std.sys.arg(mut shell_cmd, "--prewarm-stdin")
+
+    if !no_cache && effective_only_screens.is_empty() && std.sys.Fs.exists(complete_marker)? && std.sys.Fs.exists(std.path.join(cached_renders, "render_manifest.json"))? {
+        if !copy_dir_contents(cached_renders, renders_dir)? { return .None }
+        return .Some(PreparedStoryboardPlan {
+            cache_hit: true,
+            use_oneshot: use_oneshot,
+            req: req.clone(),
+            renders_dir: renders_dir,
+            dylib_path: dylib_path,
+            shell_bin: shell_bin,
+            raw_preview_dylib: "",
+            preview_dylib: preview_dylib,
+            compile_cmd: .None,
+            shell_cmd: shell_cmd,
+            copy_cat_path: if has_copy_cat { .Some(copy_cat_path_str) } else { .None },
+            token_cat_path: if has_token_cat { .Some(token_cat_path_str) } else { .None },
+            effective_only_screens: effective_only_screens,
+            dev_env: dev_env,
+            app_env: app_env,
+            dt_env: dt_env,
+            no_cache: no_cache,
+            cached_renders: cached_renders,
+            complete_marker: complete_marker,
+        })
+    }
+
+    // 5. Prepare incremental preview dylib compile command (stable output path preserves Swift arguments_hash!)
+    let sb_inc_dir = std.path.join(std.path.join(out_dir, "swift-build"), "storyboard-dylib")
+    std.sys.Fs.make_dir_all(sb_inc_dir)?
+    let raw_preview_dylib = std.path.join(sb_inc_dir, "StebePreviewRaw.dylib")
+    let compile_cmd_opt: Option<std.sys.Command> = if !std.sys.Fs.exists(preview_dylib)? {
+        let ps = std.sys.command("/usr/bin/xcrun")
+        for a in [
+            "--sdk", "iphoneos", "swiftc",
+            "-sdk", sdk_path.clone(),
+            "-target", target_triple.clone(),
+            "-swift-version", "6",
+            "-parse-as-library",
+            "-Onone",
+            "-emit-library",
+            "-I", core_dir.clone(),
+            "-L", core_link_dir.clone(),
+            "-lStebeLayerExporterCore",
+            "-Xlinker", "-rpath", "-Xlinker", core_dir.clone(),
+            "-D", "STEBE_EXPORT_HOST",
+            "-D", "STEBE_NATIVE_STORYBOARD_ONLY",
+            "-D", "STEBE_PREVIEW_DYLIB",
+            "-module-name", "StebeStoryboardHost",
+        ] { std.sys.arg(mut ps, a) }
+        if stebe.swift.write_swift_output_file_map(sb_inc_dir, app_inputs, true) is .Some(ofm_path) {
+            std.sys.arg(mut ps, "-incremental")
+            std.sys.arg(mut ps, "-enable-batch-mode")
+            std.sys.arg(mut ps, "-enable-incremental-file-hashing")
+            std.sys.arg(mut ps, "-output-file-map")
+            std.sys.arg(mut ps, ofm_path)
+        }
+        for ai in app_inputs { std.sys.arg(mut ps, ai) }
+        std.sys.arg(mut ps, "-o")
+        std.sys.arg(mut ps, raw_preview_dylib)
+        .Some(ps)
+    } else {
+        .None
+    }
+
+    .Some(PreparedStoryboardPlan {
+        cache_hit: false,
+        use_oneshot: use_oneshot,
+        req: req.clone(),
+        renders_dir: renders_dir,
+        dylib_path: dylib_path,
+        shell_bin: shell_bin,
+        raw_preview_dylib: raw_preview_dylib,
+        preview_dylib: preview_dylib,
+        compile_cmd: compile_cmd_opt,
+        shell_cmd: shell_cmd,
+        copy_cat_path: if has_copy_cat { .Some(copy_cat_path_str) } else { .None },
+        token_cat_path: if has_token_cat { .Some(token_cat_path_str) } else { .None },
+        effective_only_screens: effective_only_screens,
+        dev_env: dev_env,
+        app_env: app_env,
+        dt_env: dt_env,
+        no_cache: no_cache,
+        cached_renders: cached_renders,
+        complete_marker: complete_marker,
+    })
+}
+
+/// Spawn a disposable prewarmed Catalyst shell in the background while Swift compiles.
+pub fn spawn_prewarmed_catalyst_shell(plan: PreparedStoryboardPlan) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    try { .Some(std.sys.spawn_io(plan.shell_cmd, opts)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Retag and ad-hoc codesign the freshly compiled preview dylib into its cached path.
+pub fn finish_storyboard_preview_dylib(plan: PreparedStoryboardPlan) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(plan.preview_dylib)? { return true }
+    let ok = retag_ios_macho_to_catalyst(plan.raw_preview_dylib, plan.preview_dylib)?
+    if std.sys.Fs.exists(plan.raw_preview_dylib)? { std.sys.Fs.remove(plan.raw_preview_dylib)? }
+    ok
+}
+
+/// Send one render command to the prewarmed disposable shell, wait for completion, and update render cache.
+pub fn drive_prewarmed_catalyst_shell(
+    move child: std.sys.IoChild,
+    plan: PreparedStoryboardPlan,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd_payload = PrewarmRenderCommandJson {
+        dylib_path: plan.preview_dylib.clone(),
+        output_dir: plan.renders_dir.clone(),
+        copy_catalog_path: plan.copy_cat_path.clone(),
+        token_catalog_path: plan.token_cat_path.clone(),
+        only_screens: plan.effective_only_screens.clone(),
+        appearances: if plan.app_env.is_empty() { .None } else { .Some(plan.app_env.clone()) },
+        device: if plan.dev_env.is_empty() { .None } else { .Some(plan.dev_env.clone()) },
+        dynamic_type: if plan.dt_env.is_empty() { .None } else { .Some(plan.dt_env.clone()) },
+    }
+    let line = "${std.json.encode(cmd_payload)}\n"
+    let wrote: Option<bool> = try {
+        child.write_all(std.bytes.of_str(line))?
+        .Some(true)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if wrote.is_none() {
+        child.abort()
+        std.sys.Stdio.eprintln("error: failed to write command to prewarmed Catalyst shell")
+        return false
+    }
+    let out = child.close()?
+    if !(out.status is .Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("error: native prewarmed storyboard capture failed:\n${out.stdout}\n${out.stderr}")
+        return false
+    }
+    if !plan.no_cache && plan.effective_only_screens.is_empty() && std.sys.Fs.exists(std.path.join(plan.renders_dir, "render_manifest.json"))? {
+        if copy_dir_contents(plan.renders_dir, plan.cached_renders)? {
+            std.sys.write_text(plan.complete_marker, "ok")?
+        }
+    }
+    true
+}
+
 /// Compile, cache, and run the headless Mac Catalyst storyboard capture host in pure Blood.
 pub fn run_catalyst_storyboard(
+    req: StoryboardCaptureRequest,
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if (std.sys.Env.var("STEBE_USE_ONESHOT") ?? "0") == "1" {
+        return run_catalyst_storyboard_oneshot(req)?
+    }
+    let plan = match prepare_storyboard_prewarm_plan(req)? {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if plan.cache_hit { return true }
+    let shell_child = match spawn_prewarmed_catalyst_shell(plan) {
+        .Some(c) => c,
+        .None => return run_catalyst_storyboard_oneshot(plan.req)?,
+    }
+    if plan.compile_cmd is .Some(ccmd) {
+        let compiled_ok: bool = try {
+            run_checked_cmd(ccmd, "StebeStoryboardPreview dylib swiftc")?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !compiled_ok {
+            shell_child.abort()
+            return false
+        }
+        let finished_ok: bool = try {
+            finish_storyboard_preview_dylib(plan)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !finished_ok {
+            shell_child.abort()
+            return false
+        }
+    }
+    drive_prewarmed_catalyst_shell(move shell_child, plan)?
+}
+
+/// One-shot headless Mac Catalyst storyboard capture (kept for clean A/B benchmarking and fallback).
+pub fn run_catalyst_storyboard_oneshot(
     req: StoryboardCaptureRequest,
 ) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let swift_dir = req.swift_dir
@@ -416,9 +839,9 @@ pub fn run_catalyst_storyboard(
         std.path.join(exporter_dir, "ScrollObservation.swift"),
         std.path.join(exporter_dir, "LiveLayerToHtmlFragmentExporter.swift"),
         std.path.join(exporter_dir, "StebeExporterHarnessMain.swift"),
+        std.path.join(exporter_dir, "StebeComponentBoundsBridge.swift"),
     ]
     let dylib_src = std.path.join(exporter_dir, "IosCoreTextDynamicTypeInterposer.c")
-    let bridge_swift = std.path.join(exporter_dir, "StebeComponentBoundsBridge.swift")
     let info_plist = std.path.join(exporter_dir, "Info.plist")
 
     let swift_names: Vec<str> = []
@@ -433,15 +856,14 @@ pub fn run_catalyst_storyboard(
     for name in swift_names {
         app_inputs.push(std.path.join(swift_dir, name))
     }
-    app_inputs.push(bridge_swift)
     app_inputs.push(storyboard_host.clone())
 
     let host_hash_inputs = app_inputs.clone()
     host_hash_inputs.push(info_plist.clone())
 
     let dylib_hash = hash_file_list("storyboard-dylib-v7:${sdk_ver}:", [dylib_src.clone()])?
-    let core_hash = hash_file_list("storyboard-core-v7:${sdk_ver}:", exp_files)?
-    let host_hash = hash_file_list("storyboard-host-v7:${sdk_ver}:${dylib_hash}:${core_hash}:", host_hash_inputs)?
+    let core_hash = hash_file_list("storyboard-core-v8:${sdk_ver}:", exp_files)?
+    let host_hash = hash_file_list("storyboard-host-v8:${sdk_ver}:${dylib_hash}:${core_hash}:", host_hash_inputs)?
 
     let dylib_path = std.path.join(dylib_cache, "DynamicTypeAndCoreText-${dylib_hash}.dylib")
     let core_dir = std.path.join(core_cache, core_hash)
@@ -485,6 +907,7 @@ pub fn run_catalyst_storyboard(
             "-Onone",
             "-D", "STEBE_EXPORT_HOST",
             "-D", "STEBE_NATIVE_STORYBOARD_ONLY",
+            "-D", "STEBE_BUILDING_EXPORTER_CORE",
             "-module-name", "StebeLayerExporterCore",
             "-emit-module",
             "-emit-module-path", std.path.join(core_dir, "StebeLayerExporterCore.swiftmodule"),

@@ -7,6 +7,7 @@
 // cutting cold mounts 8x, keeping memory flat, and testing real responsive SwiftUI re-layout.
 
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import Observation
@@ -224,6 +225,17 @@ private func thumbnailPNG(_ image: CGImage) throws -> Data {
     if let data = directPNGData(from: result) { return data }
     guard let data = UIImage(cgImage: result).pngData() else { throw CocoaError(.fileWriteUnknown) }
     return data
+}
+
+private struct PrewarmRenderCommand: Codable, Sendable {
+    let dylib_path: String
+    let output_dir: String
+    let copy_catalog_path: String?
+    let token_catalog_path: String?
+    let only_screens: [String]?
+    let appearances: String?
+    let device: String?
+    let dynamic_type: String?
 }
 
 private struct DaemonLaunchConfig {
@@ -596,6 +608,11 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         self.phoneWindow = window
         self.runStartTime = Date()
 
+        if CommandLine.arguments.contains("--prewarm-stdin") {
+            waitForPrewarmCommandInSceneAndExit()
+            return
+        }
+
         if let daemonConfig = DaemonLaunchConfig.parseArguments() {
             self.isDaemonMode = true
             startDaemon(config: daemonConfig)
@@ -614,6 +631,79 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         reloadCatalogsFromEnvironment()
         self.pendingJobs = loadJobsFromRegistry()
 
+        executeLoadedJobsAndExit()
+    }
+
+    private func waitForPrewarmCommandInSceneAndExit() {
+        guard let line = readLine(strippingNewline: true) else {
+            exit(0)
+        }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let cmd = try? JSONDecoder().decode(PrewarmRenderCommand.self, from: data)
+        else {
+            fputs("stebe-layer-exporter: invalid --prewarm-stdin command JSON\n", stderr)
+            exit(1)
+        }
+        guard let handle = dlopen(cmd.dylib_path, RTLD_NOW | RTLD_GLOBAL) else {
+            let reason = dlerror().map { String(cString: $0) } ?? "unknown dlopen failure"
+            fputs("stebe-layer-exporter: dlopen(\(cmd.dylib_path)) failed: \(reason)\n", stderr)
+            exit(1)
+        }
+        guard let sym = dlsym(handle, "stebe_register_preview_app") else {
+            let reason = dlerror().map { String(cString: $0) } ?? "missing symbol"
+            fputs("stebe-layer-exporter: missing stebe_register_preview_app: \(reason)\n", stderr)
+            exit(1)
+        }
+        typealias RegisterFn = @convention(c) () -> Void
+        let register = unsafeBitCast(sym, to: RegisterFn.self)
+        register()
+
+        setenv("STEBE_EXPORT_OUTPUT_DIR", cmd.output_dir, 1)
+        if let cp = cmd.copy_catalog_path, !cp.isEmpty {
+            setenv("STEBE_COPY_CATALOG_PATH", cp, 1)
+        } else {
+            unsetenv("STEBE_COPY_CATALOG_PATH")
+        }
+        if let tp = cmd.token_catalog_path, !tp.isEmpty {
+            setenv("STEBE_TOKEN_CATALOG_PATH", tp, 1)
+        } else {
+            unsetenv("STEBE_TOKEN_CATALOG_PATH")
+        }
+        if let only = cmd.only_screens, !only.isEmpty {
+            setenv("STEBE_ONLY_SCREENS", only.joined(separator: ","), 1)
+        } else {
+            unsetenv("STEBE_ONLY_SCREENS")
+        }
+        if let app = cmd.appearances, !app.isEmpty {
+            setenv("STEBE_STORYBOARD_APPEARANCES", app, 1)
+        } else {
+            unsetenv("STEBE_STORYBOARD_APPEARANCES")
+        }
+        if let dev = cmd.device, !dev.isEmpty {
+            setenv("STEBE_STORYBOARD_DEVICE", dev, 1)
+        } else {
+            unsetenv("STEBE_STORYBOARD_DEVICE")
+        }
+        if let dt = cmd.dynamic_type, !dt.isEmpty {
+            setenv("STEBE_DYNAMIC_TYPE", dt, 1)
+        } else {
+            unsetenv("STEBE_DYNAMIC_TYPE")
+        }
+
+        UIView.setAnimationsEnabled(false)
+        self.outputDirectoryUrl = URL(fileURLWithPath: cmd.output_dir, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: outputDirectoryUrl, withIntermediateDirectories: true)
+        } catch {
+            fputs("stebe-layer-exporter: failed to create output dir \(outputDirectoryUrl.path): \(error)\n", stderr)
+            exit(1)
+        }
+        exporter.assetOutputDirectoryUrl = outputDirectoryUrl.appendingPathComponent("assets", isDirectory: true)
+        self.runStartTime = Date()
+        reloadCatalogsFromEnvironment()
+        self.pendingJobs = loadJobsFromRegistry()
         executeLoadedJobsAndExit()
     }
 
@@ -1306,16 +1396,20 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
             builtJobs = builtJobs.map { retarget($0, dynamicTypePreset: preset) }
         }
 
+        var filteredByOnlyScreens = false
         if let onlyScreens = request.only_screens, !onlyScreens.isEmpty {
             let requested = onlyScreens
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
-            let unknown = requested.filter { !allScreenSiteIds.contains($0) }
-            if !unknown.isEmpty {
-                return .failure("unknown_screen:\(unknown.joined(separator: ","))")
+            if !requested.isEmpty {
+                let unknown = requested.filter { !allScreenSiteIds.contains($0) }
+                if !unknown.isEmpty {
+                    return .failure("unknown_screen:\(unknown.joined(separator: ","))")
+                }
+                let allowed = Set(requested)
+                builtJobs = builtJobs.filter { allowed.contains($0.screenSiteId) }
+                filteredByOnlyScreens = true
             }
-            let allowed = Set(requested)
-            builtJobs = builtJobs.filter { allowed.contains($0.screenSiteId) }
         }
 
         if builtJobs.isEmpty {
@@ -1336,7 +1430,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
             try writeManifest(
                 renderedSummaries: summaries,
                 allScreenSiteIds: allScreenSiteIds,
-                mergeExisting: true
+                mergeExisting: filteredByOnlyScreens
             )
         } catch {
             return .failure("manifest_write_failed")
@@ -1359,6 +1453,21 @@ public final class StebeExporterApplicationDelegate: UIResponder, UIApplicationD
 }
 
 public enum StebeExporterLauncher {
+    public static func runPrewarmedShell() -> Never {
+        #if !targetEnvironment(simulator)
+        InvisibleCatalystHost.configureHeadlessRuntime()
+        IphoneSystemColourPalette.install(displayScale: 3.0)
+        #endif
+
+        UIApplicationMain(
+            CommandLine.argc,
+            CommandLine.unsafeArgv,
+            nil,
+            NSStringFromClass(StebeExporterApplicationDelegate.self)
+        )
+        exit(0)
+    }
+
     public static func runHeadlessSession(
         defaultOutputDirectoryPath: String? = nil,
         sessionPlanner: @escaping @MainActor (UIWindow) -> ExporterSessionPlan

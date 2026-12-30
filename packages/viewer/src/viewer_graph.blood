@@ -829,6 +829,30 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                             operation_name = .Some(on.clone())
                             target_flow = .Some(sf.name.clone())
                         },
+                        stebe.core.TransitionEffect.Enqueue { store_name: sn, operation_name: on, .. } => {
+                            kind = TransitionKindRecord.Call
+                            store_name = .Some(sn.clone())
+                            operation_name = .Some(on.clone())
+                            target_flow = .Some(sf.name.clone())
+                        },
+                        stebe.core.TransitionEffect.RunQuery { store_name: sn, query_name: qn, .. } => {
+                            kind = TransitionKindRecord.Call
+                            store_name = .Some(sn.clone())
+                            operation_name = .Some(qn.clone())
+                            target_flow = .Some(sf.name.clone())
+                        },
+                        stebe.core.TransitionEffect.RetryQueue { store_name: sn, serial_group: sg } => {
+                            kind = TransitionKindRecord.Stay
+                            store_name = .Some(sn.clone())
+                            operation_name = .Some("retry_${sg}")
+                            target_flow = .Some(sf.name.clone())
+                        },
+                        stebe.core.TransitionEffect.DiscardQueue { store_name: sn, serial_group: sg } => {
+                            kind = TransitionKindRecord.Stay
+                            store_name = .Some(sn.clone())
+                            operation_name = .Some("discard_${sg}")
+                            target_flow = .Some(sf.name.clone())
+                        },
                     }
 
                     transitions.push(TransitionRecord {

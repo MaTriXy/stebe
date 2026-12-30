@@ -30,6 +30,7 @@ export copydeck FlightBoardCopy {
     closeDetail = "All Flights";
     offlineNotice = "Live radar unavailable.";
     retryAction = "Retry Radar";
+    refreshingLabel = "Refreshing radar...";
 }
 
 /// Observable flight status datastore.
@@ -91,19 +92,37 @@ export struct FlightRadarErrorView: View {
     }
 }
 
+/// Progress screen shown while refreshing live radar data.
+export struct FlightRadarRefreshingView: View {
+    var body: some View {
+        VStack(spacing: FlightBoardDesign.m) {
+            ProgressView()
+            Text(FlightBoardCopy.refreshingLabel)
+            .viewstyle(FlightRowTitleStyle)
+        }
+        .padding(FlightBoardDesign.m)
+    }
+}
+
 /// Root screenflow for Flighty with inline failure sets and ATL user-forced recovery.
 export screenflow FlightBoardRootFlow() needs { FlightBoardStore } {
     initial state board;
+    state refreshing;
     state detail;
     state radarError;
+    on enter refreshing -> call FlightBoardStore.refreshFlights() {
+        Ok -> become board;
+        Err(.offline) -> become radarError;
+        Err(.rateLimited) -> become radarError;
+    };
     at board {
         show FlightBoardListView(flights: FlightBoardStore.flights) {
             OpenFlight -> become detail;
-            RefreshRadar -> call FlightBoardStore.refreshFlights() {
-                Ok -> stay;
-                Err(.offline) -> become radarError;
-                Err(.rateLimited) -> become radarError;
-            };
+            RefreshRadar -> become refreshing;
+        }
+    }
+    at refreshing {
+        show FlightRadarRefreshingView() {
         }
     }
     at detail {
@@ -113,11 +132,7 @@ export screenflow FlightBoardRootFlow() needs { FlightBoardStore } {
     }
     at radarError {
         show FlightRadarErrorView() {
-            RetryRadar -> call FlightBoardStore.refreshFlights() {
-                Ok -> become board;
-                Err(.offline) -> become radarError;
-                Err(.rateLimited) -> become radarError;
-            };
+            RetryRadar -> become refreshing;
             ReturnToBoard -> become board;
         }
     }

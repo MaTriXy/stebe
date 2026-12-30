@@ -54,14 +54,17 @@ export datastore RemindersStore needs { ReminderClock, ReminderPersistence } {
     query isSmartListEmpty(kind: SmartListKind) -> Bool;
     query hasCompletedInSmartList(kind: SmartListKind) -> Bool;
     query isSmartCompletedEmpty(kind: SmartListKind) -> Bool;
-    command createReminder(commit draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) fails { invalidTitle, storageFull, syncConflict };
-    command saveReminder(commit draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) fails ReminderMutationFailure;
-    command deleteReminder(id: Id<ReminderItem>) fails ReminderMutationFailure;
-    command toggleComplete(id: Id<ReminderItem>) fails { storageFull, syncConflict };
-    command toggleFlag(id: Id<ReminderItem>) fails { storageFull, syncConflict };
-    command cyclePriority(id: Id<ReminderItem>) fails { storageFull, syncConflict };
-    command setDueDate(id: Id<ReminderItem>, isoDate: String) fails { storageFull, syncConflict };
-    command createList(commit draft: Draft<ReminderList>) fails { invalidName, storageFull, syncConflict };
-    request refresh() fails { offline, storageFull, syncConflict };
-    request sync() fails ReminderMutationFailure;
+    serial catalog {
+        command createReminder(commit draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) fails { invalidTitle, storageFull, syncConflict };
+        command saveReminder(commit draft: Draft<ReminderItem>, hasDueDate: Bool, dueDate: Date) fails ReminderMutationFailure;
+        command deleteReminder(id: Id<ReminderItem>) fails ReminderMutationFailure;
+        command toggleComplete(id: Id<ReminderItem>) fails { storageFull, syncConflict };
+        command toggleFlag(id: Id<ReminderItem>) fails { storageFull, syncConflict };
+        command cyclePriority(id: Id<ReminderItem>) fails { storageFull, syncConflict };
+        command setDueDate(id: Id<ReminderItem>, isoDate: String) fails { storageFull, syncConflict };
+        command createList(commit draft: Draft<ReminderList>) fails { invalidName, storageFull, syncConflict };
+        request refresh() fails { offline, storageFull, syncConflict };
+        request sync() fails ReminderMutationFailure;
+    }
+    readonly query searchResults(query: String) -> [ReminderItem];
 }

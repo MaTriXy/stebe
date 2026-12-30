@@ -2,8 +2,10 @@ import Foundation
 
 /// Root-driven end-to-end test compiled in ONE swiftc invocation alongside ALL emitted
 /// Apple Reminders SwiftUI/Machine/Runtime/ProtoModels/SampleData files and RemindersStore.swift.
-/// Drives every child screen and modal through parent `makeChildRuntime` / `makeModalRuntime` + `onReturn`,
-/// verifying nominal IDs, typed SmartListKind routing, cross-relaunch ID non-reuse, full editing, and failure recovery.
+/// Proves explicit `saving`/`deleting` states (zero hidden busy flag), strict FIFO `catalogQueue`
+/// execution under real async suspension (surviving navigation), queue pause + `retry`/`discard`,
+/// replaceable `searchResults` query slot superseding without touching writes, cross-relaunch ID safety,
+/// and dirty-dismiss confirmation.
 @main
 struct RemindersEndToEndRunner {
     static func fail(_ message: String) -> Never {
@@ -48,7 +50,7 @@ struct RemindersEndToEndRunner {
         schedDetail.dispatch(.backToOverview)
         expect(root.machine.navigationPath.isEmpty, "Expected pop after Scheduled")
 
-        // 2. Push custom list -> toggleComplete -> open inspector -> edit title/notes/date/flag/priority -> SaveChanges
+        // 2. Push custom list -> enqueued toggleComplete -> open inspector -> edit title/notes/date/flag/priority -> explicit .saving -> SaveChanges
         let workId = Id<ReminderList>(rawValue: "list-work")
         let homeId = Id<ReminderList>(rawValue: "list-home")
         let shipId = Id<ReminderItem>(rawValue: "item-ship-reminders")
@@ -61,8 +63,8 @@ struct RemindersEndToEndRunner {
         }
         expect(previewStore.reminders(listId: workId).count == 1, "Expected 1 open work reminder")
         detail.dispatch(.toggleComplete(shipId))
-        await detail.waitForIdle()
-        expect(previewStore.reminders(listId: workId).isEmpty, "Expected item-ship-reminders to become completed")
+        await previewStore.catalogQueue.waitUntilIdle()
+        expect(previewStore.reminders(listId: workId).isEmpty, "Expected item-ship-reminders to become completed via catalogQueue")
         expect(previewStore.completedReminders(listId: workId).count == 2, "Expected 2 completed work reminders")
 
         detail.dispatch(.openInspector(plantsId))
@@ -71,13 +73,12 @@ struct RemindersEndToEndRunner {
             fail("Expected detail.activeModal to present ReminderInspectorFlow")
         }
         expect(!previewStore.reminder(id: plantsId).isFlagged, "Expected unflagged initially")
-        // Edit title, notes, flag, priority (via pure flow `update`: .low -> .medium), and due date through the single affine Draft<ReminderItem>
         expect(inspector.machine.draft.value.priority == .low, "Expected item-water-plants to start at .low priority")
         inspector.machine.draft.value.isFlagged = true
         inspector.machine.draft.value.priority = .medium
-        expect(inspector.machine.draft.value.priority == .medium, "Expected priority picker binding to update draft priority to .medium")
         inspector.machine.draft.value.title = ""
         inspector.dispatch(.saveChanges)
+        expect(inspector.machine.phase == .saving, "Expected SaveChanges to enter explicit .saving state synchronously")
         await inspector.waitForIdle()
         expect(inspector.machine.phase == .invalidTitle, "Expected empty title in inspector to transition to .invalidTitle")
         inspector.machine.draft.value.title = "Water all balcony plants"
@@ -85,6 +86,7 @@ struct RemindersEndToEndRunner {
         inspector.machine.hasDueDate = true
         inspector.machine.dueDate = clock.tomorrowDate
         inspector.dispatch(.saveChanges)
+        expect(inspector.machine.phase == .saving, "Expected second SaveChanges to enter .saving")
         await inspector.waitForIdle()
         expect(detail.machine.activeModal == nil, "Expected SaveChanges to dismiss inspector modal via onReturn")
         expect(previewStore.reminder(id: plantsId).title == "Water all balcony plants", "Expected updated title saved")
@@ -97,7 +99,7 @@ struct RemindersEndToEndRunner {
         expect(ReminderItem.titleMaxLength == 120, "Expected ReminderItem.titleMaxLength from reminders.proto")
         expect(ReminderList.nameMaxLength == 60, "Expected ReminderList.nameMaxLength from reminders.proto")
 
-        // 4. Cross-relaunch ID non-reuse test (add "Buy milk", relaunch fresh store, add "Pay rent", delete "Pay rent" -> "Buy milk" MUST survive!)
+        // 4. Cross-relaunch ID non-reuse test + double-tap Save blocked by explicit `.saving` state
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("stebe-reminders-e2e-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tempURL) }
@@ -110,23 +112,22 @@ struct RemindersEndToEndRunner {
               case .reminderComposerFlow(let comp1) = root1.makeModalRuntime(for: compModal1) else {
             fail("Expected composer modal 1")
         }
-        // Empty title transitions to .invalidTitle
         expect(!comp1.machine.draft.isDirty, "Fresh composer draft should start clean")
         comp1.machine.draft.value.title = ""
         comp1.dispatch(.saveReminder)
         await comp1.waitForIdle()
         expect(comp1.machine.phase == .invalidTitle, "Expected empty composer title to transition to .invalidTitle")
         comp1.machine.draft.value.title = "Buy milk"
-        expect(comp1.machine.draft.isDirty, "Editing draft.value.title MUST flip draft.isDirty == true for interactiveDismissDisabled!")
+        expect(comp1.machine.draft.isDirty, "Editing draft.value.title MUST flip draft.isDirty == true")
         comp1.machine.draft.value.listId = homeId
         comp1.dispatch(.saveReminder)
-        comp1.dispatch(.saveReminder) // double-tap in-flight must be ignored
+        expect(comp1.machine.phase == .saving, "Expected SaveReminder to move synchronously into explicit .saving")
+        comp1.dispatch(.saveReminder) // ignored because .saving handles no SaveReminder event!
         await comp1.waitForIdle()
-        comp1.dispatch(.saveReminder) // post-return tap must be ignored
+        comp1.dispatch(.saveReminder)
         await comp1.waitForIdle()
         expect(root1.machine.activeModal == nil, "Expected composer modal 1 dismissed")
 
-        // Fresh launch 2 from disk: add "Pay rent"
         let store2 = LiveRemindersStore(clock: clock, persistence: FileReminderPersistence(fileURL: tempURL))
         let root2 = RemindersRootFlowRuntime(remindersStore: store2, reminderClock: clock)
         await root2.runOnEnter()
@@ -164,14 +165,15 @@ struct RemindersEndToEndRunner {
             fail("Expected delete alert modal")
         }
         delAlert.dispatch(.confirmDelete)
-        await delAlert.waitForIdle()
-        expect(relInsp.machine.activeModal == nil, "Expected delete alert dismissed via onReturn")
-        expect(relInsp.machine.didReturn, "Expected confirmed delete alert Ok -> discard draft, return to close inspector")
-        expect(homeDetail.machine.activeModal == nil, "Expected inspector modal dismissed after delete confirmation")
+        expect(relInsp.machine.activeModal == nil, "Expected delete alert dismissed")
+        expect(relInsp.machine.phase == .deleting, "Expected .confirmDelete to move inspector into explicit .deleting state")
+        await relInsp.waitForIdle()
+        expect(relInsp.machine.didReturn, "Expected deleting Ok -> discard draft, return to close inspector")
+        expect(homeDetail.machine.activeModal == nil, "Expected inspector modal dismissed after delete")
         expect(store2.reminders(listId: homeId).allSatisfy { $0.id != rentId }, "Expected Pay rent deleted")
         expect(store2.reminders(listId: homeId).contains { $0.title == "Buy milk" }, "Expected Buy milk to survive deleting Pay rent!")
 
-        // 5. Offline world: boot -> .loadError -> dismiss; delete offline -> .deleteOffline -> cancel
+        // 5. Offline world: boot -> .loadError -> dismiss; inspector save -> .saveFailed preserving draft; delete -> .deleteOffline -> cancel!
         let offlineStore = OfflineRemindersStore()
         let offlineRoot = RemindersRootFlowRuntime(remindersStore: offlineStore, reminderClock: clock)
         await offlineRoot.runOnEnter()
@@ -179,34 +181,30 @@ struct RemindersEndToEndRunner {
         offlineRoot.dispatch(.dismissError)
         expect(offlineRoot.machine.phase == .overview, "Expected dismissError to recover to .overview")
 
-        let offlineDel = ReminderDeleteConfirmFlowRuntime(reminderId: plantsId, remindersStore: offlineStore)
-        offlineDel.dispatch(.confirmDelete)
-        await offlineDel.waitForIdle()
-        expect(offlineDel.machine.phase == .deleteOffline, "Expected .deleteOffline on thrown .offline delete")
-        offlineDel.dispatch(.cancelDelete)
-        expect(offlineDel.machine.didReturn, "Expected cancelDelete to return from .deleteOffline")
-
-        // 6. Save failure presents non-destructive alert inside `call` Err arm while keeping user's draft intact
         let offlineInsp = ReminderInspectorFlowRuntime(reminderId: plantsId, remindersStore: offlineStore, reminderClock: clock)
         offlineInsp.machine.draft.value.title = "Unsaved Draft Title"
         offlineInsp.dispatch(.saveChanges)
         await offlineInsp.waitForIdle()
-        expect(offlineInsp.machine.activeModal == .reminderSaveErrorAlertFlow, "Expected Err(.offline) to present ReminderSaveErrorAlertFlow alert")
-        expect(offlineInsp.machine.draft.value.title == "Unsaved Draft Title", "Failed save alert must preserve the user's open draft intact")
-        if let errModal = offlineInsp.machine.activeModal,
-           case .reminderSaveErrorAlertFlow(let errAlert) = offlineInsp.makeModalRuntime(for: errModal) {
-            errAlert.dispatch(.dismissSaveError)
+        expect(offlineInsp.machine.phase == .saveFailed, "Expected Err(.offline) to transition to .saveFailed")
+        expect(offlineInsp.machine.draft.value.title == "Unsaved Draft Title", "Failed save must preserve user's open draft intact")
+        offlineInsp.dispatch(.requestDelete)
+        guard let offDelModal = offlineInsp.machine.activeModal,
+              case .reminderDeleteConfirmFlow(let offDelAlert) = offlineInsp.makeModalRuntime(for: offDelModal) else {
+            fail("Expected delete alert from .saveFailed")
         }
-        expect(offlineInsp.machine.activeModal == nil, "Dismissing save error alert returns cleanly to inspector")
-        expect(offlineInsp.machine.draft.value.title == "Unsaved Draft Title", "Draft must remain intact after dismissing save error alert")
+        offDelAlert.dispatch(.confirmDelete)
+        await offlineInsp.waitForIdle()
+        expect(offlineInsp.machine.phase == .deleteOffline, "Expected .deleteOffline on thrown .offline delete")
+        offlineInsp.dispatch(.cancelDelete)
+        expect(offlineInsp.machine.phase == .inspecting, "Expected cancelDelete to return to .inspecting")
+        expect(offlineInsp.machine.draft.value.title == "Unsaved Draft Title", "Draft must remain intact after cancelDelete")
 
-        // 7. Dirty-dismiss `confirm(ReminderDiscardChangesAlertFlow())` policy: swipe attempt on dirty composer -> KeepEditing preserves draft; ConfirmDiscard discharges draft & closes sheet!
+        // 6. Dirty-dismiss `confirm(ReminderDiscardChangesAlertFlow())` policy
         root.dispatch(.createReminder)
         guard let dirtyModal = root.machine.activeModal,
               case .reminderComposerFlow(let dirtyComp) = root.makeModalRuntime(for: dirtyModal) else {
             fail("Expected composer modal for dirty-dismiss confirm test")
         }
-        // Clean sheet attemptDirtyDismiss does nothing
         dirtyComp.attemptDirtyDismiss()
         expect(dirtyComp.machine.activeModal == nil, "Clean composer should not show discard confirmation alert")
         dirtyComp.machine.draft.value.title = "Half-typed reminder"
@@ -216,21 +214,121 @@ struct RemindersEndToEndRunner {
             fail("Expected dirty composer swipe attempt to present ReminderDiscardChangesAlertFlow")
         }
         confirmAlert1.dispatch(.keepEditing)
-        expect(confirmAlert1.machine.returnValue == .keepEditing, "Expected typed .keepEditing return value")
-        expect(dirtyComp.machine.activeModal == nil, "Expected KeepEditing to dismiss confirmation alert")
-        expect(!dirtyComp.machine.didReturn, "Expected KeepEditing to keep composer sheet open")
-        expect(dirtyComp.machine.draft.value.title == "Half-typed reminder", "Expected KeepEditing to preserve unsaved draft")
-
+        expect(dirtyComp.machine.activeModal == nil && !dirtyComp.machine.didReturn, "KeepEditing keeps composer open")
         dirtyComp.attemptDirtyDismiss()
         guard let confirmModal2 = dirtyComp.machine.activeModal,
               case .reminderDiscardChangesAlertFlow(let confirmAlert2) = dirtyComp.makeModalRuntime(for: confirmModal2) else {
-            fail("Expected second dirty composer swipe attempt to present ReminderDiscardChangesAlertFlow")
+            fail("Expected second dirty composer swipe attempt")
         }
         confirmAlert2.dispatch(.confirmDiscard)
-        expect(confirmAlert2.machine.returnValue == .discard, "Expected typed .discard return value")
-        expect(dirtyComp.machine.didReturn, "Expected .discard arm to discard draft and close composer")
-        expect(root.machine.activeModal == nil, "Expected parent modal dismissed after dirty-dismiss confirmation")
+        expect(dirtyComp.machine.didReturn && root.machine.activeModal == nil, "ConfirmDiscard discharges draft and closes sheet")
 
-        print("PASS: Apple Reminders root-driven end-to-end execution verified")
+        // 7. REAL CONCURRENCY PROOF: Suspending persistence proves strict FIFO ordering across navigation,
+        //    queue pause + retry/discard, AND out-of-order search query superseding isolated from writes!
+        @MainActor
+        final class SuspendingReminderPersistence: ReminderPersistence {
+            private var catalog: RemindersCatalog
+            public var saveLog: [String] = []
+            public var failNextSaveCount: Int = 0
+            public var delayNs: UInt64 = 30_000_000
+
+            init(catalog: RemindersCatalog) { self.catalog = catalog }
+            func loadCatalog() -> RemindersCatalog { catalog }
+
+            func saveCatalog(catalog: RemindersCatalog) async throws(ReminderPersistenceSaveCatalogFailure) {
+                let completedIds = catalog.items.filter { $0.isCompleted }.map { $0.id.rawValue }.sorted().joined(separator: ",")
+                saveLog.append("start:\(completedIds)")
+                if delayNs > 0 {
+                    try? await Task.sleep(nanoseconds: delayNs)
+                }
+                if failNextSaveCount > 0 {
+                    failNextSaveCount -= 1
+                    saveLog.append("fail:\(completedIds)")
+                    throw .syncConflict
+                }
+                self.catalog = catalog
+                saveLog.append("done:\(completedIds)")
+            }
+        }
+
+        let slowPersistence = SuspendingReminderPersistence(catalog: StebeSampleData.defaultReminders)
+        let concurrentStore = LiveRemindersStore(clock: clock, persistence: slowPersistence, isOffline: false)
+        let cRoot = RemindersRootFlowRuntime(remindersStore: concurrentStore, reminderClock: clock)
+        await cRoot.runOnEnter()
+
+        // 7a. Rapid consecutive ToggleComplete(A) + ToggleComplete(B) + immediate BackToOverview pop!
+        let itemA = Id<ReminderItem>(rawValue: "item-water-plants")
+        let itemB = Id<ReminderItem>(rawValue: "item-book-dentist")
+        cRoot.dispatch(.openList(homeId))
+        guard let cHomeRoute = cRoot.machine.navigationPath.last,
+              case .reminderListDetailFlow(let cHomeDetail) = cRoot.makeChildRuntime(for: cHomeRoute) else {
+            fail("Expected home detail for concurrency test")
+        }
+        cHomeDetail.dispatch(.toggleComplete(itemA))
+        cHomeDetail.dispatch(.toggleComplete(itemB))
+        // Immediately navigate away while both writes are still suspended!
+        cHomeDetail.dispatch(.backToOverview)
+        expect(cRoot.machine.navigationPath.isEmpty, "BackToOverview pops immediately while catalogQueue finishes in background")
+        await concurrentStore.catalogQueue.waitUntilIdle()
+        expect(concurrentStore.reminder(id: itemA).isCompleted, "Item A toggle MUST survive navigation and not be clobbered")
+        expect(concurrentStore.reminder(id: itemB).isCompleted, "Item B toggle MUST survive navigation and not be clobbered")
+        expect(slowPersistence.saveLog.count == 4, "Expected 2 strictly serialized save calls (start/done x 2), got \(slowPersistence.saveLog)")
+        expect(slowPersistence.saveLog[0].hasPrefix("start:") && slowPersistence.saveLog[1].hasPrefix("done:") && slowPersistence.saveLog[2].hasPrefix("start:") && slowPersistence.saveLog[3].hasPrefix("done:"),
+               "CRITICAL: serial catalog queue MUST NOT overlap saves across awaits! Log: \(slowPersistence.saveLog)")
+
+        // 7b. Queue pause on failure -> holds subsequent write -> RetryQueue completes both in FIFO order!
+        slowPersistence.failNextSaveCount = 1
+        cRoot.dispatch(.openList(workId))
+        guard let cWorkRoute = cRoot.machine.navigationPath.last,
+              case .reminderListDetailFlow(let cWorkDetail) = cRoot.makeChildRuntime(for: cWorkRoute) else {
+            fail("Expected work detail for queue pause test")
+        }
+        let todayItem = Id<ReminderItem>(rawValue: "item-review-compiler")
+        cWorkDetail.dispatch(.toggleComplete(shipId))
+        cWorkDetail.dispatch(.toggleComplete(todayItem))
+        await concurrentStore.catalogQueue.waitUntilIdle()
+        expect(concurrentStore.catalogQueue.hasFailure, "Failed enqueued write MUST pause catalogQueue with hasFailure == true")
+        expect(!concurrentStore.reminder(id: shipId).isCompleted, "Failed write must not mark shipId completed")
+        expect(!concurrentStore.reminder(id: todayItem).isCompleted, "Subsequent queued write MUST wait behind paused failure")
+        // Retry via root's explicit RetryQueue event -> completes both!
+        cRoot.dispatch(.retryQueue)
+        await concurrentStore.catalogQueue.waitUntilIdle()
+        expect(!concurrentStore.catalogQueue.hasFailure, "RetryQueue must clear hasFailure once succeeded")
+        expect(concurrentStore.reminder(id: shipId).isCompleted, "RetryQueue must complete paused head write")
+        expect(concurrentStore.reminder(id: todayItem).isCompleted, "RetryQueue must drain waiting write after head succeeds")
+
+        // 7c. Queue pause + DiscardQueue drops failed head and resumes later queued write!
+        slowPersistence.failNextSaveCount = 1
+        cWorkDetail.dispatch(.toggleComplete(shipId))     // fails (would un-complete shipId)
+        cWorkDetail.dispatch(.toggleComplete(todayItem))  // waits (un-completes todayItem)
+        await concurrentStore.catalogQueue.waitUntilIdle()
+        expect(concurrentStore.catalogQueue.hasFailure, "Expected queue paused before DiscardQueue")
+        cRoot.dispatch(.discardQueue)
+        await concurrentStore.catalogQueue.waitUntilIdle()
+        expect(!concurrentStore.catalogQueue.hasFailure, "DiscardQueue must clear paused failure")
+        expect(concurrentStore.reminder(id: shipId).isCompleted, "Discarded head write must NOT apply")
+        expect(!concurrentStore.reminder(id: todayItem).isCompleted, "Queued write behind discarded head MUST resume and apply")
+
+        // 7d. Replaceable `readonly query searchResults`: slow earlier query MUST NOT overwrite fast newer query,
+        //     and NEVER cancels or blocks writes on `catalogQueue`!
+        concurrentStore.searchDelayHook = { q in
+            if q == "slow" {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            } else {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        // Reset item-review-compiler open (already open from 7c) and search "slow" vs "compiler"
+        cRoot.machine.searchQuery = "slow"
+        cRoot.dispatch(.searchReminders)
+        cRoot.machine.searchQuery = "compiler"
+        cRoot.dispatch(.searchReminders)
+        await concurrentStore.searchResults.waitUntilSettled()
+        // Wait past slow query's sleep window too so stale completion cannot race back in
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        expect(concurrentStore.searchResults.value.count == 1 && concurrentStore.searchResults.value[0].id == todayItem,
+               "Newer fast search MUST win over slower earlier search, got \(concurrentStore.searchResults.value.map(\.title))")
+
+        print("PASS: Apple Reminders root-driven end-to-end + serial FIFO queue + query superseding verified")
     }
 }

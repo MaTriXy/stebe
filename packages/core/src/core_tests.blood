@@ -60,16 +60,23 @@ fn sample_valid_source() -> str {
         "/// Root screenflow with explicit initial state.",
         "export screenflow FieldTasksRootFlow() needs { FieldTaskStore } {",
         "    initial state ready;",
+        "    state loading;",
         "    state failed;",
         "    at ready {",
         "        show FieldTaskListView(tasks: FieldTaskStore.tasks) {",
-        "            NewTask -> call FieldTaskStore.load() {",
-        "                Ok -> stay;",
-        "                Err(.offline) -> become failed;",
-        "                Err(.server) -> become failed;",
-        "            };",
+        "            NewTask -> become loading;",
         "        }",
         "    }",
+        "    at loading {",
+        "        show FieldTaskListView(tasks: FieldTaskStore.tasks) {",
+        "            NewTask -> stay;",
+        "        }",
+        "    }",
+        "    on enter loading -> call FieldTaskStore.load() {",
+        "        Ok -> become ready;",
+        "        Err(.offline) -> become failed;",
+        "        Err(.server) -> become failed;",
+        "    };",
         "    at failed {",
         "        show FieldTaskErrorView() {",
         "            Retry -> become ready;",
@@ -176,14 +183,21 @@ test "inline narrowable failure sets work without wrapper enum boilerplate and r
         "}",
         "export screenflow SyncRootFlow() needs { SyncStore } {",
         "    initial state idle;",
+        "    state syncing;",
         "    at idle {",
         "        show SyncPanelView() {",
-        "            SyncNow -> call SyncStore.sync() {",
-        "                Ok -> stay;",
-        "                Err(.offline) -> stay;",
-        "            };",
+        "            SyncNow -> become syncing;",
         "        }",
         "    }",
+        "    at syncing {",
+        "        show SyncPanelView() {",
+        "            SyncNow -> stay;",
+        "        }",
+        "    }",
+        "    on enter syncing -> call SyncStore.sync() {",
+        "        Ok -> become idle;",
+        "        Err(.offline) -> become idle;",
+        "    };",
         "}",
         "",
     ], "\n")
@@ -191,8 +205,8 @@ test "inline narrowable failure sets work without wrapper enum boilerplate and r
     assert out.diagnostics.contains_code(DiagnosticCode.UnhandledFailure)
 
     let ok_inline = bad_inline.replace(
-        "Err(.offline) -> stay;",
-        "Err(.offline) -> stay;\n                Err(.rateLimited) -> stay;",
+        "Err(.offline) -> become idle;",
+        "Err(.offline) -> become idle;\n        Err(.rateLimited) -> become idle;",
     )
     let out_ok = compile_program([SourceFileInput { path: "InlineFailDemo.stebe", source: ok_inline }])
     assert !out_ok.diagnostics.has_errors()
@@ -344,7 +358,7 @@ test "Draft<T> rejects bare return on arbitrary event names, private symbols, an
 test "semantic body digest changes on copy ref swap and transition target swap, and parses binary/array view exprs" {
     let a = sample_valid_source()
     let b = a.replace("Button(FieldTaskCopy.newTask, emit: NewTask)", "Button(FieldTaskCopy.retry, emit: NewTask)")
-    let c = a.replace("Ok -> stay;", "Ok -> become failed;")
+    let c = a.replace("Ok -> become ready;", "Ok -> become failed;")
     let out_a = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: a }])
     let out_b = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: b }])
     let out_c = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: c }])
@@ -913,16 +927,18 @@ test "if let pile.first, withAnimation in onEnded, refreshable, combined transit
         "}",
         "export datastore PStore {",
         "    query currentWeekId: String;",
-        "    command addItem(itemId: String, weekId: String);",
-        "    command reload();",
+        "    serial edits {",
+        "        command addItem(itemId: String, weekId: String);",
+        "        command reload();",
+        "    }",
         "}",
         "export screenflow PFlow() needs { PStore } {",
         "    local editable: [String];",
         "    initial state ready;",
         "    at ready {",
         "        show CardView(pile: [], editable: $$editable) {",
-        "            Refresh -> call PStore.reload() { Ok -> stay; };",
-        "            Add(itemId, weekId) -> call PStore.addItem(itemId: itemId, weekId: weekId) { Ok -> stay; };",
+        "            Refresh -> enqueue PStore.edits.reload();",
+        "            Add(itemId, weekId) -> enqueue PStore.edits.addItem(itemId: itemId, weekId: weekId);",
         "        }",
         "    }",
         "}",
@@ -934,7 +950,7 @@ test "if let pile.first, withAnimation in onEnded, refreshable, combined transit
     // Dropping one of two event args must still be rejected
     let out_drop = compile_program([SourceFileInput {
         path: "ParitySlice.stebe",
-        source: good.replace("call PStore.addItem(itemId: itemId, weekId: weekId)", "call PStore.addItem(itemId: itemId, weekId: PStore.currentWeekId)"),
+        source: good.replace("enqueue PStore.edits.addItem(itemId: itemId, weekId: weekId)", "enqueue PStore.edits.addItem(itemId: itemId, weekId: PStore.currentWeekId)"),
     }])
     assert out_drop.diagnostics.contains_code(DiagnosticCode.UnhandledEvent)
 
@@ -1043,14 +1059,14 @@ test "semantic digest tracks all semantic fields and dirty screen planner comput
     assert p_view.dirty_screen_sites.len() == 1u64
     assert p_view.dirty_screen_sites[0] == "HomeFlow.ready"
 
-    // 5. Editing a viewstyle stays incremental and dirties ONLY DetailFlow.viewing
+    // 5. Remapping an existing viewstyle slot is DataCatalogOnly and dirties ONLY DetailFlow.viewing
     let c_vs = compile_program([SourceFileInput {
         path: "DirtyDemo.stebe",
         source: base.replace("color: accent;", "color: accentAlt;"),
     }])
     assert !c_vs.diagnostics.has_errors()
     let p_vs = compute_dirty_screens(snap0, c_vs.program)
-    assert p_vs.edit_tier == EditTier.ViewBodyOnly
+    assert p_vs.edit_tier == EditTier.DataCatalogOnly
     assert !p_vs.all_screens_dirty
     assert p_vs.dirty_screen_sites.len() == 1u64
     assert p_vs.dirty_screen_sites[0] == "DetailFlow.viewing"
@@ -1079,12 +1095,20 @@ test "semantic digest tracks all semantic fields and dirty screen planner comput
         "    local d: Draft<String>;",
         "    on dirtyDismiss confirm(DiscardAlert()) { .drop -> discard d, return; .keep -> stay; };",
         "    initial state editing;",
+        "    state saving;",
         "    at editing {",
         "        show EditView() {",
-        "            Save -> call AStore.save(d: d) { Ok -> return; Err(.offline) -> present alert SaveErrAlert(); };",
+        "            Save -> become saving;",
         "            Cancel -> discard d, return;",
         "        }",
         "    }",
+        "    at saving {",
+        "        show EditView() {",
+        "            Save -> stay;",
+        "            Cancel -> discard d, return;",
+        "        }",
+        "    }",
+        "    on enter saving -> call AStore.save(d: d) { Ok -> return; Err(.offline) -> present alert SaveErrAlert(); };",
         "}",
         "",
     ], "\n")
@@ -1098,6 +1122,73 @@ test "semantic digest tracks all semantic fields and dirty screen planner comput
     assert aplan.dirty_screen_sites.contains("EditFlow.editing")
     assert aplan.dirty_screen_sites.contains("DiscardAlert.ask")
     assert aplan.dirty_screen_sites.contains("SaveErrAlert.showErr")
+}
+
+test "explicit async model bans resting-state calls, requires serial queue failure ownership, and validates readonly queries" {
+    let bad_bare = std.text.join([
+        "module AsyncOverlap;",
+        "export copydeck AC { go = \"Go\"; }",
+        "export datastore AStore { command save() fails { offline }; }",
+        "export struct V: View { emits { Go; } var body: some View { Button(AC.go, action: emit Go) } }",
+        "export screenflow F() needs { AStore } {",
+        "    initial state idle;",
+        "    at idle { show V() { Go -> call AStore.save() { Ok -> stay; Err(.offline) -> stay; }; } }",
+        "}",
+        "",
+    ], "\n")
+    let r_bare = compile_program([SourceFileInput { path: "AsyncOverlap.stebe", source: bad_bare }])
+    assert r_bare.diagnostics.contains_code(DiagnosticCode.ImplicitAsyncOverlap)
+
+    let unowned_q = std.text.join([
+        "module QueueOwn;",
+        "export copydeck QC { swipe = \"Swipe\"; retry = \"Retry\"; drop = \"Drop\"; }",
+        "export datastore QStore {",
+        "    serial edits {",
+        "        command shortlist(id: String) fails { offline };",
+        "    }",
+        "    readonly query searchResults(q: String) -> [String] fails { offline };",
+        "    query plainList: [String];",
+        "}",
+        "export struct QV: View {",
+        "    emits { Swipe(String); Search(String); RetryQ; DropQ; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Button(QC.swipe, action: emit Swipe(\"a\"))",
+        "            Button(QC.swipe, action: emit Search(\"a\"))",
+        "            Button(QC.retry, action: emit RetryQ)",
+        "            Button(QC.drop, action: emit DropQ)",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow QF() needs { QStore } {",
+        "    initial state ready;",
+        "    at ready {",
+        "        show QV() {",
+        "            Swipe(id) -> enqueue QStore.edits.shortlist(id: id);",
+        "            Search(q) -> query QStore.searchResults(q: q);",
+        "            RetryQ -> stay;",
+        "            DropQ -> stay;",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let r_unowned = compile_program([SourceFileInput { path: "QueueOwn.stebe", source: unowned_q.clone() }])
+    assert r_unowned.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    let owned_q = unowned_q
+        .replace("RetryQ -> stay;", "RetryQ -> retry QStore.edits;")
+        .replace("DropQ -> stay;", "DropQ -> discard QStore.edits;")
+    let r_owned = compile_program([SourceFileInput { path: "QueueOwn.stebe", source: owned_q.clone() }])
+    assert !r_owned.diagnostics.has_errors()
+
+    let bad_query = owned_q.replace("query QStore.searchResults(q: q);", "query QStore.plainList();")
+    let r_bad_q = compile_program([SourceFileInput { path: "QueueOwn.stebe", source: bad_query }])
+    assert r_bad_q.diagnostics.contains_code(DiagnosticCode.InvalidReadonlyQueryRef)
+
+    let bad_group = owned_q.replace("enqueue QStore.edits.shortlist(id: id);", "enqueue QStore.wrong.shortlist(id: id);")
+    let r_bad_g = compile_program([SourceFileInput { path: "QueueOwn.stebe", source: bad_group }])
+    assert r_bad_g.diagnostics.contains_code(DiagnosticCode.InvalidSerialGroupRef)
 }
 
 /// Benchmark pure compilation of the canonical FieldTasks module.

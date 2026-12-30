@@ -13,6 +13,7 @@ export struct ReminderInspectorView: View {
     @Binding var hasDueDate: Bool
     @Binding var dueDate: Date
     let showValidationError: Bool
+    let showSaveError: Bool
     emits {
         SaveChanges;
         RequestDelete;
@@ -20,6 +21,17 @@ export struct ReminderInspectorView: View {
     }
     var body: some View {
         Form {
+            if showSaveError {
+                Section {
+                    VStack(alignment: .leading, spacing: ReminderDesign.xs) {
+                        Text(ReminderCopy.saveErrorTitle)
+                        .font(ReminderDesign.rowTitle)
+                        .foregroundStyle(ReminderDesign.danger)
+                        Text(ReminderCopy.saveErrorHint)
+                        .viewstyle(ReminderRowMetaStyle)
+                    }
+                }
+            }
             Section {
                 TextField(ReminderCopy.reminderTitlePrompt, text: $draftTitle, purpose: .shortTitle)
                 if showValidationError {
@@ -90,28 +102,24 @@ export struct ReminderDeleteConfirmView: View {
     }
 }
 
-/// Offline delete recovery alert with retry and cancel paths under hostile sync failures.
+/// Offline delete recovery screen with retry and cancel paths under hostile sync failures.
 export struct ReminderDeleteOfflineView: View {
     emits {
         RetryDelete;
         CancelDelete;
     }
     var body: some View {
-        AlertDialog(title: ReminderCopy.deleteOfflineTitle, message: ReminderCopy.deleteOfflineHint) {
+        ContentUnavailableView {
+            Label(ReminderCopy.deleteOfflineTitle, systemImage: ReminderDesign.offline)
+        } description: {
+            Text(ReminderCopy.deleteOfflineHint)
+        } actions: {
             Button(ReminderCopy.retryAction, emit: RetryDelete)
-            Button(ReminderCopy.cancelAction, role: .cancel, emit: CancelDelete)
-        }
-    }
-}
-
-/// Non-destructive save failure alert keeping the user's open draft intact.
-export struct ReminderSaveErrorAlertView: View {
-    emits {
-        DismissSaveError;
-    }
-    var body: some View {
-        AlertDialog(title: ReminderCopy.saveErrorTitle, message: ReminderCopy.saveErrorHint) {
-            Button(ReminderCopy.dismissErrorAction, role: .cancel, emit: DismissSaveError)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            Button(ReminderCopy.cancelAction, emit: CancelDelete)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
         }
     }
 }

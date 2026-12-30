@@ -27,6 +27,19 @@ export struct SyncUpsAuthorizingSpeechView: View {
     }
 }
 
+/// Generic working progress view shown while an explicit state runs an async transition.
+export struct SyncUpsProgressView: View {
+    let message: String
+    var body: some View {
+        VStack(spacing: SyncUpDesign.m) {
+            ProgressView()
+            Text(message)
+            .viewstyle(SyncUpRowMetaStyle)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 /// Recovery screen for an unreadable or corrupt sync-up catalogue using native ContentUnavailableView.
 export struct SyncUpsLoadErrorView: View {
     emits {
@@ -53,10 +66,13 @@ export struct SyncUpsLoadErrorView: View {
 /// Root catalogue listing every sync-up with coloured cards, icons, chevrons, swipe-to-edit, and add toolbar button.
 export struct SyncUpsListView: View {
     let syncUps: [SyncUp]
+    let hasQueueFailure: Bool
     emits {
         OpenSyncUp(Id<SyncUp>) from syncUps;
         AddSyncUp;
         EditSyncUp(Id<SyncUp>) from syncUps;
+        RetryQueue;
+        DiscardQueue;
     }
     var body: some View {
         if syncUps.isEmpty {
@@ -66,6 +82,12 @@ export struct SyncUpsListView: View {
                 Button(SyncUpCopy.newSyncUp, emit: AddSyncUp)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
+                if hasQueueFailure {
+                    Button(SyncUpCopy.retryAction, emit: RetryQueue)
+                    .buttonStyle(.bordered)
+                    Button(SyncUpCopy.discardPendingAction, role: .destructive, emit: DiscardQueue)
+                    .buttonStyle(.bordered)
+                }
             }
             .navigationTitle(SyncUpCopy.screenTitle)
             .toolbar {
@@ -78,6 +100,14 @@ export struct SyncUpsListView: View {
             }
         } else {
             List {
+                if hasQueueFailure {
+                    Section {
+                        Text(SyncUpCopy.queueErrorTitle)
+                        .viewstyle(SyncUpRowTitleStyle)
+                        Button(SyncUpCopy.retryAction, emit: RetryQueue)
+                        Button(SyncUpCopy.discardPendingAction, role: .destructive, emit: DiscardQueue)
+                    }
+                }
                 ForEach(syncUps, id: \.id) { syncUp in
                     Button(emit: OpenSyncUp(syncUp.id)) {
                         HStack(spacing: SyncUpDesign.s) {
@@ -554,7 +584,7 @@ export struct SyncUpsSavingView: View {
     }
 }
 
-/// Recovery alert when saving a meeting fails with a retryable persistence error.
+/// Recovery screen when saving a meeting fails with a retryable persistence error.
 export struct SyncUpsUnsavedView: View {
     emits {
         RetrySave;
@@ -562,10 +592,18 @@ export struct SyncUpsUnsavedView: View {
         ResumeMeeting;
     }
     var body: some View {
-        AlertDialog(title: SyncUpCopy.unsavedMeetingTitle) {
+        ContentUnavailableView {
+            Label(SyncUpCopy.unsavedMeetingTitle, systemImage: SyncUpDesign.errorOctagon)
+        } actions: {
             Button(SyncUpCopy.retryAction, emit: RetrySave)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
             Button(SyncUpCopy.discardAction, role: .destructive, emit: DiscardRecording)
-            Button(SyncUpCopy.resumeMeetingAction, role: .cancel, emit: ResumeMeeting)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            Button(SyncUpCopy.resumeMeetingAction, emit: ResumeMeeting)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
         }
     }
 }
@@ -632,14 +670,22 @@ export struct SyncUpsDeleteConfirmView: View {
     }
 }
 
-/// Recovery alert for a failed delete with a dismiss action.
+/// Recovery screen for a failed sync-up delete with retry and dismiss actions.
 export struct SyncUpsDeleteErrorView: View {
     emits {
+        RetryDelete;
         DismissDeleteError;
     }
     var body: some View {
-        AlertDialog(title: SyncUpCopy.cannotDeleteTitle) {
-            Button(SyncUpCopy.cancelAction, role: .cancel, emit: DismissDeleteError)
+        ContentUnavailableView {
+            Label(SyncUpCopy.cannotDeleteTitle, systemImage: SyncUpDesign.errorOctagon)
+        } actions: {
+            Button(SyncUpCopy.retryAction, emit: RetryDelete)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            Button(SyncUpCopy.cancelAction, emit: DismissDeleteError)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
         }
     }
 }

@@ -182,6 +182,7 @@ public final class InMemorySyncUpsStore: SyncUpsStore {
     }
 
     public var syncUps: [SyncUp] { backing.syncUps }
+    public var catalogQueue: StebeSerialQueue { backing.catalogQueue }
     public func syncUp(syncUpId: Id<SyncUp>) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
     public func draftSyncUp(syncUpId: Id<SyncUp>?) -> Draft<SyncUp> { backing.draftSyncUp(syncUpId: syncUpId) }
     public func draftAddingAttendee(draft: Draft<SyncUp>, name: String) -> Draft<SyncUp> { backing.draftAddingAttendee(draft: draft, name: name) }
@@ -228,6 +229,7 @@ public final class FailingSyncUpsStore: SyncUpsStore {
     }
 
     public var syncUps: [SyncUp] { backing.syncUps }
+    public var catalogQueue: StebeSerialQueue { backing.catalogQueue }
     public func syncUp(syncUpId: Id<SyncUp>) -> SyncUp { backing.syncUp(syncUpId: syncUpId) }
     public func draftSyncUp(syncUpId: Id<SyncUp>?) -> Draft<SyncUp> { backing.draftSyncUp(syncUpId: syncUpId) }
     public func draftAddingAttendee(draft: Draft<SyncUp>, name: String) -> Draft<SyncUp> { backing.draftAddingAttendee(draft: draft, name: name) }

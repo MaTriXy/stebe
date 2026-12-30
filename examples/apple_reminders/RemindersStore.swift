@@ -10,6 +10,9 @@ public final class LiveRemindersStore: RemindersStore {
     private var catalog: RemindersCatalog
     private var nextIdSequence: Int = 1
     public var isOffline: Bool
+    public let catalogQueue = StebeSerialQueue()
+    public let searchResults = StebeQuerySlot<[ReminderItem], Never>(initial: [])
+    public var searchDelayHook: (@Sendable (String) async -> Void)? = nil
 
     public convenience init() {
         self.init(clock: SystemReminderClock(), persistence: FileReminderPersistence(), isOffline: false)
@@ -354,6 +357,17 @@ public final class LiveRemindersStore: RemindersStore {
         if isOffline { throw .offline }
         catalog = persistence.loadCatalog()
     }
+
+    public func fetchSearchResults(query: String) async -> [ReminderItem] {
+        if let hook = searchDelayHook {
+            await hook(query)
+        }
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return [] }
+        return catalog.items.filter {
+            !$0.isCompleted && ($0.title.lowercased().contains(needle) || $0.notes.lowercased().contains(needle))
+        }
+    }
 }
 
 @MainActor
@@ -369,6 +383,8 @@ public final class InMemoryRemindersStore: RemindersStore {
     }
 
     public var smartLists: [ReminderSmartList] { backing.smartLists }
+    public var catalogQueue: StebeSerialQueue { backing.catalogQueue }
+    public var searchResults: StebeQuerySlot<[ReminderItem], Never> { backing.searchResults }
     public var lists: [ReminderList] { backing.lists }
     public func reminderList(listId: Id<ReminderList>) -> ReminderList { backing.reminderList(listId: listId) }
     public func smartListHeader(kind: SmartListKind) -> ReminderList { backing.smartListHeader(kind: kind) }
@@ -403,6 +419,7 @@ public final class InMemoryRemindersStore: RemindersStore {
     public func createList(draft: Draft<ReminderList>) async throws(RemindersStoreCreateListFailure) { try await backing.createList(draft: draft) }
     public func refresh() async throws(RemindersStoreRefreshFailure) { try await backing.refresh() }
     public func sync() async throws(ReminderMutationFailure) { try await backing.sync() }
+    public func fetchSearchResults(query: String) async -> [ReminderItem] { await backing.fetchSearchResults(query: query) }
 }
 
 @MainActor
@@ -418,6 +435,8 @@ public final class OfflineRemindersStore: RemindersStore {
     }
 
     public var smartLists: [ReminderSmartList] { backing.smartLists }
+    public var catalogQueue: StebeSerialQueue { backing.catalogQueue }
+    public var searchResults: StebeQuerySlot<[ReminderItem], Never> { backing.searchResults }
     public var lists: [ReminderList] { backing.lists }
     public func reminderList(listId: Id<ReminderList>) -> ReminderList { backing.reminderList(listId: listId) }
     public func smartListHeader(kind: SmartListKind) -> ReminderList { backing.smartListHeader(kind: kind) }
@@ -452,4 +471,5 @@ public final class OfflineRemindersStore: RemindersStore {
     public func createList(draft: Draft<ReminderList>) async throws(RemindersStoreCreateListFailure) { try await backing.createList(draft: draft) }
     public func refresh() async throws(RemindersStoreRefreshFailure) { try await backing.refresh() }
     public func sync() async throws(ReminderMutationFailure) { try await backing.sync() }
+    public func fetchSearchResults(query: String) async -> [ReminderItem] { await backing.fetchSearchResults(query: query) }
 }

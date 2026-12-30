@@ -1,6 +1,6 @@
 import Foundation
 import SwiftUI
-#if STEBE_EXPORT_HOST
+#if STEBE_EXPORT_HOST && !STEBE_BUILDING_EXPORTER_CORE
 import StebeLayerExporterCore
 #endif
 
@@ -190,8 +190,8 @@ public extension View {
 #if STEBE_EXPORT_HOST
 @MainActor
 @objc(StebeComponentBoundsBridge)
-final class StebeComponentBoundsBridge: NSObject {
-    @objc static func install() {
+public final class StebeComponentBoundsBridge: NSObject {
+    @objc public static func install() {
         StebeExporterJobRegistry.preferenceCollectorWrapper = { content, collector in
             var wrapped = content
             wrapped = AnyView(

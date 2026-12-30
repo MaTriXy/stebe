@@ -66,17 +66,25 @@ fn sample_source() -> str {
         "/// Root screenflow with explicit initial state.",
         "export screenflow FieldTasksRootFlow() needs { FieldTaskStore } {",
         "    initial state ready;",
+        "    state loading;",
         "    state offlineError;",
         "    at ready {",
         "        show FieldTaskListView(tasks: FieldTaskStore.tasks) {",
         "            CreateTask -> stay;",
-        "            RefreshTasks -> call FieldTaskStore.refresh() {",
-        "                Ok -> stay;",
-        "                Err(.offline) -> become offlineError;",
-        "                Err(.timeout) -> become offlineError;",
-        "            };",
+        "            RefreshTasks -> become loading;",
         "        }",
         "    }",
+        "    at loading {",
+        "        show FieldTaskListView(tasks: FieldTaskStore.tasks) {",
+        "            CreateTask -> stay;",
+        "            RefreshTasks -> stay;",
+        "        }",
+        "    }",
+        "    on enter loading -> call FieldTaskStore.refresh() {",
+        "        Ok -> become ready;",
+        "        Err(.offline) -> become offlineError;",
+        "        Err(.timeout) -> become offlineError;",
+        "    };",
         "    at offlineError {",
         "        show FieldTaskErrorView() {",
         "            ReturnToList -> become ready;",
@@ -125,14 +133,14 @@ test "compiler-derived graph contains screens, states, transitions, copy, tokens
     assert graph.app_identifier == "FieldTasksApplication"
     assert graph.entry_screen_site_id == "FieldTaskListView"
     assert graph.screens.len() == 2u64
-    assert graph.stacked_states.len() == 2u64
-    assert graph.transitions.len() == 3u64
+    assert graph.stacked_states.len() == 3u64
+    assert graph.transitions.len() == 6u64
     assert graph.copy_keys.len() == 3u64
     assert graph.design_tokens.len() == 7u64
     assert graph.view_styles.len() == 1u64
     assert graph.app_worlds.len() == 1u64
     assert graph.guarantees.len() == 1u64
-    assert graph.witnesses.len() == 2u64
+    assert graph.witnesses.len() == 3u64
     assert !graph.offered_controls.is_empty()
 
     let list_screen_idx = if graph.screens[0].screen_site_id == "FieldTaskListView" { 0u64 } else { 1u64 }
@@ -184,7 +192,7 @@ test "compiler-derived semantic diff reports changed copy, tokens, controls, tra
     assert diff.added_design_tokens[0] == "FieldTaskDesign.large"
     assert diff.added_controls.len() == 1u64
     assert diff.added_controls[0] == "FieldTasks.FieldTaskListView.CancelTask"
-    assert diff.changed_transitions.len() == 1u64
+    assert diff.changed_transitions.len() == 2u64
     assert diff.changed_transitions[0].key == "FieldTasksRootFlow.ready.CreateTask.0"
     assert diff.changed_transitions[0].before.contains("stay")
     assert diff.changed_transitions[0].after.contains("become")

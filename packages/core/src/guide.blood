@@ -215,8 +215,10 @@ pub fn format_program_map(program: Program) -> str {
                                 out.push_str(" }")
                             }
                         },
-                        TransitionEffect.Call { store_name, operation_name, ok_target, err_arms, .. } => {
-                            out.push_str("call "); out.push_str(store_name); out.push_byte(46u8); out.push_str(operation_name)
+                        TransitionEffect.Call { store_name, serial_group, operation_name, ok_target, err_arms, .. } => {
+                            out.push_str("call "); out.push_str(store_name); out.push_byte(46u8)
+                            if serial_group is .Some(sg) { out.push_str(sg); out.push_byte(46u8) }
+                            out.push_str(operation_name)
                             out.push_str(" { Ok -> ")
                             push_outcome_label(ok_target, mut out)
                             for arm in err_arms {
@@ -224,6 +226,19 @@ pub fn format_program_map(program: Program) -> str {
                                 push_outcome_label(arm.target, mut out)
                             }
                             out.push_str(" }")
+                        },
+                        TransitionEffect.Enqueue { store_name, serial_group, operation_name, .. } => {
+                            out.push_str("enqueue "); out.push_str(store_name); out.push_byte(46u8)
+                            out.push_str(serial_group); out.push_byte(46u8); out.push_str(operation_name)
+                        },
+                        TransitionEffect.RunQuery { store_name, query_name, .. } => {
+                            out.push_str("query "); out.push_str(store_name); out.push_byte(46u8); out.push_str(query_name)
+                        },
+                        TransitionEffect.RetryQueue { store_name, serial_group } => {
+                            out.push_str("retry "); out.push_str(store_name); out.push_byte(46u8); out.push_str(serial_group)
+                        },
+                        TransitionEffect.DiscardQueue { store_name, serial_group } => {
+                            out.push_str("discard "); out.push_str(store_name); out.push_byte(46u8); out.push_str(serial_group)
                         },
                         TransitionEffect.Notify { child_flow } => { out.push_str("notify "); out.push_str(child_flow) },
                         TransitionEffect.DiscardDraft { draft_name, next_state, return_value } => {
@@ -416,8 +431,23 @@ priv fn push_outcome_label(target: CallOutcomeTarget, mut out: std.bytes.Bytes) 
         CallOutcomeTarget.Present { child_flow, .. } => {
             out.push_str("present "); out.push_str(child_flow)
         },
-        CallOutcomeTarget.Call { store_name, operation_name, .. } => {
-            out.push_str("call "); out.push_str(store_name); out.push_byte(46u8); out.push_str(operation_name)
+        CallOutcomeTarget.Call { store_name, serial_group, operation_name, .. } => {
+            out.push_str("call "); out.push_str(store_name); out.push_byte(46u8)
+            if serial_group is .Some(sg) { out.push_str(sg); out.push_byte(46u8) }
+            out.push_str(operation_name)
+        },
+        CallOutcomeTarget.Enqueue { store_name, serial_group, operation_name, .. } => {
+            out.push_str("enqueue "); out.push_str(store_name); out.push_byte(46u8)
+            out.push_str(serial_group); out.push_byte(46u8); out.push_str(operation_name)
+        },
+        CallOutcomeTarget.RunQuery { store_name, query_name, .. } => {
+            out.push_str("query "); out.push_str(store_name); out.push_byte(46u8); out.push_str(query_name)
+        },
+        CallOutcomeTarget.RetryQueue { store_name, serial_group } => {
+            out.push_str("retry "); out.push_str(store_name); out.push_byte(46u8); out.push_str(serial_group)
+        },
+        CallOutcomeTarget.DiscardQueue { store_name, serial_group } => {
+            out.push_str("discard "); out.push_str(store_name); out.push_byte(46u8); out.push_str(serial_group)
         },
     }
 }

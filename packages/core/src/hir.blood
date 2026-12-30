@@ -249,6 +249,11 @@ pub enum StoreMemberKind {
     Request
 }
 
+pub struct SerialGroupDecl {
+    pub name: str
+    pub span: SpanId
+}
+
 pub struct StoreMemberDecl {
     pub kind: StoreMemberKind
     pub name: str
@@ -257,6 +262,10 @@ pub struct StoreMemberDecl {
     pub return_type: Option<str>
     /// Named closed `failure` enum OR inline narrowable failure set (`fails { Offline, Server }`).
     pub failure_types: Vec<str>
+    /// Explicit `serial <group>` membership on a `datastore` (None for ungrouped operations).
+    pub serial_group: Option<str> = .None
+    /// True for `readonly query <slot>(...) -> T [fails F]` replaceable async read slots.
+    pub is_readonly: bool = false
     pub span: SpanId
 }
 
@@ -265,6 +274,7 @@ pub struct DataStoreDecl {
     pub is_exported: bool
     pub doc: Option<str>
     pub needs_caps: Vec<str>
+    pub serial_groups: Vec<SerialGroupDecl> = []
     pub members: Vec<StoreMemberDecl>
     pub span: SpanId
 }
@@ -545,11 +555,31 @@ pub enum CallOutcomeTarget {
     }
     Call {
         store_name: str
+        serial_group: Option<str> = .None
         operation_name: str
         args: Vec<ViewCallArg>
         ok_target: Vec<CallOutcomeTarget>
         err_arms: Vec<CallErrArm>
         has_wildcard_err: bool
+    }
+    Enqueue {
+        store_name: str
+        serial_group: str
+        operation_name: str
+        args: Vec<ViewCallArg>
+    }
+    RunQuery {
+        store_name: str
+        query_name: str
+        args: Vec<ViewCallArg>
+    }
+    RetryQueue {
+        store_name: str
+        serial_group: str
+    }
+    DiscardQueue {
+        store_name: str
+        serial_group: str
     }
 }
 
@@ -576,11 +606,31 @@ pub enum TransitionEffect {
     }
     Call {
         store_name: str
+        serial_group: Option<str> = .None
         operation_name: str
         args: Vec<ViewCallArg>
         ok_target: CallOutcomeTarget
         err_arms: Vec<CallErrArm>
         has_wildcard_err: bool
+    }
+    Enqueue {
+        store_name: str
+        serial_group: str
+        operation_name: str
+        args: Vec<ViewCallArg>
+    }
+    RunQuery {
+        store_name: str
+        query_name: str
+        args: Vec<ViewCallArg>
+    }
+    RetryQueue {
+        store_name: str
+        serial_group: str
+    }
+    DiscardQueue {
+        store_name: str
+        serial_group: str
     }
     Notify { child_flow: str }
     DiscardDraft { draft_name: str, next_state: Option<str>, return_value: Option<ViewValueExpr> = .None }

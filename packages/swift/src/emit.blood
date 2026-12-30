@@ -26,6 +26,7 @@ priv enum DesignTokenCatalogKind {
     Number
     Icon
     Font
+    Motion
 }
 
 @derive(std.Json)
@@ -39,12 +40,34 @@ priv struct DesignTokenSpecJson {
     design: str
     weight: str
     width: str
+    motion_primary: str
+    motion_reduced: str
+}
+
+@derive(std.Json)
+priv struct PaletteCaseCatalogJson {
+    fill_light: str
+    fill_dark: str
+    ink_light: str
+    ink_dark: str
+    label: str
+}
+
+@derive(std.Json)
+priv struct ViewStyleCatalogJson {
+    type_token: str
+    color_token: str
+    fill_token: str
+    radius_token: str
+    min_hit_token: str
 }
 
 @derive(std.Json)
 priv struct DesignTokensDocumentJson {
     schema_version: u64
     systems: Map<str, Map<str, DesignTokenSpecJson>>
+    palettes: Map<str, Map<str, PaletteCaseCatalogJson>>
+    view_styles: Map<str, ViewStyleCatalogJson>
 }
 
 // ---------- HIR -> SwiftUIAppIR lowering ----------
@@ -413,6 +436,7 @@ fn proto_enum_swift_case(enum_name: str, proto_value_name: str) -> str {
 fn lower_interface(
     iface_name: str,
     caps: Vec<stebe.core.StoreMemberDecl>,
+    serial_groups: Vec<stebe.core.SerialGroupDecl>,
     declared_failures: Set<str>,
     mut extra_failures: Vec<FailureIr>,
 ) -> InterfaceIr {
@@ -438,9 +462,13 @@ fn lower_interface(
             return_type: mem.return_type.clone(),
             failure_types: mem.failure_types.clone(),
             failure_type_name: failure_name,
+            serial_group: mem.serial_group.clone(),
+            is_readonly: mem.is_readonly,
         })
     }
-    InterfaceIr { name: iface_name.clone(), members: members }
+    let sgroups: Vec<str> = []
+    for sg in serial_groups { sgroups.push(sg.name.clone()) }
+    InterfaceIr { name: iface_name.clone(), serial_groups: sgroups, members: members }
 }
 
 fn lower_effect(eff: stebe.core.TransitionEffect) -> MachineEffectIr {
@@ -466,18 +494,38 @@ fn lower_effect(eff: stebe.core.TransitionEffect) -> MachineEffectIr {
             args: lower_call_args(args),
             return_arms: return_arms.clone(),
         },
-        stebe.core.TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, .. } => {
+        stebe.core.TransitionEffect.Call { store_name, serial_group, operation_name, args, ok_target, err_arms, .. } => {
             let lowered_arms: Vec<CallErrArmIr> = []
             for arm in err_arms {
                 lowered_arms.push(CallErrArmIr { case_name: arm.case_name.clone(), target: arm.target.clone() })
             }
             MachineEffectIr.Call {
                 store_name: store_name.clone(),
+                serial_group: serial_group.clone(),
                 operation_name: operation_name.clone(),
                 args: lower_call_args(args),
                 ok_target: ok_target.clone(),
                 err_arms: lowered_arms,
             }
+        },
+        stebe.core.TransitionEffect.Enqueue { store_name, serial_group, operation_name, args } => MachineEffectIr.Enqueue {
+            store_name: store_name.clone(),
+            serial_group: serial_group.clone(),
+            operation_name: operation_name.clone(),
+            args: lower_call_args(args),
+        },
+        stebe.core.TransitionEffect.RunQuery { store_name, query_name, args } => MachineEffectIr.RunQuery {
+            store_name: store_name.clone(),
+            query_name: query_name.clone(),
+            args: lower_call_args(args),
+        },
+        stebe.core.TransitionEffect.RetryQueue { store_name, serial_group } => MachineEffectIr.RetryQueue {
+            store_name: store_name.clone(),
+            serial_group: serial_group.clone(),
+        },
+        stebe.core.TransitionEffect.DiscardQueue { store_name, serial_group } => MachineEffectIr.DiscardQueue {
+            store_name: store_name.clone(),
+            serial_group: serial_group.clone(),
         },
         stebe.core.TransitionEffect.Notify { child_flow } => MachineEffectIr.Notify { child_flow: child_flow.clone() },
         stebe.core.TransitionEffect.DiscardDraft { draft_name, next_state, return_value } => MachineEffectIr.DiscardDraft {
@@ -641,11 +689,11 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
     let extra_failures: Vec<FailureIr> = []
     let data_stores: Vec<InterfaceIr> = []
     for st in m.data_stores {
-        data_stores.push(lower_interface(st.name, st.members, declared_failures, mut extra_failures))
+        data_stores.push(lower_interface(st.name, st.members, st.serial_groups, declared_failures, mut extra_failures))
     }
     let capabilities: Vec<InterfaceIr> = []
     for cap in m.capabilities {
-        capabilities.push(lower_interface(cap.name, cap.members, declared_failures, mut extra_failures))
+        capabilities.push(lower_interface(cap.name, cap.members, [], declared_failures, mut extra_failures))
     }
     let machines: Vec<MachineIr> = []
     for sf in m.screenflows {
@@ -783,10 +831,10 @@ fn collect_program_interfaces(program: stebe.core.Program) -> Vec<InterfaceIr> {
     let dummy_extra: Vec<FailureIr> = []
     for m in program.modules {
         for st in m.data_stores {
-            out.push(lower_interface(st.name, st.members, declared_failures, mut dummy_extra))
+            out.push(lower_interface(st.name, st.members, st.serial_groups, declared_failures, mut dummy_extra))
         }
         for cap in m.capabilities {
-            out.push(lower_interface(cap.name, cap.members, declared_failures, mut dummy_extra))
+            out.push(lower_interface(cap.name, cap.members, [], declared_failures, mut dummy_extra))
         }
     }
     out
@@ -1425,6 +1473,9 @@ import Observation
 #if canImport(UIKit)
 import UIKit
 #endif
+#if STEBE_EXPORT_HOST
+import StebeLayerExporterCore
+#endif
 
 @MainActor
 @Observable
@@ -1519,6 +1570,160 @@ public struct Draft<Value: Equatable & Sendable>: Equatable, Sendable {
         self.value = value
         self.initialValue = value
         self.explicitDirty = isDirty
+    }
+}
+
+/// Compiler-owned FIFO serial write queue living on a shared `datastore` instance.
+/// Admits typed operations synchronously and executes each to completion across awaits with zero reentrancy interleaving.
+/// On an unhandled enqueued failure, pauses subsequent dependent writes until explicitly retried or discarded.
+@MainActor
+@Observable
+public final class StebeSerialQueue {
+    private struct Entry {
+        let run: @MainActor () async throws -> Void
+        let onSuccess: (@MainActor () -> Void)?
+        let onFailure: (@MainActor (any Error) -> Void)?
+    }
+
+    public private(set) var pendingCount: Int = 0
+    public private(set) var isRunning: Bool = false
+    public private(set) var failedDescription: String? = nil
+    public var hasFailure: Bool { failedDescription != nil }
+
+    private var entries: [Entry] = []
+    private var pausedFailedEntry: Entry? = nil
+
+    public init() {}
+
+    public func enqueue(_ op: @escaping @MainActor () async throws -> Void) {
+        entries.append(Entry(run: op, onSuccess: nil, onFailure: nil))
+        refreshCounts()
+        drainIfIdle()
+    }
+
+    public func runSerialized<Failure: Error>(_: Failure.Type = Failure.self, _ op: @escaping @MainActor () async throws -> Void) async throws(Failure) {
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                entries.append(Entry(
+                    run: { try await op() },
+                    onSuccess: { cont.resume(returning: ()) },
+                    onFailure: { err in cont.resume(throwing: err) }
+                ))
+                refreshCounts()
+                drainIfIdle()
+            }
+        } catch let typed as Failure {
+            throw typed
+        } catch {
+            fatalError("StebeSerialQueue received unexpected error type: \(error)")
+        }
+    }
+
+    public func runSerializedInfallible(_ op: @escaping @MainActor () async -> Void) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            entries.append(Entry(
+                run: { await op() },
+                onSuccess: { cont.resume(returning: ()) },
+                onFailure: nil
+            ))
+            refreshCounts()
+            drainIfIdle()
+        }
+    }
+
+    public func retryFailed() {
+        guard let failed = pausedFailedEntry else { return }
+        pausedFailedEntry = nil
+        failedDescription = nil
+        entries.insert(failed, at: 0)
+        refreshCounts()
+        drainIfIdle()
+    }
+
+    public func discardFailed() {
+        guard pausedFailedEntry != nil else { return }
+        pausedFailedEntry = nil
+        failedDescription = nil
+        refreshCounts()
+        drainIfIdle()
+    }
+
+    public func waitUntilIdle() async {
+        while isRunning || (!entries.isEmpty && pausedFailedEntry == nil) {
+            await Task.yield()
+        }
+    }
+
+    private func refreshCounts() {
+        pendingCount = entries.count + (isRunning ? 1 : 0) + (pausedFailedEntry != nil ? 1 : 0)
+    }
+
+    private func drainIfIdle() {
+        guard !isRunning, pausedFailedEntry == nil, !entries.isEmpty else { return }
+        isRunning = true
+        refreshCounts()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !self.entries.isEmpty && self.pausedFailedEntry == nil {
+                let next = self.entries.removeFirst()
+                self.pendingCount = self.entries.count + 1
+                do {
+                    try await next.run()
+                    next.onSuccess?()
+                } catch {
+                    if let onFailure = next.onFailure {
+                        onFailure(error)
+                    } else {
+                        self.pausedFailedEntry = next
+                        self.failedDescription = String(describing: error)
+                        break
+                    }
+                }
+            }
+            self.isRunning = false
+            self.refreshCounts()
+        }
+    }
+}
+
+/// Compiler-owned per-slot replaceable async read coordinate living on a `datastore`.
+/// A newer call to this slot cancels and supersedes only an older call on the same slot.
+@MainActor
+@Observable
+public final class StebeQuerySlot<Value: Sendable, Failure: Error & Sendable> {
+    public private(set) var value: Value
+    public private(set) var isLoading: Bool = false
+    public private(set) var failure: Failure? = nil
+    private var generation: UInt64 = 0
+    private var activeTask: Task<Void, Never>? = nil
+
+    public init(initial: Value) {
+        self.value = initial
+    }
+
+    public func run(_ work: @escaping @MainActor () async throws(Failure) -> Value) {
+        generation &+= 1
+        let ticket = generation
+        activeTask?.cancel()
+        isLoading = true
+        failure = nil
+        activeTask = Task { @MainActor [weak self] in
+            do throws(Failure) {
+                let fresh = try await work()
+                guard let self, self.generation == ticket, !Task.isCancelled else { return }
+                self.value = fresh
+                self.isLoading = false
+                self.failure = nil
+            } catch {
+                guard let self, self.generation == ticket, !Task.isCancelled else { return }
+                self.isLoading = false
+                self.failure = error
+            }
+        }
+    }
+
+    public func waitUntilSettled() async {
+        await activeTask?.value
     }
 }
 
@@ -1815,7 +2020,6 @@ public enum StebeTitleDisplayMode: Sendable {
 }
 #endif
 
-#if STEBE_EXPORT_HOST
 public struct StebeRuntimeFontSpec: Sendable {
     public let style: String
     public let design: String
@@ -1877,6 +2081,124 @@ public struct StebeRuntimeFontSpec: Sendable {
     }
 }
 
+public struct StebeRuntimeMotionSpec: Sendable {
+    public let primary: String
+    public let reduced: String
+
+    public init(primary: String, reduced: String) {
+        self.primary = primary
+        self.reduced = reduced
+    }
+
+    private static func numberAfter(_ raw: String, key: String) -> Double? {
+        guard let keyRange = raw.range(of: key) else { return nil }
+        var idx = keyRange.upperBound
+        while idx < raw.endIndex && (raw[idx] == " " || raw[idx] == ":" || raw[idx] == "=") {
+            idx = raw.index(after: idx)
+        }
+        var num = ""
+        while idx < raw.endIndex {
+            let ch = raw[idx]
+            if (ch >= "0" && ch <= "9") || ch == "." {
+                num.append(ch)
+                idx = raw.index(after: idx)
+            } else {
+                break
+            }
+        }
+        return Double(num)
+    }
+
+    private static func parseDurationSeconds(_ raw: String) -> Double {
+        if let explicit = numberAfter(raw, key: "duration") {
+            return raw.lowercased().contains("ms") ? explicit / 1000.0 : explicit
+        }
+        var digits = ""
+        var seenDigit = false
+        for ch in raw {
+            if (ch >= "0" && ch <= "9") || (ch == "." && seenDigit) {
+                digits.append(ch)
+                seenDigit = true
+            } else if seenDigit {
+                break
+            }
+        }
+        guard let v = Double(digits) else { return 0.25 }
+        return raw.lowercased().contains("ms") ? v / 1000.0 : v
+    }
+
+    private static func parseAnimation(_ raw: String) -> Animation {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower == "none" || lower.hasPrefix("instant") {
+            return .linear(duration: 0)
+        } else if lower.hasPrefix("linear") {
+            return .linear(duration: parseDurationSeconds(trimmed))
+        } else if lower.hasPrefix("easeinout") {
+            return .easeInOut(duration: parseDurationSeconds(trimmed))
+        } else if lower.hasPrefix("easein") {
+            return .easeIn(duration: parseDurationSeconds(trimmed))
+        } else if lower.hasPrefix("easeout") {
+            return .easeOut(duration: parseDurationSeconds(trimmed))
+        } else if lower.hasPrefix("spring") {
+            if let dur = numberAfter(trimmed, key: "duration") {
+                if let bounce = numberAfter(trimmed, key: "bounce") {
+                    return .spring(duration: dur, bounce: bounce)
+                }
+                return .spring(duration: dur)
+            }
+            let resp = numberAfter(trimmed, key: "response") ?? 0.3
+            let damp = numberAfter(trimmed, key: "dampingFraction") ?? numberAfter(trimmed, key: "damping") ?? 0.85
+            return .spring(response: resp, dampingFraction: damp)
+        }
+        return .spring(response: 0.3, dampingFraction: 0.85)
+    }
+
+    @MainActor
+    public func makeAnimation() -> Animation {
+        #if canImport(UIKit)
+        if UIAccessibility.isReduceMotionEnabled {
+            let trimmed = reduced.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.lowercased() == "none" || trimmed.lowercased().hasPrefix("instant") {
+                return .linear(duration: 0)
+            }
+            return Self.parseAnimation(trimmed)
+        }
+        #endif
+        return Self.parseAnimation(primary)
+    }
+}
+
+public struct StebeRuntimePaletteCase: Sendable {
+    public let fillLight: UInt32
+    public let fillDark: UInt32
+    public let inkLight: UInt32
+    public let inkDark: UInt32
+    public let label: String
+}
+
+public struct StebeRuntimeViewStyleSpec: Sendable {
+    public let typeToken: String
+    public let colorToken: String
+    public let fillToken: String
+    public let radiusToken: String
+    public let minHitToken: String
+}
+
+public enum StebeCopyCatalogLoader {
+    public static func defaultCatalogData() -> Data? {
+        if let envPath = ProcessInfo.processInfo.environment["STEBE_COPY_CATALOG_PATH"], !envPath.isEmpty,
+           let data = FileManager.default.contents(atPath: envPath) {
+            return data
+        }
+        if let url = Bundle.main.url(forResource: "copy_catalog", withExtension: "json"),
+           let data = try? Data(contentsOf: url) {
+            return data
+        }
+        return nil
+    }
+}
+
 public final class StebeRuntimeTokenCatalog: @unchecked Sendable {
     public static let shared = StebeRuntimeTokenCatalog()
     private let lock = NSLock()
@@ -1884,8 +2206,25 @@ public final class StebeRuntimeTokenCatalog: @unchecked Sendable {
     private var numbers: [String: CGFloat] = [:]
     private var icons: [String: String] = [:]
     private var fonts: [String: StebeRuntimeFontSpec] = [:]
+    private var motions: [String: StebeRuntimeMotionSpec] = [:]
+    private var palettes: [String: [String: StebeRuntimePaletteCase]] = [:]
+    private var viewStyles: [String: StebeRuntimeViewStyleSpec] = [:]
 
-    private init() {}
+    private init() {
+        loadDefaultFromEnvironmentOrBundle()
+    }
+
+    public func loadDefaultFromEnvironmentOrBundle() {
+        if let envPath = ProcessInfo.processInfo.environment["STEBE_TOKEN_CATALOG_PATH"], !envPath.isEmpty,
+           let data = FileManager.default.contents(atPath: envPath) {
+            applyJSON(data)
+            return
+        }
+        if let url = Bundle.main.url(forResource: "design_tokens", withExtension: "json"),
+           let data = try? Data(contentsOf: url) {
+            applyJSON(data)
+        }
+    }
 
     public func reset() {
         lock.lock()
@@ -1893,6 +2232,9 @@ public final class StebeRuntimeTokenCatalog: @unchecked Sendable {
         numbers.removeAll()
         icons.removeAll()
         fonts.removeAll()
+        motions.removeAll()
+        palettes.removeAll()
+        viewStyles.removeAll()
         lock.unlock()
     }
 
@@ -1900,6 +2242,13 @@ public final class StebeRuntimeTokenCatalog: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return colors[key]
+    }
+
+    public func swiftUIColor(for key: String) -> Color {
+        if let pair = color(for: key) {
+            return stebePaletteColor(light: pair.0, dark: pair.1)
+        }
+        return stebePaletteColor(light: 0x000000, dark: 0xFFFFFF)
     }
 
     public func number(for key: String) -> CGFloat? {
@@ -1921,6 +2270,76 @@ public final class StebeRuntimeTokenCatalog: @unchecked Sendable {
         return spec?.makeFont()
     }
 
+    @MainActor
+    public func motion(for key: String) -> Animation {
+        lock.lock()
+        let spec = motions[key]
+        lock.unlock()
+        return spec?.makeAnimation() ?? .spring(response: 0.3, dampingFraction: 0.85)
+    }
+
+    public func paletteFill(enumName: String, caseName: String) -> Color {
+        lock.lock()
+        let entry = palettes[enumName]?[caseName] ?? palettes[enumName]?.values.first
+        lock.unlock()
+        if let entry {
+            return stebePaletteColor(light: entry.fillLight, dark: entry.fillDark)
+        }
+        return stebePaletteColor(light: 0xFFFFFF, dark: 0x000000)
+    }
+
+    public func paletteInk(enumName: String, caseName: String) -> Color {
+        lock.lock()
+        let entry = palettes[enumName]?[caseName] ?? palettes[enumName]?.values.first
+        lock.unlock()
+        if let entry {
+            return stebePaletteColor(light: entry.inkLight, dark: entry.inkDark)
+        }
+        return stebePaletteColor(light: 0x000000, dark: 0xFFFFFF)
+    }
+
+    public func paletteLabel(enumName: String, caseName: String) -> String {
+        lock.lock()
+        let entry = palettes[enumName]?[caseName] ?? palettes[enumName]?.values.first
+        lock.unlock()
+        return entry?.label ?? caseName
+    }
+
+    public func styleFont(for styleName: String) -> Font {
+        lock.lock()
+        let key = viewStyles[styleName]?.typeToken ?? ""
+        lock.unlock()
+        return font(for: key) ?? .body
+    }
+
+    public func styleColor(for styleName: String) -> Color {
+        lock.lock()
+        let key = viewStyles[styleName]?.colorToken ?? ""
+        lock.unlock()
+        return swiftUIColor(for: key)
+    }
+
+    public func styleFill(for styleName: String) -> Color {
+        lock.lock()
+        let key = viewStyles[styleName]?.fillToken ?? ""
+        lock.unlock()
+        return swiftUIColor(for: key)
+    }
+
+    public func styleRadius(for styleName: String) -> CGFloat {
+        lock.lock()
+        let key = viewStyles[styleName]?.radiusToken ?? ""
+        lock.unlock()
+        return number(for: key) ?? 0
+    }
+
+    public func styleMinHit(for styleName: String) -> CGFloat {
+        lock.lock()
+        let key = viewStyles[styleName]?.minHitToken ?? ""
+        lock.unlock()
+        return number(for: key) ?? 0
+    }
+
     private static func parseHex(_ raw: String) -> UInt32? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let hashChar = Character(UnicodeScalar(35))
@@ -1929,43 +2348,78 @@ public final class StebeRuntimeTokenCatalog: @unchecked Sendable {
     }
 
     public func applyJSON(_ data: Data) {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let systems = root["systems"] as? [String: [String: [String: Any]]] else { return }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         var nextColors: [String: (UInt32, UInt32)] = [:]
         var nextNumbers: [String: CGFloat] = [:]
         var nextIcons: [String: String] = [:]
         var nextFonts: [String: StebeRuntimeFontSpec] = [:]
-        for (sysName, tokens) in systems {
-            for (tokName, spec) in tokens {
-                let key = "\(sysName).\(tokName)"
-                let tokenKind = (spec["token_kind"] as? String ?? "").lowercased()
-                switch tokenKind {
-                case "color":
-                    if let lightStr = spec["light"] as? String, let light = Self.parseHex(lightStr) {
-                        let darkStr = (spec["dark"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? lightStr
-                        let dark = Self.parseHex(darkStr) ?? light
-                        nextColors[key] = (light, dark)
-                    }
-                case "number":
-                    if let n = spec["value"] as? NSNumber {
-                        nextNumbers[key] = CGFloat(truncating: n)
-                    }
-                case "icon":
-                    if let s = spec["text"] as? String {
-                        nextIcons[key] = s
-                    }
-                case "font":
-                    if let style = spec["style"] as? String, !style.isEmpty {
-                        nextFonts[key] = StebeRuntimeFontSpec(
-                            style: style,
-                            design: spec["design"] as? String ?? "",
-                            weight: spec["weight"] as? String ?? "",
-                            width: spec["width"] as? String ?? ""
+        var nextMotions: [String: StebeRuntimeMotionSpec] = [:]
+        var nextPalettes: [String: [String: StebeRuntimePaletteCase]] = [:]
+        var nextStyles: [String: StebeRuntimeViewStyleSpec] = [:]
+
+        if let systems = root["systems"] as? [String: [String: [String: Any]]] {
+            for (sysName, tokens) in systems {
+                for (tokName, spec) in tokens {
+                    let key = "\(sysName).\(tokName)"
+                    let tokenKind = (spec["token_kind"] as? String ?? "").lowercased()
+                    switch tokenKind {
+                    case "color":
+                        if let lightStr = spec["light"] as? String, let light = Self.parseHex(lightStr) {
+                            let darkStr = (spec["dark"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? lightStr
+                            let dark = Self.parseHex(darkStr) ?? light
+                            nextColors[key] = (light, dark)
+                        }
+                    case "number":
+                        if let n = spec["value"] as? NSNumber {
+                            nextNumbers[key] = CGFloat(truncating: n)
+                        }
+                    case "icon":
+                        if let s = spec["text"] as? String {
+                            nextIcons[key] = s
+                        }
+                    case "font":
+                        if let style = spec["style"] as? String, !style.isEmpty {
+                            nextFonts[key] = StebeRuntimeFontSpec(
+                                style: style,
+                                design: spec["design"] as? String ?? "",
+                                weight: spec["weight"] as? String ?? "",
+                                width: spec["width"] as? String ?? ""
+                            )
+                        }
+                    case "motion":
+                        nextMotions[key] = StebeRuntimeMotionSpec(
+                            primary: spec["motion_primary"] as? String ?? "",
+                            reduced: spec["motion_reduced"] as? String ?? "instant"
                         )
+                    default:
+                        break
                     }
-                default:
-                    break
                 }
+            }
+        }
+        if let pals = root["palettes"] as? [String: [String: [String: Any]]] {
+            for (enumName, cases) in pals {
+                var map: [String: StebeRuntimePaletteCase] = [:]
+                for (caseName, spec) in cases {
+                    let fl = (spec["fill_light"] as? String).flatMap(Self.parseHex) ?? 0xFFFFFF
+                    let fd = (spec["fill_dark"] as? String).flatMap(Self.parseHex) ?? fl
+                    let il = (spec["ink_light"] as? String).flatMap(Self.parseHex) ?? 0x000000
+                    let id = (spec["ink_dark"] as? String).flatMap(Self.parseHex) ?? il
+                    let lbl = spec["label"] as? String ?? caseName
+                    map[caseName] = StebeRuntimePaletteCase(fillLight: fl, fillDark: fd, inkLight: il, inkDark: id, label: lbl)
+                }
+                nextPalettes[enumName] = map
+            }
+        }
+        if let styles = root["view_styles"] as? [String: [String: Any]] {
+            for (styleName, spec) in styles {
+                nextStyles[styleName] = StebeRuntimeViewStyleSpec(
+                    typeToken: spec["type_token"] as? String ?? "",
+                    colorToken: spec["color_token"] as? String ?? "",
+                    fillToken: spec["fill_token"] as? String ?? "",
+                    radiusToken: spec["radius_token"] as? String ?? "",
+                    minHitToken: spec["min_hit_token"] as? String ?? ""
+                )
             }
         }
         lock.lock()
@@ -1973,10 +2427,12 @@ public final class StebeRuntimeTokenCatalog: @unchecked Sendable {
         self.numbers = nextNumbers
         self.icons = nextIcons
         self.fonts = nextFonts
+        self.motions = nextMotions
+        self.palettes = nextPalettes
+        self.viewStyles = nextStyles
         lock.unlock()
     }
 }
-#endif
 "#)
     out.to_str() ?? ""
 }
@@ -2792,120 +3248,45 @@ fn render_design_systems(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("public enum ")
         out.push_str(swift_ident(grp.name))
         out.push_str(" {\n")
-        out.push_str(r#"    private static func stebeColor(light: UInt32, dark: UInt32) -> Color {
-        #if canImport(UIKit)
-        Color(uiColor: UIColor { traits in
-            let rgb = traits.userInterfaceStyle == .dark ? dark : light
-            return UIColor(red: CGFloat((rgb >> 16) & 0xFF) / 255.0, green: CGFloat((rgb >> 8) & 0xFF) / 255.0, blue: CGFloat(rgb & 0xFF) / 255.0, alpha: 1.0)
-        })
-        #else
-        Color(red: Double((light >> 16) & 0xFF) / 255.0, green: Double((light >> 8) & 0xFF) / 255.0, blue: Double(light & 0xFF) / 255.0)
-        #endif
-    }
-    @MainActor private static func stebeMotion(_ primary: Animation, _ reduced: Animation) -> Animation {
-        #if canImport(UIKit)
-        UIAccessibility.isReduceMotionEnabled ? reduced : primary
-        #else
-        primary
-        #endif
-    }
-"#)
         for t in grp.tokens {
             let ident = swift_ident(t.name)
             let token_key = "${grp.name}.${t.name}"
             match t.category {
                 stebe.core.TokenCategory.Color | stebe.core.TokenCategory.Surface => {
-                    let light = hex_triplet(t.primary_value)
-                    let dark = if t.dark_value is .Some(dv) { hex_triplet(dv) } else { light.clone() }
-                    out.push_str("    #if STEBE_EXPORT_HOST\n    public static var ")
+                    out.push_str("    public static var ")
                     out.push_str(ident)
-                    out.push_str(": Color {\n        if let c = StebeRuntimeTokenCatalog.shared.color(for: ")
+                    out.push_str(": Color { StebeRuntimeTokenCatalog.shared.swiftUIColor(for: ")
                     push_swift_string(mut out, token_key)
-                    out.push_str(") { return stebeColor(light: c.0, dark: c.1) }\n        return stebeColor(light: 0x")
-                    out.push_str(light)
-                    out.push_str(", dark: 0x")
-                    out.push_str(dark)
-                    out.push_str(") // @stebe-token-default-color\n    }\n    #else\n    public static let ")
-                    out.push_str(ident)
-                    out.push_str(": Color = stebeColor(light: 0x")
-                    out.push_str(light)
-                    out.push_str(", dark: 0x")
-                    out.push_str(dark)
-                    out.push_str(") // @stebe-token-prod\n    #endif\n")
+                    out.push_str(") }\n")
                 },
                 stebe.core.TokenCategory.TypeStyle => {
-                    let font_expr = std.bytes.Bytes.new()
-                    if t.font_design.is_none() && t.font_weight.is_none() && t.font_width.is_none() {
-                        font_expr.push_str(".")
-                        font_expr.push_str(swift_font_style(t.primary_value))
-                    } else {
-                        font_expr.push_str("Font.system(.")
-                        font_expr.push_str(swift_font_style(t.primary_value))
-                        if t.font_design is .Some(fd) {
-                            font_expr.push_str(", design: .")
-                            font_expr.push_str(fd)
-                        }
-                        if t.font_weight is .Some(fw) {
-                            font_expr.push_str(", weight: .")
-                            font_expr.push_str(fw)
-                        }
-                        font_expr.push_byte(41u8)
-                        if t.font_width is .Some(fwd) {
-                            font_expr.push_str(".width(.")
-                            font_expr.push_str(fwd)
-                            font_expr.push_byte(41u8)
-                        }
-                    }
-                    let fstr = font_expr.to_str() ?? ".body"
-                    out.push_str("    #if STEBE_EXPORT_HOST\n    public static var ")
+                    out.push_str("    public static var ")
                     out.push_str(ident)
-                    out.push_str(": Font {\n        if let f = StebeRuntimeTokenCatalog.shared.font(for: ")
+                    out.push_str(": Font { StebeRuntimeTokenCatalog.shared.font(for: ")
                     push_swift_string(mut out, token_key)
-                    out.push_str(") { return f }\n        return ")
-                    out.push_str(fstr)
-                    out.push_str(" // @stebe-token-default-font\n    }\n    #else\n    public static let ")
-                    out.push_str(ident)
-                    out.push_str(": Font = ")
-                    out.push_str(fstr)
-                    out.push_str(" // @stebe-token-prod\n    #endif\n")
+                    out.push_str(") ?? .body }\n")
                 },
                 stebe.core.TokenCategory.Space | stebe.core.TokenCategory.Radius
                     | stebe.core.TokenCategory.Stroke | stebe.core.TokenCategory.HitTarget => {
-                    let value = t.numeric_value ?? 0i64
-                    out.push_str("    #if STEBE_EXPORT_HOST\n    public static var ")
+                    out.push_str("    public static var ")
                     out.push_str(ident)
-                    out.push_str(": CGFloat {\n        if let n = StebeRuntimeTokenCatalog.shared.number(for: ")
+                    out.push_str(": CGFloat { StebeRuntimeTokenCatalog.shared.number(for: ")
                     push_swift_string(mut out, token_key)
-                    out.push_str(") { return n }\n        return ")
-                    out.push_i64(value)
-                    out.push_str(" // @stebe-token-default-number\n    }\n    #else\n    public static let ")
-                    out.push_str(ident)
-                    out.push_str(": CGFloat = ")
-                    out.push_i64(value)
-                    out.push_str(" // @stebe-token-prod\n    #endif\n")
+                    out.push_str(") ?? 0 }\n")
                 },
                 stebe.core.TokenCategory.Motion => {
                     out.push_str("    @MainActor public static var ")
                     out.push_str(ident)
-                    out.push_str(": Animation { stebeMotion(")
-                    push_swift_animation(mut out, t)
-                    out.push_str(", ")
-                    push_swift_reduced_animation(mut out, t.reduced_motion ?? "instant")
+                    out.push_str(": Animation { StebeRuntimeTokenCatalog.shared.motion(for: ")
+                    push_swift_string(mut out, token_key)
                     out.push_str(") }\n")
                 },
                 stebe.core.TokenCategory.Icon => {
-                    let icon_val = swift_strip_quotes(t.primary_value)
-                    out.push_str("    #if STEBE_EXPORT_HOST\n    public static var ")
+                    out.push_str("    public static var ")
                     out.push_str(ident)
-                    out.push_str(": String {\n        if let s = StebeRuntimeTokenCatalog.shared.icon(for: ")
+                    out.push_str(": String { StebeRuntimeTokenCatalog.shared.icon(for: ")
                     push_swift_string(mut out, token_key)
-                    out.push_str(") { return s }\n        return ")
-                    push_swift_string(mut out, icon_val)
-                    out.push_str(" // @stebe-token-default-icon\n    }\n    #else\n    public static let ")
-                    out.push_str(ident)
-                    out.push_str(": String = ")
-                    push_swift_string(mut out, icon_val)
-                    out.push_str(" // @stebe-token-prod\n    #endif\n")
+                    out.push_str(") ?? \"\" }\n")
                 },
             }
         }
@@ -2925,30 +3306,21 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
             if e.params.is_empty() {
                 out.push_str("    public var ")
                 out.push_str(swift_ident(e.key))
-                out.push_str(": String = ")
-                push_swift_string(mut out, e.template)
-                out.push_str(" // @stebe-copy-default\n")
-            } else if e.plural_one is .Some(one) {
-                let other = e.plural_other ?? e.template.clone()
+                out.push_str(": String = \"\"\n")
+            } else if e.plural_one is .Some(_) {
                 out.push_str("    private var _tpl_")
                 out.push_str(swift_ident(e.key))
-                out.push_str("_one: String = ")
-                push_swift_string(mut out, one)
-                out.push_str(" // @stebe-copy-default\n")
+                out.push_str("_one: String = \"\"\n")
                 out.push_str("    private var _tpl_")
                 out.push_str(swift_ident(e.key))
-                out.push_str("_other: String = ")
-                push_swift_string(mut out, other)
-                out.push_str(" // @stebe-copy-default\n")
+                out.push_str("_other: String = \"\"\n")
             } else {
                 out.push_str("    private var _tpl_")
                 out.push_str(swift_ident(e.key))
-                out.push_str(": String = ")
-                push_swift_string(mut out, e.template)
-                out.push_str(" // @stebe-copy-default\n")
+                out.push_str(": String = \"\"\n")
             }
         }
-        out.push_str("    public init() {}\n")
+        out.push_str("    public init() {\n        if let data = StebeCopyCatalogLoader.defaultCatalogData() {\n            applyCatalogJSON(data)\n        }\n    }\n")
         for e in cd.entries {
             if e.params.is_empty() { continue }
             out.push_str("    public func ")
@@ -3000,30 +3372,21 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
             if e.params.is_empty() {
                 out.push_str("        self.")
                 out.push_str(swift_ident(e.key))
-                out.push_str(" = ")
-                push_swift_string(mut out, e.template)
-                out.push_str(" // @stebe-copy-default-assign\n")
-            } else if e.plural_one is .Some(one) {
-                let other = e.plural_other ?? e.template.clone()
+                out.push_str(" = \"\"\n")
+            } else if e.plural_one is .Some(_) {
                 out.push_str("        self._tpl_")
                 out.push_str(swift_ident(e.key))
-                out.push_str("_one = ")
-                push_swift_string(mut out, one)
-                out.push_str(" // @stebe-copy-default-assign\n")
+                out.push_str("_one = \"\"\n")
                 out.push_str("        self._tpl_")
                 out.push_str(swift_ident(e.key))
-                out.push_str("_other = ")
-                push_swift_string(mut out, other)
-                out.push_str(" // @stebe-copy-default-assign\n")
+                out.push_str("_other = \"\"\n")
             } else {
                 out.push_str("        self._tpl_")
                 out.push_str(swift_ident(e.key))
-                out.push_str(" = ")
-                push_swift_string(mut out, e.template)
-                out.push_str(" // @stebe-copy-default-assign\n")
+                out.push_str(" = \"\"\n")
             }
         }
-        out.push_str("    }\n")
+        out.push_str("        if let data = StebeCopyCatalogLoader.defaultCatalogData() {\n            applyCatalogJSON(data)\n        }\n    }\n")
         out.push_str("    public func applyCatalog(_ entries: [String: String]) {\n")
         for e in cd.entries {
             if e.params.is_empty() {
@@ -3071,50 +3434,30 @@ fn render_view_styles(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("    public init() {}\n")
         out.push_str("    public func body(content: Content) -> some View {\n")
         out.push_str("        content\n")
-        if vs.type_token is .Some(tok) {
-            if token_owner_design(file, tok) is .Some(ds) {
-                out.push_str("            .font(")
-                out.push_str(swift_ident(ds))
-                out.push_byte(46u8)
-                out.push_str(swift_ident(tok))
-                out.push_str(")\n")
-            }
+        if vs.type_token.is_some() {
+            out.push_str("            .font(StebeRuntimeTokenCatalog.shared.styleFont(for: ")
+            push_swift_string(mut out, vs.name)
+            out.push_str("))\n")
         }
-        if vs.color_token is .Some(tok) {
-            if token_owner_design(file, tok) is .Some(ds) {
-                out.push_str("            .foregroundStyle(")
-                out.push_str(swift_ident(ds))
-                out.push_byte(46u8)
-                out.push_str(swift_ident(tok))
-                out.push_str(")\n")
-            }
+        if vs.color_token.is_some() {
+            out.push_str("            .foregroundStyle(StebeRuntimeTokenCatalog.shared.styleColor(for: ")
+            push_swift_string(mut out, vs.name)
+            out.push_str("))\n")
         }
-        if vs.fill_token is .Some(tok) {
-            if token_owner_design(file, tok) is .Some(ds) {
-                out.push_str("            .background(")
-                out.push_str(swift_ident(ds))
-                out.push_byte(46u8)
-                out.push_str(swift_ident(tok))
-                out.push_str(")\n")
-            }
+        if vs.fill_token.is_some() {
+            out.push_str("            .background(StebeRuntimeTokenCatalog.shared.styleFill(for: ")
+            push_swift_string(mut out, vs.name)
+            out.push_str("))\n")
         }
-        if vs.radius_token is .Some(tok) {
-            if token_owner_design(file, tok) is .Some(ds) {
-                out.push_str("            .clipShape(.rect(cornerRadius: ")
-                out.push_str(swift_ident(ds))
-                out.push_byte(46u8)
-                out.push_str(swift_ident(tok))
-                out.push_str("))\n")
-            }
+        if vs.radius_token.is_some() {
+            out.push_str("            .clipShape(.rect(cornerRadius: StebeRuntimeTokenCatalog.shared.styleRadius(for: ")
+            push_swift_string(mut out, vs.name)
+            out.push_str(")))\n")
         }
-        if vs.min_hit_token is .Some(tok) {
-            if token_owner_design(file, tok) is .Some(ds) {
-                out.push_str("            .frame(minHeight: ")
-                out.push_str(swift_ident(ds))
-                out.push_byte(46u8)
-                out.push_str(swift_ident(tok))
-                out.push_str(")\n")
-            }
+        if vs.min_hit_token.is_some() {
+            out.push_str("            .frame(minHeight: StebeRuntimeTokenCatalog.shared.styleMinHit(for: ")
+            push_swift_string(mut out, vs.name)
+            out.push_str("))\n")
         }
         out.push_str("    }\n}\n\n")
     }
@@ -3148,7 +3491,37 @@ fn render_interface(iface: InterfaceIr, mut out: std.bytes.Bytes) {
     out.push_str("@MainActor\npublic protocol ")
     out.push_str(swift_ident(iface.name))
     out.push_str(": AnyObject, Sendable {\n")
+    for sg in iface.serial_groups {
+        out.push_str("    var ")
+        out.push_str(swift_ident("${sg}Queue"))
+        out.push_str(": StebeSerialQueue { get }\n")
+    }
     for mem in iface.members {
+        if mem.is_readonly && mem.kind == stebe.core.StoreMemberKind.Query {
+            let ret_ty = mem.return_type ?? "Void"
+            let fail_ty = mem.failure_type_name ?? "Never"
+            out.push_str("    var ")
+            out.push_str(swift_ident(mem.name))
+            out.push_str(": StebeQuerySlot<")
+            out.push_str(ret_ty)
+            out.push_str(", ")
+            out.push_str(fail_ty)
+            out.push_str("> { get }\n")
+            out.push_str("    func fetch")
+            out.push_str(cap_first(mem.name))
+            out.push_byte(40u8)
+            render_param_list(mem.params, mut out)
+            out.push_str(") async")
+            if mem.failure_type_name is .Some(ft) {
+                out.push_str(" throws(")
+                out.push_str(ft)
+                out.push_byte(41u8)
+            }
+            out.push_str(" -> ")
+            out.push_str(ret_ty)
+            out.push_byte(10u8)
+            continue
+        }
         out.push_str("    ")
         if mem.kind == stebe.core.StoreMemberKind.Query && mem.params.len() == 0u64 && !mem.has_parens && mem.return_type is .Some(rt) {
             out.push_str("var ")
@@ -3201,61 +3574,30 @@ fn render_palettes(file: FileIr, mut out: std.bytes.Bytes) {
             pci = pci + 1u64
         }
         out.push_str("] }\n")
-        out.push_str("    var paletteFill: Color {\n        switch self {\n")
-        for c in pal.cases {
-            out.push_str("        case .")
-            out.push_str(swift_ident(c.case_name))
-            out.push_str(": return stebePaletteColor(light: 0x")
-            out.push_str(hex_triplet(c.fill_light))
-            out.push_str(", dark: 0x")
-            out.push_str(hex_triplet(c.fill_dark))
-            out.push_str(")\n")
-        }
-        out.push_str("        default: return stebePaletteColor(light: 0x")
-        if pal.cases.len() > 0u64 {
-            out.push_str(hex_triplet(pal.cases[0].fill_light))
-            out.push_str(", dark: 0x")
-            out.push_str(hex_triplet(pal.cases[0].fill_dark))
-        } else {
-            out.push_str("FFFFFF, dark: 0x000000")
-        }
-        out.push_str(")\n        }\n    }\n")
-
-        out.push_str("    var paletteInk: Color {\n        switch self {\n")
-        for c in pal.cases {
-            out.push_str("        case .")
-            out.push_str(swift_ident(c.case_name))
-            out.push_str(": return stebePaletteColor(light: 0x")
-            out.push_str(hex_triplet(c.ink_light))
-            out.push_str(", dark: 0x")
-            out.push_str(hex_triplet(c.ink_dark))
-            out.push_str(")\n")
-        }
-        out.push_str("        default: return stebePaletteColor(light: 0x")
-        if pal.cases.len() > 0u64 {
-            out.push_str(hex_triplet(pal.cases[0].ink_light))
-            out.push_str(", dark: 0x")
-            out.push_str(hex_triplet(pal.cases[0].ink_dark))
-        } else {
-            out.push_str("000000, dark: 0xFFFFFF")
-        }
-        out.push_str(")\n        }\n    }\n")
-
-        out.push_str("    var paletteLabel: String {\n        switch self {\n")
+        out.push_str("    private var stebePaletteCaseKey: String {\n        switch self {\n")
         for c in pal.cases {
             out.push_str("        case .")
             out.push_str(swift_ident(c.case_name))
             out.push_str(": return ")
-            push_swift_string(mut out, c.label)
+            push_swift_string(mut out, c.case_name)
             out.push_byte(10u8)
         }
         out.push_str("        default: return ")
         if pal.cases.len() > 0u64 {
-            push_swift_string(mut out, pal.cases[0].label)
+            push_swift_string(mut out, pal.cases[0].case_name)
         } else {
             out.push_str("\"\"")
         }
-        out.push_str("\n        }\n    }\n}\n\n")
+        out.push_str("\n        }\n    }\n")
+        out.push_str("    var paletteFill: Color {\n        StebeRuntimeTokenCatalog.shared.paletteFill(enumName: ")
+        push_swift_string(mut out, pal.enum_name)
+        out.push_str(", caseName: stebePaletteCaseKey)\n    }\n")
+        out.push_str("    var paletteInk: Color {\n        StebeRuntimeTokenCatalog.shared.paletteInk(enumName: ")
+        push_swift_string(mut out, pal.enum_name)
+        out.push_str(", caseName: stebePaletteCaseKey)\n    }\n")
+        out.push_str("    var paletteLabel: String {\n        StebeRuntimeTokenCatalog.shared.paletteLabel(enumName: ")
+        push_swift_string(mut out, pal.enum_name)
+        out.push_str(", caseName: stebePaletteCaseKey)\n    }\n}\n\n")
     }
 }
 
@@ -3527,9 +3869,27 @@ priv struct ModalSpec {
     pub return_arms: Vec<stebe.core.PresentReturnArm>
 }
 
+@derive(Copy, Eq)
+priv enum AsyncActionKind {
+    Enqueue
+    RunQuery
+    RetryQueue
+    DiscardQueue
+}
+
+priv struct AsyncActionSiteSpec {
+    pub id: str
+    pub kind: AsyncActionKind
+    pub store_name: str
+    pub serial_group: str
+    pub operation_name: str
+    pub args: Vec<ArgIr>
+}
+
 priv struct CallSiteSpec {
     pub id: str
     pub store_name: str
+    pub serial_group: Option<str>
     pub operation_name: str
     pub args: Vec<ArgIr>
     pub ok_target: stebe.core.CallOutcomeTarget
@@ -3830,7 +4190,7 @@ fn collect_outcome_call_sites(
     mut out: Vec<CallSiteSpec>,
 ) {
     match target {
-        stebe.core.CallOutcomeTarget.Call { store_name, operation_name, args, ok_target, err_arms, .. } => {
+        stebe.core.CallOutcomeTarget.Call { store_name, serial_group, operation_name, args, ok_target, err_arms, .. } => {
             let cid = "${prefix}_call"
             let ok_t = if !ok_target.is_empty() { ok_target[0].clone() } else { stebe.core.CallOutcomeTarget.Stay }
             let lowered_errs: Vec<CallErrArmIr> = []
@@ -3840,6 +4200,7 @@ fn collect_outcome_call_sites(
             out.push(CallSiteSpec {
                 id: cid.clone(),
                 store_name: store_name.clone(),
+                serial_group: serial_group.clone(),
                 operation_name: operation_name.clone(),
                 args: lower_call_args(args),
                 ok_target: ok_t.clone(),
@@ -3875,11 +4236,12 @@ fn machine_call_sites(m: MachineIr) -> Vec<CallSiteSpec> {
     }
     for st in m.states {
         for tr in st.transitions {
-            if tr.effect is MachineEffectIr.Call { store_name, operation_name, args, ok_target, err_arms } {
+            if tr.effect is MachineEffectIr.Call { store_name, serial_group, operation_name, args, ok_target, err_arms } {
                 let cid = "call_${st.name}_${tr.event}_${idx}"
                 out.push(CallSiteSpec {
                     id: cid.clone(),
                     store_name: store_name.clone(),
+                    serial_group: serial_group.clone(),
                     operation_name: operation_name.clone(),
                     args: args.clone(),
                     ok_target: ok_target.clone(),
@@ -3891,6 +4253,140 @@ fn machine_call_sites(m: MachineIr) -> Vec<CallSiteSpec> {
                     collect_outcome_call_sites(arm.target, "${cid}_err_${arm.case_name}", st.name, mut out)
                 }
                 idx = idx + 1u64
+            }
+        }
+    }
+    out
+}
+
+fn collect_outcome_async_actions(
+    target: stebe.core.CallOutcomeTarget,
+    prefix: str,
+    mut out: Vec<AsyncActionSiteSpec>,
+) {
+    match target {
+        stebe.core.CallOutcomeTarget.Enqueue { store_name, serial_group, operation_name, args } => {
+            out.push(AsyncActionSiteSpec {
+                id: "${prefix}_enqueue",
+                kind: AsyncActionKind.Enqueue,
+                store_name: store_name.clone(),
+                serial_group: serial_group.clone(),
+                operation_name: operation_name.clone(),
+                args: lower_call_args(args),
+            })
+        },
+        stebe.core.CallOutcomeTarget.RunQuery { store_name, query_name, args } => {
+            out.push(AsyncActionSiteSpec {
+                id: "${prefix}_query",
+                kind: AsyncActionKind.RunQuery,
+                store_name: store_name.clone(),
+                serial_group: "",
+                operation_name: query_name.clone(),
+                args: lower_call_args(args),
+            })
+        },
+        stebe.core.CallOutcomeTarget.RetryQueue { store_name, serial_group } => {
+            out.push(AsyncActionSiteSpec {
+                id: "${prefix}_retry",
+                kind: AsyncActionKind.RetryQueue,
+                store_name: store_name.clone(),
+                serial_group: serial_group.clone(),
+                operation_name: "",
+                args: [],
+            })
+        },
+        stebe.core.CallOutcomeTarget.DiscardQueue { store_name, serial_group } => {
+            out.push(AsyncActionSiteSpec {
+                id: "${prefix}_discardq",
+                kind: AsyncActionKind.DiscardQueue,
+                store_name: store_name.clone(),
+                serial_group: serial_group.clone(),
+                operation_name: "",
+                args: [],
+            })
+        },
+        stebe.core.CallOutcomeTarget.Present { child_flow, return_arms, .. } => {
+            let ai: u64 = 0u64
+            while ai < return_arms.len() {
+                collect_outcome_async_actions(return_arms[ai].target, "${prefix}_modal_${child_flow}_${ai}", mut out)
+                ai = ai + 1u64
+            }
+        },
+        stebe.core.CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            let cid = "${prefix}_call"
+            for ok_t in ok_target { collect_outcome_async_actions(ok_t, "${cid}_ok", mut out) }
+            for arm in err_arms { collect_outcome_async_actions(arm.target, "${cid}_err_${arm.case_name}", mut out) }
+        },
+        _ => {},
+    }
+}
+
+fn machine_async_action_sites(m: MachineIr) -> Vec<AsyncActionSiteSpec> {
+    let out: Vec<AsyncActionSiteSpec> = []
+    let idx: u64 = 0u64
+    let modals = machine_modal_specs(m)
+    for md in modals {
+        let ai: u64 = 0u64
+        while ai < md.return_arms.len() {
+            collect_outcome_async_actions(md.return_arms[ai].target, "modal_${md.child_flow}_${ai}", mut out)
+            ai = ai + 1u64
+        }
+    }
+    let call_idx: u64 = 0u64
+    for st in m.states {
+        for tr in st.transitions {
+            match tr.effect {
+                MachineEffectIr.Enqueue { store_name, serial_group, operation_name, args } => {
+                    out.push(AsyncActionSiteSpec {
+                        id: "act_${st.name}_${tr.event}_${idx}",
+                        kind: AsyncActionKind.Enqueue,
+                        store_name: store_name.clone(),
+                        serial_group: serial_group.clone(),
+                        operation_name: operation_name.clone(),
+                        args: args.clone(),
+                    })
+                    idx = idx + 1u64
+                },
+                MachineEffectIr.RunQuery { store_name, query_name, args } => {
+                    out.push(AsyncActionSiteSpec {
+                        id: "act_${st.name}_${tr.event}_${idx}",
+                        kind: AsyncActionKind.RunQuery,
+                        store_name: store_name.clone(),
+                        serial_group: "",
+                        operation_name: query_name.clone(),
+                        args: args.clone(),
+                    })
+                    idx = idx + 1u64
+                },
+                MachineEffectIr.RetryQueue { store_name, serial_group } => {
+                    out.push(AsyncActionSiteSpec {
+                        id: "act_${st.name}_${tr.event}_${idx}",
+                        kind: AsyncActionKind.RetryQueue,
+                        store_name: store_name.clone(),
+                        serial_group: serial_group.clone(),
+                        operation_name: "",
+                        args: [],
+                    })
+                    idx = idx + 1u64
+                },
+                MachineEffectIr.DiscardQueue { store_name, serial_group } => {
+                    out.push(AsyncActionSiteSpec {
+                        id: "act_${st.name}_${tr.event}_${idx}",
+                        kind: AsyncActionKind.DiscardQueue,
+                        store_name: store_name.clone(),
+                        serial_group: serial_group.clone(),
+                        operation_name: "",
+                        args: [],
+                    })
+                    idx = idx + 1u64
+                },
+                MachineEffectIr.Call { ok_target, err_arms, .. } => {
+                    let cid = "call_${st.name}_${tr.event}_${call_idx}"
+                    collect_outcome_async_actions(ok_target, "${cid}_ok", mut out)
+                    for arm in err_arms { collect_outcome_async_actions(arm.target, "${cid}_err_${arm.case_name}", mut out) }
+                    call_idx = call_idx + 1u64
+                },
+                _ => {},
             }
         }
     }
@@ -4011,6 +4507,16 @@ fn collect_outcome_live_reads(
             for ok_t in ok_target { collect_outcome_live_reads(ok_t, file, m, iface_names, mut slots) }
             for arm in err_arms { collect_outcome_live_reads(arm.target, file, m, iface_names, mut slots) }
         },
+        stebe.core.CallOutcomeTarget.Enqueue { store_name, operation_name, args, .. } => {
+            if find_interface_member(file, store_name, operation_name) is .Some(mem) {
+                collect_args_live_reads(lower_call_args(args), mem.params, file, iface_names, mut slots)
+            }
+        },
+        stebe.core.CallOutcomeTarget.RunQuery { store_name, query_name, args } => {
+            if find_interface_member(file, store_name, query_name) is .Some(mem) {
+                collect_args_live_reads(lower_call_args(args), mem.params, file, iface_names, mut slots)
+            }
+        },
         stebe.core.CallOutcomeTarget.Return { value } => {
             if value is .Some(v) {
                 if flow_return_swift_type(m.return_type) is .Some(rt) {
@@ -4047,12 +4553,22 @@ fn collect_machine_live_store_reads(file: FileIr, m: MachineIr) -> Vec<LiveStore
                     collect_args_live_reads(args, find_flow_params(file, child_flow), file, iface_names, mut slots)
                     for arm in return_arms { collect_outcome_live_reads(arm.target, file, m, iface_names, mut slots) }
                 },
-                MachineEffectIr.Call { store_name, operation_name, args, ok_target, err_arms } => {
+                MachineEffectIr.Call { store_name, operation_name, args, ok_target, err_arms, .. } => {
                     if find_interface_member(file, store_name, operation_name) is .Some(mem) {
                         collect_args_live_reads(args, mem.params, file, iface_names, mut slots)
                     }
                     collect_outcome_live_reads(ok_target, file, m, iface_names, mut slots)
                     for arm in err_arms { collect_outcome_live_reads(arm.target, file, m, iface_names, mut slots) }
+                },
+                MachineEffectIr.Enqueue { store_name, operation_name, args, .. } => {
+                    if find_interface_member(file, store_name, operation_name) is .Some(mem) {
+                        collect_args_live_reads(args, mem.params, file, iface_names, mut slots)
+                    }
+                },
+                MachineEffectIr.RunQuery { store_name, query_name, args } => {
+                    if find_interface_member(file, store_name, query_name) is .Some(mem) {
+                        collect_args_live_reads(args, mem.params, file, iface_names, mut slots)
+                    }
                 },
                 MachineEffectIr.Update { store_name, operation_name, args, .. } => {
                     if find_interface_member(file, store_name, operation_name) is .Some(mem) {
@@ -4537,6 +5053,8 @@ fn push_outcome_transition(
         },
         stebe.core.CallOutcomeTarget.Become { target_state } => {
             out.push_str(indent)
+            out.push_str("activeTicket &+= 1\n")
+            out.push_str(indent)
             out.push_str("phase = .")
             out.push_str(swift_ident(target_state))
             out.push_byte(10u8)
@@ -4622,8 +5140,6 @@ fn push_outcome_transition(
             out.push_str(indent)
             out.push_str("activeTicket &+= 1\n")
             out.push_str(indent)
-            out.push_str("isCallInFlight = true\n")
-            out.push_str(indent)
             out.push_str("pendingChainedEffect = .call(ticket: activeTicket, call: .")
             out.push_str(swift_ident(cid))
             if find_interface_member(file, store_name, operation_name) is .Some(mem) {
@@ -4643,6 +5159,68 @@ fn push_outcome_transition(
                     out.push_byte(41u8)
                 }
             }
+            out.push_str(")\n")
+        },
+        stebe.core.CallOutcomeTarget.Enqueue { store_name, operation_name, args, .. } => {
+            let aid = "${outcome_prefix}_enqueue"
+            let lowered_args = lower_call_args(args)
+            out.push_str(indent)
+            out.push_str("pendingChainedEffect = .asyncAction(.")
+            out.push_str(swift_ident(aid))
+            if find_interface_member(file, store_name, operation_name) is .Some(mem) {
+                if mem.params.len() > 0u64 {
+                    out.push_byte(40u8)
+                    let ci: u64 = 0u64
+                    while ci < mem.params.len() {
+                        if ci > 0u64 { out.push_str(", ") }
+                        let mp = mem.params[ci]
+                        out.push_str(swift_ident(mp.name))
+                        out.push_str(": ")
+                        if find_explicit_arg(lowered_args, mp.name, ci) is .Some(ex) {
+                            render_flow_expr_in_machine(ex, file, m, bound_name, live_reads, mut out)
+                        }
+                        ci = ci + 1u64
+                    }
+                    out.push_byte(41u8)
+                }
+            }
+            out.push_str(")\n")
+        },
+        stebe.core.CallOutcomeTarget.RunQuery { store_name, query_name, args } => {
+            let aid = "${outcome_prefix}_query"
+            let lowered_args = lower_call_args(args)
+            out.push_str(indent)
+            out.push_str("pendingChainedEffect = .asyncAction(.")
+            out.push_str(swift_ident(aid))
+            if find_interface_member(file, store_name, query_name) is .Some(mem) {
+                if mem.params.len() > 0u64 {
+                    out.push_byte(40u8)
+                    let ci: u64 = 0u64
+                    while ci < mem.params.len() {
+                        if ci > 0u64 { out.push_str(", ") }
+                        let mp = mem.params[ci]
+                        out.push_str(swift_ident(mp.name))
+                        out.push_str(": ")
+                        if find_explicit_arg(lowered_args, mp.name, ci) is .Some(ex) {
+                            render_flow_expr_in_machine(ex, file, m, bound_name, live_reads, mut out)
+                        }
+                        ci = ci + 1u64
+                    }
+                    out.push_byte(41u8)
+                }
+            }
+            out.push_str(")\n")
+        },
+        stebe.core.CallOutcomeTarget.RetryQueue { .. } => {
+            out.push_str(indent)
+            out.push_str("pendingChainedEffect = .asyncAction(.")
+            out.push_str(swift_ident("${outcome_prefix}_retry"))
+            out.push_str(")\n")
+        },
+        stebe.core.CallOutcomeTarget.DiscardQueue { .. } => {
+            out.push_str(indent)
+            out.push_str("pendingChainedEffect = .asyncAction(.")
+            out.push_str(swift_ident("${outcome_prefix}_discardq"))
             out.push_str(")\n")
         },
     }
@@ -4708,10 +5286,13 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         let modals = machine_modal_specs(m)
         let calls = machine_call_sites(m)
         let updates = machine_update_sites(m)
+        let async_actions = machine_async_action_sites(m)
         let has_push = pushes.len() > 0u64
         let has_modal = modals.len() > 0u64
         let has_calls = calls.len() > 0u64
         let has_updates = updates.len() > 0u64
+        let has_async_actions = async_actions.len() > 0u64
+        let has_chained = has_calls || has_async_actions
         let has_enter = machine_has_enter(m)
         let has_after = machine_has_after(m)
         let has_tabs = !m.tabs.is_empty()
@@ -4884,13 +5465,35 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("    }\n")
         }
 
-        if has_calls || has_updates {
+        if has_async_actions {
+            out.push_str("    public enum PendingAsyncAction: Sendable, Equatable {\n")
+            for act in async_actions {
+                out.push_str("        case ")
+                out.push_str(swift_ident(act.id))
+                if act.kind == AsyncActionKind.Enqueue || act.kind == AsyncActionKind.RunQuery {
+                    if find_interface_member(file, act.store_name, act.operation_name) is .Some(mem) {
+                        if mem.params.len() > 0u64 {
+                            out.push_byte(40u8)
+                            render_param_list(mem.params, mut out)
+                            out.push_byte(41u8)
+                        }
+                    }
+                }
+                out.push_byte(10u8)
+            }
+            out.push_str("    }\n")
+        }
+
+        if has_calls || has_updates || has_async_actions {
             out.push_str("    public enum Effect: Sendable, Equatable {\n")
             if has_calls {
                 out.push_str("        case call(ticket: UInt64, call: PendingCall)\n")
             }
             if has_updates {
                 out.push_str("        case update(PendingUpdate)\n")
+            }
+            if has_async_actions {
+                out.push_str("        case asyncAction(PendingAsyncAction)\n")
             }
             out.push_str("    }\n")
         } else {
@@ -4936,8 +5539,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_byte(10u8)
         }
         out.push_str("    public private(set) var activeTicket: UInt64 = 0\n")
-        out.push_str("    public private(set) var isCallInFlight: Bool = false\n")
-        if has_calls {
+        if has_chained {
             out.push_str("    public private(set) var pendingChainedEffect: Effect? = nil\n")
         }
         out.push_str("    public var pendingTabSwitch: StebeTabSwitchRequest? = nil\n")
@@ -5116,6 +5718,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("        switch phase {\n")
             let call_idx: u64 = 0u64
             let update_idx: u64 = 0u64
+            let act_idx: u64 = 0u64
             for st in m.states {
                 out.push_str("        case .")
                 out.push_str(swift_ident(st.name))
@@ -5156,7 +5759,6 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                             },
                             MachineEffectIr.Become { target } => {
                                 out.push_str("                activeTicket &+= 1\n")
-                                out.push_str("                isCallInFlight = false\n")
                                 out.push_str("                phase = .")
                                 out.push_str(swift_ident(target))
                                 out.push_str("\n                return nil\n")
@@ -5184,7 +5786,6 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                             },
                             MachineEffectIr.Pop => {
                                 out.push_str("                activeTicket &+= 1\n")
-                                out.push_str("                isCallInFlight = false\n")
                                 if has_push {
                                     out.push_str("                if !navigationPath.isEmpty { navigationPath.removeLast() }\n")
                                 }
@@ -5192,7 +5793,6 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                             },
                             MachineEffectIr.ResetToRoot => {
                                 out.push_str("                activeTicket &+= 1\n")
-                                out.push_str("                isCallInFlight = false\n")
                                 if has_push {
                                     out.push_str("                navigationPath.removeAll()\n")
                                 }
@@ -5221,7 +5821,6 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                             },
                             MachineEffectIr.Return { value } => {
                                 out.push_str("                activeTicket &+= 1\n")
-                                out.push_str("                isCallInFlight = false\n")
                                 if value is .Some(v) && self_ret_ty.is_some() {
                                     out.push_str("                returnValue = ")
                                     render_flow_expr_in_machine(v, file, m, tr.payload_binding, live_reads, mut out)
@@ -5255,11 +5854,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                             MachineEffectIr.Call { store_name, operation_name, args, .. } => {
                                 let cid = "call_${st.name}_${tr.event}_${call_idx}"
                                 call_idx = call_idx + 1u64
-                                if tr.is_user_controlled {
-                                    out.push_str("                guard !isCallInFlight else { return nil }\n")
-                                }
                                 out.push_str("                activeTicket &+= 1\n")
-                                out.push_str("                isCallInFlight = true\n")
                                 out.push_str("                return .call(ticket: activeTicket, call: .")
                                 out.push_str(swift_ident(cid))
                                 if find_interface_member(file, store_name, operation_name) is .Some(mem) {
@@ -5281,12 +5876,66 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                 }
                                 out.push_str(")\n")
                             },
+                            MachineEffectIr.Enqueue { store_name, operation_name, args, .. } => {
+                                let aid = "act_${st.name}_${tr.event}_${act_idx}"
+                                act_idx = act_idx + 1u64
+                                out.push_str("                return .asyncAction(.")
+                                out.push_str(swift_ident(aid))
+                                if find_interface_member(file, store_name, operation_name) is .Some(mem) {
+                                    if mem.params.len() > 0u64 {
+                                        out.push_byte(40u8)
+                                        let ci: u64 = 0u64
+                                        while ci < mem.params.len() {
+                                            if ci > 0u64 { out.push_str(", ") }
+                                            let mp = mem.params[ci]
+                                            out.push_str(swift_ident(mp.name))
+                                            out.push_str(": ")
+                                            if find_explicit_arg(args, mp.name, ci) is .Some(ex) {
+                                                render_flow_expr_in_machine(ex, file, m, tr.payload_binding, live_reads, mut out)
+                                            }
+                                            ci = ci + 1u64
+                                        }
+                                        out.push_byte(41u8)
+                                    }
+                                }
+                                out.push_str(")\n")
+                            },
+                            MachineEffectIr.RunQuery { store_name, query_name, args } => {
+                                let aid = "act_${st.name}_${tr.event}_${act_idx}"
+                                act_idx = act_idx + 1u64
+                                out.push_str("                return .asyncAction(.")
+                                out.push_str(swift_ident(aid))
+                                if find_interface_member(file, store_name, query_name) is .Some(mem) {
+                                    if mem.params.len() > 0u64 {
+                                        out.push_byte(40u8)
+                                        let ci: u64 = 0u64
+                                        while ci < mem.params.len() {
+                                            if ci > 0u64 { out.push_str(", ") }
+                                            let mp = mem.params[ci]
+                                            out.push_str(swift_ident(mp.name))
+                                            out.push_str(": ")
+                                            if find_explicit_arg(args, mp.name, ci) is .Some(ex) {
+                                                render_flow_expr_in_machine(ex, file, m, tr.payload_binding, live_reads, mut out)
+                                            }
+                                            ci = ci + 1u64
+                                        }
+                                        out.push_byte(41u8)
+                                    }
+                                }
+                                out.push_str(")\n")
+                            },
+                            MachineEffectIr.RetryQueue { .. } | MachineEffectIr.DiscardQueue { .. } => {
+                                let aid = "act_${st.name}_${tr.event}_${act_idx}"
+                                act_idx = act_idx + 1u64
+                                out.push_str("                return .asyncAction(.")
+                                out.push_str(swift_ident(aid))
+                                out.push_str(")\n")
+                            },
                             MachineEffectIr.Notify { .. } => {
                                 out.push_str("                return nil\n")
                             },
                             MachineEffectIr.DiscardDraft { draft_name, next_state, return_value } => {
                                 out.push_str("                activeTicket &+= 1\n")
-                                out.push_str("                isCallInFlight = false\n")
                                 for loc in m.locals {
                                     if loc.name == draft_name {
                                         out.push_str("                self.")
@@ -5358,7 +6007,6 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str(swift_ident(st.name))
                     out.push_str(":\n")
                     out.push_str("            activeTicket &+= 1\n")
-                    out.push_str("            isCallInFlight = false\n")
                     out.push_str("            phase = .")
                     out.push_str(swift_ident(atgt))
                     out.push_byte(10u8)
@@ -5367,18 +6015,19 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("        default:\n            break\n        }\n    }\n")
         }
 
-        if has_calls {
+        if has_chained {
             out.push_str("    public mutating func takeChainedEffect() -> Effect? {\n")
             out.push_str("        let eff = pendingChainedEffect\n")
             out.push_str("        pendingChainedEffect = nil\n")
             out.push_str("        return eff\n    }\n")
+        }
+        if has_calls {
             if has_live {
                 out.push_str("    @discardableResult\n    public mutating func completeCall(ticket: UInt64, outcome: CallOutcome, live: LiveStoreReads) -> Bool {\n")
             } else {
                 out.push_str("    @discardableResult\n    public mutating func completeCall(ticket: UInt64, outcome: CallOutcome) -> Bool {\n")
             }
             out.push_str("        guard !didReturn, ticket == activeTicket else { return false }\n")
-            out.push_str("        isCallInFlight = false\n")
             out.push_str("        switch outcome {\n")
             for cs in calls {
                 out.push_str("        case .")
@@ -5444,6 +6093,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("    public let skipOnEnter: Bool\n")
         out.push_str("    private var didNotifyReturn: Bool = false\n")
         out.push_str("    private var activeTask: Task<Void, Never>? = nil\n")
+        out.push_str("    private var activeTaskId: UInt64 = 0\n")
+        out.push_str("    private var lastEnteredTicket: UInt64? = nil\n")
+        out.push_str("    public var hasActiveTask: Bool { activeTask != nil }\n")
 
         out.push_str("    public init(")
         let rfirst = true
@@ -5644,7 +6296,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str(" = false\n")
                     out.push_str("        if let childRt = activeAlertRuntime_")
                     out.push_str(swift_ident(amd.child_flow))
-                    out.push_str(", !childRt.machine.isCallInFlight {\n")
+                    out.push_str(", !childRt.hasActiveTask {\n")
                     out.push_str("            dismissModal()\n")
                     out.push_str("        }\n    }\n")
                 }
@@ -5652,6 +6304,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("    public func dismissModal(epoch: UInt64? = nil, result: ")
             out.push_str(swift_ident("${m.name}Machine"))
             out.push_str(".ModalReturn? = nil) {\n")
+            if has_enter {
+                out.push_str("        let prevPhase = machine.phase\n")
+            }
             if has_live {
                 out.push_str("        machine.dismissModal(epoch: epoch, result: result, live: snapshotLiveStoreReads())\n")
             } else {
@@ -5660,12 +6315,34 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
             }
-            if has_calls {
-                out.push_str("        if case let .call(ticket, pendingCall) = machine.takeChainedEffect() {\n")
+            if has_chained {
+                out.push_str("        if let chained = machine.takeChainedEffect() {\n")
+                if has_calls {
+                    out.push_str("            if case let .call(ticket, pendingCall) = chained {\n")
+                    out.push_str("                activeTask?.cancel()\n")
+                    out.push_str("                activeTaskId &+= 1\n")
+                    out.push_str("                let myTaskId = activeTaskId\n")
+                    out.push_str("                activeTask = Task { @MainActor [weak self] in\n")
+                    out.push_str("                    guard let self else { return }\n")
+                    out.push_str("                    defer { if self.activeTaskId == myTaskId { self.activeTask = nil } }\n")
+                    out.push_str("                    await self.executeCall(ticket: ticket, call: pendingCall)\n")
+                    out.push_str("                }\n            }\n")
+                }
+                if has_async_actions {
+                    out.push_str("            if case let .asyncAction(act) = chained {\n")
+                    out.push_str("                self.executeAsyncAction(act)\n            }\n")
+                }
+                out.push_str("        }\n")
+            }
+            if has_enter {
+                out.push_str("        if machine.phase != prevPhase && !skipOnEnter && !machine.didReturn {\n")
                 out.push_str("            activeTask?.cancel()\n")
+                out.push_str("            activeTaskId &+= 1\n")
+                out.push_str("            let myTaskId = activeTaskId\n")
                 out.push_str("            activeTask = Task { @MainActor [weak self] in\n")
                 out.push_str("                guard let self else { return }\n")
-                out.push_str("                await self.executeCall(ticket: ticket, call: pendingCall)\n")
+                out.push_str("                defer { if self.activeTaskId == myTaskId { self.activeTask = nil } }\n")
+                out.push_str("                await self.runOnEnter()\n")
                 out.push_str("            }\n        }\n")
             }
             out.push_str("        notifyReturnIfNeeded()\n    }\n")
@@ -5770,62 +6447,78 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("    public func dispatch(_ event: ")
         out.push_str(swift_ident("${m.name}Machine"))
         out.push_str(".Event) {\n")
-        if has_calls || has_updates {
-            out.push_str("        let prevTicket = machine.activeTicket\n")
-            if has_live {
-                out.push_str("        let effect = machine.send(event, live: snapshotLiveStoreReads())\n")
-            } else {
-                out.push_str("        let effect = machine.send(event)\n")
-            }
-            if !alert_or_dialog_modals.is_empty() {
-                out.push_str("        syncActiveAlertRuntimes()\n")
-            }
-            out.push_str("        notifyReturnIfNeeded()\n")
-            if has_calls {
-                out.push_str("        if case let .call(ticket, pendingCall) = effect {\n")
-                out.push_str("            activeTask?.cancel()\n")
-                out.push_str("            activeTask = Task { @MainActor [weak self] in\n")
-                out.push_str("                guard let self else { return }\n")
-                out.push_str("                await self.executeCall(ticket: ticket, call: pendingCall)\n")
-                out.push_str("            }\n        } else if machine.activeTicket != prevTicket {\n")
-                out.push_str("            activeTask?.cancel()\n")
-                out.push_str("            activeTask = nil\n        }\n")
-            }
-            if has_updates {
-                out.push_str("        if case let .update(pendingUpdate) = effect {\n")
-                out.push_str("            self.executeUpdate(pendingUpdate)\n")
-                out.push_str("        }\n")
-            }
-        } else {
-            if has_live {
-                out.push_str("        _ = machine.send(event, live: snapshotLiveStoreReads())\n")
-            } else {
-                out.push_str("        _ = machine.send(event)\n")
-            }
-            if !alert_or_dialog_modals.is_empty() {
-                out.push_str("        syncActiveAlertRuntimes()\n")
-            }
-            out.push_str("        notifyReturnIfNeeded()\n")
+        out.push_str("        let prevTicket = machine.activeTicket\n")
+        if has_enter {
+            out.push_str("        let prevPhase = machine.phase\n")
         }
+        let uses_effect = has_async_actions || has_updates || has_calls
+        let effect_lhs = if uses_effect { "let effect = " } else { "_ = " }
+        if has_live {
+            out.push_str("        ${effect_lhs}machine.send(event, live: snapshotLiveStoreReads())\n")
+        } else {
+            out.push_str("        ${effect_lhs}machine.send(event)\n")
+        }
+        if !alert_or_dialog_modals.is_empty() {
+            out.push_str("        syncActiveAlertRuntimes()\n")
+        }
+        out.push_str("        notifyReturnIfNeeded()\n")
+        if has_async_actions {
+            out.push_str("        if case let .asyncAction(act) = effect {\n")
+            out.push_str("            self.executeAsyncAction(act)\n")
+            out.push_str("            return\n        }\n")
+        }
+        if has_updates {
+            out.push_str("        if case let .update(pendingUpdate) = effect {\n")
+            out.push_str("            self.executeUpdate(pendingUpdate)\n")
+            out.push_str("            return\n        }\n")
+        }
+        if has_calls {
+            out.push_str("        if case let .call(ticket, pendingCall) = effect {\n")
+            out.push_str("            activeTask?.cancel()\n")
+            out.push_str("            activeTaskId &+= 1\n")
+            out.push_str("            let myTaskId = activeTaskId\n")
+            out.push_str("            activeTask = Task { @MainActor [weak self] in\n")
+            out.push_str("                guard let self else { return }\n")
+            out.push_str("                defer { if self.activeTaskId == myTaskId { self.activeTask = nil } }\n")
+            out.push_str("                await self.executeCall(ticket: ticket, call: pendingCall)\n")
+            out.push_str("            }\n            return\n        }\n")
+        }
+        if has_enter {
+            out.push_str("        if machine.phase != prevPhase && !skipOnEnter && !machine.didReturn {\n")
+            out.push_str("            activeTask?.cancel()\n")
+            out.push_str("            activeTaskId &+= 1\n")
+            out.push_str("            let myTaskId = activeTaskId\n")
+            out.push_str("            activeTask = Task { @MainActor [weak self] in\n")
+            out.push_str("                guard let self else { return }\n")
+            out.push_str("                defer { if self.activeTaskId == myTaskId { self.activeTask = nil } }\n")
+            out.push_str("                await self.runOnEnter()\n")
+            out.push_str("            }\n            return\n        }\n")
+        }
+        out.push_str("        if machine.activeTicket != prevTicket {\n")
+        out.push_str("            activeTask?.cancel()\n")
+        out.push_str("            activeTask = nil\n        }\n")
         out.push_str("    }\n")
 
         out.push_str("    public func runOnEnter() async {\n")
-        if has_enter && has_calls {
+        if has_enter {
+            out.push_str("        guard !skipOnEnter, !machine.didReturn, lastEnteredTicket != machine.activeTicket else { return }\n")
+            out.push_str("        lastEnteredTicket = machine.activeTicket\n")
+            let enter_lhs = if has_calls || has_async_actions { "let enterEffect = " } else { "_ = " }
             if has_live {
-                out.push_str("        if case let .call(ticket, pendingCall) = machine.send(.enter, live: snapshotLiveStoreReads()) {\n")
+                out.push_str("        ${enter_lhs}machine.send(.enter, live: snapshotLiveStoreReads())\n")
             } else {
-                out.push_str("        if case let .call(ticket, pendingCall) = machine.send(.enter) {\n")
+                out.push_str("        ${enter_lhs}machine.send(.enter)\n")
             }
-            out.push_str("            await executeCall(ticket: ticket, call: pendingCall)\n")
-            out.push_str("        }\n")
-            if !alert_or_dialog_modals.is_empty() {
-                out.push_str("        syncActiveAlertRuntimes()\n")
+            if has_calls {
+                out.push_str("        if case let .call(ticket, pendingCall) = enterEffect {\n")
+                out.push_str("            lastEnteredTicket = ticket\n")
+                out.push_str("            await executeCall(ticket: ticket, call: pendingCall)\n")
+                out.push_str("        }\n")
             }
-        } else if has_enter {
-            if has_live {
-                out.push_str("        _ = machine.send(.enter, live: snapshotLiveStoreReads())\n")
-            } else {
-                out.push_str("        _ = machine.send(.enter)\n")
+            if has_async_actions {
+                out.push_str("        if case let .asyncAction(act) = enterEffect {\n")
+                out.push_str("            executeAsyncAction(act)\n")
+                out.push_str("        }\n")
             }
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
@@ -5841,6 +6534,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("    public func executeCall(ticket: UInt64, call: ")
             out.push_str(swift_ident("${m.name}Machine"))
             out.push_str(".PendingCall) async {\n")
+            out.push_str("        let prevPhase = machine.phase\n")
             out.push_str("        switch call {\n")
             for cs in calls {
                 let mem_opt = find_interface_member(file, cs.store_name, cs.operation_name)
@@ -5862,32 +6556,55 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str(":\n")
                 let has_throws = if mem_opt is .Some(mem) { mem.failure_type_name.is_some() } else { false }
                 let has_ret = if mem_opt is .Some(mem) { mem.return_type.is_some() } else { false }
-                if has_throws {
-                    out.push_str("            do {\n                ")
-                    if has_ret { out.push_str("_ = ") }
-                    out.push_str("try await ")
-                } else {
-                    out.push_str("            ")
-                    if has_ret { out.push_str("_ = ") }
-                    out.push_str("await ")
-                }
-                out.push_str(lower_camel(cs.store_name))
-                out.push_byte(46u8)
-                out.push_str(swift_ident(cs.operation_name))
-                out.push_byte(40u8)
+                let call_expr = std.bytes.Bytes.new()
+                if has_ret { call_expr.push_str("_ = ") }
+                if has_throws { call_expr.push_str("try await ") } else { call_expr.push_str("await ") }
+                call_expr.push_str("self.")
+                call_expr.push_str(lower_camel(cs.store_name))
+                call_expr.push_byte(46u8)
+                call_expr.push_str(swift_ident(cs.operation_name))
+                call_expr.push_byte(40u8)
                 if mem_opt is .Some(mem) {
                     let ci: u64 = 0u64
                     while ci < mem.params.len() {
-                        if ci > 0u64 { out.push_str(", ") }
+                        if ci > 0u64 { call_expr.push_str(", ") }
                         let mp = mem.params[ci]
-                        out.push_str(swift_ident(mp.name))
-                        out.push_str(": ")
-                        out.push_str(swift_ident(mp.name))
+                        call_expr.push_str(swift_ident(mp.name))
+                        call_expr.push_str(": ")
+                        call_expr.push_str(swift_ident(mp.name))
                         ci = ci + 1u64
                     }
                 }
-                out.push_str(")\n")
+                call_expr.push_byte(41u8)
+                let call_str = call_expr.to_str() ?? ""
+
                 if has_throws {
+                    let ft_opt: Option<str> = if mem_opt is .Some(mem) { mem.failure_type_name.clone() } else { .None }
+                    if ft_opt is .Some(ft) {
+                        out.push_str("            do throws(")
+                        out.push_str(swift_ident(ft))
+                        out.push_str(") {\n                ")
+                    } else {
+                        out.push_str("            do {\n                ")
+                    }
+                    if cs.serial_group is .Some(sg) {
+                        out.push_str("try await self.")
+                        out.push_str(lower_camel(cs.store_name))
+                        out.push_byte(46u8)
+                        out.push_str(swift_ident("${sg}Queue"))
+                        if ft_opt is .Some(ft) {
+                            out.push_str(".runSerialized(")
+                            out.push_str(swift_ident(ft))
+                            out.push_str(".self) { ")
+                        } else {
+                            out.push_str(".runSerialized { ")
+                        }
+                        out.push_str(call_str)
+                        out.push_str(" }\n")
+                    } else {
+                        out.push_str(call_str)
+                        out.push_byte(10u8)
+                    }
                     out.push_str("                machine.completeCall(ticket: ticket, outcome: .")
                     out.push_str(swift_ident("${cs.id}_ok"))
                     if has_live { out.push_str(", live: snapshotLiveStoreReads()") }
@@ -5904,6 +6621,19 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     }
                     out.push_str("                }\n            }\n")
                 } else {
+                    out.push_str("            ")
+                    if cs.serial_group is .Some(sg) {
+                        out.push_str("await self.")
+                        out.push_str(lower_camel(cs.store_name))
+                        out.push_byte(46u8)
+                        out.push_str(swift_ident("${sg}Queue"))
+                        out.push_str(".runSerializedInfallible { ")
+                        out.push_str(call_str)
+                        out.push_str(" }\n")
+                    } else {
+                        out.push_str(call_str)
+                        out.push_byte(10u8)
+                    }
                     out.push_str("            machine.completeCall(ticket: ticket, outcome: .")
                     out.push_str(swift_ident("${cs.id}_ok"))
                     if has_live { out.push_str(", live: snapshotLiveStoreReads()") }
@@ -5914,15 +6644,120 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
             }
-            out.push_str("        if case let .call(nextTicket, nextCall) = machine.takeChainedEffect() {\n")
-            out.push_str("            await executeCall(ticket: nextTicket, call: nextCall)\n")
-            out.push_str("            return\n        }\n")
+            if has_chained {
+                out.push_str("        if let nextEff = machine.takeChainedEffect() {\n")
+                out.push_str("            if case let .call(nextTicket, nextCall) = nextEff {\n")
+                out.push_str("                await executeCall(ticket: nextTicket, call: nextCall)\n")
+                out.push_str("                return\n            }\n")
+                if has_async_actions {
+                    out.push_str("            if case let .asyncAction(act) = nextEff {\n")
+                    out.push_str("                executeAsyncAction(act)\n            }\n")
+                }
+                out.push_str("        }\n")
+            }
             out.push_str("        if machine.didReturn {\n")
             out.push_str("            notifyReturnIfNeeded()\n")
             out.push_str("        } else {\n")
             out.push_str("            onPhaseChange?()\n")
+            if has_enter {
+                out.push_str("            if machine.phase != prevPhase && !skipOnEnter {\n")
+                out.push_str("                await runOnEnter()\n")
+                out.push_str("            }\n")
+            }
             out.push_str("        }\n")
             out.push_str("    }\n")
+        }
+        if has_async_actions {
+            out.push_str("    public func executeAsyncAction(_ action: ")
+            out.push_str(swift_ident("${m.name}Machine"))
+            out.push_str(".PendingAsyncAction) {\n")
+            out.push_str("        switch action {\n")
+            for act in async_actions {
+                let mem_opt = find_interface_member(file, act.store_name, act.operation_name)
+                out.push_str("        case .")
+                out.push_str(swift_ident(act.id))
+                if act.kind == AsyncActionKind.Enqueue || act.kind == AsyncActionKind.RunQuery {
+                    if mem_opt is .Some(mem) && mem.params.len() > 0u64 {
+                        out.push_byte(40u8)
+                        let ci: u64 = 0u64
+                        while ci < mem.params.len() {
+                            if ci > 0u64 { out.push_str(", ") }
+                            out.push_str("let ")
+                            out.push_str(swift_ident(mem.params[ci].name))
+                            ci = ci + 1u64
+                        }
+                        out.push_byte(41u8)
+                    }
+                }
+                out.push_str(":\n")
+                match act.kind {
+                    AsyncActionKind.Enqueue => {
+                        let has_throws = if mem_opt is .Some(mem) { mem.failure_type_name.is_some() } else { false }
+                        let has_ret = if mem_opt is .Some(mem) { mem.return_type.is_some() } else { false }
+                        out.push_str("            let store = self.")
+                        out.push_str(lower_camel(act.store_name))
+                        out.push_str("\n            store.")
+                        out.push_str(swift_ident("${act.serial_group}Queue"))
+                        out.push_str(".enqueue {\n                ")
+                        if has_ret { out.push_str("_ = ") }
+                        if has_throws { out.push_str("try await ") } else { out.push_str("await ") }
+                        out.push_str("store.")
+                        out.push_str(swift_ident(act.operation_name))
+                        out.push_byte(40u8)
+                        if mem_opt is .Some(mem) {
+                            let ci: u64 = 0u64
+                            while ci < mem.params.len() {
+                                if ci > 0u64 { out.push_str(", ") }
+                                let mp = mem.params[ci]
+                                out.push_str(swift_ident(mp.name))
+                                out.push_str(": ")
+                                out.push_str(swift_ident(mp.name))
+                                ci = ci + 1u64
+                            }
+                        }
+                        out.push_str(")\n            }\n")
+                    },
+                    AsyncActionKind.RunQuery => {
+                        let has_throws = if mem_opt is .Some(mem) { mem.failure_type_name.is_some() } else { false }
+                        out.push_str("            let store = self.")
+                        out.push_str(lower_camel(act.store_name))
+                        out.push_str("\n            store.")
+                        out.push_str(swift_ident(act.operation_name))
+                        out.push_str(".run {\n                ")
+                        if has_throws { out.push_str("try await ") } else { out.push_str("await ") }
+                        out.push_str("store.fetch")
+                        out.push_str(cap_first(act.operation_name))
+                        out.push_byte(40u8)
+                        if mem_opt is .Some(mem) {
+                            let ci: u64 = 0u64
+                            while ci < mem.params.len() {
+                                if ci > 0u64 { out.push_str(", ") }
+                                let mp = mem.params[ci]
+                                out.push_str(swift_ident(mp.name))
+                                out.push_str(": ")
+                                out.push_str(swift_ident(mp.name))
+                                ci = ci + 1u64
+                            }
+                        }
+                        out.push_str(")\n            }\n")
+                    },
+                    AsyncActionKind.RetryQueue => {
+                        out.push_str("            self.")
+                        out.push_str(lower_camel(act.store_name))
+                        out.push_byte(46u8)
+                        out.push_str(swift_ident("${act.serial_group}Queue"))
+                        out.push_str(".retryFailed()\n")
+                    },
+                    AsyncActionKind.DiscardQueue => {
+                        out.push_str("            self.")
+                        out.push_str(lower_camel(act.store_name))
+                        out.push_byte(46u8)
+                        out.push_str(swift_ident("${act.serial_group}Queue"))
+                        out.push_str(".discardFailed()\n")
+                    },
+                }
+            }
+            out.push_str("        }\n    }\n")
         }
         if has_updates {
             out.push_str("    public func executeUpdate(_ update: ")
@@ -6512,7 +7347,8 @@ fn render_modal_modifier(
 fn swift_file_header(mut out: std.bytes.Bytes) {
     out.push_str("// Generated by Stebe compiler (SwiftUI + Foundation state machine).\n")
     out.push_str("import SwiftUI\nimport Foundation\nimport Observation\n")
-    out.push_str("#if canImport(UIKit)\nimport UIKit\n#endif\n\n")
+    out.push_str("#if canImport(UIKit)\nimport UIKit\n#endif\n")
+    out.push_str("#if STEBE_EXPORT_HOST\nimport StebeLayerExporterCore\n#endif\n\n")
 }
 
 fn module_has_shared_decls(file: FileIr) -> bool {
@@ -6927,7 +7763,7 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     out.push_str("        }\n")
     out.push_str("    }\n")
     out.push_str("}\n\n")
-    out.push_str("@main\nstruct StebeStoryboardHostEntry {\n")
+    out.push_str("#if !STEBE_PREVIEW_DYLIB\n@main\n#endif\nstruct StebeStoryboardHostEntry {\n")
     out.push_str("    private static func resolvedAppearances() -> [RenderAppearanceMode] {\n")
     out.push_str("        if let raw = ProcessInfo.processInfo.environment[\"STEBE_STORYBOARD_APPEARANCES\"], !raw.isEmpty {\n")
     out.push_str("            let parsed = raw.split(separator: \",\").compactMap { RenderAppearanceMode(rawValue: $$0.trimmingCharacters(in: .whitespaces).lowercased()) }\n")
@@ -7267,15 +8103,28 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     }
     out.push_str("        return jobs\n")
     out.push_str("    }\n\n")
-    out.push_str("    static func main() {\n")
+    out.push_str("    static func registerHooks() {\n")
     out.push_str("        StebeExporterJobRegistry.catalogReloadHook = { copyPath, tokenPath in\n")
     out.push_str("            Self.reloadCatalogs(copyPath: copyPath, tokenPath: tokenPath)\n")
     out.push_str("        }\n")
+    out.push_str("        StebeExporterJobRegistry.renderJobsProvider = nil\n")
+    out.push_str("        StebeExporterJobRegistry.asyncRenderJobsProvider = {\n")
+    out.push_str("            await Self.buildJobs()\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n\n")
+    out.push_str("    static func main() {\n")
+    out.push_str("        Self.registerHooks()\n")
     out.push_str("        StebeExporterLauncher.runHeadlessExportAsync {\n")
     out.push_str("            await Self.buildJobs()\n")
     out.push_str("        }\n")
     out.push_str("    }\n")
     out.push_str("}\n")
+    out.push_str("#if STEBE_PREVIEW_DYLIB\n")
+    out.push_str("@_cdecl(\"stebe_register_preview_app\")\n")
+    out.push_str("public func stebeRegisterPreviewApp() {\n")
+    out.push_str("    StebeStoryboardHostEntry.registerHooks()\n")
+    out.push_str("}\n")
+    out.push_str("#endif\n")
     out.push_str("#endif\n")
     out.to_str() ?? ""
 }
@@ -7307,6 +8156,13 @@ pub fn emit_verified_program(
     let hole_count: u64 = 0u64
     let copy_decks_map = Map.new<str, Map<str, str>>()
     let design_systems_map = Map.new<str, Map<str, DesignTokenSpecJson>>()
+    let palettes_map = Map.new<str, Map<str, PaletteCaseCatalogJson>>()
+    let view_styles_map = Map.new<str, ViewStyleCatalogJson>()
+    let token_owner_map = Map.new<str, str>()
+    for pair in all_token_owners {
+        let (tname, dsname) = pair
+        token_owner_map.insert(tname.clone(), dsname.clone())
+    }
 
     let loc_table: Option<SourceLocTable> = .Some(SourceLocTable {
         spans: program.spans.clone(),
@@ -7372,6 +8228,8 @@ pub fn emit_verified_program(
                             design: "",
                             weight: "",
                             width: "",
+                            motion_primary: "",
+                            motion_reduced: "",
                         })
                     },
                     stebe.core.TokenCategory.Space | stebe.core.TokenCategory.Radius
@@ -7386,6 +8244,8 @@ pub fn emit_verified_program(
                             design: "",
                             weight: "",
                             width: "",
+                            motion_primary: "",
+                            motion_reduced: "",
                         })
                     },
                     stebe.core.TokenCategory.Icon => {
@@ -7399,6 +8259,8 @@ pub fn emit_verified_program(
                             design: "",
                             weight: "",
                             width: "",
+                            motion_primary: "",
+                            motion_reduced: "",
                         })
                     },
                     stebe.core.TokenCategory.TypeStyle => {
@@ -7415,16 +8277,59 @@ pub fn emit_verified_program(
                             design: fd_str,
                             weight: fw_str,
                             width: fwd_str,
+                            motion_primary: "",
+                            motion_reduced: "",
                         })
                     },
-                    stebe.core.TokenCategory.Motion => {},
+                    stebe.core.TokenCategory.Motion => {
+                        tok_map.insert(t.name.clone(), DesignTokenSpecJson {
+                            token_kind: DesignTokenCatalogKind.Motion,
+                            light: "",
+                            dark: "",
+                            value: 0i64,
+                            text: "",
+                            style: "",
+                            design: "",
+                            weight: "",
+                            width: "",
+                            motion_primary: t.primary_value.clone(),
+                            motion_reduced: if t.reduced_motion is .Some(rm) { rm.clone() } else { "instant" },
+                        })
+                    },
                 }
             }
             design_systems_map.insert(ds.name.clone(), tok_map)
         }
+        for pal in m.palettes {
+            let case_map = Map.new<str, PaletteCaseCatalogJson>()
+            for c in pal.cases {
+                case_map.insert(c.case_name.clone(), PaletteCaseCatalogJson {
+                    fill_light: hex_triplet(c.fill_light),
+                    fill_dark: hex_triplet(c.fill_dark),
+                    ink_light: hex_triplet(c.ink_light),
+                    ink_dark: hex_triplet(c.ink_dark),
+                    label: c.label.clone(),
+                })
+            }
+            palettes_map.insert(pal.enum_name.clone(), case_map)
+        }
+        for vs in m.view_styles {
+            let t_tok = if vs.type_token is .Some(tk) { if token_owner_map.lookup(tk) is .Some(ds_name) { "${ds_name}.${tk}" } else { "" } } else { "" }
+            let c_tok = if vs.color_token is .Some(tk) { if token_owner_map.lookup(tk) is .Some(ds_name) { "${ds_name}.${tk}" } else { "" } } else { "" }
+            let f_tok = if vs.fill_token is .Some(tk) { if token_owner_map.lookup(tk) is .Some(ds_name) { "${ds_name}.${tk}" } else { "" } } else { "" }
+            let r_tok = if vs.radius_token is .Some(tk) { if token_owner_map.lookup(tk) is .Some(ds_name) { "${ds_name}.${tk}" } else { "" } } else { "" }
+            let m_tok = if vs.min_hit_token is .Some(tk) { if token_owner_map.lookup(tk) is .Some(ds_name) { "${ds_name}.${tk}" } else { "" } } else { "" }
+            view_styles_map.insert(vs.name.clone(), ViewStyleCatalogJson {
+                type_token: t_tok,
+                color_token: c_tok,
+                fill_token: f_tok,
+                radius_token: r_tok,
+                min_hit_token: m_tok,
+            })
+        }
     }
     let copy_catalog_json = "${std.json.encode(CopyCatalogDocumentJson { schema_version: 1u64, decks: copy_decks_map })}\n"
-    let design_tokens_json = "${std.json.encode(DesignTokensDocumentJson { schema_version: 1u64, systems: design_systems_map })}\n"
+    let design_tokens_json = "${std.json.encode(DesignTokensDocumentJson { schema_version: 2u64, systems: design_systems_map, palettes: palettes_map, view_styles: view_styles_map })}\n"
 
     files.push(EmittedSwiftFile { file_name: "StebeRuntime.swift", contents: render_runtime_support_file() })
 

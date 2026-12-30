@@ -65,6 +65,10 @@ pub enum DiagnosticCode {
     NavigationCycle
     DraftNotDischarged
     GuaranteeViolated
+    ImplicitAsyncOverlap
+    UnownedQueueFailure
+    InvalidSerialGroupRef
+    InvalidReadonlyQueryRef
     // Interfaces, worlds, and schemas
     MissingPreviewWorld
     LiveWorldUsesPreviewProvider
@@ -146,6 +150,10 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.NavigationCycle,
         DiagnosticCode.DraftNotDischarged,
         DiagnosticCode.GuaranteeViolated,
+        DiagnosticCode.ImplicitAsyncOverlap,
+        DiagnosticCode.UnownedQueueFailure,
+        DiagnosticCode.InvalidSerialGroupRef,
+        DiagnosticCode.InvalidReadonlyQueryRef,
         DiagnosticCode.MissingPreviewWorld,
         DiagnosticCode.LiveWorldUsesPreviewProvider,
         DiagnosticCode.MissingCapabilityProvider,
@@ -415,6 +423,26 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             code: code, id: "E_GUARANTEE_VIOLATED", severity: Severity.Error,
             summary: "Declared `guarantee` (`offers`, `shows`, `preserves`, `enters`) failed in a reachable context.",
             default_fix: "Expose the required control/fact in every matching context or update the guarantee.",
+        },
+        DiagnosticCode.ImplicitAsyncOverlap => DiagnosticMeta {
+            code: code, id: "E_IMPLICIT_ASYNC_OVERLAP", severity: Severity.Error,
+            summary: "Direct user-event `call` on a resting state has implicit overlap behaviour.",
+            default_fix: "Transition to an explicit working state (`become saving;` + `on enter saving -> call ...`), use `enqueue Store.group.op(...)` for ordered writes, or use `query Store.slot(...)` for replaceable reads.",
+        },
+        DiagnosticCode.UnownedQueueFailure => DiagnosticMeta {
+            code: code, id: "E_UNOWNED_QUEUE_FAILURE", severity: Severity.Error,
+            summary: "An enqueued `serial` datastore group can fail, but no screenflow owns explicit retry and discard recovery.",
+            default_fix: "Add explicit `retry Store.group;` and `discard Store.group;` transitions in a screenflow observing `Store.<group>Queue.hasFailure`.",
+        },
+        DiagnosticCode.InvalidSerialGroupRef => DiagnosticMeta {
+            code: code, id: "E_INVALID_SERIAL_GROUP_REF", severity: Severity.Error,
+            summary: "Reference names an unknown `serial` group or omits/mismatches the serial group declared on the datastore.",
+            default_fix: "Use the declared `Store.<group>.<operation>` path or declare `serial <group> { ... }` on the datastore.",
+        },
+        DiagnosticCode.InvalidReadonlyQueryRef => DiagnosticMeta {
+            code: code, id: "E_INVALID_READONLY_QUERY_REF", severity: Severity.Error,
+            summary: "`query Store.slot(...)` targets an operation not declared `readonly query` on the datastore.",
+            default_fix: "Declare `readonly query <slot>(...) -> <ReturnType> [fails ...];` on the datastore.",
         },
         DiagnosticCode.MissingPreviewWorld => DiagnosticMeta {
             code: code, id: "E_MISSING_PREVIEW_WORLD", severity: Severity.Error,

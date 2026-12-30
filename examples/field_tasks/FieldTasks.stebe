@@ -41,6 +41,8 @@ export copydeck FieldTaskCopy {
     retryAction = "Try Again";
     backToTasks = "All Tasks";
     offlineNotice = "Offline. Saved locally.";
+    savingLabel = "Saving task...";
+    refreshingLabel = "Refreshing tasks...";
     openCount(count: Int) = {
         one: "{count} open task";
         other: "{count} open tasks";
@@ -166,31 +168,45 @@ export struct FieldTaskErrorView: View {
     }
 }
 
+/// Progress view displayed while saving or refreshing field tasks.
+export struct FieldTaskProgressView: View {
+    let message: String
+    var body: some View {
+        VStack(spacing: FieldTaskDesign.m) {
+            ProgressView()
+            Text(message)
+            .viewstyle(TaskRowTitleStyle)
+        }
+        .padding(FieldTaskDesign.m)
+    }
+}
+
 /// Modal editor screenflow owning an affine Draft<FieldTask> discharged on save or discard.
 export screenflow FieldTaskEditorFlow() needs { FieldTaskStore } {
     local draft: Draft<FieldTask>;
     on dirtyDismiss block;
     initial state editing;
+    state saving;
     state saveFailed;
+    on enter saving -> call FieldTaskStore.saveTask(draft) {
+        Ok -> return;
+        Err(.offline) -> become saveFailed;
+        Err(.conflict) -> become saveFailed;
+        Err(.storageFull) -> become saveFailed;
+    };
     at editing {
         show FieldTaskEditorView(draftTitle: $draft.title) {
-            SaveTask -> call FieldTaskStore.saveTask(draft) {
-                Ok -> return;
-                Err(.offline) -> become saveFailed;
-                Err(.conflict) -> become saveFailed;
-                Err(.storageFull) -> become saveFailed;
-            };
+            SaveTask -> become saving;
             DiscardTask -> discard draft, return;
+        }
+    }
+    at saving {
+        show FieldTaskProgressView(message: FieldTaskCopy.savingLabel) {
         }
     }
     at saveFailed {
         show FieldTaskErrorView() {
-            RetryRefresh -> call FieldTaskStore.saveTask(draft) {
-                Ok -> return;
-                Err(.offline) -> stay;
-                Err(.conflict) -> stay;
-                Err(.storageFull) -> stay;
-            };
+            RetryRefresh -> become saving;
             ReturnToList -> discard draft, return;
         }
     }
@@ -209,25 +225,27 @@ export screenflow FieldTaskDetailFlow(taskId: Id<FieldTask>) needs { FieldTaskSt
 /// Root screenflow with explicit initial state, single modal slot, and ATL user-forced recovery.
 export screenflow FieldTasksRootFlow() needs { FieldTaskStore } {
     initial state ready;
+    state refreshing;
     state offlineError;
+    on enter refreshing -> call FieldTaskStore.refresh() {
+        Ok -> become ready;
+        Err(.offline) -> become offlineError;
+        Err(.timeout) -> become offlineError;
+    };
     at ready {
         show FieldTaskListView(tasks: FieldTaskStore.tasks) {
             OpenTask(taskId) -> push FieldTaskDetailFlow(taskId: taskId);
             CreateTask -> present sheet FieldTaskEditorFlow();
-            RefreshTasks -> call FieldTaskStore.refresh() {
-                Ok -> stay;
-                Err(.offline) -> become offlineError;
-                Err(.timeout) -> become offlineError;
-            };
+            RefreshTasks -> become refreshing;
+        }
+    }
+    at refreshing {
+        show FieldTaskProgressView(message: FieldTaskCopy.refreshingLabel) {
         }
     }
     at offlineError {
         show FieldTaskErrorView() {
-            RetryRefresh -> call FieldTaskStore.refresh() {
-                Ok -> become ready;
-                Err(.offline) -> become offlineError;
-                Err(.timeout) -> become offlineError;
-            };
+            RetryRefresh -> become refreshing;
             ReturnToList -> become ready;
         }
     }

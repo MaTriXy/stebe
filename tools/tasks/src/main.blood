@@ -92,7 +92,8 @@ fn collect_swift_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sy
     paths
 }
 
-fn run_swift_e2e(swift_dir: str, test_file: str, out_bin: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+fn run_swift_e2e(app_out_dir: str, test_file: str, out_bin: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let swift_dir = std.path.join(app_out_dir, "swift")
     let args: Vec<str> = [
         "swiftc",
         "-swift-version", "6",
@@ -109,7 +110,14 @@ fn run_swift_e2e(swift_dir: str, test_file: str, out_bin: str) -> bool needs { s
     if !run_step("/usr/bin/xcrun", args)? {
         return false
     }
-    run_step(out_bin, [])?
+    let run_cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut run_cmd, "STEBE_COPY_CATALOG_PATH=${std.path.join(app_out_dir, "copy_catalog.json")}")
+    std.sys.arg(mut run_cmd, "STEBE_TOKEN_CATALOG_PATH=${std.path.join(app_out_dir, "design_tokens.json")}")
+    std.sys.arg(mut run_cmd, out_bin)
+    let out = std.sys.Process.run_status(run_cmd)?
+    if !out.stdout.is_empty() { std.sys.Stdio.write_out(out.stdout)? }
+    if !out.stderr.is_empty() { std.sys.Stdio.eprintln(out.stderr) }
+    out.status is .Code { code: 0u8 }
 }
 
 fn copy_flat_dir(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -179,7 +187,27 @@ fn verify_incremental_soundness(
         std.sys.Stdio.eprintln("error: build after fail+revert left stale broken copy_catalog.json")
         return false
     }
-    std.sys.Stdio.write_out("PASS: incremental build soundness (alerts, --no-render, fail+revert) verified\n")?
+
+    // 4. Palette value edit must update BOTH rendered PNG and signed .app/design_tokens.json via data-only repackage!
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
+    let app_tokens_path = std.path.join(std.path.join(inc_out, "SyncUpsApplication.app"), "design_tokens.json")
+    let before_app_tokens = std.sys.Fs.read_text(app_tokens_path)?
+    let ready_png = std.path.join(renders_dir, "SyncUpsRootFlow.ready__preview__iphone-17-pro__light__default__preview.reference.png")
+    let before_ready_png = std.sys.Fs.read(ready_png)?
+    let palette_edited = edited_design.replace("case poppy fill #C83226 #FF8A7A", "case poppy fill #B82A1F #FF8A7A")
+    std.sys.write_text(design_path, palette_edited)?
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
+    let after_app_tokens = std.sys.Fs.read_text(app_tokens_path)?
+    let after_ready_png = std.sys.Fs.read(ready_png)?
+    if before_app_tokens == after_app_tokens || !after_app_tokens.contains("B82A1F") {
+        std.sys.Stdio.eprintln("error: palette value edit failed to update SyncUpsApplication.app/design_tokens.json")
+        return false
+    }
+    if before_ready_png == after_ready_png {
+        std.sys.Stdio.eprintln("error: palette value edit failed to re-render SyncUpsRootFlow.ready")
+        return false
+    }
+    std.sys.Stdio.write_out("PASS: incremental build soundness (alerts, --no-render, fail+revert, palette data-only .app repackage) verified\n")?
     true
 }
 
@@ -232,11 +260,11 @@ fn run_verify() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
     }
 
     let syncups_e2e = std.r#test.TempDir.join(tmp, "syncups_e2e")?
-    if !run_swift_e2e(std.path.join(app_syncups, "swift"), "examples/syncups/SyncUpsEndToEndTest.swift", syncups_e2e)? {
+    if !run_swift_e2e(app_syncups, "examples/syncups/SyncUpsEndToEndTest.swift", syncups_e2e)? {
         return 1u8
     }
     let reminders_e2e = std.r#test.TempDir.join(tmp, "reminders_e2e")?
-    if !run_swift_e2e(std.path.join(app_reminders, "swift"), "examples/apple_reminders/RemindersEndToEndTest.swift", reminders_e2e)? {
+    if !run_swift_e2e(app_reminders, "examples/apple_reminders/RemindersEndToEndTest.swift", reminders_e2e)? {
         return 1u8
     }
 
@@ -289,6 +317,7 @@ fn run_package(dest: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
         "LiveLayerToHtmlFragmentExporter.swift",
         "StebeComponentBoundsBridge.swift",
         "StebeExporterHarnessMain.swift",
+        "StebeCatalystShellMain.swift",
     ]
     for ef in exporter_files {
         let data = std.sys.Fs.read(std.path.join("swift/StebeLayerExporter", ef))?
