@@ -19,6 +19,7 @@ pub enum AttrKind {
 pub struct PropertyIr {
     pub attr: Option<AttrKind>
     pub is_var: bool
+    pub is_view_builder: bool = false
     pub name: str
     pub type_name: str
     pub default_expr: Option<str>
@@ -42,10 +43,11 @@ pub enum ExprIr {
     NilLit
     KeyPath { segments: Vec<str> }
     Call { callee: Vec<str>, args: Vec<ArgIr> }
+    EmitAction { event: str, args: Vec<ArgIr> }
     Unary { op: stebe.core.UnaryOp, operands: Vec<ExprIr> }
     Binary { op: stebe.core.BinaryOp, operands: Vec<ExprIr> }
     Ternary { parts: Vec<ExprIr> }
-    PostfixCall { base: Vec<ExprIr>, method: str, args: Vec<ArgIr>, raw_closure: Option<str> = .None, optional_chain: bool = false, is_call: bool = true }
+    PostfixCall { base: Vec<ExprIr>, method: str, args: Vec<ArgIr>, raw_closure: Option<str> = .None, gesture_closure: Option<stebe.core.GestureClosure> = .None, optional_chain: bool = false, is_call: bool = true }
     ArrayLit { elements: Vec<ExprIr> }
     Hole { kind: stebe.core.TypedHoleKind, payload: str }
 }
@@ -55,19 +57,13 @@ pub struct ModifierIr {
     pub args: Vec<ArgIr>
     pub has_parens: bool = false
     pub raw_closure: Option<str> = .None
+    pub gesture_closure: Option<stebe.core.GestureClosure> = .None
     pub children: Vec<NodeIr>
 }
 
 pub struct NamedNodeClosureIr {
     pub label: str
     pub children: Vec<NodeIr>
-}
-
-pub struct EventForwardIr {
-    pub child_event: str
-    pub payload_binding: Option<str>
-    pub parent_event: str
-    pub parent_arg: Option<ExprIr>
 }
 
 pub enum NodeIr {
@@ -83,7 +79,6 @@ pub enum NodeIr {
         raw_action_body: Option<str> = .None
         children: Vec<NodeIr>
         extra_closures: Vec<NamedNodeClosureIr> = []
-        event_forwards: Vec<EventForwardIr> = []
         modifiers: Vec<ModifierIr>
     }
     If {
@@ -124,6 +119,7 @@ pub struct ViewLocalStateIr {
 
 pub struct ViewStructIr {
     pub name: str
+    pub type_params: Vec<str> = []
     pub conformance: stebe.core.ViewConformance
     pub doc: Option<str>
     pub source_loc: Option<str> = .None
@@ -145,12 +141,12 @@ pub enum MachineEffectIr {
     Push { child_flow: str, args: Vec<ArgIr> }
     Pop
     ResetToRoot
-    Return { outcome: stebe.core.ReturnOutcome = stebe.core.ReturnOutcome.Implicit }
+    Return { value: Option<ExprIr> = .None }
     Present {
         style: stebe.core.PresentationStyle
         child_flow: str
         args: Vec<ArgIr>
-        ok_outcome: stebe.core.CallOutcomeTarget = stebe.core.CallOutcomeTarget.Stay
+        return_arms: Vec<stebe.core.PresentReturnArm> = []
     }
     Call {
         store_name: str
@@ -160,7 +156,7 @@ pub enum MachineEffectIr {
         err_arms: Vec<CallErrArmIr>
     }
     Notify { child_flow: str }
-    DiscardDraft { draft_name: str, next_state: Option<str>, return_outcome: stebe.core.ReturnOutcome = stebe.core.ReturnOutcome.Cancelled }
+    DiscardDraft { draft_name: str, next_state: Option<str>, return_value: Option<ExprIr> = .None }
     Update {
         target_local: str
         store_name: str
@@ -204,6 +200,8 @@ pub struct MachineIr {
     pub name: str
     pub source_loc: Option<str> = .None
     pub params: Vec<ParamIr> = []
+    pub return_type: Option<str> = .None
+    pub dirty_dismiss: Option<stebe.core.DirtyDismissPolicy> = .None
     pub states: Vec<MachineStateIr>
     pub locals: Vec<MachineLocalIr> = []
     pub tabs: Vec<MachineTabIr> = []
@@ -248,6 +246,11 @@ pub struct FailureIr {
     pub cases: Vec<str> = []
 }
 
+pub struct EnumIr {
+    pub name: str
+    pub cases: Vec<str> = []
+}
+
 pub struct ParamIr {
     pub name: str
     pub type_name: str
@@ -278,6 +281,7 @@ pub struct ViewSignatureIr {
 pub struct FlowParamSignatureIr {
     pub name: str
     pub params: Vec<ParamIr> = []
+    pub return_type: Option<str> = .None
 }
 
 pub struct AlertButtonSpecIr {
@@ -334,6 +338,7 @@ pub struct FileIr {
     pub view_styles: Vec<ViewStyleIr> = []
     pub failures: Vec<FailureIr> = []
     pub extra_failures: Vec<FailureIr> = []
+    pub enums: Vec<EnumIr> = []
     pub data_stores: Vec<InterfaceIr> = []
     pub capabilities: Vec<InterfaceIr> = []
     pub view_signatures: Vec<ViewSignatureIr> = []

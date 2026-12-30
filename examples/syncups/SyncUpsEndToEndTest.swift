@@ -255,8 +255,8 @@ struct SyncUpsEndToEndRunner {
         await wfEndAlert.waitForIdle()
         expect(wfEndAlert.machine.phase == .unsaved, "Expected .unsaved when appendMeeting fails with .writeFailed")
         wfEndAlert.dispatch(.discardRecording)
-        expect(wfEndAlert.machine.didConfirmReturn, "Expected DiscardRecording (`discard draft, return ok`) to set didConfirmReturn == true")
-        expect(wfRec.machine.didReturn, "Expected DiscardRecording confirmation to pop SyncUpsRecordingFlow")
+        expect(wfEndAlert.machine.returnValue == .discarded, "Expected DiscardRecording (`discard draft, return .discarded`) to return typed .discarded")
+        expect(wfRec.machine.didReturn, "Expected .discarded arm to pop SyncUpsRecordingFlow")
         expect(wfDetail.machine.navigationPath.isEmpty, "Expected DiscardRecording to pop back to detail screen")
 
         print("PASS: SyncUps root-driven end-to-end execution verified")

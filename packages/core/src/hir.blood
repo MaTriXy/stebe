@@ -145,6 +145,7 @@ pub struct ParamSpec {
     pub type_name: str
     pub is_binding: bool
     pub is_commit: bool
+    pub is_view_builder: bool = false
     pub span: SpanId
 }
 
@@ -222,6 +223,15 @@ pub struct CopyDeckDecl {
 
 /// Closed typed failure enum returned by datastore or capability operations.
 pub struct FailureDecl {
+    pub name: str
+    pub is_exported: bool
+    pub doc: Option<str>
+    pub cases: Vec<str>
+    pub span: SpanId
+}
+
+/// Closed Stebe enum declaration (ordinary Swift enum for typed flow returns and explicit choices).
+pub struct EnumDecl {
     pub name: str
     pub is_exported: bool
     pub doc: Option<str>
@@ -307,6 +317,21 @@ pub enum BinaryOp {
     Mod
 }
 
+/// One parsed statement inside a gesture closure (zero raw-string emit rewriting).
+pub enum GestureStmt {
+    Emit { event: str, args: Vec<ViewCallArg>, span: SpanId }
+    InvokeAction { name: str, args: Vec<ViewCallArg>, span: SpanId }
+    If { condition: ViewValueExpr, then_stmts: Vec<GestureStmt>, else_stmts: Vec<GestureStmt>, span: SpanId }
+    RawVisual { swift: str, span: SpanId }
+}
+
+/// Parsed typed gesture closure attached to `.onTapGesture`, `.onEnded`, `.updating`, etc.
+pub struct GestureClosure {
+    pub params: Vec<str>
+    pub stmts: Vec<GestureStmt>
+    pub span: SpanId
+}
+
 /// Closed expression AST for view arguments (zero raw unparsed expression strings).
 pub enum ViewValueExpr {
     Ident { name: str, span: SpanId }
@@ -321,10 +346,11 @@ pub enum ViewValueExpr {
     NilLit { span: SpanId }
     KeyPath { segments: Vec<str>, span: SpanId }
     Call { callee: Vec<str>, args: Vec<ViewCallArg>, span: SpanId }
+    EmitAction { event: str, args: Vec<ViewCallArg>, span: SpanId }
     Unary { op: UnaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
     Binary { op: BinaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
     Ternary { parts: Vec<ViewValueExpr>, span: SpanId }
-    PostfixCall { base: Vec<ViewValueExpr>, method: str, args: Vec<ViewCallArg>, raw_closure: Option<str> = .None, optional_chain: bool = false, is_call: bool = true, span: SpanId }
+    PostfixCall { base: Vec<ViewValueExpr>, method: str, args: Vec<ViewCallArg>, raw_closure: Option<str> = .None, gesture_closure: Option<GestureClosure> = .None, optional_chain: bool = false, is_call: bool = true, span: SpanId }
     ArrayLit { elements: Vec<ViewValueExpr>, span: SpanId }
     Hole { hole: TypedHole }
     Unknown { span: SpanId }
@@ -336,6 +362,7 @@ pub struct ViewModifierCall {
     pub args: Vec<ViewCallArg>
     pub has_parens: bool = false
     pub raw_closure: Option<str> = .None
+    pub gesture_closure: Option<GestureClosure> = .None
     pub children: Vec<ViewExpr>
     pub span: SpanId
 }
@@ -344,16 +371,6 @@ pub struct ViewModifierCall {
 pub struct NamedViewClosure {
     pub label: str
     pub children: Vec<ViewExpr>
-    pub span: SpanId
-}
-
-/// One event-forwarding mapping on a reusable child View call:
-/// `ChildView(...) on { ChildEvent[(x)] -> ParentEvent[(expr)]; }`
-pub struct EventForwardDecl {
-    pub child_event: str
-    pub payload_binding: Option<str>
-    pub parent_event: str
-    pub parent_arg: Option<ViewValueExpr>
     pub span: SpanId
 }
 
@@ -370,7 +387,6 @@ pub enum ViewExpr {
         raw_action_body: Option<str> = .None
         children: Vec<ViewExpr>
         extra_closures: Vec<NamedViewClosure> = []
-        event_forwards: Vec<EventForwardDecl> = []
         modifiers: Vec<ViewModifierCall>
         span: SpanId
     }
@@ -438,6 +454,7 @@ pub struct ViewRawMemberDecl {
 pub struct ViewDecl {
     pub id: ViewId
     pub name: str
+    pub type_params: Vec<str> = []
     pub conformance: ViewConformance
     pub is_exported: bool
     pub doc: Option<str>
@@ -464,27 +481,46 @@ pub struct FlowStateDecl {
     pub span: SpanId
 }
 
-/// Closed modal return outcome distinguishing confirmed (`return ok`) from cancelled (`return cancel`).
-@derive(Copy, Eq, Show)
-pub enum ReturnOutcome {
-    Confirmed
-    Cancelled
-    Implicit
+/// Pattern matched against an explicit typed return value from a presented screenflow.
+pub enum PresentReturnPattern {
+    Case { name: str }
+    Some
+    Value
 }
 
-/// Closed outcome target for `call Store.op(...)` Ok and Err arms (zero stringly targets!).
+/// One exhaustive arm matching a presented screenflow's explicit return type (`T?` or closed `enum`).
+pub struct PresentReturnArm {
+    pub pattern: PresentReturnPattern
+    pub binding: Option<str> = .None
+    pub target: CallOutcomeTarget
+    pub span: SpanId
+}
+
+/// Explicit dirty-draft swipe-dismiss policy required on every draft-owning sheet screenflow.
+pub enum DirtyDismissPolicy {
+    Block
+    Discard
+    Confirm {
+        alert_flow: str
+        args: Vec<ViewCallArg>
+        return_arms: Vec<PresentReturnArm>
+        span: SpanId
+    }
+}
+
+/// Closed outcome target for `call Store.op(...)` and `present` return arms (zero stringly targets!).
 pub enum CallOutcomeTarget {
     Stay
     Become { target_state: str }
-    Return { outcome: ReturnOutcome = ReturnOutcome.Implicit }
+    Return { value: Option<ViewValueExpr> = .None }
     Pop
     ResetToRoot
-    DiscardDraft { draft_name: str, next_state: Option<str>, return_outcome: ReturnOutcome = ReturnOutcome.Cancelled }
+    DiscardDraft { draft_name: str, next_state: Option<str>, return_value: Option<ViewValueExpr> = .None }
     Present {
         style: PresentationStyle
         child_flow: str
         args: Vec<ViewCallArg>
-        has_cancel_arm: bool
+        return_arms: Vec<PresentReturnArm> = []
     }
 }
 
@@ -501,13 +537,12 @@ pub enum TransitionEffect {
     Push { child_flow: str, args: Vec<ViewCallArg> }
     Pop
     ResetToRoot
-    Return { outcome: ReturnOutcome = ReturnOutcome.Implicit }
+    Return { value: Option<ViewValueExpr> = .None }
     Present {
         style: PresentationStyle
         child_flow: str
         args: Vec<ViewCallArg>
-        ok_outcome: CallOutcomeTarget = CallOutcomeTarget.Stay
-        has_cancel_arm: bool
+        return_arms: Vec<PresentReturnArm> = []
     }
     Call {
         store_name: str
@@ -518,7 +553,7 @@ pub enum TransitionEffect {
         has_wildcard_err: bool
     }
     Notify { child_flow: str }
-    DiscardDraft { draft_name: str, next_state: Option<str>, return_outcome: ReturnOutcome = ReturnOutcome.Cancelled }
+    DiscardDraft { draft_name: str, next_state: Option<str>, return_value: Option<ViewValueExpr> = .None }
     Update {
         target_local: str
         store_name: str
@@ -563,6 +598,7 @@ pub struct ScreenflowDecl {
     pub return_type: Option<str>
     pub needs_interfaces: Vec<str>
     pub locals: Vec<FlowLocalDecl>
+    pub dirty_dismiss: Option<DirtyDismissPolicy> = .None
     pub states: Vec<FlowStateDecl>
     pub tabs: Vec<str>
     pub tab_decls: Vec<FlowTabDecl> = []
@@ -650,6 +686,7 @@ pub struct ModuleHir {
     pub view_styles: Vec<ViewStyleDecl>
     pub copy_decks: Vec<CopyDeckDecl>
     pub failures: Vec<FailureDecl>
+    pub enums: Vec<EnumDecl> = []
     pub data_stores: Vec<DataStoreDecl>
     pub capabilities: Vec<CapabilityDecl>
     pub views: Vec<ViewDecl>

@@ -35,6 +35,13 @@ fn lower_value_expr(expr: stebe.core.ViewValueExpr) -> ExprIr {
             }
             ExprIr.Call { callee: callee.clone(), args: out_args }
         },
+        stebe.core.ViewValueExpr.EmitAction { event, args, .. } => {
+            let out_args: Vec<ArgIr> = []
+            for a in args {
+                out_args.push(ArgIr { label: a.label.clone(), expr: lower_value_expr(a.value) })
+            }
+            ExprIr.EmitAction { event: event.clone(), args: out_args }
+        },
         stebe.core.ViewValueExpr.Unary { op, operands, .. } => {
             let lowered: Vec<ExprIr> = []
             for o in operands { lowered.push(lower_value_expr(o)) }
@@ -50,7 +57,7 @@ fn lower_value_expr(expr: stebe.core.ViewValueExpr) -> ExprIr {
             for o in parts { lowered.push(lower_value_expr(o)) }
             ExprIr.Ternary { parts: lowered }
         },
-        stebe.core.ViewValueExpr.PostfixCall { base, method, args, raw_closure, optional_chain, is_call, .. } => {
+        stebe.core.ViewValueExpr.PostfixCall { base, method, args, raw_closure, gesture_closure, optional_chain, is_call, .. } => {
             let bases: Vec<ExprIr> = []
             for o in base { bases.push(lower_value_expr(o)) }
             let out_args: Vec<ArgIr> = []
@@ -62,6 +69,7 @@ fn lower_value_expr(expr: stebe.core.ViewValueExpr) -> ExprIr {
                 method: method.clone(),
                 args: out_args,
                 raw_closure: raw_closure.clone(),
+                gesture_closure: gesture_closure.clone(),
                 optional_chain: optional_chain,
                 is_call: is_call,
             }
@@ -170,6 +178,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                     args: margs,
                     has_parens: m.has_parens,
                     raw_closure: m.raw_closure.clone(),
+                    gesture_closure: m.gesture_closure.clone(),
                     children: lower_view_nodes(view_name, m.children, locs, mut hole_count),
                 })
             }
@@ -181,7 +190,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                 modifiers: out_mods,
             }
         },
-        stebe.core.ViewExpr.Control { id, name, args, has_parens, emits_event, closure_params, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers, span } => {
+        stebe.core.ViewExpr.Control { id, name, args, has_parens, emits_event, closure_params, raw_closure_body, raw_action_body, children, extra_closures, modifiers, span } => {
             let out_args: Vec<ArgIr> = []
             let emit_expr: Option<ExprIr> = .None
             let purpose_expr: Option<ExprIr> = .None
@@ -220,6 +229,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                     args: [ArgIr { label: .None, expr: pex }],
                     has_parens: true,
                     raw_closure: .None,
+                    gesture_closure: .None,
                     children: [],
                 })
             }
@@ -233,6 +243,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                     args: margs,
                     has_parens: m.has_parens,
                     raw_closure: m.raw_closure.clone(),
+                    gesture_closure: m.gesture_closure.clone(),
                     children: lower_view_nodes(view_name, m.children, locs, mut hole_count),
                 })
             }
@@ -241,16 +252,6 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                 out_extra_closures.push(NamedNodeClosureIr {
                     label: ec.label.clone(),
                     children: lower_view_nodes(view_name, ec.children, locs, mut hole_count),
-                })
-            }
-            let out_forwards: Vec<EventForwardIr> = []
-            for ef in event_forwards {
-                let parg_ir: Option<ExprIr> = if ef.parent_arg is .Some(pa) { .Some(lower_value_expr(pa)) } else { .None }
-                out_forwards.push(EventForwardIr {
-                    child_event: ef.child_event.clone(),
-                    payload_binding: ef.payload_binding.clone(),
-                    parent_event: ef.parent_event.clone(),
-                    parent_arg: parg_ir,
                 })
             }
             let sem_id = "${view_name}.${name}#${id.raw}"
@@ -265,7 +266,6 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                 raw_action_body: raw_action_body.clone(),
                 children: lower_view_nodes(view_name, children, locs, mut hole_count),
                 extra_closures: out_extra_closures,
-                event_forwards: out_forwards,
                 modifiers: out_mods,
             }
         },
@@ -398,12 +398,14 @@ fn lower_effect(eff: stebe.core.TransitionEffect) -> MachineEffectIr {
         },
         stebe.core.TransitionEffect.Pop => MachineEffectIr.Pop,
         stebe.core.TransitionEffect.ResetToRoot => MachineEffectIr.ResetToRoot,
-        stebe.core.TransitionEffect.Return { outcome } => MachineEffectIr.Return { outcome: outcome },
-        stebe.core.TransitionEffect.Present { style, child_flow, args, ok_outcome, .. } => MachineEffectIr.Present {
+        stebe.core.TransitionEffect.Return { value } => MachineEffectIr.Return {
+            value: if value is .Some(v) { .Some(lower_value_expr(v)) } else { .None },
+        },
+        stebe.core.TransitionEffect.Present { style, child_flow, args, return_arms } => MachineEffectIr.Present {
             style: style,
             child_flow: child_flow.clone(),
             args: lower_call_args(args),
-            ok_outcome: ok_outcome.clone(),
+            return_arms: return_arms.clone(),
         },
         stebe.core.TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, .. } => {
             let lowered_arms: Vec<CallErrArmIr> = []
@@ -419,10 +421,10 @@ fn lower_effect(eff: stebe.core.TransitionEffect) -> MachineEffectIr {
             }
         },
         stebe.core.TransitionEffect.Notify { child_flow } => MachineEffectIr.Notify { child_flow: child_flow.clone() },
-        stebe.core.TransitionEffect.DiscardDraft { draft_name, next_state, return_outcome } => MachineEffectIr.DiscardDraft {
+        stebe.core.TransitionEffect.DiscardDraft { draft_name, next_state, return_value } => MachineEffectIr.DiscardDraft {
             draft_name: draft_name.clone(),
             next_state: next_state.clone(),
-            return_outcome: return_outcome,
+            return_value: if return_value is .Some(v) { .Some(lower_value_expr(v)) } else { .None },
         },
         stebe.core.TransitionEffect.Update { target_local, store_name, operation_name, args, clear_local } => MachineEffectIr.Update {
             target_local: target_local.clone(),
@@ -517,6 +519,7 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
             props.push(PropertyIr {
                 attr: attr,
                 is_var: inp.is_binding,
+                is_view_builder: inp.is_view_builder,
                 name: inp.name.clone(),
                 type_name: inp.type_name.clone(),
                 default_expr: .None,
@@ -540,6 +543,7 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
         let body = lower_view_nodes(v.name, v.body, locs, mut hole_count)
         views.push(ViewStructIr {
             name: v.name.clone(),
+            type_params: v.type_params.clone(),
             conformance: v.conformance,
             doc: v.doc.clone(),
             source_loc: resolve_span_loc(locs, v.span),
@@ -566,6 +570,10 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
     for f in m.failures {
         let _ = declared_failures.insert(f.name.clone())
         failures.push(FailureIr { name: f.name.clone(), cases: f.cases.clone() })
+    }
+    let enums: Vec<EnumIr> = []
+    for en in m.enums {
+        enums.push(EnumIr { name: en.name.clone(), cases: en.cases.clone() })
     }
     let extra_failures: Vec<FailureIr> = []
     let data_stores: Vec<InterfaceIr> = []
@@ -627,6 +635,8 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
             name: sf.name.clone(),
             source_loc: resolve_span_loc(locs, sf.span),
             params: mparams,
+            return_type: sf.return_type.clone(),
+            dirty_dismiss: sf.dirty_dismiss.clone(),
             states: states,
             locals: locals,
             tabs: mtabs,
@@ -649,7 +659,7 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
     for ds in data_stores { own_ifaces.push(ds.clone()) }
     for cp in capabilities { own_ifaces.push(cp.clone()) }
     let own_flow_params: Vec<FlowParamSignatureIr> = []
-    for mach in machines { own_flow_params.push(FlowParamSignatureIr { name: mach.name.clone(), params: mach.params.clone() }) }
+    for mach in machines { own_flow_params.push(FlowParamSignatureIr { name: mach.name.clone(), params: mach.params.clone(), return_type: mach.return_type.clone() }) }
     FileIr {
         module_name: m.name.clone(),
         file_name: "${m.name}.swift",
@@ -663,6 +673,7 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
         view_styles: view_styles,
         failures: failures,
         extra_failures: extra_failures,
+        enums: enums,
         data_stores: data_stores,
         capabilities: capabilities,
         view_signatures: sigs,
@@ -684,6 +695,7 @@ fn collect_program_view_signatures(program: stebe.core.Program) -> Vec<ViewSigna
                 props.push(PropertyIr {
                     attr: attr,
                     is_var: inp.is_binding,
+                    is_view_builder: inp.is_view_builder,
                     name: inp.name.clone(),
                     type_name: inp.type_name.clone(),
                     default_expr: .None,
@@ -723,7 +735,7 @@ fn collect_program_flow_params(program: stebe.core.Program) -> Vec<FlowParamSign
             for p in sf.params {
                 params.push(ParamIr { name: p.name.clone(), type_name: p.type_name.clone(), is_commit: p.is_commit })
             }
-            out.push(FlowParamSignatureIr { name: sf.name.clone(), params: params })
+            out.push(FlowParamSignatureIr { name: sf.name.clone(), params: params, return_type: sf.return_type.clone() })
         }
     }
     out
@@ -1407,6 +1419,66 @@ public struct Draft<Value: Equatable & Sendable>: Equatable, Sendable {
     }
 }
 
+#if canImport(UIKit)
+@MainActor
+private struct StebeDirtyDismissBridge: UIViewControllerRepresentable {
+    let isDirty: Bool
+    let onAttemptDismiss: @MainActor () -> Void
+
+    final class Coordinator: NSObject, UIAdaptivePresentationControllerDelegate {
+        var isDirty: Bool = false
+        var onAttemptDismiss: @MainActor () -> Void = {}
+        weak var previousDelegate: UIAdaptivePresentationControllerDelegate?
+
+        func presentationControllerShouldDismiss(_ presentationController: UIPresentationController) -> Bool {
+            !isDirty
+        }
+
+        func presentationControllerDidAttemptToDismiss(_ presentationController: UIPresentationController) {
+            if isDirty {
+                onAttemptDismiss()
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        UIViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        context.coordinator.isDirty = isDirty
+        context.coordinator.onAttemptDismiss = onAttemptDismiss
+        Task { @MainActor in
+            var current: UIViewController? = uiViewController
+            while let vc = current {
+                if let pc = vc.presentationController, vc.presentingViewController != nil {
+                    vc.isModalInPresentation = isDirty
+                    if pc.delegate !== context.coordinator {
+                        context.coordinator.previousDelegate = pc.delegate
+                        pc.delegate = context.coordinator
+                    }
+                    break
+                }
+                current = vc.parent
+            }
+        }
+    }
+}
+#endif
+
+public extension View {
+    @MainActor
+    func stebeDirtyDismissGuard(isDirty: Bool, onAttemptDismiss: @escaping @MainActor () -> Void) -> some View {
+        #if canImport(UIKit)
+        self.background(StebeDirtyDismissBridge(isDirty: isDirty, onAttemptDismiss: onAttemptDismiss))
+        #else
+        self.interactiveDismissDisabled(isDirty)
+        #endif
+    }
+}
+
 "#)
     out.push_str("\npublic enum StebeInputPurpose: Sendable, Equatable {\n")
     for p in stebe.core.all_input_purposes() {
@@ -1730,6 +1802,22 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
             }
             out.push_byte(41u8)
         },
+        ExprIr.EmitAction { event, args } => {
+            out.push_str("{ onEmit(.")
+            out.push_str(swift_ident(lower_camel(event)))
+            if !args.is_empty() {
+                out.push_byte(40u8)
+                let ai: u64 = 0u64
+                while ai < args.len() {
+                    if ai > 0u64 { out.push_str(", ") }
+                    if args[ai].label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                    render_swift_expr(args[ai].expr, copy_decks, mut out)
+                    ai = ai + 1u64
+                }
+                out.push_byte(41u8)
+            }
+            out.push_str(") }")
+        },
         ExprIr.Unary { op, operands } => {
             out.push_str(if op == stebe.core.UnaryOp.Not { "!" } else { "-" })
             if operands.len() > 0u64 {
@@ -1772,7 +1860,7 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
                 out.push_byte(41u8)
             }
         },
-        ExprIr.PostfixCall { base, method, args, raw_closure, optional_chain, is_call } => {
+        ExprIr.PostfixCall { base, method, args, raw_closure, gesture_closure, optional_chain, is_call } => {
             if base.len() > 0u64 {
                 render_swift_expr(base[0], copy_decks, mut out)
             }
@@ -1782,7 +1870,7 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
                 out.push_byte(46u8)
             }
             out.push_str(swift_ident(method))
-            if is_call && (args.len() > 0u64 || raw_closure.is_none()) {
+            if is_call && (args.len() > 0u64 || (raw_closure.is_none() && gesture_closure.is_none())) {
                 out.push_byte(40u8)
                 let ai: u64 = 0u64
                 while ai < args.len() {
@@ -1797,10 +1885,11 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
                 }
                 out.push_byte(41u8)
             }
-            if raw_closure is .Some(rc) {
-                let rew = stebe.core.rewrite_gesture_emits(rc)
+            if gesture_closure is .Some(gc) {
+                render_gesture_closure(gc, copy_decks, mut out)
+            } else if raw_closure is .Some(rc) {
                 out.push_str(" {")
-                out.push_str(rew.rewritten_swift)
+                out.push_str(rc)
                 out.push_byte(125u8)
             }
         },
@@ -1857,34 +1946,111 @@ fn child_event_has_payload(sig: ViewSignatureIr, child_event: str) -> bool {
     false
 }
 
-fn render_event_forward_closure(
-    child_sig: ViewSignatureIr,
-    forwards: [EventForwardIr],
-    copy_decks: Vec<str>,
-    mut out: std.bytes.Bytes,
-) {
-    out.push_str("{ childEvent in switch childEvent { ")
-    for ef in forwards {
-        out.push_str("case .")
-        out.push_str(swift_ident(lower_camel(ef.child_event)))
-        let has_payload = child_event_has_payload(child_sig, ef.child_event)
-        if ef.payload_binding is .Some(pb) {
-            out.push_str("(let ")
-            out.push_str(swift_ident(pb))
-            out.push_byte(41u8)
-        } else if has_payload {
-            out.push_str("(_)")
+fn render_gesture_stmts(stmts: [stebe.core.GestureStmt], copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < stmts.len() {
+        if i > 0u64 { out.push_str("; ") }
+        match stmts[i] {
+            stebe.core.GestureStmt.Emit { event, args, .. } => {
+                out.push_str("onEmit(.")
+                out.push_str(swift_ident(lower_camel(event)))
+                if !args.is_empty() {
+                    out.push_byte(40u8)
+                    let ai: u64 = 0u64
+                    while ai < args.len() {
+                        if ai > 0u64 { out.push_str(", ") }
+                        if args[ai].label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                        render_swift_expr(lower_value_expr(args[ai].value), copy_decks, mut out)
+                        ai = ai + 1u64
+                    }
+                    out.push_byte(41u8)
+                }
+                out.push_byte(41u8)
+            },
+            stebe.core.GestureStmt.InvokeAction { name, args, .. } => {
+                out.push_str(swift_ident(name))
+                out.push_byte(40u8)
+                let ai: u64 = 0u64
+                while ai < args.len() {
+                    if ai > 0u64 { out.push_str(", ") }
+                    render_swift_expr(lower_value_expr(args[ai].value), copy_decks, mut out)
+                    ai = ai + 1u64
+                }
+                out.push_byte(41u8)
+            },
+            stebe.core.GestureStmt.If { condition, then_stmts, else_stmts, .. } => {
+                out.push_str("if ")
+                render_swift_expr(lower_value_expr(condition), copy_decks, mut out)
+                out.push_str(" { ")
+                render_gesture_stmts(then_stmts, copy_decks, mut out)
+                out.push_str(" }")
+                if !else_stmts.is_empty() {
+                    out.push_str(" else { ")
+                    render_gesture_stmts(else_stmts, copy_decks, mut out)
+                    out.push_str(" }")
+                }
+            },
+            stebe.core.GestureStmt.RawVisual { swift, .. } => {
+                out.push_str(swift)
+            },
         }
-        out.push_str(": onEmit(.")
-        out.push_str(swift_ident(lower_camel(ef.parent_event)))
-        if ef.parent_arg is .Some(parg) {
-            out.push_byte(40u8)
-            render_swift_expr(parg, copy_decks, mut out)
-            out.push_byte(41u8)
-        }
-        out.push_str("); ")
+        i = i + 1u64
     }
-    out.push_str("} }")
+}
+
+fn render_gesture_closure(gc: stebe.core.GestureClosure, copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
+    out.push_str(" { ")
+    if !gc.params.is_empty() {
+        let pi: u64 = 0u64
+        while pi < gc.params.len() {
+            if pi > 0u64 { out.push_str(", ") }
+            out.push_str(swift_ident(gc.params[pi]))
+            pi = pi + 1u64
+        }
+        out.push_str(" in ")
+    }
+    render_gesture_stmts(gc.stmts, copy_decks, mut out)
+    out.push_str(" }")
+}
+
+fn find_child_prop_type(sig_opt: Option<ViewSignatureIr>, label: Option<str>, index: u64) -> Option<str> {
+    if sig_opt is .Some(sig) {
+        if label is .Some(lbl) {
+            for p in sig.inputs {
+                if p.name == lbl { return .Some(p.type_name.clone()) }
+            }
+        }
+        if index < sig.inputs.len() {
+            return .Some(sig.inputs[index].type_name.clone())
+        }
+    }
+    .None
+}
+
+fn render_button_action_stmt(act: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
+    match act {
+        ExprIr.Ident { name } => {
+            out.push_str(swift_ident(name))
+            out.push_str("()")
+        },
+        ExprIr.EmitAction { event, args } => {
+            out.push_str("onEmit(.")
+            out.push_str(swift_ident(lower_camel(event)))
+            if !args.is_empty() {
+                out.push_byte(40u8)
+                let ai: u64 = 0u64
+                while ai < args.len() {
+                    if ai > 0u64 { out.push_str(", ") }
+                    if args[ai].label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                    render_swift_expr(args[ai].expr, copy_decks, mut out)
+                    ai = ai + 1u64
+                }
+                out.push_byte(41u8)
+            }
+            out.push_byte(41u8)
+        },
+        _ => render_swift_expr(act, copy_decks, mut out),
+    }
 }
 
 fn render_swift_node(
@@ -1973,10 +2139,11 @@ fn render_swift_node(
                 } else if m.has_parens {
                     out.push_str("()")
                 }
-                if m.raw_closure is .Some(rc) {
-                    let rew = stebe.core.rewrite_gesture_emits(rc)
+                if m.gesture_closure is .Some(gc) {
+                    render_gesture_closure(gc, copy_decks, mut out)
+                } else if m.raw_closure is .Some(rc) {
                     out.push_str(" {")
-                    out.push_str(rew.rewritten_swift)
+                    out.push_str(rc)
                     out.push_byte(125u8)
                 } else if m.children.len() > 0u64 {
                     out.push_str(" {\n")
@@ -1987,7 +2154,7 @@ fn render_swift_node(
                 out.push_byte(10u8)
             }
         },
-        NodeIr.Call { semantic_id, source_loc, name, args, has_parens, closure_params, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers } => {
+        NodeIr.Call { semantic_id, source_loc, name, args, has_parens, closure_params, raw_closure_body, raw_action_body, children, extra_closures, modifiers } => {
             if source_loc is .Some(sloc) {
                 push_swift_indent(mut out, depth)
                 out.push_str("// @stebe-source ")
@@ -2028,7 +2195,7 @@ fn render_swift_node(
                     }
                     out.push_str(" {\n")
                     push_swift_indent(mut out, depth + 1u32)
-                    render_swift_expr(act, copy_decks, mut out)
+                    render_button_action_stmt(act, copy_decks, mut out)
                     out.push_byte(10u8)
                     push_swift_indent(mut out, depth)
                     out.push_str("} label: {\n")
@@ -2090,39 +2257,41 @@ fn render_swift_node(
                     out.push_str(swift_ident(name))
                 }
                 let has_closure = raw_closure_body.is_some() || children.len() > 0u64
-                let container_without_parens = args.len() == 0u64 && event_forwards.is_empty() && has_closure
+                let container_without_parens = args.len() == 0u64 && has_closure
                 let starts_upper = !name.is_empty() && name.byte(0) >= 65u8 && name.byte(0) <= 90u8
-                if args.len() > 0u64 || !event_forwards.is_empty() {
+                if args.len() > 0u64 {
                     out.push_byte(40u8)
                     let i: u64 = 0u64
                     while i < args.len() {
                         if i > 0u64 { out.push_str(", ") }
                         let a = args[i]
-                        if a.label is .Some(lbl) && lbl == "action" {
-                            if is_reusable_view {
-                                out.push_str("onEmit: { _ in ")
-                                render_swift_expr(a.expr, copy_decks, mut out)
-                                out.push_str(" }")
-                            } else {
-                                out.push_str("action: { ")
-                                render_swift_expr(a.expr, copy_decks, mut out)
-                                out.push_str(" }")
-                            }
+                        let expected_prop_ty = find_child_prop_type(child_sig_opt, a.label, i)
+                        let is_payload_action_prop = if expected_prop_ty is .Some(pt) {
+                            stebe.core.action_payload_type(pt).is_some()
+                        } else { false }
+                        let is_zero_action_prop = if expected_prop_ty is .Some(pt) {
+                            stebe.core.is_action_type(pt) && !is_payload_action_prop
+                        } else { false }
+                        if a.label is .Some(lbl) {
+                            out.push_str(lbl)
+                            out.push_str(": ")
+                        }
+                        if is_payload_action_prop && a.expr is ExprIr.EmitAction { event, .. } {
+                            out.push_str("{ value in onEmit(.")
+                            out.push_str(swift_ident(lower_camel(event)))
+                            out.push_str("(value)) }")
+                        } else if is_zero_action_prop && a.expr is ExprIr.Call { .. } {
+                            out.push_str("{ ")
+                            render_swift_expr(a.expr, copy_decks, mut out)
+                            out.push_str(" }")
+                        } else if !is_reusable_view && a.label is .Some("action") && !(a.expr is ExprIr.EmitAction { .. }) && !(a.expr is ExprIr.Ident { .. }) {
+                            out.push_str("{ ")
+                            render_swift_expr(a.expr, copy_decks, mut out)
+                            out.push_str(" }")
                         } else {
-                            if a.label is .Some(lbl) {
-                                out.push_str(lbl)
-                                out.push_str(": ")
-                            }
                             render_swift_expr(a.expr, copy_decks, mut out)
                         }
                         i = i + 1u64
-                    }
-                    if !event_forwards.is_empty() {
-                        if child_sig_opt is .Some(child_sig) {
-                            if args.len() > 0u64 { out.push_str(", ") }
-                            out.push_str("onEmit: ")
-                            render_event_forward_closure(child_sig, event_forwards, copy_decks, mut out)
-                        }
                     }
                     out.push_byte(41u8)
                 } else if has_parens || (!container_without_parens && starts_upper) {
@@ -2172,10 +2341,11 @@ fn render_swift_node(
                 } else if m.has_parens {
                     out.push_str("()")
                 }
-                if m.raw_closure is .Some(rc) {
-                    let rew = stebe.core.rewrite_gesture_emits(rc)
+                if m.gesture_closure is .Some(gc) {
+                    render_gesture_closure(gc, copy_decks, mut out)
+                } else if m.raw_closure is .Some(rc) {
                     out.push_str(" {")
-                    out.push_str(rew.rewritten_swift)
+                    out.push_str(rc)
                     out.push_byte(125u8)
                 } else if m.children.len() > 0u64 {
                     out.push_str(" {\n")
@@ -2647,6 +2817,28 @@ fn render_palettes(file: FileIr, mut out: std.bytes.Bytes) {
     }
 }
 
+fn swift_prop_type(raw_ty: str) -> str {
+    let t = raw_ty.trim()
+    if t.is_empty() { return "String" }
+    if t == "Action" { return "() -> Void" }
+    if stebe.core.action_payload_type(t) is .Some(pt) {
+        return "(${pt}) -> Void"
+    }
+    t
+}
+
+fn render_enum_decl(en: EnumIr, mut out: std.bytes.Bytes) {
+    out.push_str("public enum ")
+    out.push_str(swift_ident(en.name))
+    out.push_str(": Equatable, Hashable, Sendable {\n")
+    for c in en.cases {
+        out.push_str("    case ")
+        out.push_str(swift_ident(c))
+        out.push_byte(10u8)
+    }
+    out.push_str("}\n\n")
+}
+
 fn render_views(file: FileIr, mut out: std.bytes.Bytes) {
     let copy_names: Vec<str> = if file.known_copy_decks.len() > 0u64 {
         file.known_copy_decks.clone()
@@ -2672,6 +2864,11 @@ fn render_views(file: FileIr, mut out: std.bytes.Bytes) {
         let is_modifier = v.conformance == stebe.core.ViewConformance.ViewModifier
         out.push_str("public struct ")
         out.push_str(swift_ident(v.name))
+        if !v.type_params.is_empty() {
+            out.push_byte(60u8)
+            out.push_str(std.text.join(v.type_params, ", "))
+            out.push_byte(62u8)
+        }
         out.push_str(": ")
         if is_shape { out.push_str("Shape") }
         else if is_layout { out.push_str("Layout") }
@@ -2693,14 +2890,59 @@ fn render_views(file: FileIr, mut out: std.bytes.Bytes) {
             }
             out.push_str("    }\n")
         }
+        let has_vb = false
         for p in v.properties {
+            if p.is_view_builder { has_vb = true }
             out.push_str("    ")
             if p.attr is .Some(AttrKind.Binding) { out.push_str("@Binding ") }
+            if p.is_view_builder { out.push_str("@ViewBuilder ") }
             out.push_str(if p.is_var { "public var " } else { "public let " })
             out.push_str(swift_ident(p.name))
             out.push_str(": ")
-            out.push_str(if p.type_name.is_empty() { "String" } else { p.type_name })
+            out.push_str(swift_prop_type(p.type_name))
             out.push_byte(10u8)
+        }
+        if has_vb {
+            out.push_str("    public init(")
+            let pi: u64 = 0u64
+            while pi < v.properties.len() {
+                if pi > 0u64 { out.push_str(", ") }
+                let p = v.properties[pi]
+                if p.is_view_builder { out.push_str("@ViewBuilder ") }
+                out.push_str(swift_ident(p.name))
+                out.push_str(": ")
+                if p.attr is .Some(AttrKind.Binding) {
+                    out.push_str("Binding<")
+                    out.push_str(swift_prop_type(p.type_name))
+                    out.push_byte(62u8)
+                } else if p.is_view_builder || stebe.core.is_action_type(p.type_name) {
+                    out.push_str("@escaping ")
+                    out.push_str(swift_prop_type(p.type_name))
+                } else {
+                    out.push_str(swift_prop_type(p.type_name))
+                }
+                pi = pi + 1u64
+            }
+            if v.emits.len() > 0u64 {
+                if v.properties.len() > 0u64 { out.push_str(", ") }
+                out.push_str("onEmit: @escaping (Event) -> Void")
+            }
+            out.push_str(") {\n")
+            for p in v.properties {
+                if p.attr is .Some(AttrKind.Binding) {
+                    out.push_str("        self._")
+                } else {
+                    out.push_str("        self.")
+                }
+                out.push_str(swift_ident(p.name))
+                out.push_str(" = ")
+                out.push_str(swift_ident(p.name))
+                out.push_byte(10u8)
+            }
+            if v.emits.len() > 0u64 {
+                out.push_str("        self.onEmit = onEmit\n")
+            }
+            out.push_str("    }\n")
         }
         for ls in v.local_states {
             out.push_str("    ")
@@ -2797,6 +3039,9 @@ fn compute_program_flow_needs(program: stebe.core.Program) -> Vec<(str, Vec<str>
             for tab in sf.tab_decls {
                 if !children.contains(tab.child_flow) { children.push(tab.child_flow.clone()) }
             }
+            if sf.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, .. }) {
+                if !children.contains(alert_flow) { children.push(alert_flow.clone()) }
+            }
             for st in sf.states {
                 for tr in st.transitions {
                     match tr.effect {
@@ -2805,6 +3050,16 @@ fn compute_program_flow_needs(program: stebe.core.Program) -> Vec<(str, Vec<str>
                         },
                         stebe.core.TransitionEffect.Push { child_flow, .. } => {
                             if !children.contains(child_flow) { children.push(child_flow.clone()) }
+                        },
+                        stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            if ok_target is stebe.core.CallOutcomeTarget.Present { child_flow, .. } {
+                                if !children.contains(child_flow) { children.push(child_flow.clone()) }
+                            }
+                            for arm in err_arms {
+                                if arm.target is stebe.core.CallOutcomeTarget.Present { child_flow, .. } {
+                                    if !children.contains(child_flow) { children.push(child_flow.clone()) }
+                                }
+                            }
                         },
                         _ => {},
                     }
@@ -2827,7 +3082,7 @@ fn compute_program_flow_needs(program: stebe.core.Program) -> Vec<(str, Vec<str>
 priv struct ModalSpec {
     pub child_flow: str
     pub style: stebe.core.PresentationStyle
-    pub ok_outcome: stebe.core.CallOutcomeTarget
+    pub return_arms: Vec<stebe.core.PresentReturnArm>
 }
 
 priv struct CallSiteSpec {
@@ -2866,6 +3121,23 @@ fn find_flow_params(file: FileIr, flow_name: str) -> Vec<ParamIr> {
         if fp.name == flow_name { return fp.params.clone() }
     }
     []
+}
+
+fn flow_return_swift_type(ret: Option<str>) -> Option<str> {
+    match ret {
+        .None => .None,
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() || t == "Void" || t == "()" { .None } else { .Some(t) }
+        },
+    }
+}
+
+fn find_flow_return_type(file: FileIr, flow_name: str) -> Option<str> {
+    for fp in file.all_flow_params {
+        if fp.name == flow_name { return flow_return_swift_type(fp.return_type) }
+    }
+    .None
 }
 
 fn find_view_sig(file: FileIr, view_name: str) -> Option<ViewSignatureIr> {
@@ -2937,29 +3209,41 @@ fn extract_alert_elements(nodes: [stebe.core.ViewExpr], mut title_out: Option<Ex
                         }
                     }
                     extract_alert_elements(children, mut title_out, mut message_out, mut buttons)
-                } else if name == "Button" && emits_event is .Some(ev) {
-                    let btn_title: Option<ExprIr> = .None
-                    let is_destr = false
-                    let is_canc = false
-                    for a in args {
-                        if a.label is .Some(lbl) {
-                            if lbl == "role" {
-                                if a.value is stebe.core.ViewValueExpr.DotShorthand { name: rname, .. } {
-                                    if rname == "destructive" { is_destr = true }
-                                    if rname == "cancel" { is_canc = true }
+                } else if name == "Button" {
+                    let ev_opt: Option<str> = emits_event.clone()
+                    if ev_opt.is_none() {
+                        for a in args {
+                            if a.label is .Some("action") {
+                                if a.value is stebe.core.ViewValueExpr.EmitAction { event, .. } {
+                                    ev_opt = .Some(event.clone())
                                 }
                             }
-                        } else if btn_title.is_none() {
-                            btn_title = .Some(lower_value_expr(a.value))
                         }
                     }
-                    if btn_title is .Some(tx) {
-                        buttons.push(AlertButtonSpecIr {
-                            title_expr: tx,
-                            event_name: ev.clone(),
-                            is_destructive: is_destr,
-                            is_cancel: is_canc,
-                        })
+                    if ev_opt is .Some(ev) {
+                        let btn_title: Option<ExprIr> = .None
+                        let is_destr = false
+                        let is_canc = false
+                        for a in args {
+                            if a.label is .Some(lbl) {
+                                if lbl == "role" {
+                                    if a.value is stebe.core.ViewValueExpr.DotShorthand { name: rname, .. } {
+                                        if rname == "destructive" { is_destr = true }
+                                        if rname == "cancel" { is_canc = true }
+                                    }
+                                }
+                            } else if btn_title.is_none() {
+                                btn_title = .Some(lower_value_expr(a.value))
+                            }
+                        }
+                        if btn_title is .Some(tx) {
+                            buttons.push(AlertButtonSpecIr {
+                                title_expr: tx,
+                                event_name: ev.clone(),
+                                is_destructive: is_destr,
+                                is_cancel: is_canc,
+                            })
+                        }
                     }
                 }
             },
@@ -3037,24 +3321,29 @@ fn machine_push_targets(m: MachineIr) -> Vec<str> {
 fn machine_modal_specs(m: MachineIr) -> Vec<ModalSpec> {
     let out: Vec<ModalSpec> = []
     let seen = Set.new<str>()
+    if m.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, return_arms, .. }) {
+        if seen.insert(alert_flow.clone()) {
+            out.push(ModalSpec { child_flow: alert_flow.clone(), style: stebe.core.PresentationStyle.Alert, return_arms: return_arms.clone() })
+        }
+    }
     for st in m.states {
         for tr in st.transitions {
             match tr.effect {
-                MachineEffectIr.Present { style, child_flow, ok_outcome, .. } => {
+                MachineEffectIr.Present { style, child_flow, return_arms, .. } => {
                     if seen.insert(child_flow.clone()) {
-                        out.push(ModalSpec { child_flow: child_flow.clone(), style: style, ok_outcome: ok_outcome.clone() })
+                        out.push(ModalSpec { child_flow: child_flow.clone(), style: style, return_arms: return_arms.clone() })
                     }
                 },
                 MachineEffectIr.Call { ok_target, err_arms, .. } => {
-                    if ok_target is stebe.core.CallOutcomeTarget.Present { style, child_flow, .. } {
+                    if ok_target is stebe.core.CallOutcomeTarget.Present { style, child_flow, return_arms, .. } {
                         if seen.insert(child_flow.clone()) {
-                            out.push(ModalSpec { child_flow: child_flow.clone(), style: style, ok_outcome: stebe.core.CallOutcomeTarget.Stay })
+                            out.push(ModalSpec { child_flow: child_flow.clone(), style: style, return_arms: return_arms.clone() })
                         }
                     }
                     for arm in err_arms {
-                        if arm.target is stebe.core.CallOutcomeTarget.Present { style, child_flow, .. } {
+                        if arm.target is stebe.core.CallOutcomeTarget.Present { style, child_flow, return_arms, .. } {
                             if seen.insert(child_flow.clone()) {
-                                out.push(ModalSpec { child_flow: child_flow.clone(), style: style, ok_outcome: stebe.core.CallOutcomeTarget.Stay })
+                                out.push(ModalSpec { child_flow: child_flow.clone(), style: style, return_arms: return_arms.clone() })
                             }
                         }
                     }
@@ -3396,7 +3685,7 @@ fn push_outcome_transition(
     m: MachineIr,
     initial: str,
     indent: str,
-    mark_confirmed: bool,
+    bound_name: Option<str>,
     mut out: std.bytes.Bytes,
 ) {
     match target {
@@ -3404,26 +3693,19 @@ fn push_outcome_transition(
             out.push_str(indent)
             out.push_str("break\n")
         },
-        stebe.core.CallOutcomeTarget.Return { outcome } => {
+        stebe.core.CallOutcomeTarget.Return { value } => {
+            if value is .Some(v) && flow_return_swift_type(m.return_type).is_some() {
+                out.push_str(indent)
+                out.push_str("returnValue = ")
+                render_flow_expr_in_machine(lower_value_expr(v), file, m, bound_name, mut out)
+                out.push_byte(10u8)
+            }
             out.push_str(indent)
             out.push_str("didReturn = true\n")
-            let confirmed = match outcome {
-                stebe.core.ReturnOutcome.Confirmed => true,
-                stebe.core.ReturnOutcome.Cancelled => false,
-                stebe.core.ReturnOutcome.Implicit => mark_confirmed,
-            }
-            if confirmed {
-                out.push_str(indent)
-                out.push_str("didConfirmReturn = true\n")
-            }
         },
         stebe.core.CallOutcomeTarget.Pop => {
             out.push_str(indent)
             out.push_str("didReturn = true\n")
-            if mark_confirmed {
-                out.push_str(indent)
-                out.push_str("didConfirmReturn = true\n")
-            }
         },
         stebe.core.CallOutcomeTarget.ResetToRoot => {
             out.push_str(indent)
@@ -3437,7 +3719,7 @@ fn push_outcome_transition(
             out.push_str(swift_ident(target_state))
             out.push_byte(10u8)
         },
-        stebe.core.CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_outcome } => {
+        stebe.core.CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_value } => {
             for loc in m.locals {
                 if loc.name == draft_name {
                     out.push_str(indent)
@@ -3454,17 +3736,14 @@ fn push_outcome_transition(
                 out.push_str(swift_ident(ns))
                 out.push_byte(10u8)
             } else {
+                if return_value is .Some(rv) && flow_return_swift_type(m.return_type).is_some() {
+                    out.push_str(indent)
+                    out.push_str("returnValue = ")
+                    render_flow_expr_in_machine(lower_value_expr(rv), file, m, bound_name, mut out)
+                    out.push_byte(10u8)
+                }
                 out.push_str(indent)
                 out.push_str("didReturn = true\n")
-                let confirmed = match return_outcome {
-                    stebe.core.ReturnOutcome.Confirmed => true,
-                    stebe.core.ReturnOutcome.Cancelled => false,
-                    stebe.core.ReturnOutcome.Implicit => mark_confirmed,
-                }
-                if confirmed {
-                    out.push_str(indent)
-                    out.push_str("didConfirmReturn = true\n")
-                }
             }
         },
         stebe.core.CallOutcomeTarget.Present { child_flow, args, .. } => {
@@ -3484,7 +3763,7 @@ fn push_outcome_transition(
                     out.push_str(swift_ident(cp.name))
                     out.push_str(": ")
                     if find_explicit_arg(lowered_args, cp.name, ci) is .Some(ex) {
-                        render_flow_expr_in_machine(ex, file, m, .None, mut out)
+                        render_flow_expr_in_machine(ex, file, m, bound_name, mut out)
                     }
                     ci = ci + 1u64
                 }
@@ -3626,6 +3905,18 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_byte(10u8)
             }
             out.push_str("            }\n        }\n    }\n")
+            out.push_str("    public enum ModalReturn: Sendable, Equatable {\n")
+            for md in modals {
+                out.push_str("        case ")
+                out.push_str(swift_ident(lower_camel(md.child_flow)))
+                if find_flow_return_type(file, md.child_flow) is .Some(crt) {
+                    out.push_byte(40u8)
+                    out.push_str(crt)
+                    out.push_byte(41u8)
+                }
+                out.push_byte(10u8)
+            }
+            out.push_str("    }\n")
         }
 
         out.push_str("    public enum Event: Sendable, Equatable {\n")
@@ -3722,8 +4013,13 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         if has_modal {
             out.push_str("    public private(set) var activeModal: ActiveModal? = nil\n")
         }
+        let self_ret_ty = flow_return_swift_type(m.return_type)
         out.push_str("    public private(set) var didReturn: Bool = false\n")
-        out.push_str("    public private(set) var didConfirmReturn: Bool = false\n")
+        if self_ret_ty is .Some(rt) {
+            out.push_str("    public private(set) var returnValue: ")
+            out.push_str(rt)
+            out.push_str("? = nil\n")
+        }
         for loc in m.locals {
             let ltype = if loc.type_name.is_empty() { "String" } else { loc.type_name }
             out.push_str("    public var ")
@@ -3772,20 +4068,117 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("        self.phase = phase\n    }\n")
 
         if has_modal {
-            out.push_str("    public mutating func dismissModal(epoch: UInt64? = nil, confirmed: Bool = false) {\n")
+            out.push_str("    public mutating func dismissModal(epoch: UInt64? = nil, result: ModalReturn? = nil) {\n")
             out.push_str("        if let expectedEpoch = epoch, expectedEpoch != modalEpoch { return }\n")
             out.push_str("        let previous = activeModal\n")
             out.push_str("        activeModal = nil\n")
             out.push_str("        modalEpoch &+= 1\n")
-            out.push_str("        guard confirmed, let previous else { return }\n")
-            out.push_str("        switch previous {\n")
+            out.push_str("        guard let previous else { return }\n")
+            out.push_str("        if let result {\n")
+            out.push_str("            switch result {\n")
             for md in modals {
-                out.push_str("        case .")
+                let crt = find_flow_return_type(file, md.child_flow)
+                out.push_str("            case .")
                 out.push_str(swift_ident(lower_camel(md.child_flow)))
+                if crt.is_some() {
+                    out.push_str("(let _ret)")
+                }
                 out.push_str(":\n")
-                push_outcome_transition(md.ok_outcome, file, m, initial, "            ", true, mut out)
+                if md.return_arms.is_empty() || crt.is_none() {
+                    out.push_str("                break\n")
+                } else {
+                    out.push_str("                switch _ret {\n")
+                    for arm in md.return_arms {
+                        out.push_str("                case ")
+                        match arm.pattern {
+                            stebe.core.PresentReturnPattern.Case { name } => {
+                                out.push_byte(46u8)
+                                out.push_str(swift_ident(name))
+                            },
+                            stebe.core.PresentReturnPattern.Some => {
+                                out.push_str(".some(")
+                                if arm.binding is .Some(b) && b != "_" {
+                                    out.push_str("let ")
+                                    out.push_str(swift_ident(b))
+                                } else {
+                                    out.push_str("_")
+                                }
+                                out.push_byte(41u8)
+                            },
+                            stebe.core.PresentReturnPattern.Value => {
+                                if arm.binding is .Some(b) && b != "_" {
+                                    out.push_str("let ")
+                                    out.push_str(swift_ident(b))
+                                } else {
+                                    out.push_str("_")
+                                }
+                            },
+                        }
+                        out.push_str(":\n")
+                        push_outcome_transition(arm.target, file, m, initial, "                    ", arm.binding, mut out)
+                    }
+                    out.push_str("                }\n")
+                }
             }
-            out.push_str("        }\n    }\n")
+            out.push_str("            }\n        } else {\n")
+            out.push_str("            switch previous {\n")
+            let has_opt_swipe = false
+            for md in modals {
+                if find_flow_return_type(file, md.child_flow) is .Some(crt) && crt.ends_with("?") {
+                    for arm in md.return_arms {
+                        if arm.pattern is stebe.core.PresentReturnPattern.Case { name: "none" } {
+                            has_opt_swipe = true
+                            out.push_str("            case .")
+                            out.push_str(swift_ident(lower_camel(md.child_flow)))
+                            out.push_str(":\n")
+                            push_outcome_transition(arm.target, file, m, initial, "                ", .None, mut out)
+                        }
+                    }
+                }
+            }
+            if !has_opt_swipe || modals.len() > 0u64 {
+                out.push_str("            default:\n                break\n")
+            }
+            out.push_str("            }\n        }\n    }\n")
+        }
+        if m.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, args, .. }) {
+            let dlocals: Vec<str> = []
+            for loc in m.locals { if loc.is_draft { dlocals.push(loc.name.clone()) } }
+            out.push_str("    public mutating func attemptDirtyDismiss() {\n")
+            out.push_str("        guard !didReturn, activeModal == nil")
+            if !dlocals.is_empty() {
+                out.push_str(", (")
+                let di: u64 = 0u64
+                while di < dlocals.len() {
+                    if di > 0u64 { out.push_str(" || ") }
+                    out.push_str(swift_ident(dlocals[di]))
+                    out.push_str(".isDirty")
+                    di = di + 1u64
+                }
+                out.push_byte(41u8)
+            }
+            out.push_str(" else { return }\n")
+            let cparams = find_flow_params(file, alert_flow)
+            let lowered_args = lower_call_args(args)
+            out.push_str("        modalEpoch &+= 1\n")
+            out.push_str("        activeModal = .")
+            out.push_str(swift_ident(lower_camel(alert_flow)))
+            if cparams.len() > 0u64 {
+                out.push_byte(40u8)
+                let ci: u64 = 0u64
+                while ci < cparams.len() {
+                    if ci > 0u64 { out.push_str(", ") }
+                    let cp = cparams[ci]
+                    out.push_str(swift_ident(cp.name))
+                    out.push_str(": ")
+                    if find_explicit_arg(lowered_args, cp.name, ci) is .Some(ex) {
+                        render_flow_expr_in_machine(ex, file, m, .None, mut out)
+                    }
+                    ci = ci + 1u64
+                }
+                out.push_byte(41u8)
+            }
+            out.push_str("\n    }\n")
         }
 
         // Exhaustive send(_ event: Event) -> Effect? (blocks post-return and in-flight double-submits)
@@ -3867,13 +4260,15 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                 out.push_str(swift_ident(initial))
                                 out.push_str("\n                return nil\n")
                             },
-                            MachineEffectIr.Return { outcome } => {
+                            MachineEffectIr.Return { value } => {
                                 out.push_str("                activeTicket &+= 1\n")
                                 out.push_str("                isCallInFlight = false\n")
-                                out.push_str("                didReturn = true\n")
-                                if outcome == stebe.core.ReturnOutcome.Confirmed {
-                                    out.push_str("                didConfirmReturn = true\n")
+                                if value is .Some(v) && self_ret_ty.is_some() {
+                                    out.push_str("                returnValue = ")
+                                    render_flow_expr_in_machine(v, file, m, tr.payload_binding, mut out)
+                                    out.push_byte(10u8)
                                 }
+                                out.push_str("                didReturn = true\n")
                                 out.push_str("                return nil\n")
                             },
                             MachineEffectIr.Present { child_flow, args, .. } => {
@@ -3930,7 +4325,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                             MachineEffectIr.Notify { .. } => {
                                 out.push_str("                return nil\n")
                             },
-                            MachineEffectIr.DiscardDraft { draft_name, next_state, return_outcome } => {
+                            MachineEffectIr.DiscardDraft { draft_name, next_state, return_value } => {
                                 out.push_str("                activeTicket &+= 1\n")
                                 out.push_str("                isCallInFlight = false\n")
                                 for loc in m.locals {
@@ -3947,10 +4342,12 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                     out.push_str(swift_ident(ns))
                                     out.push_byte(10u8)
                                 } else {
-                                    out.push_str("                didReturn = true\n")
-                                    if return_outcome == stebe.core.ReturnOutcome.Confirmed {
-                                        out.push_str("                didConfirmReturn = true\n")
+                                    if return_value is .Some(rv) && self_ret_ty.is_some() {
+                                        out.push_str("                returnValue = ")
+                                        render_flow_expr_in_machine(rv, file, m, tr.payload_binding, mut out)
+                                        out.push_byte(10u8)
                                     }
+                                    out.push_str("                didReturn = true\n")
                                 }
                                 out.push_str("                return nil\n")
                             },
@@ -4001,12 +4398,12 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("        case .")
                 out.push_str(swift_ident("${cs.id}_ok"))
                 out.push_str(":\n")
-                push_outcome_transition(cs.ok_target, file, m, initial, "            ", true, mut out)
+                push_outcome_transition(cs.ok_target, file, m, initial, "            ", .None, mut out)
                 for arm in cs.err_arms {
                     out.push_str("        case .")
                     out.push_str(swift_ident("${cs.id}_err_${arm.case_name}"))
                     out.push_str(":\n")
-                    push_outcome_transition(arm.target, file, m, initial, "            ", false, mut out)
+                    push_outcome_transition(arm.target, file, m, initial, "            ", .None, mut out)
                 }
             }
             out.push_str("        }\n        return true\n    }\n")
@@ -4052,8 +4449,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(swift_ident(iface))
             out.push_byte(10u8)
         }
+        let modal_ret_sig = if self_ret_ty is .Some(rt) { "((${rt}) -> Void)?" } else { "(() -> Void)?" }
         out.push_str("    public var onReturn: (() -> Void)?\n")
-        out.push_str("    public var onModalReturn: ((Bool) -> Void)?\n")
+        out.push_str("    public var onModalReturn: ")
+        out.push_str(modal_ret_sig)
+        out.push_byte(10u8)
         out.push_str("    public var onPhaseChange: (() -> Void)?\n")
         out.push_str("    public let skipOnEnter: Bool\n")
         out.push_str("    private var didNotifyReturn: Bool = false\n")
@@ -4091,7 +4491,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(swift_ident("${amd.child_flow}Machine"))
             out.push_str(".Phase? = nil")
         }
-        out.push_str(", skipOnEnter: Bool? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ((Bool) -> Void)? = nil) {\n")
+        out.push_str(", skipOnEnter: Bool? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ")
+        out.push_str(modal_ret_sig)
+        out.push_str(" = nil) {\n")
         out.push_str("        self.skipOnEnter = skipOnEnter ?? (initialPhase != nil)\n")
         out.push_str("        self.machine = ")
         out.push_str(swift_ident("${m.name}Machine"))
@@ -4144,7 +4546,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("    private func notifyReturnIfNeeded() {\n")
         out.push_str("        guard machine.didReturn && !didNotifyReturn else { return }\n")
         out.push_str("        didNotifyReturn = true\n")
-        out.push_str("        onModalReturn?(machine.didConfirmReturn)\n")
+        if self_ret_ty.is_some() {
+            out.push_str("        if let rv = machine.returnValue { onModalReturn?(rv) }\n")
+        } else {
+            out.push_str("        onModalReturn?()\n")
+        }
         out.push_str("        onReturn?()\n    }\n")
 
         if has_push {
@@ -4253,16 +4659,23 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str("        if let childRt = activeAlertRuntime_")
                     out.push_str(swift_ident(amd.child_flow))
                     out.push_str(", !childRt.machine.isCallInFlight {\n")
-                    out.push_str("            dismissModal(confirmed: false)\n")
+                    out.push_str("            dismissModal()\n")
                     out.push_str("        }\n    }\n")
                 }
             }
-            out.push_str("    public func dismissModal(epoch: UInt64? = nil, confirmed: Bool = false) {\n")
-            out.push_str("        machine.dismissModal(epoch: epoch, confirmed: confirmed)\n")
+            out.push_str("    public func dismissModal(epoch: UInt64? = nil, result: ")
+            out.push_str(swift_ident("${m.name}Machine"))
+            out.push_str(".ModalReturn? = nil) {\n")
+            out.push_str("        machine.dismissModal(epoch: epoch, result: result)\n")
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
             }
             out.push_str("        notifyReturnIfNeeded()\n    }\n")
+            if m.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { .. }) {
+                out.push_str("    public func attemptDirtyDismiss() {\n")
+                out.push_str("        machine.attemptDirtyDismiss()\n")
+                out.push_str("        syncActiveAlertRuntimes()\n    }\n")
+            }
             out.push_str("    public enum ModalRuntime {\n")
             for md in modals {
                 out.push_str("        case ")
@@ -4316,7 +4729,15 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str(lower_camel(iface))
                 }
                 if !mfirst { out.push_str(", ") }
-                out.push_str("onModalReturn: { [weak self] confirmed in self?.dismissModal(epoch: capturedEpoch, confirmed: confirmed) }))\n")
+                if find_flow_return_type(file, md.child_flow).is_some() {
+                    out.push_str("onModalReturn: { [weak self] rv in self?.dismissModal(epoch: capturedEpoch, result: .")
+                    out.push_str(swift_ident(lower_camel(md.child_flow)))
+                    out.push_str("(rv)) }))\n")
+                } else {
+                    out.push_str("onModalReturn: { [weak self] in self?.dismissModal(epoch: capturedEpoch, result: .")
+                    out.push_str(swift_ident(lower_camel(md.child_flow)))
+                    out.push_str(") }))\n")
+                }
             }
             out.push_str("        }\n    }\n")
         }
@@ -4558,7 +4979,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(swift_ident("${amd.child_flow}Machine"))
             out.push_str(".Phase? = nil")
         }
-        out.push_str(", skipOnEnter: Bool? = nil, navCoordinator: StebeNavigationCoordinator? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ((Bool) -> Void)? = nil) {\n")
+        out.push_str(", skipOnEnter: Bool? = nil, navCoordinator: StebeNavigationCoordinator? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ")
+        out.push_str(modal_ret_sig)
+        out.push_str(" = nil) {\n")
         out.push_str("        self.navCoordinator = navCoordinator\n")
         out.push_str("        _runtime = State(initialValue: ")
         out.push_str(swift_ident("${m.name}Runtime"))
@@ -4728,16 +5151,29 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             if loc.is_draft { draft_locals.push(loc.name.clone()) }
         }
         if !draft_locals.is_empty() {
-            out.push_str("        .interactiveDismissDisabled(")
+            let dirty_expr = std.bytes.Bytes.new()
             let di: u64 = 0u64
             while di < draft_locals.len() {
-                if di > 0u64 { out.push_str(" || ") }
-                out.push_str("runtime.machine.")
-                out.push_str(swift_ident(draft_locals[di]))
-                out.push_str(".isDirty")
+                if di > 0u64 { dirty_expr.push_str(" || ") }
+                dirty_expr.push_str("runtime.machine.")
+                dirty_expr.push_str(swift_ident(draft_locals[di]))
+                dirty_expr.push_str(".isDirty")
                 di = di + 1u64
             }
-            out.push_str(")\n")
+            let dirty_str = dirty_expr.to_str() ?? "false"
+            match m.dirty_dismiss {
+                .Some(stebe.core.DirtyDismissPolicy.Block) => {
+                    out.push_str("        .interactiveDismissDisabled(")
+                    out.push_str(dirty_str)
+                    out.push_str(")\n")
+                },
+                .Some(stebe.core.DirtyDismissPolicy.Confirm { .. }) => {
+                    out.push_str("        .stebeDirtyDismissGuard(isDirty: ")
+                    out.push_str(dirty_str)
+                    out.push_str(", onAttemptDismiss: { runtime.attemptDirtyDismiss() })\n")
+                },
+                .Some(stebe.core.DirtyDismissPolicy.Discard) | .None => {},
+            }
         }
         if has_enter {
             out.push_str("        .task(id: runtime.machine.phase) {\n")
@@ -4950,7 +5386,7 @@ fn render_modal_modifier(
         out.push_str(swift_ident(lower_camel(md.child_flow)))
         out.push_str(": return true\n")
     }
-    out.push_str("            default: return false\n            }\n        }, set: { presented in if !presented { runtime.dismissModal(confirmed: false) } })) {\n")
+    out.push_str("            default: return false\n            }\n        }, set: { presented in if !presented { runtime.dismissModal() } })) {\n")
     out.push_str("            let capturedEpoch = runtime.machine.modalEpoch\n")
     out.push_str("            switch runtime.machine.activeModal {\n")
     for md in specs {
@@ -4972,7 +5408,12 @@ fn render_modal_modifier(
             out.push_byte(41u8)
         }
         out.push_str(":\n                ")
-        render_child_host_call(file, md.child_flow, pass_args, .None, .None, .Some("{ confirmed in runtime.dismissModal(epoch: capturedEpoch, confirmed: confirmed) }"), mut out)
+        let modal_cb = if find_flow_return_type(file, md.child_flow).is_some() {
+            "{ rv in runtime.dismissModal(epoch: capturedEpoch, result: .${swift_ident(lower_camel(md.child_flow))}(rv)) }"
+        } else {
+            "{ runtime.dismissModal(epoch: capturedEpoch, result: .${swift_ident(lower_camel(md.child_flow))}) }"
+        }
+        render_child_host_call(file, md.child_flow, pass_args, .None, .None, .Some(modal_cb), mut out)
         out.push_byte(10u8)
     }
     out.push_str("            default:\n                EmptyView()\n            }\n        }\n")
@@ -4989,6 +5430,7 @@ fn render_swift_file(file: FileIr) -> str {
     render_view_styles(file, mut out)
     for f in file.failures.clone() { render_failure_enum(f, mut out) }
     for f in file.extra_failures.clone() { render_failure_enum(f, mut out) }
+    for en in file.enums.clone() { render_enum_decl(en, mut out) }
     for st in file.data_stores.clone() { render_interface(st, mut out) }
     for cap in file.capabilities.clone() { render_interface(cap, mut out) }
     render_views(file, mut out)
@@ -5239,6 +5681,12 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     for m in program.modules {
         for sf in m.screenflows {
             flow_by_name.insert(sf.name.clone(), sf.clone())
+            if sf.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, .. }) {
+                let first_st = if !sf.states.is_empty() { sf.states[0].name.clone() } else { "idle" }
+                if !alert_presenters.contains(alert_flow) {
+                    alert_presenters.insert(alert_flow.clone(), (sf.name.clone(), first_st))
+                }
+            }
             for st in sf.states {
                 if st.is_initial { let _ = normal_entered.insert("${sf.name}.${st.name}") }
                 for tr in st.transitions {

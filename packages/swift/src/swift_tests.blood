@@ -299,37 +299,39 @@ test "emitted Swift contains real design tokens, viewstyles, Observable copy, pr
     assert !app_src.contains("STEBE_HOST_PROVIDERS")
 }
 
-test "emits reusable component onEmit forwarding, gesture emit rewrite, and row recordIDs" {
+test "emits Action/Action<T> props, @ViewBuilder container init, typed gesture AST, and row recordIDs" {
     let src = std.text.join([
         "module CompEmitDemo;",
         "export copydeck CCopy { row = \"Row\"; inspect = \"Inspect\"; tile = \"Tile\"; }",
+        "export struct CardBox<Content: View>: View {",
+        "    @ViewBuilder let content: () -> Content",
+        "    var body: some View { VStack { content() } }",
+        "}",
         "export struct TileView: View {",
         "    let label: String",
-        "    emits { Tap; }",
-        "    var body: some View { Button(label, emit: Tap) }",
+        "    let onTap: Action",
+        "    var body: some View { Button(label, action: onTap) }",
         "}",
         "export struct RowView: View {",
         "    let itemId: String",
-        "    emits { Toggle(String); Inspect; }",
+        "    let onToggle: Action<String>",
+        "    let onInspect: Action",
         "    var body: some View {",
         "        HStack {",
-        "            Button(CCopy.row, emit: Toggle(itemId))",
-        "            Button(CCopy.inspect, emit: Inspect)",
+        "            Button(CCopy.row, action: onToggle(itemId))",
+        "            Button(CCopy.inspect, action: onInspect)",
         "        }",
-        "        .gesture(DragGesture().onEnded { value in if value.translation.width > 40 { emit Toggle(itemId) } })",
+        "        .gesture(DragGesture().onEnded { value in if value.translation.width > 40 { onToggle(itemId) } })",
         "    }",
         "}",
         "export struct ParentView: View {",
         "    let ids: [String]",
         "    emits { OpenTile; ToggleRow(String); InspectRow(String); }",
         "    var body: some View {",
-        "        VStack {",
-        "            TileView(label: CCopy.tile, emit: OpenTile)",
+        "        CardBox {",
+        "            TileView(label: CCopy.tile, onTap: emit OpenTile)",
         "            ForEach(ids, id: \\.hashValue) { rid in",
-        "                RowView(itemId: rid) on {",
-        "                    Toggle(x) -> ToggleRow(x);",
-        "                    Inspect -> InspectRow(rid);",
-        "                }",
+        "                RowView(itemId: rid, onToggle: emit ToggleRow, onInspect: emit InspectRow(rid))",
         "                Button(CCopy.row, emit: ToggleRow(rid))",
         "            }",
         "        }",
@@ -345,26 +347,45 @@ test "emits reusable component onEmit forwarding, gesture emit rewrite, and row 
     let swift_src = emitted_file_contents(emitted.files, "CompEmitDemo.swift")
     let runtime_src = emitted_file_contents(emitted.files, "StebeRuntime.swift")
     assert runtime_src.contains("public func stebeRowRecordID<T>(_ value: T) -> String")
-    assert swift_src.contains("TileView(label: CCopy.shared.tile, onEmit: { _ in onEmit(.openTile) })")
-    assert swift_src.contains("onEmit: { childEvent in switch childEvent { case .toggle(let x): onEmit(.toggleRow(x)); case .inspect: onEmit(.inspectRow(rid)); } }")
-    assert swift_src.contains("onEmit(.toggle(itemId))")
+    assert swift_src.contains("public struct CardBox<Content: View>: View")
+    assert swift_src.contains("@ViewBuilder content: @escaping () -> Content")
+    assert swift_src.contains("public let onTap: () -> Void")
+    assert swift_src.contains("public let onToggle: (String) -> Void")
+    assert swift_src.contains("TileView(label: CCopy.shared.tile, onTap: { onEmit(.openTile) })")
+    assert swift_src.contains("RowView(itemId: rid, onToggle: { value in onEmit(.toggleRow(value)) }, onInspect: { onEmit(.inspectRow(rid)) })")
+    assert swift_src.contains("onToggle(itemId)")
     assert swift_src.contains(".stebeTrackComponent(\"RowView\", instanceID:")
     assert swift_src.contains("recordID: stebeRowRecordID(rid)")
 }
 
-test "emits exact motion token params, modalEpoch authority, and interactiveDismissDisabled for Draft flows" {
+test "emits exact motion token params, modalEpoch authority, typed returns, and explicit dirtyDismiss policies" {
     let src = std.text.join([
         "module MotionEpochDemo;",
+        "export enum DiscardChoice { case discard; case keep; }",
         "export designsystem MDesign {",
         "    motion quick spring(response: 0.22, damping: 0.78) reduced: dissolve(110ms);",
         "    motion fade easeInOut(200ms) reduced: instant;",
         "}",
-        "export copydeck MCopy { open = \"Open\"; save = \"Save\"; cancel = \"Cancel\"; }",
+        "export copydeck MCopy { open = \"Open\"; save = \"Save\"; cancel = \"Cancel\"; discardTitle = \"Discard?\"; discard = \"Discard\"; keep = \"Keep\"; }",
         "export datastore MStore { command save(commit draft: Draft<String>) fails { offline }; }",
-        "export struct RootV: View { emits { Open; } var body: some View { Button(MCopy.open, emit: Open) } }",
+        "export struct RootV: View { emits { Open; OpenConfirm; } var body: some View { VStack { Button(MCopy.open, emit: Open) Button(MCopy.save, emit: OpenConfirm) } } }",
         "export struct EditV: View { emits { Save; Cancel; } var body: some View { VStack { Button(MCopy.save, emit: Save) Button(MCopy.cancel, emit: Cancel) } } }",
+        "export struct ConfirmDiscardV: View {",
+        "    emits { DoDiscard; DoKeep; }",
+        "    var body: some View {",
+        "        AlertDialog(title: MCopy.discardTitle) {",
+        "            Button(MCopy.discard, role: .destructive, emit: DoDiscard)",
+        "            Button(MCopy.keep, role: .cancel, emit: DoKeep)",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow DiscardAlertFlow() -> DiscardChoice {",
+        "    initial state ask;",
+        "    at ask { show ConfirmDiscardV() { DoDiscard -> return .discard; DoKeep -> return .keep; } }",
+        "}",
         "export screenflow EditFlow() needs { MStore } {",
         "    local draft: Draft<String>;",
+        "    on dirtyDismiss block;",
         "    initial state editing;",
         "    state failed;",
         "    at editing {",
@@ -380,11 +401,20 @@ test "emits exact motion token params, modalEpoch authority, and interactiveDism
         "        }",
         "    }",
         "}",
+        "export screenflow ConfirmEditFlow() needs { MStore } {",
+        "    local draft: Draft<String>;",
+        "    on dirtyDismiss confirm(DiscardAlertFlow()) { .discard -> discard draft, return; .keep -> stay; };",
+        "    initial state editing;",
+        "    state failed;",
+        "    at editing { show EditV() { Save -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> become failed; }; Cancel -> discard draft, return; } }",
+        "    at failed { show EditV() { Save -> call MStore.save(draft: draft) { Ok -> return; Err(.offline) -> stay; }; Cancel -> discard draft, return; } }",
+        "}",
         "export screenflow RootFlow() needs { MStore } {",
         "    initial state ready;",
         "    at ready {",
         "        show RootV() {",
-        "            Open -> present sheet EditFlow() { Ok -> stay; cancel -> stay; };",
+        "            Open -> present sheet EditFlow();",
+        "            OpenConfirm -> present sheet ConfirmEditFlow();",
         "        }",
         "    }",
         "}",
@@ -396,11 +426,13 @@ test "emits exact motion token params, modalEpoch authority, and interactiveDism
     assert !vsink.has_errors()
     let emitted = emit_verified_program(compiled.program, move verified)
     let swift_src = emitted_file_contents(emitted.files, "MotionEpochDemo.swift")
+    assert swift_src.contains("public enum DiscardChoice: Equatable, Hashable, Sendable")
     assert swift_src.contains(".spring(response: 0.22, dampingFraction: 0.78)")
     assert swift_src.contains(".easeInOut(duration: 200 / 1000.0)")
     assert swift_src.contains("public private(set) var modalEpoch: UInt64 = 0")
     assert swift_src.contains("if let expectedEpoch = epoch, expectedEpoch != modalEpoch { return }")
     assert swift_src.contains(".interactiveDismissDisabled(runtime.machine.draft.isDirty)")
+    assert swift_src.contains(".stebeDirtyDismissGuard(isDirty: runtime.machine.draft.isDirty, onAttemptDismiss: { runtime.attemptDirtyDismiss() })")
 }
 
 test "emits valid Swift if case and lift preserves ViewModifier, honest multi_if hole, and struct-scope helper hole" {

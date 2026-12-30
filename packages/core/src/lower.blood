@@ -362,9 +362,35 @@ fn check_symbol_visibility(
     }
 }
 
+/// Single source of truth for Stebe explicit `Action` / `Action<T>` view property types.
+pub fn is_action_type(ty: str) -> bool {
+    let t = ty.trim()
+    t == "Action" || (t.starts_with("Action<") && t.ends_with(">"))
+}
+
+/// Extract payload type `T` from `Action<T>`, or `.None` for 0-arg `Action`.
+pub fn action_payload_type(ty: str) -> Option<str> {
+    let t = ty.trim()
+    if t.starts_with("Action<") && t.ends_with(">") && t.len() > 8u64 {
+        return .Some(t[7..t.len() - 1u64].trim())
+    }
+    .None
+}
+
 fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTable, mut sink: DiagnosticSink) -> Vec<ResolvedWorld> {
     let resolved_worlds_out: Vec<ResolvedWorld> = []
     let failures = Map.new<str, FailureDecl>()
+    let enum_cases = Map.new<str, Vec<str>>()
+    for sc in schemas {
+        for en in sc.enums {
+            let cases: Vec<str> = []
+            for ev in en.values {
+                if ev.name.ends_with("_UNSPECIFIED") { continue }
+                cases.push(proto_enum_case_camel(en.name, ev.name))
+            }
+            enum_cases.insert(en.name.clone(), cases)
+        }
+    }
     let views = Map.new<str, ViewDecl>()
     let stores = Map.new<str, DataStoreDecl>()
     let interfaces = Map.new<str, Vec<StoreMemberDecl>>()
@@ -425,6 +451,16 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             }
             failures.insert(f.name.clone(), f.clone())
             access.insert(f.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: f.is_exported })
+        }
+        for en in m.enums {
+            if !local_syms.insert(en.name.clone()) {
+                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(en.span), "Duplicate enum `${en.name}` in module `${m.name}`.")
+            }
+            if en.cases.is_empty() {
+                sink.push(DiagnosticCode.ParseError, spans.get(en.span), "`enum ${en.name}` must declare at least one case.")
+            }
+            enum_cases.insert(en.name.clone(), en.cases.clone())
+            access.insert(en.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: en.is_exported })
         }
         for v in m.views {
             if !local_syms.insert(v.name.clone()) {
@@ -521,7 +557,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             check_view_purity(v, syms, spans, mut sink)
         }
         for sf in m.screenflows {
-            check_screenflow_soundness(sf, m.name, access, views, interfaces, failures, flows, proto_fields, spans, mut sink)
+            check_screenflow_soundness(sf, m.name, access, views, interfaces, failures, enum_cases, flows, proto_fields, spans, mut sink)
         }
         for app in m.applications {
             let rws = check_application_soundness(app, flows, stores, spans, mut sink)
@@ -542,11 +578,11 @@ fn check_alert_dialog_children(nodes: [ViewExpr], spans: SpanTable, mut has_canc
                         spans.get(span),
                         "`AlertDialog` only accepts `Button(<copy>, [role: ...], emit: <Event>)` actions; native alerts cannot render `${name}`.",
                     )
-                } else if emits_event.is_none() {
+                } else if emits_event.is_none() && !(for a in args { if a.label is .Some("action") { break true } } else { false }) {
                     sink.push(
                         DiagnosticCode.ParseError,
                         spans.get(span),
-                        "`AlertDialog` `Button` must declare `emit: <Event>`.",
+                        "`AlertDialog` `Button` must declare `emit: <Event>` or `action: emit <Event>`.",
                     )
                 } else if !children.is_empty() || args.is_empty() || args[0].label.is_some() {
                     sink.push(
@@ -589,6 +625,9 @@ fn check_alert_flow_views(
     let alert_flows = Set.new<str>()
     for m in modules {
         for sf in m.screenflows {
+            if sf.dirty_dismiss is .Some(DirtyDismissPolicy.Confirm { alert_flow, .. }) {
+                let _ = alert_flows.insert(alert_flow.clone())
+            }
             for st in sf.states {
                 for tr in st.transitions {
                     match tr.effect {
@@ -1009,9 +1048,17 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
     let binding_names = Set.new<str>()
     let state_names = Set.new<str>()
     let var_types = Map.new<str, str>()
+    let owner_actions = Map.new<str, Option<str>>()
+    let view_builder_names = Set.new<str>()
     for inp in v.inputs {
         if inp.is_binding {
             let _ = binding_names.insert(inp.name.clone())
+        }
+        if inp.is_view_builder {
+            let _ = view_builder_names.insert(inp.name.clone())
+        }
+        if is_action_type(inp.type_name) {
+            owner_actions.insert(inp.name.clone(), action_payload_type(inp.type_name))
         }
         if !inp.type_name.is_empty() {
             var_types.insert(inp.name.clone(), inp.type_name.clone())
@@ -1021,14 +1068,16 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
         let _ = state_names.insert(ls.name.clone())
     }
     let owner_emits = Set.new<str>()
+    let owner_emit_payloads = Map.new<str, Option<str>>()
     for ev in v.emits {
         let _ = owner_emits.insert(ev.name.clone())
+        owner_emit_payloads.insert(ev.name.clone(), ev.payload_type.clone())
     }
     for rm in v.raw_members {
         let sp = spans.get(rm.span)
         check_pure_swift_drawing_snippet(sp.file, sp.start, rm.raw_swift, v.name, helper_mode, binding_names, state_names, mut sink)
     }
-    check_view_expr_list(v.body, is_drawing, false, false, v.name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+    check_view_expr_list(v.body, is_drawing, false, false, v.name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
     check_list_row_buttons(v.body, false, v.name, spans, mut sink)
 
     let sum = summarize_view_body(v.body)
@@ -1040,6 +1089,18 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
                     DiagnosticCode.UnwiredViewEvent,
                     spans.get(ev.span),
                     "View `${v.name}` declares emitted event `${ev.name}` but no reachable enabled control in `var body` emits it.",
+                )
+            }
+        }
+    }
+    // Verify every declared `Action` / `Action<T>` prop is wired to a reachable control, gesture, or child view
+    for inp in v.inputs {
+        if is_action_type(inp.type_name) {
+            if !sum.invoked_actions.contains(inp.name) {
+                sink.push(
+                    DiagnosticCode.UnwiredViewEvent,
+                    spans.get(inp.span),
+                    "View `${v.name}` declares action prop `${inp.name}: ${inp.type_name}` but never invokes or forwards it in `var body`.",
                 )
             }
         }
@@ -1071,6 +1132,9 @@ priv fn check_view_expr_list(
     in_button: bool,
     owner_view_name: str,
     owner_emits: Set<str>,
+    owner_emit_payloads: Map<str, Option<str>>,
+    owner_actions: Map<str, Option<str>>,
+    view_builder_names: Set<str>,
     syms: SymbolTables,
     var_types: Map<str, str>,
     binding_names: Set<str>,
@@ -1079,7 +1143,194 @@ priv fn check_view_expr_list(
     mut sink: DiagnosticSink,
 ) {
     for node in nodes {
-        check_view_expr_node(node, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+        check_view_expr_node(node, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+    }
+}
+
+priv fn check_action_value(
+    val: ViewValueExpr,
+    expected_payload: Option<str>,
+    site_label: str,
+    owner_view_name: str,
+    owner_emits: Set<str>,
+    owner_emit_payloads: Map<str, Option<str>>,
+    owner_actions: Map<str, Option<str>>,
+    syms: SymbolTables,
+    var_types: Map<str, str>,
+    binding_names: Set<str>,
+    state_names: Set<str>,
+    spans: SpanTable,
+    span: SourceSpan,
+    mut sink: DiagnosticSink,
+) {
+    match val {
+        ViewValueExpr.EmitAction { event, args, span: esp } => {
+            if !owner_emits.contains(event) {
+                sink.push(
+                    DiagnosticCode.UnresolvedSymbol,
+                    spans.get(esp),
+                    "`${site_label}` in `${owner_view_name}` emits undeclared event `${event}`.",
+                )
+            } else {
+                let ev_payload = owner_emit_payloads.lookup(event) ?? .None
+                if expected_payload is .Some(want_t) {
+                    if !args.is_empty() {
+                        sink.push(
+                            DiagnosticCode.ParseError,
+                            spans.get(esp),
+                            "`${site_label}` expects `Action<${want_t}>`; pass `emit ${event}` without pre-binding arguments so the child supplies `${want_t}`.",
+                        )
+                    } else if ev_payload is .Some(got_t) {
+                        if got_t.trim() != want_t.trim() {
+                            sink.push(
+                                DiagnosticCode.NominalIdMismatch,
+                                spans.get(esp),
+                                "`${site_label}` expects `Action<${want_t}>`, but `${event}` carries payload `${got_t}`.",
+                            )
+                        }
+                    } else {
+                        sink.push(
+                            DiagnosticCode.ParseError,
+                            spans.get(esp),
+                            "`${site_label}` expects `Action<${want_t}>`, but `${event}` declares no payload.",
+                        )
+                    }
+                } else {
+                    if ev_payload.is_some() && args.is_empty() {
+                        sink.push(
+                            DiagnosticCode.ParseError,
+                            spans.get(esp),
+                            "`emit ${event}` for `Action` must supply its payload argument (e.g. `emit ${event}(value)`).",
+                        )
+                    } else if ev_payload.is_none() && !args.is_empty() {
+                        sink.push(
+                            DiagnosticCode.ParseError,
+                            spans.get(esp),
+                            "Event `${event}` takes no payload arguments.",
+                        )
+                    }
+                }
+            }
+            for a in args {
+                check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+            }
+        },
+        ViewValueExpr.Ident { name: aname, span: asp } => {
+            if owner_actions.lookup(aname) is .Some(got_payload) {
+                if expected_payload != got_payload {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(asp),
+                        "Forwarded action `${aname}` in `${owner_view_name}` does not match expected action signature at `${site_label}`.",
+                    )
+                }
+            } else {
+                sink.push(
+                    DiagnosticCode.ViewSideEffectForbidden,
+                    spans.get(asp),
+                    "`${site_label}` requires `emit Event(...)` or a declared `Action` prop; `${aname}` is not an `Action`.",
+                )
+            }
+        },
+        ViewValueExpr.Call { callee, args, span: csp } => {
+            if expected_payload.is_none() && callee.len() == 1u64 && owner_actions.lookup(callee[0]) is .Some(got_payload) {
+                if got_payload.is_none() && !args.is_empty() {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(csp),
+                        "Action `${callee[0]}` takes no payload arguments.",
+                    )
+                } else if got_payload.is_some() && args.is_empty() {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        spans.get(csp),
+                        "Action `${callee[0]}` requires a payload argument.",
+                    )
+                }
+                for a in args {
+                    check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                }
+            } else {
+                sink.push(
+                    DiagnosticCode.ViewSideEffectForbidden,
+                    spans.get(csp),
+                    "`${site_label}` requires `emit Event(...)` or a declared `Action` prop (raw calls and closures are forbidden).",
+                )
+            }
+        },
+        _ => {
+            sink.push(
+                DiagnosticCode.ViewSideEffectForbidden,
+                span,
+                "`${site_label}` requires `emit Event(...)` or a declared `Action` prop (raw closures and arbitrary values are forbidden).",
+            )
+        },
+    }
+}
+
+priv fn check_gesture_stmts(
+    stmts: [GestureStmt],
+    site_label: str,
+    owner_view_name: str,
+    owner_emits: Set<str>,
+    owner_actions: Map<str, Option<str>>,
+    syms: SymbolTables,
+    var_types: Map<str, str>,
+    binding_names: Set<str>,
+    state_names: Set<str>,
+    spans: SpanTable,
+    mut sink: DiagnosticSink,
+) {
+    for st in stmts {
+        match st {
+            GestureStmt.Emit { event, args, span } => {
+                if !owner_emits.contains(event) {
+                    sink.push(
+                        DiagnosticCode.UnresolvedSymbol,
+                        spans.get(span),
+                        "Gesture `${site_label}` in `${owner_view_name}` emits undeclared event `${event}`.",
+                    )
+                }
+                for a in args {
+                    check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                }
+            },
+            GestureStmt.InvokeAction { name, args, span } => {
+                if owner_actions.lookup(name) is .Some(payload) {
+                    if payload.is_some() && args.is_empty() {
+                        sink.push(
+                            DiagnosticCode.ParseError,
+                            spans.get(span),
+                            "Action `${name}` in gesture `${site_label}` requires a payload argument.",
+                        )
+                    } else if payload.is_none() && !args.is_empty() {
+                        sink.push(
+                            DiagnosticCode.ParseError,
+                            spans.get(span),
+                            "Action `${name}` in gesture `${site_label}` takes no arguments.",
+                        )
+                    }
+                    for a in args {
+                        check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                    }
+                } else {
+                    sink.push(
+                        DiagnosticCode.ViewSideEffectForbidden,
+                        spans.get(span),
+                        "Gesture `${site_label}` in `${owner_view_name}` calls `${name}(...)`, which is not a declared `Action` prop.",
+                    )
+                }
+            },
+            GestureStmt.If { condition, then_stmts, else_stmts, .. } => {
+                check_value_refs(condition, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_gesture_stmts(then_stmts, site_label, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_gesture_stmts(else_stmts, site_label, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+            },
+            GestureStmt.RawVisual { swift, span } => {
+                let sp = spans.get(span)
+                check_pure_swift_drawing_snippet(sp.file, sp.start, swift, site_label, SnippetCheckMode.GestureClosure, binding_names, state_names, mut sink)
+            },
+        }
     }
 }
 
@@ -1194,6 +1445,7 @@ fn check_value_refs(
     val: ViewValueExpr,
     owner_view_name: str,
     owner_emits: Set<str>,
+    owner_actions: Map<str, Option<str>>,
     syms: SymbolTables,
     var_types: Map<str, str>,
     binding_names: Set<str>,
@@ -1256,38 +1508,43 @@ fn check_value_refs(
                 }
             }
             for a in args {
-                check_value_refs(a.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+            }
+        },
+        ViewValueExpr.EmitAction { event, args, span } => {
+            if !owner_emits.contains(event) {
+                sink.push(
+                    DiagnosticCode.UnresolvedSymbol,
+                    spans.get(span),
+                    "`emit ${event}` in `${owner_view_name}` references undeclared event `${event}`.",
+                )
+            }
+            for a in args {
+                check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
         ViewValueExpr.Unary { operands, .. } => {
-            for op in operands { check_value_refs(op, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for op in operands { check_value_refs(op, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         ViewValueExpr.Binary { operands, .. } => {
-            for op in operands { check_value_refs(op, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for op in operands { check_value_refs(op, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         ViewValueExpr.Ternary { parts, .. } => {
-            for pt in parts { check_value_refs(pt, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for pt in parts { check_value_refs(pt, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
-        ViewValueExpr.PostfixCall { base, args, raw_closure, span, .. } => {
-            for b in base { check_value_refs(b, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
-            for a in args { check_value_refs(a.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
+        ViewValueExpr.PostfixCall { base, method, args, raw_closure, gesture_closure, span, .. } => {
+            for b in base { check_value_refs(b, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for a in args { check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink) }
+            if gesture_closure is .Some(gc) {
+                check_gesture_stmts(gc.stmts, ".${method}", owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+            }
             if raw_closure is .Some(rc) {
                 let sp = spans.get(span)
-                let rew = rewrite_gesture_emits(rc)
-                for gev in rew.emitted_events {
-                    if !owner_emits.contains(gev) {
-                        sink.push(
-                            DiagnosticCode.UnresolvedSymbol,
-                            sp,
-                            "Gesture closure in `${owner_view_name}` emits undeclared event `${gev}`.",
-                        )
-                    }
-                }
                 check_pure_swift_drawing_snippet(sp.file, sp.start, rc, owner_view_name, SnippetCheckMode.GestureClosure, binding_names, state_names, mut sink)
             }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
-            for el in elements { check_value_refs(el, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink) }
+            for el in elements { check_value_refs(el, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
         _ => {},
     }
@@ -1343,6 +1600,9 @@ priv fn check_view_expr_node(
     in_button: bool,
     owner_view_name: str,
     owner_emits: Set<str>,
+    owner_emit_payloads: Map<str, Option<str>>,
+    owner_actions: Map<str, Option<str>>,
+    view_builder_names: Set<str>,
     syms: SymbolTables,
     var_types: Map<str, str>,
     binding_names: Set<str>,
@@ -1375,7 +1635,7 @@ priv fn check_view_expr_node(
                     inner_vars.insert(item_name.clone(), unwrap_proto_element_type(cty))
                 }
             }
-            check_view_expr_list(body, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, inner_vars, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(body, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
             for m in modifiers {
                 let cls = classify_sdk_modifier(m.name)
                 match cls {
@@ -1397,43 +1657,36 @@ priv fn check_view_expr_node(
                 }
                 for ma in m.args {
                     check_value_holes_only(ma.value, spans, mut sink)
-                    check_value_refs(ma.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                    check_value_refs(ma.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                }
+                if m.gesture_closure is .Some(gc) {
+                    check_gesture_stmts(gc.stmts, ".${m.name}", owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
                 }
                 if m.raw_closure is .Some(rc) {
                     let msp = spans.get(m.span)
-                    let rew = rewrite_gesture_emits(rc)
-                    for gev in rew.emitted_events {
-                        if !owner_emits.contains(gev) {
-                            sink.push(
-                                DiagnosticCode.UnresolvedSymbol,
-                                msp,
-                                "Modifier `.${m.name}` in `${owner_view_name}` emits undeclared event `${gev}`.",
-                            )
-                        }
-                    }
                     let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, inner_vars, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
             }
         },
         ViewExpr.If { condition, then_branch, else_branch, .. } => {
             check_value_holes_only(condition, spans, mut sink)
-            check_value_refs(condition, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_value_refs(condition, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
             let cb = eval_const_bool(condition)
             let then_dead = in_dead_branch || cb == .Some(false)
             let else_dead = in_dead_branch || cb == .Some(true)
-            check_view_expr_list(then_branch, is_drawing, then_dead, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
-            check_view_expr_list(else_branch, is_drawing, else_dead, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(then_branch, is_drawing, then_dead, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(else_branch, is_drawing, else_dead, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
         },
         ViewExpr.Switch { subject, cases, .. } => {
             check_value_holes_only(subject, spans, mut sink)
-            check_value_refs(subject, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_value_refs(subject, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
             for c in cases {
-                check_view_expr_list(c.body, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(c.body, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
-        ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, extra_closures, event_forwards, modifiers, span, .. } => {
+        ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, extra_closures, modifiers, span, .. } => {
             if in_button && name == "Button" {
                 sink.push(
                     DiagnosticCode.AmbiguousListRowButtons,
@@ -1457,105 +1710,114 @@ priv fn check_view_expr_node(
                     "Control `${name}` emitting `${ev}` is inside a statically unreachable constant branch (`if false` / dead `else`).",
                 )
             }
-            if in_dead_branch && !event_forwards.is_empty() {
-                sink.push(
-                    DiagnosticCode.DeadControl,
-                    spans.get(span),
-                    "Reusable view `${name}` forwarding events is inside a statically unreachable constant branch.",
-                )
+            if name == "Button" {
+                for a in args {
+                    if a.label is .Some("action") {
+                        if in_dead_branch {
+                            sink.push(
+                                DiagnosticCode.DeadControl,
+                                spans.get(span),
+                                "`Button(action: ...)` is inside a statically unreachable constant branch (`if false` / dead `else`).",
+                            )
+                        }
+                        check_action_value(
+                            a.value, .None, "Button(action:)", owner_view_name,
+                            owner_emits, owner_emit_payloads, owner_actions,
+                            syms, var_types, binding_names, state_names,
+                            spans, spans.get(a.span), mut sink,
+                        )
+                    }
+                }
             }
-            // Reusable Stebe View component call check: visibility, inputs, exhaustive event forwarding, reject unknown closures
+            // Reusable Stebe View component call check: visibility, inputs, explicit Action/Action<T> props, and @ViewBuilder trailing closures
             if syms.views.lookup(name) is .Some(child_view) {
                 check_symbol_visibility(name, syms.current_module, syms.access, spans.get(span), mut sink)
-                if child_view.conformance == ViewConformance.View
-                    && (!children.is_empty() || !extra_closures.is_empty() || raw_closure_body.is_some() || raw_action_body.is_some()) {
+                if !child_view.emits.is_empty() {
                     sink.push(
                         DiagnosticCode.UnwiredViewEvent,
                         spans.get(span),
-                        "Reusable view `${name}` does not accept a trailing view closure; forward events with `on { ChildEvent -> ParentEvent; }`.",
+                        "Reusable child view `${name}` declares `emits`; declare explicit `Action` / `Action<T>` props on reusable child views instead of `emits` (reserve `emits` for flow-mounted screen views).",
                     )
+                }
+                if emits_event.is_some() {
+                    sink.push(
+                        DiagnosticCode.LegacySyntaxRemoved,
+                        spans.get(span),
+                        "Legacy `emit:` argument on reusable view `${name}` has been removed; declare an explicit `Action` prop and pass `onTap: emit Event`.",
+                    )
+                }
+                let has_vb = false
+                let regular_inputs: Vec<ParamSpec> = []
+                for inp in child_view.inputs {
+                    if inp.is_view_builder {
+                        has_vb = true
+                    } else {
+                        regular_inputs.push(inp.clone())
+                    }
+                }
+                if child_view.conformance == ViewConformance.View {
+                    if has_vb {
+                        if children.is_empty() {
+                            sink.push(
+                                DiagnosticCode.ParseError,
+                                spans.get(span),
+                                "Container view `${name}` declares a `@ViewBuilder` content parameter and requires a trailing view closure.",
+                            )
+                        }
+                    } else if !children.is_empty() || !extra_closures.is_empty() || raw_closure_body.is_some() || raw_action_body.is_some() {
+                        sink.push(
+                            DiagnosticCode.ParseError,
+                            spans.get(span),
+                            "View `${name}` does not declare a `@ViewBuilder` content parameter and cannot take a trailing closure.",
+                        )
+                    }
                 }
                 let call_args: Vec<ViewCallArg> = []
                 for a in args {
                     if a.label is .Some(lbl) && lbl == "emit" { continue }
                     call_args.push(a.clone())
                 }
-                check_call_arguments("View", name, child_view.inputs, call_args, spans.get(span), mut sink)
-                check_nominal_id_args("View", name, child_view.inputs, call_args, var_types, spans.get(span), mut sink)
+                check_call_arguments("View", name, regular_inputs, call_args, spans.get(span), mut sink)
+                check_nominal_id_args("View", name, regular_inputs, call_args, var_types, spans.get(span), mut sink)
 
-                if child_view.emits.is_empty() {
-                    if emits_event.is_some() || !event_forwards.is_empty() {
-                        sink.push(
-                            DiagnosticCode.UnresolvedSymbol,
-                            spans.get(span),
-                            "Reusable view `${name}` declares no `emits` events and cannot forward events.",
-                        )
-                    }
-                } else if emits_event.is_some() && event_forwards.is_empty() {
-                    if child_view.emits.len() != 1u64 {
-                        sink.push(
-                            DiagnosticCode.UnwiredViewEvent,
-                            spans.get(span),
-                            "Reusable view `${name}` emits ${child_view.emits.len()} events; forward all of them with `on { ChildEvent -> ParentEvent; }` instead of `emit:`.",
-                        )
-                    }
-                } else {
-                    let child_emit_map = Map.new<str, Option<str>>()
-                    for cev in child_view.emits {
-                        child_emit_map.insert(cev.name.clone(), cev.payload_type.clone())
-                    }
-                    let seen_forwards = Set.new<str>()
-                    for ef in event_forwards {
-                        if !child_emit_map.contains(ef.child_event) {
-                            sink.push(
-                                DiagnosticCode.UnresolvedSymbol,
-                                spans.get(ef.span),
-                                "Reusable view `${name}` has no emitted event `${ef.child_event}`.",
-                            )
-                        }
-                        if !seen_forwards.insert(ef.child_event.clone()) {
-                            sink.push(
-                                DiagnosticCode.DuplicateSymbol,
-                                spans.get(ef.span),
-                                "Duplicate forwarding arm for child event `${ef.child_event}` on `${name}`.",
-                            )
-                        }
-                        if !owner_emits.contains(ef.parent_event) {
-                            sink.push(
-                                DiagnosticCode.UnresolvedSymbol,
-                                spans.get(ef.span),
-                                "Event forwarding on `${name}` targets undeclared event `${ef.parent_event}` on `${owner_view_name}`.",
-                            )
-                        }
-                        if ef.parent_arg is .Some(parg) {
-                            check_value_holes_only(parg, spans, mut sink)
-                            let fwd_vars = var_types.clone()
-                            if ef.payload_binding is .Some(pb) {
-                                if child_emit_map.lookup(ef.child_event) is .Some(pt_opt) {
-                                    if pt_opt is .Some(pt) {
-                                        fwd_vars.insert(pb.clone(), pt.clone())
-                                    }
+                // Check every explicit Action / Action<T> argument on the reusable child View
+                let pi: u64 = 0u64
+                while pi < regular_inputs.len() {
+                    let ep = regular_inputs[pi]
+                    if is_action_type(ep.type_name) {
+                        let matched_arg: Option<ViewCallArg> = .None
+                        let ai: u64 = 0u64
+                        while ai < call_args.len() {
+                            let ca = call_args[ai]
+                            if ca.label is .Some(lbl) {
+                                if lbl == ep.name {
+                                    matched_arg = .Some(ca.clone())
+                                    break
                                 }
+                            } else if ai == pi {
+                                matched_arg = .Some(ca.clone())
+                                break
                             }
-                            check_value_refs(parg, owner_view_name, owner_emits, syms, fwd_vars, binding_names, state_names, spans, mut sink)
+                            ai = ai + 1u64
                         }
-                    }
-                    for cev in child_view.emits {
-                        if !seen_forwards.contains(cev.name) {
-                            sink.push(
-                                DiagnosticCode.UnwiredViewEvent,
-                                spans.get(span),
-                                "Call to reusable view `${name}` in `${owner_view_name}` must forward child event `${cev.name}` via `on { ${cev.name} -> ...; }`.",
+                        if matched_arg is .Some(ma) {
+                            if in_dead_branch {
+                                sink.push(
+                                    DiagnosticCode.DeadControl,
+                                    spans.get(ma.span),
+                                    "Action argument `${ep.name}` on `${name}` is inside a statically unreachable constant branch.",
+                                )
+                            }
+                            check_action_value(
+                                ma.value, action_payload_type(ep.type_name), "${name}(${ep.name}:)",
+                                owner_view_name, owner_emits, owner_emit_payloads, owner_actions,
+                                syms, var_types, binding_names, state_names,
+                                spans, spans.get(ma.span), mut sink,
                             )
                         }
                     }
+                    pi = pi + 1u64
                 }
-            } else if !event_forwards.is_empty() {
-                sink.push(
-                    DiagnosticCode.UnresolvedSymbol,
-                    spans.get(span),
-                    "`on { ... }` event forwarding can only be attached to a declared Stebe View (not `${name}`).",
-                )
             }
             if name == "Button" && !children.is_empty() && !args.is_empty() && args[0].label.is_none() {
                 sink.push(
@@ -1680,7 +1942,7 @@ priv fn check_view_expr_node(
             // Check raw SF Symbol on Image(systemName: "...") or systemImage: "..." and typed design tokens on control arguments
             for a in args {
                 check_value_holes_only(a.value, spans, mut sink)
-                check_value_refs(a.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
                 if a.label is .Some(lbl) {
                     if lbl == "systemName" || lbl == "systemImage" {
                         if a.value is ViewValueExpr.StringLit { span: vspan, .. } {
@@ -1833,7 +2095,7 @@ priv fn check_view_expr_node(
                 }
                 for ma in m.args {
                     check_value_holes_only(ma.value, spans, mut sink)
-                    check_value_refs(ma.value, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                    check_value_refs(ma.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
                     if m.name == "viewstyle" {
                         if ma.value is ViewValueExpr.Ident { name: style_name, span: vspan } {
                             check_symbol_visibility(style_name, syms.current_module, syms.access, spans.get(vspan), mut sink)
@@ -1948,27 +2210,20 @@ priv fn check_view_expr_node(
                         )
                     }
                 }
+                if m.gesture_closure is .Some(gc) {
+                    check_gesture_stmts(gc.stmts, ".${m.name}", owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                }
                 if m.raw_closure is .Some(rc) {
                     let msp = spans.get(m.span)
-                    let rew = rewrite_gesture_emits(rc)
-                    for gev in rew.emitted_events {
-                        if !owner_emits.contains(gev) {
-                            sink.push(
-                                DiagnosticCode.UnresolvedSymbol,
-                                msp,
-                                "Modifier `.${m.name}` in `${owner_view_name}` emits undeclared event `${gev}`.",
-                            )
-                        }
-                    }
                     let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, child_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, child_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             }
 
-            check_view_expr_list(children, child_drawing, in_dead_branch, child_in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(children, child_drawing, in_dead_branch, child_in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             for ec in extra_closures {
-                check_view_expr_list(ec.children, child_drawing, in_dead_branch, child_in_button, owner_view_name, owner_emits, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(ec.children, child_drawing, in_dead_branch, child_in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
     }
@@ -1978,6 +2233,11 @@ fn check_value_holes_only(val: ViewValueExpr, spans: SpanTable, mut sink: Diagno
     match val {
         ViewValueExpr.Hole { hole } => { report_typed_hole(hole, spans, mut sink) },
         ViewValueExpr.Call { args, .. } => {
+            for a in args {
+                check_value_holes_only(a.value, spans, mut sink)
+            }
+        },
+        ViewValueExpr.EmitAction { args, .. } => {
             for a in args {
                 check_value_holes_only(a.value, spans, mut sink)
             }
@@ -2279,6 +2539,192 @@ fn check_flow_value_expr(
     }
 }
 
+priv fn is_void_return_type(ret: Option<str>) -> bool {
+    match ret {
+        .None => true,
+        .Some(t) => {
+            let trimmed = t.trim()
+            trimmed.is_empty() || trimmed == "Void" || trimmed == "()"
+        },
+    }
+}
+
+priv fn check_flow_return_value(
+    sf: ScreenflowDecl,
+    val_opt: Option<ViewValueExpr>,
+    enum_cases: Map<str, Vec<str>>,
+    span: SourceSpan,
+    mut sink: DiagnosticSink,
+) {
+    if is_void_return_type(sf.return_type) {
+        if val_opt.is_some() {
+            sink.push(
+                DiagnosticCode.ParseError,
+                span,
+                "`screenflow ${sf.name}` returns `Void`; write plain `return;` with no value.",
+            )
+        }
+        return
+    }
+    let rt = (sf.return_type ?? "").trim()
+    if val_opt is .None {
+        sink.push(
+            DiagnosticCode.ParseError,
+            span,
+            "`screenflow ${sf.name}` declares return type `${rt}` and must return an explicit value.",
+        )
+        return
+    }
+    if rt.ends_with("?") {
+        // Optional T?: allows `.none`, `nil`, `.some(expr)`, or a direct T expression
+        return
+    }
+    if enum_cases.lookup(rt) is .Some(cases) {
+        let valid = match val_opt {
+            .Some(ViewValueExpr.DotShorthand { name, .. }) => cases.contains(name),
+            .Some(ViewValueExpr.MemberPath { segments, .. }) => {
+                segments.len() == 2u64 && segments[0] == rt && cases.contains(segments[1])
+            },
+            _ => false,
+        }
+        if !valid {
+            let allowed = std.text.join(cases, ", .")
+            sink.push(
+                DiagnosticCode.ParseError,
+                span,
+                "`screenflow ${sf.name}` returns `${rt}`; expected one of `.${allowed}`.",
+            )
+        }
+    }
+}
+
+priv fn check_present_return_arms(
+    child_sf: ScreenflowDecl,
+    return_arms: [PresentReturnArm],
+    has_draft: bool,
+    draft_names: Set<str>,
+    state_names: Set<str>,
+    enum_cases: Map<str, Vec<str>>,
+    sf: ScreenflowDecl,
+    current_module: str,
+    access: Map<str, SymbolAccess>,
+    interfaces: Map<str, Vec<StoreMemberDecl>>,
+    flows: Map<str, ScreenflowDecl>,
+    flow_vars: Map<str, str>,
+    tr_vars: Map<str, str>,
+    proto_fields: Map<str, Set<str>>,
+    st_name: str,
+    spans: SpanTable,
+    span: SourceSpan,
+    mut sink: DiagnosticSink,
+) {
+    if is_void_return_type(child_sf.return_type) {
+        if !return_arms.is_empty() {
+            sink.push(
+                DiagnosticCode.ParseError,
+                span,
+                "`screenflow ${child_sf.name}` returns `Void`; omit `{ ... }` return match arms at `present`.",
+            )
+        }
+        return
+    }
+    let rt = (child_sf.return_type ?? "").trim()
+    if rt.ends_with("?") {
+        let seen_some = false
+        let seen_none = false
+        for arm in return_arms {
+            match arm.pattern {
+                PresentReturnPattern.Some => {
+                    if seen_some {
+                        sink.push(DiagnosticCode.DuplicateSymbol, spans.get(arm.span), "Duplicate `.some` arm matching `${child_sf.name}` return `${rt}`.")
+                    }
+                    seen_some = true
+                },
+                PresentReturnPattern.Case { name } => {
+                    if name == "none" {
+                        if seen_none {
+                            sink.push(DiagnosticCode.DuplicateSymbol, spans.get(arm.span), "Duplicate `.none` arm matching `${child_sf.name}` return `${rt}`.")
+                        }
+                        seen_none = true
+                    } else {
+                        sink.push(DiagnosticCode.ParseError, spans.get(arm.span), "Unknown pattern `.${name}` for optional return `${rt}`; expected `.some(x)` or `.none`.")
+                    }
+                },
+                PresentReturnPattern.Value => {
+                    sink.push(DiagnosticCode.ParseError, spans.get(arm.span), "Optional return `${rt}` from `${child_sf.name}` must match `.some(x)` and `.none` explicitly.")
+                },
+            }
+            let arm_vars = tr_vars.clone()
+            if arm.binding is .Some(b) {
+                arm_vars.insert(b.clone(), rt[0..rt.len() - 1u64].trim())
+            }
+            check_call_outcome_target(
+                arm.target, false, false, has_draft, draft_names, state_names, enum_cases,
+                sf, current_module, access, interfaces, flows, flow_vars, arm_vars, proto_fields,
+                st_name, child_sf.name, spans, spans.get(arm.span), mut sink,
+            )
+        }
+        if !seen_some || !seen_none {
+            sink.push(
+                DiagnosticCode.ModalTrap,
+                span,
+                "Non-exhaustive match on `${child_sf.name}` return type `${rt}` in `${sf.name}.${st_name}`; handle both `.some(x)` and `.none`.",
+            )
+        }
+        return
+    }
+    if enum_cases.lookup(rt) is .Some(cases) {
+        let seen = Set.new<str>()
+        for arm in return_arms {
+            match arm.pattern {
+                PresentReturnPattern.Case { name } => {
+                    if !cases.contains(name) {
+                        sink.push(DiagnosticCode.UnresolvedSymbol, spans.get(arm.span), "Enum `${rt}` has no case `.${name}`.")
+                    } else if !seen.insert(name.clone()) {
+                        sink.push(DiagnosticCode.DuplicateSymbol, spans.get(arm.span), "Duplicate arm `.${name}` matching `${rt}`.")
+                    }
+                },
+                _ => {
+                    sink.push(DiagnosticCode.ParseError, spans.get(arm.span), "Expected `.caseName` arm matching enum `${rt}`.")
+                },
+            }
+            check_call_outcome_target(
+                arm.target, false, false, has_draft, draft_names, state_names, enum_cases,
+                sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
+                st_name, child_sf.name, spans, spans.get(arm.span), mut sink,
+            )
+        }
+        for c in cases {
+            if !seen.contains(c) {
+                sink.push(
+                    DiagnosticCode.ModalTrap,
+                    span,
+                    "Non-exhaustive match on `${child_sf.name}` return enum `${rt}` in `${sf.name}.${st_name}`; missing case `.${c}`.",
+                )
+            }
+        }
+        return
+    }
+    if return_arms.is_empty() {
+        sink.push(
+            DiagnosticCode.ModalTrap,
+            span,
+            "`present` of `${child_sf.name}` (returning `${rt}`) must handle its returned value.",
+        )
+    }
+    for arm in return_arms {
+        let arm_vars = tr_vars.clone()
+        if arm.binding is .Some(b) {
+            arm_vars.insert(b.clone(), rt.clone())
+        }
+        check_call_outcome_target(
+            arm.target, false, false, has_draft, draft_names, state_names, enum_cases,
+            sf, current_module, access, interfaces, flows, flow_vars, arm_vars, proto_fields,
+            st_name, child_sf.name, spans, spans.get(arm.span), mut sink,
+        )
+    }
+}
+
 priv fn check_call_outcome_target(
     target: CallOutcomeTarget,
     is_err_arm: bool,
@@ -2286,6 +2732,7 @@ priv fn check_call_outcome_target(
     has_draft: bool,
     draft_names: Set<str>,
     state_names: Set<str>,
+    enum_cases: Map<str, Vec<str>>,
     sf: ScreenflowDecl,
     current_module: str,
     access: Map<str, SymbolAccess>,
@@ -2313,7 +2760,7 @@ priv fn check_call_outcome_target(
                 )
             }
         },
-        CallOutcomeTarget.Return { .. } => {
+        CallOutcomeTarget.Return { value } => {
             if has_draft && (is_err_arm || !commits_draft) {
                 sink.push(
                     DiagnosticCode.DraftNotDischarged,
@@ -2321,8 +2768,9 @@ priv fn check_call_outcome_target(
                     "`call ${op_label}` in `${sf.name}.${st_name}` returns without committing or explicitly discarding its owned `Draft<T>`.",
                 )
             }
+            check_flow_return_value(sf, value, enum_cases, span, mut sink)
         },
-        CallOutcomeTarget.DiscardDraft { draft_name, next_state, .. } => {
+        CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_value } => {
             if !draft_names.contains(draft_name) {
                 sink.push(
                     DiagnosticCode.UnresolvedSymbol,
@@ -2338,9 +2786,11 @@ priv fn check_call_outcome_target(
                         "`discard ${draft_name}, become ${ns}` in `${sf.name}.${st_name}` targets unknown state `${ns}`.",
                     )
                 }
+            } else {
+                check_flow_return_value(sf, return_value, enum_cases, span, mut sink)
             }
         },
-        CallOutcomeTarget.Present { child_flow, args, .. } => {
+        CallOutcomeTarget.Present { child_flow, args, return_arms, .. } => {
             check_symbol_visibility(child_flow, current_module, access, span, mut sink)
             if flows.lookup(child_flow) is .Some(cf) {
                 check_call_arguments("present", child_flow, cf.params, args, span, mut sink)
@@ -2348,6 +2798,11 @@ priv fn check_call_outcome_target(
                 for a in args {
                     check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
                 }
+                check_present_return_arms(
+                    cf, return_arms, has_draft, draft_names, state_names, enum_cases,
+                    sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
+                    st_name, spans, span, mut sink,
+                )
             } else {
                 sink.push(
                     DiagnosticCode.UnknownStateTarget,
@@ -2438,6 +2893,7 @@ fn check_screenflow_soundness(
     views: Map<str, ViewDecl>,
     interfaces: Map<str, Vec<StoreMemberDecl>>,
     failures: Map<str, FailureDecl>,
+    enum_cases: Map<str, Vec<str>>,
     flows: Map<str, ScreenflowDecl>,
     proto_fields: Map<str, Set<str>>,
     spans: SpanTable,
@@ -2445,21 +2901,6 @@ fn check_screenflow_soundness(
 ) {
     let init_count: u64 = 0u64
     let state_names = Set.new<str>()
-    let modal_has_ok_parent = false
-    for other_sf in flows.values() {
-        for ost in other_sf.states {
-            for otr in ost.transitions {
-                if otr.effect is TransitionEffect.Present { child_flow, ok_outcome, .. } {
-                    if child_flow == sf.name && !(ok_outcome is CallOutcomeTarget.Stay) {
-                        modal_has_ok_parent = true
-                        break
-                    }
-                }
-            }
-            if modal_has_ok_parent { break }
-        }
-        if modal_has_ok_parent { break }
-    }
 
     for st in sf.states {
         let _ = state_names.insert(st.name.clone())
@@ -2508,15 +2949,29 @@ fn check_screenflow_soundness(
         }
     }
 
-    let modal_has_ok_parent = false
     let is_pushed_flow = false
+    let is_sheet_flow = false
     for other_sf in flows.values() {
         for ost in other_sf.states {
             for otr in ost.transitions {
                 match otr.effect {
-                    TransitionEffect.Present { child_flow, ok_outcome, .. } => {
-                        if child_flow == sf.name && !(ok_outcome is CallOutcomeTarget.Stay) {
-                            modal_has_ok_parent = true
+                    TransitionEffect.Present { style, child_flow, .. } => {
+                        if child_flow == sf.name && (style == PresentationStyle.Sheet || style == PresentationStyle.FullScreenCover) {
+                            is_sheet_flow = true
+                        }
+                    },
+                    TransitionEffect.Call { ok_target, err_arms, .. } => {
+                        if ok_target is CallOutcomeTarget.Present { style, child_flow, .. } {
+                            if child_flow == sf.name && (style == PresentationStyle.Sheet || style == PresentationStyle.FullScreenCover) {
+                                is_sheet_flow = true
+                            }
+                        }
+                        for arm in err_arms {
+                            if arm.target is CallOutcomeTarget.Present { style, child_flow, .. } {
+                                if child_flow == sf.name && (style == PresentationStyle.Sheet || style == PresentationStyle.FullScreenCover) {
+                                    is_sheet_flow = true
+                                }
+                            }
                         }
                     },
                     TransitionEffect.Push { child_flow, .. } => {
@@ -2527,6 +2982,35 @@ fn check_screenflow_soundness(
                     _ => {},
                 }
             }
+        }
+    }
+
+    if has_draft && is_sheet_flow && sf.dirty_dismiss.is_none() {
+        sink.push(
+            DiagnosticCode.DraftNotDischarged,
+            spans.get(sf.span),
+            "Draft-owning sheet `screenflow ${sf.name}` must declare an explicit `on dirtyDismiss block;`, `on dirtyDismiss discard;`, or `on dirtyDismiss confirm(AlertFlow(...)) { ... };` policy.",
+        )
+    }
+    if sf.dirty_dismiss is .Some(DirtyDismissPolicy.Confirm { alert_flow, args, return_arms, span: dspan }) {
+        check_symbol_visibility(alert_flow, current_module, access, spans.get(dspan), mut sink)
+        if flows.lookup(alert_flow) is .Some(cf) {
+            check_call_arguments("confirm", alert_flow, cf.params, args, spans.get(dspan), mut sink)
+            check_nominal_id_args("confirm", alert_flow, cf.params, args, flow_vars, spans.get(dspan), mut sink)
+            for a in args {
+                check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
+            }
+            check_present_return_arms(
+                cf, return_arms, has_draft, draft_names, state_names, enum_cases,
+                sf, current_module, access, interfaces, flows, flow_vars, flow_vars, proto_fields,
+                "dirtyDismiss", spans, spans.get(dspan), mut sink,
+            )
+        } else {
+            sink.push(
+                DiagnosticCode.UnknownStateTarget,
+                spans.get(dspan),
+                "`on dirtyDismiss confirm(${alert_flow})` in `${sf.name}` targets unknown screenflow `${alert_flow}`.",
+            )
         }
     }
 
@@ -2546,12 +3030,19 @@ fn check_screenflow_soundness(
                                 TransitionEffect.ResetToRoot => true,
                                 TransitionEffect.DiscardDraft { .. } => true,
                                 TransitionEffect.Become { target_state } => target_state != st.name,
-                                TransitionEffect.Present { ok_outcome, .. } => match ok_outcome {
-                                    CallOutcomeTarget.Pop => true,
-                                    CallOutcomeTarget.Return { .. } => true,
-                                    CallOutcomeTarget.ResetToRoot => true,
-                                    CallOutcomeTarget.DiscardDraft { .. } => true,
-                                    _ => false,
+                                TransitionEffect.Present { return_arms, .. } => {
+                                    for arm in return_arms {
+                                        let arm_exits = match arm.target {
+                                            CallOutcomeTarget.Pop => true,
+                                            CallOutcomeTarget.Return { .. } => true,
+                                            CallOutcomeTarget.ResetToRoot => true,
+                                            CallOutcomeTarget.DiscardDraft { .. } => true,
+                                            _ => false,
+                                        }
+                                        if arm_exits { break true }
+                                    } else {
+                                        false
+                                    }
                                 },
                                 _ => false,
                             }
@@ -2676,7 +3167,7 @@ fn check_screenflow_soundness(
                         )
                     }
                 },
-                TransitionEffect.Present { child_flow, args, ok_outcome, .. } => {
+                TransitionEffect.Present { child_flow, args, return_arms, .. } => {
                     check_symbol_visibility(child_flow, current_module, access, spans.get(tr.span), mut sink)
                     if flows.lookup(child_flow) is .Some(cf) {
                         check_call_arguments("present", child_flow, cf.params, args, spans.get(tr.span), mut sink)
@@ -2684,6 +3175,11 @@ fn check_screenflow_soundness(
                         for a in args {
                             check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
                         }
+                        check_present_return_arms(
+                            cf, return_arms, has_draft, draft_names, state_names, enum_cases,
+                            sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
+                            st.name, spans, spans.get(tr.span), mut sink,
+                        )
                     } else {
                         sink.push(
                             DiagnosticCode.UnknownStateTarget,
@@ -2691,13 +3187,8 @@ fn check_screenflow_soundness(
                             "Present in `${sf.name}.${st.name}` targets unknown screenflow `${child_flow}`.",
                         )
                     }
-                    check_call_outcome_target(
-                        ok_outcome, false, true, has_draft, draft_names, state_names,
-                        sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
-                        st.name, child_flow, spans, spans.get(tr.span), mut sink,
-                    )
                 },
-                TransitionEffect.Return { outcome } => {
+                TransitionEffect.Return { value } => {
                     if has_draft {
                         sink.push(
                             DiagnosticCode.DraftNotDischarged,
@@ -2705,15 +3196,9 @@ fn check_screenflow_soundness(
                             "`screenflow ${sf.name}` returns on `${tr.trigger_event}` without committing or explicitly discarding its owned `Draft<T>`.",
                         )
                     }
-                    if modal_has_ok_parent && outcome == ReturnOutcome.Implicit {
-                        sink.push(
-                            DiagnosticCode.ModalTrap,
-                            spans.get(tr.span),
-                            "Ambiguous `return` in modal screenflow `${sf.name}.${st.name}` (a parent handles `Ok`); write `return ok` or `return cancel` explicitly.",
-                        )
-                    }
+                    check_flow_return_value(sf, value, enum_cases, spans.get(tr.span), mut sink)
                 },
-                TransitionEffect.DiscardDraft { draft_name, next_state, return_outcome } => {
+                TransitionEffect.DiscardDraft { draft_name, next_state, return_value } => {
                     if !draft_names.contains(draft_name) {
                         sink.push(
                             DiagnosticCode.UnresolvedSymbol,
@@ -2729,12 +3214,8 @@ fn check_screenflow_soundness(
                                 "`discard ${draft_name}, become ${ns}` in `${sf.name}.${st.name}` targets unknown state `${ns}`.",
                             )
                         }
-                    } else if modal_has_ok_parent && return_outcome == ReturnOutcome.Implicit {
-                        sink.push(
-                            DiagnosticCode.ModalTrap,
-                            spans.get(tr.span),
-                            "Ambiguous `discard ${draft_name}, return` in modal screenflow `${sf.name}.${st.name}` (a parent handles `Ok`); write `return ok` or `return cancel` explicitly.",
-                        )
+                    } else {
+                        check_flow_return_value(sf, return_value, enum_cases, spans.get(tr.span), mut sink)
                     }
                 },
                 TransitionEffect.Update { target_local, store_name, operation_name, args, clear_local } => {
@@ -2888,13 +3369,13 @@ fn check_screenflow_soundness(
                     }
                     let op_label = "${store_name}.${operation_name}"
                     check_call_outcome_target(
-                        ok_target, false, commits_draft, has_draft, draft_names, state_names,
+                        ok_target, false, commits_draft, has_draft, draft_names, state_names, enum_cases,
                         sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
                         st.name, op_label, spans, spans.get(tr.span), mut sink,
                     )
                     for arm in err_arms {
                         check_call_outcome_target(
-                            arm.target, true, commits_draft, has_draft, draft_names, state_names,
+                            arm.target, true, commits_draft, has_draft, draft_names, state_names, enum_cases,
                             sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
                             st.name, op_label, spans, spans.get(tr.span), mut sink,
                         )
@@ -2926,23 +3407,10 @@ fn collect_transitive_required_ifaces(
         for tab in sf.tab_decls {
             collect_transitive_required_ifaces(tab.child_flow, flows, stores, mut visited_flows, mut out)
         }
-        let modal_has_ok_parent = false
-    for other_sf in flows.values() {
-        for ost in other_sf.states {
-            for otr in ost.transitions {
-                if otr.effect is TransitionEffect.Present { child_flow, ok_outcome, .. } {
-                    if child_flow == sf.name && !(ok_outcome is CallOutcomeTarget.Stay) {
-                        modal_has_ok_parent = true
-                        break
-                    }
-                }
-            }
-            if modal_has_ok_parent { break }
+        if sf.dirty_dismiss is .Some(DirtyDismissPolicy.Confirm { alert_flow, .. }) {
+            collect_transitive_required_ifaces(alert_flow, flows, stores, mut visited_flows, mut out)
         }
-        if modal_has_ok_parent { break }
-    }
-
-    for st in sf.states {
+        for st in sf.states {
             for tr in st.transitions {
                 match tr.effect {
                     TransitionEffect.Push { child_flow, .. } => {
@@ -2950,6 +3418,16 @@ fn collect_transitive_required_ifaces(
                     },
                     TransitionEffect.Present { child_flow, .. } => {
                         collect_transitive_required_ifaces(child_flow, flows, stores, mut visited_flows, mut out)
+                    },
+                    TransitionEffect.Call { ok_target, err_arms, .. } => {
+                        if ok_target is CallOutcomeTarget.Present { child_flow, .. } {
+                            collect_transitive_required_ifaces(child_flow, flows, stores, mut visited_flows, mut out)
+                        }
+                        for arm in err_arms {
+                            if arm.target is CallOutcomeTarget.Present { child_flow, .. } {
+                                collect_transitive_required_ifaces(child_flow, flows, stores, mut visited_flows, mut out)
+                            }
+                        }
                     },
                     _ => {},
                 }
@@ -3150,14 +3628,34 @@ pub fn compute_module_interface_digest(m: ModuleHir) -> ContentDigest {
         for c in f.cases { b.push_str(c) }
     }
     b.push_u64(m.views.len())
+    for en in m.enums {
+        b.push_str(en.name)
+        for c in en.cases { b.push_str(c) }
+    }
     for v in m.views {
         b.push_str(v.name)
+        for tp in v.type_params { b.push_str(tp) }
+        for inp in v.inputs {
+            b.push_str(inp.name)
+            b.push_str(inp.type_name)
+            b.push_bool(inp.is_view_builder)
+        }
         for inp in v.inputs { b.push_str(inp.name); b.push_str(inp.type_name) }
         for ev in v.emits { b.push_str(ev.name) }
     }
     b.push_u64(m.screenflows.len())
     for sf in m.screenflows {
         b.push_str(sf.name)
+        b.push_str(sf.return_type ?? "")
+        if sf.dirty_dismiss is .Some(dd) {
+            match dd {
+                DirtyDismissPolicy.Block => b.push_u64(1u64),
+                DirtyDismissPolicy.Discard => b.push_u64(2u64),
+                DirtyDismissPolicy.Confirm { alert_flow, args, return_arms, .. } => {
+                    b.push_u64(3u64); b.push_str(alert_flow); hash_call_args(args, mut b); hash_return_arms(return_arms, mut b)
+                },
+            }
+        }
         for st in sf.states { b.push_str(st.name); b.push_bool(st.is_initial) }
     }
     b.finish()
@@ -3213,12 +3711,18 @@ fn hash_value_expr(val: ViewValueExpr, mut b: DigestBuilder) {
             b.push_u64(parts.len())
             for x in parts { hash_value_expr(x, mut b) }
         },
-        ViewValueExpr.PostfixCall { base, method, args, raw_closure, .. } => {
+        ViewValueExpr.EmitAction { event, args, .. } => {
+            b.push_u64(20u64)
+            b.push_str(event)
+            hash_call_args(args, mut b)
+        },
+        ViewValueExpr.PostfixCall { base, method, args, raw_closure, gesture_closure, .. } => {
             b.push_u64(19u64)
             for x in base { hash_value_expr(x, mut b) }
             b.push_str(method)
             hash_call_args(args, mut b)
             b.push_str(raw_closure ?? "")
+            if gesture_closure is .Some(gc) { hash_gesture_stmts(gc.stmts, mut b) }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
             b.push_u64(15u64)
@@ -3240,26 +3744,34 @@ fn hash_call_args(args: [ViewCallArg], mut b: DigestBuilder) {
     }
 }
 
+fn hash_gesture_stmts(stmts: [GestureStmt], mut b: DigestBuilder) {
+    b.push_u64(stmts.len())
+    for st in stmts {
+        match st {
+            GestureStmt.Emit { event, args, .. } => { b.push_u64(1u64); b.push_str(event); hash_call_args(args, mut b) },
+            GestureStmt.InvokeAction { name, args, .. } => { b.push_u64(2u64); b.push_str(name); hash_call_args(args, mut b) },
+            GestureStmt.If { condition, then_stmts, else_stmts, .. } => {
+                b.push_u64(3u64); hash_value_expr(condition, mut b); hash_gesture_stmts(then_stmts, mut b); hash_gesture_stmts(else_stmts, mut b)
+            },
+            GestureStmt.RawVisual { swift, .. } => { b.push_u64(4u64); b.push_str(swift) },
+        }
+    }
+}
+
 fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
     b.push_u64(nodes.len())
     for node in nodes {
         match node {
-            ViewExpr.Control { name, args, emits_event, children, extra_closures, event_forwards, modifiers, .. } => {
+            ViewExpr.Control { name, args, emits_event, children, extra_closures, modifiers, .. } => {
                 b.push_u64(1u64)
                 b.push_str(name)
                 b.push_str(emits_event ?? "")
                 hash_call_args(args, mut b)
-                b.push_u64(event_forwards.len())
-                for ef in event_forwards {
-                    b.push_str(ef.child_event)
-                    b.push_str(ef.payload_binding ?? "")
-                    b.push_str(ef.parent_event)
-                    if ef.parent_arg is .Some(parg) { hash_value_expr(parg, mut b) }
-                }
                 b.push_u64(modifiers.len())
                 for m in modifiers {
                     b.push_str(m.name)
                     hash_call_args(m.args, mut b)
+                    if m.gesture_closure is .Some(gc) { hash_gesture_stmts(gc.stmts, mut b) }
                     hash_view_nodes(m.children, mut b)
                 }
                 hash_view_nodes(children, mut b)
@@ -3269,9 +3781,10 @@ fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
                     hash_view_nodes(ec.children, mut b)
                 }
             },
-            ViewExpr.If { binding_name, condition, then_branch, else_branch, .. } => {
+            ViewExpr.If { binding_name, case_pattern, condition, then_branch, else_branch, .. } => {
                 b.push_u64(2u64)
                 b.push_str(binding_name ?? "")
+                b.push_str(case_pattern ?? "")
                 hash_value_expr(condition, mut b)
                 hash_view_nodes(then_branch, mut b)
                 hash_view_nodes(else_branch, mut b)
@@ -3295,6 +3808,7 @@ fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
                 for m in modifiers {
                     b.push_str(m.name)
                     if m.raw_closure is .Some(rc) { b.push_str(rc) }
+                    if m.gesture_closure is .Some(gc) { hash_gesture_stmts(gc.stmts, mut b) }
                     hash_view_nodes(m.children, mut b)
                 }
             },
@@ -3305,22 +3819,39 @@ fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
     }
 }
 
+fn hash_return_arms(arms: [PresentReturnArm], mut b: DigestBuilder) {
+    b.push_u64(arms.len())
+    for arm in arms {
+        match arm.pattern {
+            PresentReturnPattern.Case { name } => { b.push_u64(1u64); b.push_str(name) },
+            PresentReturnPattern.Some => b.push_u64(2u64),
+            PresentReturnPattern.Value => b.push_u64(3u64),
+        }
+        b.push_str(arm.binding ?? "")
+        hash_call_outcome(arm.target, mut b)
+    }
+}
+
 fn hash_call_outcome(target: CallOutcomeTarget, mut b: DigestBuilder) {
     match target {
         CallOutcomeTarget.Stay => b.push_u64(1u64),
         CallOutcomeTarget.Become { target_state } => { b.push_u64(2u64); b.push_str(target_state) },
-        CallOutcomeTarget.Return { outcome } => { b.push_u64(3u64); b.push_str("${outcome}") },
+        CallOutcomeTarget.Return { value } => {
+            b.push_u64(3u64)
+            if value is .Some(v) { hash_value_expr(v, mut b) }
+        },
         CallOutcomeTarget.Pop => b.push_u64(4u64),
         CallOutcomeTarget.ResetToRoot => b.push_u64(5u64),
-        CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_outcome } => {
-            b.push_u64(6u64); b.push_str(draft_name); b.push_str(next_state ?? ""); b.push_str("${return_outcome}")
+        CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_value } => {
+            b.push_u64(6u64); b.push_str(draft_name); b.push_str(next_state ?? "")
+            if return_value is .Some(rv) { hash_value_expr(rv, mut b) }
         },
-        CallOutcomeTarget.Present { style, child_flow, args, has_cancel_arm } => {
+        CallOutcomeTarget.Present { style, child_flow, args, return_arms } => {
             b.push_u64(7u64)
             b.push_str("${style}")
             b.push_str(child_flow)
-            b.push_bool(has_cancel_arm)
             hash_call_args(args, mut b)
+            hash_return_arms(return_arms, mut b)
         },
     }
 }
@@ -3332,14 +3863,16 @@ fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
         TransitionEffect.Push { child_flow, args } => { b.push_u64(3u64); b.push_str(child_flow); hash_call_args(args, mut b) },
         TransitionEffect.Pop => b.push_u64(4u64),
         TransitionEffect.ResetToRoot => b.push_u64(5u64),
-        TransitionEffect.Return { outcome } => { b.push_u64(6u64); b.push_str("${outcome}") },
-        TransitionEffect.Present { style, child_flow, args, ok_outcome, has_cancel_arm } => {
+        TransitionEffect.Return { value } => {
+            b.push_u64(6u64)
+            if value is .Some(v) { hash_value_expr(v, mut b) }
+        },
+        TransitionEffect.Present { style, child_flow, args, return_arms } => {
             b.push_u64(7u64)
             b.push_str("${style}")
             b.push_str(child_flow)
-            hash_call_outcome(ok_outcome, mut b)
-            b.push_bool(has_cancel_arm)
             hash_call_args(args, mut b)
+            hash_return_arms(return_arms, mut b)
         },
         TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
             b.push_u64(8u64)
@@ -3355,8 +3888,9 @@ fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
             }
         },
         TransitionEffect.Notify { child_flow } => { b.push_u64(9u64); b.push_str(child_flow) },
-        TransitionEffect.DiscardDraft { draft_name, next_state } => {
+        TransitionEffect.DiscardDraft { draft_name, next_state, return_value } => {
             b.push_u64(10u64); b.push_str(draft_name); b.push_str(next_state ?? "")
+            if return_value is .Some(rv) { hash_value_expr(rv, mut b) }
         },
         TransitionEffect.Update { target_local, store_name, operation_name, args, clear_local } => {
             b.push_u64(11u64)
@@ -3401,8 +3935,18 @@ pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
             b.push_str(c.label)
         }
     }
+    for en in m.enums {
+        b.push_str(en.name)
+        for c in en.cases { b.push_str(c) }
+    }
     for v in m.views {
         b.push_str(v.name)
+        for tp in v.type_params { b.push_str(tp) }
+        for inp in v.inputs {
+            b.push_str(inp.name)
+            b.push_str(inp.type_name)
+            b.push_bool(inp.is_view_builder)
+        }
         for ls in v.local_states {
             b.push_str(ls.name)
             b.push_str(ls.type_name)
@@ -3415,6 +3959,16 @@ pub fn compute_module_body_digest(m: ModuleHir) -> ContentDigest {
     }
     for sf in m.screenflows {
         b.push_str(sf.name)
+        b.push_str(sf.return_type ?? "")
+        if sf.dirty_dismiss is .Some(dd) {
+            match dd {
+                DirtyDismissPolicy.Block => b.push_u64(1u64),
+                DirtyDismissPolicy.Discard => b.push_u64(2u64),
+                DirtyDismissPolicy.Confirm { alert_flow, args, return_arms, .. } => {
+                    b.push_u64(3u64); b.push_str(alert_flow); hash_call_args(args, mut b); hash_return_arms(return_arms, mut b)
+                },
+            }
+        }
         for loc in sf.locals {
             b.push_str(loc.name)
             b.push_str(loc.type_name)

@@ -5,6 +5,7 @@ namespace stebe.core
 pub struct ViewWalkSummary {
     pub emitted_events: Vec<str>
     pub direct_emitted_events: Vec<str>
+    pub invoked_actions: Vec<str>
     pub control_names: Vec<str>
     pub referenced_copy_keys: Vec<str>
     pub referenced_bindings: Vec<str>
@@ -66,6 +67,7 @@ pub fn summarize_view_body(nodes: [ViewExpr]) -> ViewWalkSummary {
     let summary = ViewWalkSummary {
         emitted_events: [],
         direct_emitted_events: [],
+        invoked_actions: [],
         control_names: [],
         referenced_copy_keys: [],
         referenced_bindings: [],
@@ -103,9 +105,36 @@ fn record_emitted_event(ev: str, is_direct: bool, mut summary: ViewWalkSummary) 
     }
 }
 
+fn collect_gesture_stmts(stmts: [GestureStmt], is_direct: bool, mut summary: ViewWalkSummary) {
+    for st in stmts {
+        match st {
+            GestureStmt.Emit { event, args, .. } => {
+                record_emitted_event(event, is_direct, mut summary)
+                for a in args {
+                    collect_value_holes(a.value, false, false, mut summary)
+                }
+            },
+            GestureStmt.InvokeAction { name, args, .. } => {
+                if !summary.invoked_actions.contains(name) {
+                    summary.invoked_actions.push(name.clone())
+                }
+                for a in args {
+                    collect_value_holes(a.value, false, false, mut summary)
+                }
+            },
+            GestureStmt.If { condition, then_stmts, else_stmts, .. } => {
+                collect_value_holes(condition, false, false, mut summary)
+                collect_gesture_stmts(then_stmts, is_direct, mut summary)
+                collect_gesture_stmts(else_stmts, is_direct, mut summary)
+            },
+            GestureStmt.RawVisual { .. } => {},
+        }
+    }
+}
+
 fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalkSummary) {
     match node {
-        ViewExpr.Control { name, args, emits_event, children, extra_closures, event_forwards, modifiers, .. } => {
+        ViewExpr.Control { name, args, emits_event, children, extra_closures, modifiers, .. } => {
             summary.control_count = summary.control_count + 1u64
             if !summary.control_names.contains(name) {
                 summary.control_names.push(name.clone())
@@ -118,15 +147,22 @@ fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalk
                 if emits_event is .Some(ev) {
                     record_emitted_event(ev, !in_indirect, mut summary)
                 }
-                for ef in event_forwards {
-                    if !ef.parent_event.is_empty() {
-                        record_emitted_event(ef.parent_event, !in_indirect, mut summary)
+                for a in args {
+                    if a.label is .Some(lbl) && lbl == "action" {
+                        match a.value {
+                            ViewValueExpr.Ident { name: aname, .. } => {
+                                if !summary.invoked_actions.contains(aname) {
+                                    summary.invoked_actions.push(aname.clone())
+                                }
+                            },
+                            ViewValueExpr.Call { callee, .. } => {
+                                if callee.len() == 1u64 && !summary.invoked_actions.contains(callee[0]) {
+                                    summary.invoked_actions.push(callee[0].clone())
+                                }
+                            },
+                            _ => {},
+                        }
                     }
-                }
-            }
-            for ef in event_forwards {
-                if ef.parent_arg is .Some(parg) {
-                    collect_value_holes(parg, false, false, mut summary)
                 }
             }
             for a in args {
@@ -138,11 +174,8 @@ fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalk
                 for ma in m.args {
                     collect_value_holes(ma.value, !is_dead, false, mut summary)
                 }
-                if !is_dead && m.raw_closure is .Some(rc) {
-                    let rew = rewrite_gesture_emits(rc)
-                    for gev in rew.emitted_events {
-                        record_emitted_event(gev, mod_is_direct_gesture, mut summary)
-                    }
+                if !is_dead && m.gesture_closure is .Some(gc) {
+                    collect_gesture_stmts(gc.stmts, mod_is_direct_gesture, mut summary)
                 }
                 let mod_indirect = in_indirect || m.name == "contextMenu" || m.name == "swipeActions"
                 collect_summary_list(m.children, mod_indirect, mut summary)
@@ -181,11 +214,8 @@ fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalk
                 for ma in m.args {
                     collect_value_holes(ma.value, true, false, mut summary)
                 }
-                if m.raw_closure is .Some(rc) {
-                    let rew = rewrite_gesture_emits(rc)
-                    for gev in rew.emitted_events {
-                        record_emitted_event(gev, m.name == "onTapGesture" && !in_indirect, mut summary)
-                    }
+                if m.gesture_closure is .Some(gc) {
+                    collect_gesture_stmts(gc.stmts, m.name == "onTapGesture" && !in_indirect, mut summary)
                 }
                 collect_summary_list(m.children, in_indirect, mut summary)
             }
@@ -232,14 +262,19 @@ priv fn collect_value_holes(val: ViewValueExpr, collect_gesture_emits: bool, is_
         ViewValueExpr.Ternary { parts, .. } => {
             for pt in parts { collect_value_holes(pt, collect_gesture_emits, is_direct, mut summary) }
         },
-        ViewValueExpr.PostfixCall { base, args, raw_closure, .. } => {
+        ViewValueExpr.EmitAction { event, args, .. } => {
+            if collect_gesture_emits {
+                record_emitted_event(event, is_direct, mut summary)
+            }
+            for a in args {
+                collect_value_holes(a.value, false, false, mut summary)
+            }
+        },
+        ViewValueExpr.PostfixCall { base, args, gesture_closure, .. } => {
             for b in base { collect_value_holes(b, collect_gesture_emits, is_direct, mut summary) }
             for a in args { collect_value_holes(a.value, collect_gesture_emits, is_direct, mut summary) }
-            if collect_gesture_emits && raw_closure is .Some(rc) {
-                let rew = rewrite_gesture_emits(rc)
-                for gev in rew.emitted_events {
-                    record_emitted_event(gev, is_direct, mut summary)
-                }
+            if collect_gesture_emits && gesture_closure is .Some(gc) {
+                collect_gesture_stmts(gc.stmts, is_direct, mut summary)
             }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {

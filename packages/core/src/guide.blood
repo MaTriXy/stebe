@@ -33,11 +33,11 @@ pub fn render_guide_topic(topic: str) -> str {
             "# Stebe Language Reference",
             "",
             "1. Modules: `module Name;`, explicit `import Other;`, `import proto \"file.proto\";`, `export` for public API.",
-            "2. Views: verbatim SwiftUI (`struct X: View`, `Shape`, `Layout`, `ButtonStyle`, `ViewModifier`) with `emits { ... }`, `emit: Event`, reusable child forwarding `Child(...) on { E -> P; }`, and gesture `emit`.",
-            "3. Screenflows: `screenflow Name(...) needs { Store } { local draft: Draft<T>; initial state s; at s { show View(...) { Ev -> ...; } } }`.",
-            "   - Modal returns distinguish `return ok;` (confirmed) from `return cancel;` (cancelled).",
+            "2. Views: verbatim SwiftUI (`struct X: View`, `Shape`, `Layout`, `ButtonStyle`, `ViewModifier`) with `emits { ... }` on flow-mounted screens, explicit `Action` / `Action<T>` props on reusable child views (`onTap: emit Ev`), `@ViewBuilder` containers (`struct Card<Content: View>: View`), and typed gesture actions.",
+            "3. Screenflows: `screenflow Name(...) [-> ReturnType] needs { Store } { local draft: Draft<T>; on dirtyDismiss block | discard | confirm(AlertFlow()) { ... }; initial state s; at s { show View(...) { Ev -> ...; } } }`.",
+            "   - Typed returns: omit `->` (or `-> Void`) for fire-and-close sheets (`present sheet EditorFlow();`), or return `T?` / a closed `enum` and match every case exhaustively (`.some(x)`/`.none`, `.saved`/`.discarded`/`.resumed`).",
             "   - `call Store.op(...)` arms support `stay`, `become`, `return`, `pop`, `resetToRoot`, `discard`, and `present alert/sheet`.",
-            "4. Contracts: `designsystem`, `viewstyle`, `copydeck`, `datastore`, `capability`, `failure`, `sampledata`, `guarantee`, `application`.",
+            "4. Contracts: `enum`, `designsystem`, `viewstyle`, `copydeck`, `datastore`, `capability`, `failure`, `sampledata`, `guarantee`, `application`.",
             "",
         ], "\n")
     }
@@ -180,26 +180,22 @@ pub fn format_program_map(program: Program) -> str {
                         TransitionEffect.Push { child_flow } => { out.push_str("push "); out.push_str(child_flow) },
                         TransitionEffect.Pop => out.push_str("pop"),
                         TransitionEffect.ResetToRoot => out.push_str("resetToRoot"),
-                        TransitionEffect.Return { outcome } => {
-                            match outcome {
-                                ReturnOutcome.Confirmed => out.push_str("return ok"),
-                                ReturnOutcome.Cancelled => out.push_str("return cancel"),
-                                ReturnOutcome.Implicit => out.push_str("return"),
+                        TransitionEffect.Return { value } => {
+                            out.push_str("return")
+                            if value is .Some(v) {
+                                out.push_byte(32u8)
+                                push_value_label(v, mut out)
                             }
                         },
-                        TransitionEffect.Present { child_flow, ok_outcome, has_cancel_arm, .. } => {
+                        TransitionEffect.Present { child_flow, return_arms, .. } => {
                             out.push_str("present "); out.push_str(child_flow)
-                            if !(ok_outcome is CallOutcomeTarget.Stay) || has_cancel_arm {
+                            if !return_arms.is_empty() {
                                 out.push_str(" { ")
-                                let wrote = false
-                                if !(ok_outcome is CallOutcomeTarget.Stay) {
-                                    out.push_str("Ok -> ")
-                                    push_outcome_label(ok_outcome, mut out)
-                                    wrote = true
-                                }
-                                if has_cancel_arm {
-                                    if wrote { out.push_str("; ") }
-                                    out.push_str("cancel -> stay")
+                                let ai: u64 = 0u64
+                                while ai < return_arms.len() {
+                                    if ai > 0u64 { out.push_str("; ") }
+                                    push_return_arm_label(return_arms[ai], mut out)
+                                    ai = ai + 1u64
                                 }
                                 out.push_str(" }")
                             }
@@ -215,15 +211,15 @@ pub fn format_program_map(program: Program) -> str {
                             out.push_str(" }")
                         },
                         TransitionEffect.Notify { child_flow } => { out.push_str("notify "); out.push_str(child_flow) },
-                        TransitionEffect.DiscardDraft { draft_name, next_state, return_outcome } => {
+                        TransitionEffect.DiscardDraft { draft_name, next_state, return_value } => {
                             out.push_str("discard "); out.push_str(draft_name)
                             if next_state is .Some(ns) {
                                 out.push_str(", become "); out.push_str(ns)
                             } else {
-                                match return_outcome {
-                                    ReturnOutcome.Confirmed => out.push_str(", return ok"),
-                                    ReturnOutcome.Cancelled => out.push_str(", return cancel"),
-                                    ReturnOutcome.Implicit => out.push_str(", return"),
+                                out.push_str(", return")
+                                if return_value is .Some(rv) {
+                                    out.push_byte(32u8)
+                                    push_value_label(rv, mut out)
                                 }
                             }
                         },
@@ -349,29 +345,51 @@ priv struct ImpactViewInfo {
     refs: Vec<str>
 }
 
+priv fn push_value_label(val: ViewValueExpr, mut out: std.bytes.Bytes) {
+    match val {
+        ViewValueExpr.Ident { name, .. } => out.push_str(name),
+        ViewValueExpr.DotShorthand { name, .. } => { out.push_byte(46u8); out.push_str(name) },
+        ViewValueExpr.MemberPath { segments, .. } => out.push_str(std.text.join(segments, ".")),
+        ViewValueExpr.NilLit { .. } => out.push_str("nil"),
+        ViewValueExpr.Call { callee, .. } => out.push_str(std.text.join(callee, ".")),
+        _ => out.push_str("<value>"),
+    }
+}
+
+priv fn push_return_arm_label(arm: PresentReturnArm, mut out: std.bytes.Bytes) {
+    match arm.pattern {
+        PresentReturnPattern.Case { name } => {
+            out.push_byte(46u8); out.push_str(name)
+        },
+        PresentReturnPattern.Some => {
+            out.push_str(".some")
+            if arm.binding is .Some(b) { out.push_byte(40u8); out.push_str(b); out.push_byte(41u8) }
+        },
+        PresentReturnPattern.Value => {
+            out.push_str(arm.binding ?? "_")
+        },
+    }
+    out.push_str(" -> ")
+    push_outcome_label(arm.target, mut out)
+}
+
 priv fn push_outcome_label(target: CallOutcomeTarget, mut out: std.bytes.Bytes) {
     match target {
         CallOutcomeTarget.Stay => out.push_str("stay"),
         CallOutcomeTarget.Become { target_state } => { out.push_str("become "); out.push_str(target_state) },
-        CallOutcomeTarget.Return { outcome } => {
-            match outcome {
-                ReturnOutcome.Confirmed => out.push_str("return ok"),
-                ReturnOutcome.Cancelled => out.push_str("return cancel"),
-                ReturnOutcome.Implicit => out.push_str("return"),
-            }
+        CallOutcomeTarget.Return { value } => {
+            out.push_str("return")
+            if value is .Some(v) { out.push_byte(32u8); push_value_label(v, mut out) }
         },
         CallOutcomeTarget.Pop => out.push_str("pop"),
         CallOutcomeTarget.ResetToRoot => out.push_str("resetToRoot"),
-        CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_outcome } => {
+        CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_value } => {
             out.push_str("discard "); out.push_str(draft_name)
             if next_state is .Some(ns) {
                 out.push_str(", become "); out.push_str(ns)
             } else {
-                match return_outcome {
-                    ReturnOutcome.Confirmed => out.push_str(", return ok"),
-                    ReturnOutcome.Cancelled => out.push_str(", return cancel"),
-                    ReturnOutcome.Implicit => out.push_str(", return"),
-                }
+                out.push_str(", return")
+                if return_value is .Some(rv) { out.push_byte(32u8); push_value_label(rv, mut out) }
             }
         },
         CallOutcomeTarget.Present { child_flow, .. } => {
@@ -388,6 +406,10 @@ priv fn impact_append_value_refs(value: ViewValueExpr, mut out: Vec<str>) {
         ViewValueExpr.BindingPath { segments, .. } => { out.push(std.text.join(segments, ".")) },
         ViewValueExpr.Call { callee, args, .. } => {
             out.push(std.text.join(callee, "."))
+            for arg in args { impact_append_value_refs(arg.value, mut out) }
+        },
+        ViewValueExpr.EmitAction { event, args, .. } => {
+            out.push(event.clone())
             for arg in args { impact_append_value_refs(arg.value, mut out) }
         },
         ViewValueExpr.Unary { operands, .. } => {
@@ -412,12 +434,9 @@ priv fn impact_append_value_refs(value: ViewValueExpr, mut out: Vec<str>) {
 
 priv fn impact_append_node_refs(node: ViewExpr, mut out: Vec<str>) {
     match node {
-        ViewExpr.Control { name, args, event_forwards, modifiers, .. } => {
+        ViewExpr.Control { name, args, modifiers, .. } => {
             out.push(name.clone())
             for arg in args { impact_append_value_refs(arg.value, mut out) }
-            for ef in event_forwards {
-                if ef.parent_arg is .Some(pa) { impact_append_value_refs(pa, mut out) }
-            }
             for modifier in modifiers {
                 for arg in modifier.args { impact_append_value_refs(arg.value, mut out) }
             }

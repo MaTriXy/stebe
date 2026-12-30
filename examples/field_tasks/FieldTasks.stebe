@@ -148,6 +148,7 @@ export struct FieldTaskErrorView: View {
 /// Modal editor screenflow owning an affine Draft<FieldTask> discharged on save or discard.
 export screenflow FieldTaskEditorFlow() needs { FieldTaskStore } {
     local draft: Draft<FieldTask>;
+    on dirtyDismiss block;
     initial state editing;
     state saveFailed;
     at editing {
@@ -181,9 +182,7 @@ export screenflow FieldTasksRootFlow() needs { FieldTaskStore } {
     at ready {
         show FieldTaskListView(tasks: FieldTaskStore.tasks) {
             OpenTask -> stay;
-            CreateTask -> present sheet FieldTaskEditorFlow() {
-                cancel -> stay;
-            };
+            CreateTask -> present sheet FieldTaskEditorFlow();
             RefreshTasks -> call FieldTaskStore.refresh() {
                 Ok -> stay;
                 Err(.offline) -> become offlineError;

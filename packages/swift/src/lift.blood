@@ -519,6 +519,21 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect: LiftExprExpect, mut out: std.by
                 out.push_byte(125u8)
             }
         },
+        ExprIr.EmitAction { event, args } => {
+            out.push_str("emit ")
+            out.push_str(event)
+            if !args.is_empty() {
+                out.push_byte(40u8)
+                let ai: u64 = 0u64
+                while ai < args.len() {
+                    if ai > 0u64 { out.push_str(", ") }
+                    if args[ai].label is .Some(lbl) { out.push_str(lbl); out.push_str(": ") }
+                    lift_expr_to_stebe(args[ai].expr, LiftExprExpect.Plain, mut out, mut holes)
+                    ai = ai + 1u64
+                }
+                out.push_byte(41u8)
+            }
+        },
         ExprIr.ArrayLit { elements } => {
             out.push_byte(91u8)
             let ei: u64 = 0u64

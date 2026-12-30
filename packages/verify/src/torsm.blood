@@ -150,7 +150,7 @@ fn outcome_wins(target: stebe.core.CallOutcomeTarget, state_idx: Map<str, u64>, 
         stebe.core.CallOutcomeTarget.Pop => true,
         stebe.core.CallOutcomeTarget.ResetToRoot => true,
         stebe.core.CallOutcomeTarget.Stay => false,
-        stebe.core.CallOutcomeTarget.Present { has_cancel_arm, .. } => has_cancel_arm,
+        stebe.core.CallOutcomeTarget.Present { .. } => true,
         stebe.core.CallOutcomeTarget.Become { target_state } => {
             if state_idx.lookup(target_state) is .Some(v) { winning[v] } else { false }
         },
@@ -253,7 +253,7 @@ pub fn verify_screenflow_with_role(
                         }
                     }
                 },
-                stebe.core.TransitionEffect.Present { style, child_flow, has_cancel_arm, .. } => {
+                stebe.core.TransitionEffect.Present { child_flow, return_arms, .. } => {
                     if !tr.is_user_controlled {
                         enter_presents = enter_presents + 1u64
                         if enter_presents > 1u64 {
@@ -266,15 +266,15 @@ pub fn verify_screenflow_with_role(
                             })
                         }
                     }
-                    // Alert / dialog modal without a cancel arm is a modal trap under hostile server
-                    if (style == stebe.core.PresentationStyle.Alert || style == stebe.core.PresentationStyle.Dialog) && !has_cancel_arm {
-                        let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.ModalTrap)
-                        violations.push(stebe.core.Diagnostic {
-                            code: stebe.core.DiagnosticCode.ModalTrap,
-                            span: spans.get(tr.span),
-                            message: "Presented modal `${child_flow}` in `${sf.name}.${st.name}` has no user-controlled cancel arm.",
-                            fix: meta.default_fix,
-                        })
+                    for arm in return_arms {
+                        if outcome_target_state(arm.target) is .Some(ts) {
+                            if state_idx.lookup(ts) is .Some(v) {
+                                if !reachable[v] {
+                                    reachable[v] = true
+                                    queue.push(v)
+                                }
+                            }
+                        }
                     }
                 },
                 stebe.core.TransitionEffect.Push { child_flow, .. } => {
@@ -390,8 +390,8 @@ pub fn verify_screenflow_with_role(
                         stebe.core.TransitionEffect.Push { .. } => {
                             if !has_draft { winning[j] = true }
                         },
-                        stebe.core.TransitionEffect.Present { has_cancel_arm, .. } => {
-                            if !has_draft && has_cancel_arm { winning[j] = true }
+                        stebe.core.TransitionEffect.Present { .. } => {
+                            if !has_draft { winning[j] = true }
                         },
                         _ => {},
                     }
@@ -408,7 +408,7 @@ pub fn verify_screenflow_with_role(
                                 let ok_is_resting = match ok_target {
                                     stebe.core.CallOutcomeTarget.Stay => true,
                                     stebe.core.CallOutcomeTarget.Become { target_state } => !err_target_states.contains(target_state),
-                                    stebe.core.CallOutcomeTarget.Present { has_cancel_arm, .. } => has_cancel_arm,
+                                    stebe.core.CallOutcomeTarget.Present { .. } => true,
                                     _ => false,
                                 }
                                 if ok_is_resting {

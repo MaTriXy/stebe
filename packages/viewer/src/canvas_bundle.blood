@@ -397,6 +397,13 @@ pub fn build_canvas_bundle_graph(
                     flow_initial.insert(sf.name.clone(), "${sf.name}.${st.name}")
                 }
                 let src_site = "${sf.name}.${st.name}"
+                if sf.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, .. }) {
+                    let existing = flow_return_callers.lookup(alert_flow.clone()) ?? []
+                    if !existing.contains(src_site) {
+                        existing.push(src_site.clone())
+                        flow_return_callers.insert(alert_flow.clone(), existing)
+                    }
+                }
                 for tr in st.transitions {
                     match tr.effect {
                         stebe.core.TransitionEffect.Push { child_flow, .. }

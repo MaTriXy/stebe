@@ -369,39 +369,43 @@ test "semantic body digest changes on copy ref swap and transition target swap, 
     assert !out_expr.diagnostics.has_errors()
 }
 
-test "reusable child views enforce exhaustive event forwarding and gesture emit" {
+test "reusable child views enforce explicit Action/Action<T> props, @ViewBuilder containers, and typed gesture actions" {
     let valid_src = std.text.join([
         "module CompDemo;",
         "export copydeck CCopy { row = \"Row\"; inspect = \"Inspect\"; tile = \"Tile\"; }",
+        "export struct CardView<Content: View>: View {",
+        "    @ViewBuilder let content: () -> Content",
+        "    var body: some View {",
+        "        VStack { content() }",
+        "    }",
+        "}",
         "export struct TileView: View {",
         "    let label: String",
-        "    emits { Tap; }",
+        "    let onTap: Action",
         "    var body: some View {",
-        "        Button(label, emit: Tap)",
+        "        Button(label, action: onTap)",
         "    }",
         "}",
         "export struct RowView: View {",
         "    let itemId: String",
-        "    emits { Toggle(String); Inspect; }",
+        "    let onToggle: Action<String>",
+        "    let onInspect: Action",
         "    var body: some View {",
         "        HStack {",
-        "            Button(CCopy.row, emit: Toggle(itemId))",
-        "            Button(CCopy.inspect, emit: Inspect)",
+        "            Button(CCopy.row, action: onToggle(itemId))",
+        "            Button(CCopy.inspect, action: onInspect)",
         "        }",
-        "        .gesture(DragGesture().onEnded { value in if value.translation.width > 40 { emit Toggle(itemId) } })",
+        "        .gesture(DragGesture().onEnded { value in if value.translation.width > 40 { onToggle(itemId) } })",
         "    }",
         "}",
         "export struct ParentView: View {",
         "    let ids: [String]",
         "    emits { OpenTile; ToggleRow(String); InspectRow(String); SwipeRow(String); }",
         "    var body: some View {",
-        "        VStack {",
-        "            TileView(label: CCopy.tile, emit: OpenTile)",
+        "        CardView {",
+        "            TileView(label: CCopy.tile, onTap: emit OpenTile)",
         "            ForEach(ids, id: \\.hashValue) { rid in",
-        "                RowView(itemId: rid) on {",
-        "                    Toggle(x) -> ToggleRow(x);",
-        "                    Inspect -> InspectRow(rid);",
-        "                }",
+        "                RowView(itemId: rid, onToggle: emit ToggleRow, onInspect: emit InspectRow(rid))",
         "                .onTapGesture { emit SwipeRow(rid) }",
         "            }",
         "        }",
@@ -412,34 +416,42 @@ test "reusable child views enforce exhaustive event forwarding and gesture emit"
     let ok_out = compile_program([SourceFileInput { path: "CompDemo.stebe", source: valid_src }])
     assert !ok_out.diagnostics.has_errors()
 
-    // Missing child event forwarding must fail with UnwiredViewEvent
-    let missing_fwd = std.text.join([
-        "module CompMissing;",
-        "export copydeck CCopy { row = \"Row\"; inspect = \"Inspect\"; }",
+    // Legacy `on { ... }` syntax must be rejected with LegacySyntaxRemoved
+    let legacy_on = std.text.join([
+        "module LegacyOn;",
+        "export copydeck CCopy { row = \"Row\"; }",
         "export struct RowView: View {",
-        "    let itemId: String",
-        "    emits { Toggle; Inspect; }",
-        "    var body: some View {",
-        "        HStack {",
-        "            Button(CCopy.row, emit: Toggle)",
-        "            Button(CCopy.inspect, emit: Inspect)",
-        "        }",
-        "    }",
+        "    let onToggle: Action",
+        "    var body: some View { Button(CCopy.row, action: onToggle) }",
         "}",
         "export struct ParentView: View {",
-        "    let rid: String",
         "    emits { ToggleRow; }",
-        "    var body: some View {",
-        "        RowView(itemId: rid) on { Toggle -> ToggleRow; }",
-        "    }",
+        "    var body: some View { RowView(onToggle: emit ToggleRow) on { Toggle -> ToggleRow; } }",
         "}",
         "",
     ], "\n")
-    let bad_missing = compile_program([SourceFileInput { path: "CompMissing.stebe", source: missing_fwd }])
-    assert bad_missing.diagnostics.has_errors()
-    assert bad_missing.diagnostics.contains_code(DiagnosticCode.UnwiredViewEvent)
+    let bad_legacy = compile_program([SourceFileInput { path: "LegacyOn.stebe", source: legacy_on }])
+    assert bad_legacy.diagnostics.contains_code(DiagnosticCode.LegacySyntaxRemoved)
 
-    // Unknown trailing closure on reusable view must fail with ParseError
+    // Passing a non-Action value to an Action prop must be rejected with ViewSideEffectForbidden
+    let bad_action_arg = std.text.join([
+        "module BadActionArg;",
+        "export copydeck CCopy { tile = \"Tile\"; }",
+        "export struct TileView: View {",
+        "    let label: String",
+        "    let onTap: Action",
+        "    var body: some View { Button(label, action: onTap) }",
+        "}",
+        "export struct ParentView: View {",
+        "    let notAnAction: String",
+        "    var body: some View { TileView(label: CCopy.tile, onTap: notAnAction) }",
+        "}",
+        "",
+    ], "\n")
+    let bad_arg = compile_program([SourceFileInput { path: "BadActionArg.stebe", source: bad_action_arg }])
+    assert bad_arg.diagnostics.contains_code(DiagnosticCode.ViewSideEffectForbidden)
+
+    // Unknown trailing closure on non-@ViewBuilder reusable view must fail with ParseError
     let bad_closure_src = std.text.join([
         "module CompClosure;",
         "export copydeck CCopy { tile = \"Tile\"; }",
@@ -456,7 +468,7 @@ test "reusable child views enforce exhaustive event forwarding and gesture emit"
     ], "\n")
     let bad_closure = compile_program([SourceFileInput { path: "CompClosure.stebe", source: bad_closure_src }])
     assert bad_closure.diagnostics.has_errors()
-    assert bad_closure.diagnostics.contains_code(DiagnosticCode.UnwiredViewEvent)
+    assert bad_closure.diagnostics.contains_code(DiagnosticCode.ParseError)
 
     // Undeclared gesture emit must fail with UnresolvedSymbol
     let bad_gesture_src = std.text.join([
@@ -598,9 +610,9 @@ test "if case parsing, UTF-8 lexing, slash ratio copy, ambiguous modal return, h
         "    openLabel = \"Open\";",
         "}",
         "export struct BackRow: View {",
-        "    emits { GoBack; }",
+        "    let onBack: Action",
         "    var body: some View {",
-        "        Button(PCopy.backLabel, emit: GoBack)",
+        "        Button(PCopy.backLabel, action: onBack)",
         "    }",
         "}",
         "export struct DetailView: View {",
@@ -613,7 +625,7 @@ test "if case parsing, UTF-8 lexing, slash ratio copy, ambiguous modal return, h
         "            } else {",
         "                Text(PCopy.doneLabel)",
         "            }",
-        "            BackRow() on { GoBack -> GoBack; }",
+        "            BackRow(onBack: emit GoBack)",
         "        }",
         "        .navigationBarBackButtonHidden(true)",
         "    }",
@@ -661,18 +673,28 @@ test "if case parsing, UTF-8 lexing, slash ratio copy, ambiguous modal return, h
     let trapped = compile_program([SourceFileInput { path: "CoreParity.stebe", source: trapped_src }])
     assert trapped.diagnostics.contains_code(DiagnosticCode.DeadlockState)
 
-    // Ambiguous bare `return;` in modal whose parent distinguishes `Ok` vs `cancel` fails with ModalTrap
+    // Explicit closed enum and Optional flow returns enforce exhaustiveness and reject legacy return ok / Ok ->
     let modal_src = std.text.join([
         "module ModalParity;",
-        "export copydeck MCopy { open = \"Open\"; ok = \"Save\"; cancel = \"Cancel\"; }",
-        "export struct MainV: View { emits { Open; } var body: some View { Button(MCopy.open, emit: Open) } }",
+        "export enum SheetOutcome { case saved; case cancelled; }",
+        "export copydeck MCopy { open = \"Open\"; ok = \"Save\"; cancel = \"Cancel\"; pick = \"Pick\"; }",
+        "export struct MainV: View { emits { Open; OpenPicker; } var body: some View { VStack { Button(MCopy.open, emit: Open) Button(MCopy.pick, emit: OpenPicker) } } }",
         "export struct SheetV: View { emits { Confirm; Cancel; } var body: some View { VStack { Button(MCopy.ok, emit: Confirm) Button(MCopy.cancel, emit: Cancel) } } }",
-        "export screenflow SheetFlow() {",
+        "export screenflow SheetFlow() -> SheetOutcome {",
         "    initial state editing;",
         "    at editing {",
         "        show SheetV() {",
-        "            Confirm -> return ok;",
-        "            Cancel -> return;",
+        "            Confirm -> return .saved;",
+        "            Cancel -> return .cancelled;",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow PickerFlow() -> String? {",
+        "    initial state picking;",
+        "    at picking {",
+        "        show SheetV() {",
+        "            Confirm -> return .some(MCopy.ok);",
+        "            Cancel -> return .none;",
         "        }",
         "    }",
         "}",
@@ -681,21 +703,47 @@ test "if case parsing, UTF-8 lexing, slash ratio copy, ambiguous modal return, h
         "    state saved;",
         "    at idle {",
         "        show MainV() {",
-        "            Open -> present sheet SheetFlow() { Ok -> become saved; cancel -> stay; };",
+        "            Open -> present sheet SheetFlow() { .saved -> become saved; .cancelled -> stay; };",
+        "            OpenPicker -> present sheet PickerFlow() { .some(chosen) -> become saved; .none -> stay; };",
         "        }",
         "    }",
         "    at saved {",
         "        show MainV() {",
         "            Open -> become idle;",
+        "            OpenPicker -> become idle;",
         "        }",
         "    }",
         "}",
         "",
     ], "\n")
-    let bad_modal = compile_program([SourceFileInput { path: "ModalParity.stebe", source: modal_src.clone() }])
-    assert bad_modal.diagnostics.contains_code(DiagnosticCode.ModalTrap)
-    let good_modal = compile_program([SourceFileInput { path: "ModalParity.stebe", source: modal_src.replace("Cancel -> return;", "Cancel -> return cancel;") }])
+    let good_modal = compile_program([SourceFileInput { path: "ModalParity.stebe", source: modal_src.clone() }])
     assert !good_modal.diagnostics.has_errors()
+    let non_exhaustive = compile_program([SourceFileInput { path: "ModalParity.stebe", source: modal_src.replace(".cancelled -> stay;", "") }])
+    assert non_exhaustive.diagnostics.contains_code(DiagnosticCode.ModalTrap)
+    let legacy_ret = compile_program([SourceFileInput { path: "ModalParity.stebe", source: modal_src.replace("return .saved;", "return ok;") }])
+    assert legacy_ret.diagnostics.contains_code(DiagnosticCode.LegacySyntaxRemoved)
+
+    // Draft-owning sheet MUST declare explicit `on dirtyDismiss block | discard | confirm(...)`
+    let draft_sheet_src = std.text.join([
+        "module DirtyDismissCheck;",
+        "export copydeck DCopy { open = \"Open\"; cancel = \"Cancel\"; }",
+        "export struct RootV: View { emits { Open; } var body: some View { Button(DCopy.open, emit: Open) } }",
+        "export struct EditV: View { emits { Cancel; } var body: some View { Button(DCopy.cancel, emit: Cancel) } }",
+        "export screenflow EditSheet() {",
+        "    local draft: Draft<String>;",
+        "    initial state editing;",
+        "    at editing { show EditV() { Cancel -> discard draft, return; } }",
+        "}",
+        "export screenflow RootF() {",
+        "    initial state idle;",
+        "    at idle { show RootV() { Open -> present sheet EditSheet(); } }",
+        "}",
+        "",
+    ], "\n")
+    let missing_policy = compile_program([SourceFileInput { path: "DirtyDismissCheck.stebe", source: draft_sheet_src.clone() }])
+    assert missing_policy.diagnostics.contains_code(DiagnosticCode.DraftNotDischarged)
+    let with_discard = compile_program([SourceFileInput { path: "DirtyDismissCheck.stebe", source: draft_sheet_src.replace("initial state editing;", "on dirtyDismiss discard;\n    initial state editing;") }])
+    assert !with_discard.diagnostics.has_errors()
 
     // CST token-spacing formatter normalizes messy spacing and reaches fixed point
     let messy = "module  FmtDemo;\nexport   struct   MessyView :  View {\n    var   body : some   View {\n        Spacer()\n    }\n}\n"

@@ -200,6 +200,37 @@ struct RemindersEndToEndRunner {
         expect(offlineInsp.machine.activeModal == nil, "Dismissing save error alert returns cleanly to inspector")
         expect(offlineInsp.machine.draft.value.title == "Unsaved Draft Title", "Draft must remain intact after dismissing save error alert")
 
+        // 7. Dirty-dismiss `confirm(ReminderDiscardChangesAlertFlow())` policy: swipe attempt on dirty composer -> KeepEditing preserves draft; ConfirmDiscard discharges draft & closes sheet!
+        root.dispatch(.createReminder)
+        guard let dirtyModal = root.machine.activeModal,
+              case .reminderComposerFlow(let dirtyComp) = root.makeModalRuntime(for: dirtyModal) else {
+            fail("Expected composer modal for dirty-dismiss confirm test")
+        }
+        // Clean sheet attemptDirtyDismiss does nothing
+        dirtyComp.attemptDirtyDismiss()
+        expect(dirtyComp.machine.activeModal == nil, "Clean composer should not show discard confirmation alert")
+        dirtyComp.machine.draft.value.title = "Half-typed reminder"
+        dirtyComp.attemptDirtyDismiss()
+        guard let confirmModal1 = dirtyComp.machine.activeModal,
+              case .reminderDiscardChangesAlertFlow(let confirmAlert1) = dirtyComp.makeModalRuntime(for: confirmModal1) else {
+            fail("Expected dirty composer swipe attempt to present ReminderDiscardChangesAlertFlow")
+        }
+        confirmAlert1.dispatch(.keepEditing)
+        expect(confirmAlert1.machine.returnValue == .keepEditing, "Expected typed .keepEditing return value")
+        expect(dirtyComp.machine.activeModal == nil, "Expected KeepEditing to dismiss confirmation alert")
+        expect(!dirtyComp.machine.didReturn, "Expected KeepEditing to keep composer sheet open")
+        expect(dirtyComp.machine.draft.value.title == "Half-typed reminder", "Expected KeepEditing to preserve unsaved draft")
+
+        dirtyComp.attemptDirtyDismiss()
+        guard let confirmModal2 = dirtyComp.machine.activeModal,
+              case .reminderDiscardChangesAlertFlow(let confirmAlert2) = dirtyComp.makeModalRuntime(for: confirmModal2) else {
+            fail("Expected second dirty composer swipe attempt to present ReminderDiscardChangesAlertFlow")
+        }
+        confirmAlert2.dispatch(.confirmDiscard)
+        expect(confirmAlert2.machine.returnValue == .discard, "Expected typed .discard return value")
+        expect(dirtyComp.machine.didReturn, "Expected .discard arm to discard draft and close composer")
+        expect(root.machine.activeModal == nil, "Expected parent modal dismissed after dirty-dismiss confirmation")
+
         print("PASS: Apple Reminders root-driven end-to-end execution verified")
     }
 }
