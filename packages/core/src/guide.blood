@@ -180,6 +180,11 @@ pub fn format_program_map(program: Program) -> str {
                         TransitionEffect.Push { child_flow } => { out.push_str("push "); out.push_str(child_flow) },
                         TransitionEffect.Pop => out.push_str("pop"),
                         TransitionEffect.ResetToRoot => out.push_str("resetToRoot"),
+                        TransitionEffect.SelectTab { host_flow, tab_name } => {
+                            out.push_str("select ")
+                            if host_flow is .Some(hf) { out.push_str(hf); out.push_byte(46u8) }
+                            out.push_str(tab_name)
+                        },
                         TransitionEffect.Return { value } => {
                             out.push_str("return")
                             if value is .Some(v) {
@@ -383,6 +388,11 @@ priv fn push_outcome_label(target: CallOutcomeTarget, mut out: std.bytes.Bytes) 
         },
         CallOutcomeTarget.Pop => out.push_str("pop"),
         CallOutcomeTarget.ResetToRoot => out.push_str("resetToRoot"),
+        CallOutcomeTarget.SelectTab { host_flow, tab_name } => {
+            out.push_str("select ")
+            if host_flow is .Some(hf) { out.push_str(hf); out.push_byte(46u8) }
+            out.push_str(tab_name)
+        },
         CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_value } => {
             out.push_str("discard "); out.push_str(draft_name)
             if next_state is .Some(ns) {
@@ -441,7 +451,11 @@ priv fn impact_append_node_refs(node: ViewExpr, mut out: Vec<str>) {
                 for arg in modifier.args { impact_append_value_refs(arg.value, mut out) }
             }
         },
-        ViewExpr.If { condition, .. } => { impact_append_value_refs(condition, mut out) },
+        ViewExpr.If { condition, guards, .. } => {
+            impact_append_value_refs(condition, mut out)
+            for g in guards { impact_append_value_refs(g, mut out) }
+        },
+        ViewExpr.LetBinding { value, .. } => { impact_append_value_refs(value, mut out) },
         ViewExpr.Switch { subject, .. } => { impact_append_value_refs(subject, mut out) },
         ViewExpr.ForEach { collection, id_keypath, .. } => {
             impact_append_value_refs(collection, mut out)

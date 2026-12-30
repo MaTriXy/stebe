@@ -56,7 +56,7 @@ fn apply_outcome_to_state(
             let next_p = state_idx.lookup(target_state) ?? s.phase_idx
             CompiledFlowState { phase_idx: next_p, draft_alive: s.draft_alive, did_return: false, modal_depth: s.modal_depth }
         },
-        stebe.core.CallOutcomeTarget.Return { .. } | stebe.core.CallOutcomeTarget.Pop | stebe.core.CallOutcomeTarget.ResetToRoot => {
+        stebe.core.CallOutcomeTarget.Return { .. } | stebe.core.CallOutcomeTarget.Pop | stebe.core.CallOutcomeTarget.ResetToRoot | stebe.core.CallOutcomeTarget.SelectTab { .. } => {
             let next_draft = if commits_draft { false } else { s.draft_alive }
             CompiledFlowState { phase_idx: s.phase_idx, draft_alive: next_draft, did_return: true, modal_depth: 0u8 }
         },
@@ -126,7 +126,7 @@ impl verify.Model<CompiledFlowState, CompiledFlowOp> for CompiledFlowModel {
                         let next_p = m.state_idx.lookup(target_state) ?? s.phase_idx
                         .Some(CompiledFlowState { phase_idx: next_p, draft_alive: s.draft_alive, did_return: false, modal_depth: s.modal_depth })
                     },
-                    stebe.core.TransitionEffect.Return { .. } | stebe.core.TransitionEffect.Pop | stebe.core.TransitionEffect.ResetToRoot => {
+                    stebe.core.TransitionEffect.Return { .. } | stebe.core.TransitionEffect.Pop | stebe.core.TransitionEffect.ResetToRoot | stebe.core.TransitionEffect.SelectTab { .. } => {
                         .Some(CompiledFlowState { phase_idx: s.phase_idx, draft_alive: s.draft_alive, did_return: true, modal_depth: 0u8 })
                     },
                     stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {

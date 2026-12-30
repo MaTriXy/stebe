@@ -30,6 +30,11 @@ pub struct ArgIr {
     pub expr: ExprIr
 }
 
+pub struct ValueClosureIr {
+    pub params: Vec<str>
+    pub body: Vec<ExprIr>
+}
+
 pub enum ExprIr {
     Ident { name: str }
     Member { segments: Vec<str> }
@@ -47,7 +52,7 @@ pub enum ExprIr {
     Unary { op: stebe.core.UnaryOp, operands: Vec<ExprIr> }
     Binary { op: stebe.core.BinaryOp, operands: Vec<ExprIr> }
     Ternary { parts: Vec<ExprIr> }
-    PostfixCall { base: Vec<ExprIr>, method: str, args: Vec<ArgIr>, raw_closure: Option<str> = .None, gesture_closure: Option<stebe.core.GestureClosure> = .None, optional_chain: bool = false, is_call: bool = true }
+    PostfixCall { base: Vec<ExprIr>, method: str, args: Vec<ArgIr>, value_closure: Option<ValueClosureIr> = .None, gesture_closure: Option<stebe.core.GestureClosure> = .None, optional_chain: bool = false, is_call: bool = true }
     ArrayLit { elements: Vec<ExprIr> }
     Hole { kind: stebe.core.TypedHoleKind, payload: str }
 }
@@ -85,8 +90,13 @@ pub enum NodeIr {
         binding_name: Option<str> = .None
         case_pattern: Option<str> = .None
         condition: ExprIr
+        guards: Vec<ExprIr> = []
         then_nodes: Vec<NodeIr>
         else_nodes: Vec<NodeIr>
+    }
+    LetBinding {
+        name: str
+        value: ExprIr
     }
     Switch {
         subject: ExprIr
@@ -156,6 +166,7 @@ pub enum MachineEffectIr {
         err_arms: Vec<CallErrArmIr>
     }
     Notify { child_flow: str }
+    SelectTab { host_flow: Option<str> = .None, tab_name: str }
     DiscardDraft { draft_name: str, next_state: Option<str>, return_value: Option<ExprIr> = .None }
     Update {
         target_local: str
@@ -230,6 +241,9 @@ pub struct TokenIr {
     pub design_system: str = ""
     pub reduced_motion: Option<str> = .None
     pub numeric_value: Option<i64> = .None
+    pub font_weight: Option<str> = .None
+    pub font_width: Option<str> = .None
+    pub font_design: Option<str> = .None
 }
 
 pub struct ViewStyleIr {
@@ -325,6 +339,11 @@ pub struct PaletteIr {
     pub cases: Vec<PaletteCaseIr> = []
 }
 
+pub struct UnconvertedDeclIr {
+    pub hole_kind: stebe.core.TypedHoleKind
+    pub payload: str
+}
+
 pub struct FileIr {
     pub module_name: str
     pub file_name: str
@@ -335,6 +354,7 @@ pub struct FileIr {
     pub views: Vec<ViewStructIr>
     pub machines: Vec<MachineIr>
     pub preserved_comments: Vec<str>
+    pub unconverted_decls: Vec<UnconvertedDeclIr> = []
     pub view_styles: Vec<ViewStyleIr> = []
     pub failures: Vec<FailureIr> = []
     pub extra_failures: Vec<FailureIr> = []

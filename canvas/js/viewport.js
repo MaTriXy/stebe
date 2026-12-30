@@ -158,7 +158,7 @@ function frameView({nodes}, path, tree, state) {
     const relevant = group.filter(n => path.some(p => p.screen === n.screen || p.screen?.root === n.screen))
     if (relevant.length) return fitBounds(bounds(relevant),{padding,header})
   }
-  if (fit || branch || state.path || (!mobile() && tree.roots.length===1 && !state.region)) return fitBounds(bounds(group),{padding,header:54})
+  if (fit || branch || state.path) return fitBounds(bounds(group),{padding,header:54})
   if (state.region) {
     const neighbours = group.filter(n => state.region.states.includes(n.screen))
     if (neighbours.length) return fitBounds(bounds(neighbours),{padding,header,maxZoom:.72})
@@ -166,14 +166,18 @@ function frameView({nodes}, path, tree, state) {
   const roots = mobile() ? [tree.entry] : tree.roots
   const first = whole.filter(n => roots.includes(n.screen))
   const region = bounds(first)
-  if (!mobile()) {
-    region.left = Math.min(...whole.map(n => n.x))
-    region.right = Math.max(...whole.map(n => n.x+n.w))
-  }
   const children = whole.filter(n => roots.includes(n.screen.parent))
-  if (children.length) region.bottom = Math.min(Math.max(...children.map(n => n.y+n.h)),region.bottom+1350)
-  fitBounds(region,{padding,header:60,maxZoom:.42})
-  if (children.length) move(tx,Math.min(ty,64),scale)
+  if (children.length) {
+    const visibleChildren = children.slice(0, 4)
+    const childBounds = bounds(visibleChildren)
+    region.left = Math.min(region.left, childBounds.left)
+    region.right = Math.max(region.right, childBounds.right)
+    region.bottom = Math.min(Math.max(region.bottom, childBounds.bottom), region.top + 1650)
+  }
+  const w = stage.clientWidth, h = stage.clientHeight
+  const fitZ = Math.min(.48, (w-2*padding)/(region.right-region.left), (h-60-padding)/(region.bottom-region.top))
+  const z = Math.max(.24, fitZ)
+  move(Math.max(padding, (w-(region.left+region.right)*z)/2), Math.min(64, (h+60-padding-(region.top+region.bottom)*z)/2), z)
 }
 
 export function drawCanvas(model, state, review = null) {

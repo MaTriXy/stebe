@@ -752,6 +752,118 @@ test "if case parsing, UTF-8 lexing, slash ratio copy, ambiguous modal return, h
     assert format_source(formatted) == formatted
 }
 
+test "seals raw closure escape, onChanged actions, bad tokens, brand contrast pairs, SwiftUI let/if-let, and tab select" {
+    // 1. Unsafe free call `unlink(...)` inside `.filter { ... }` MUST be rejected
+    let unsafe_closure = std.text.join([
+        "module UnsafeClosure;",
+        "export struct BadFilterView: View {",
+        "    let titles: [String]",
+        "    var body: some View {",
+        "        ForEach(titles.filter { unlink($0) == 0 }, id: \\.hashValue) { t in",
+        "            Text(t)",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out_unsafe = compile_program([SourceFileInput { path: "UnsafeClosure.stebe", source: unsafe_closure }])
+    assert out_unsafe.diagnostics.contains_code(DiagnosticCode.ViewSideEffectForbidden)
+
+    // 2. DragGesture().onChanged emitting an Action MUST be rejected, while .onEnded succeeds
+    let on_changed_src = std.text.join([
+        "module GestureCheck;",
+        "export copydeck GCopy { card = \"Card\"; }",
+        "export struct CardView: View {",
+        "    let onSwipe: Action",
+        "    var body: some View {",
+        "        Text(GCopy.card)",
+        "        .gesture(DragGesture().onChanged { onSwipe() })",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out_changed = compile_program([SourceFileInput { path: "GestureCheck.stebe", source: on_changed_src.clone() }])
+    assert out_changed.diagnostics.contains_code(DiagnosticCode.ViewSideEffectForbidden)
+    let out_ended = compile_program([SourceFileInput { path: "GestureCheck.stebe", source: on_changed_src.replace(".onChanged", ".onEnded") }])
+    assert !out_ended.diagnostics.has_errors()
+
+    // 3. Brand yellow paired with dark ink passes WCAG, while yellow text on white surface fails
+    let brand_src = std.text.join([
+        "module BrandPalette;",
+        "export designsystem BrandDesign {",
+        "    surface canvas #FFFFFF #000000;",
+        "    color brandYellow #FFD60A #FFD60A;",
+        "    color inkDark #111111 #111111;",
+        "    type hero largeTitle bold condensed;",
+        "}",
+        "export copydeck BCopy { hi = \"Hi\"; }",
+        "export struct GoodBrandView: View {",
+        "    var body: some View {",
+        "        VStack {",
+        "            Text(BCopy.hi)",
+        "            .font(BrandDesign.hero)",
+        "            .foregroundStyle(BrandDesign.inkDark)",
+        "        }",
+        "        .background(BrandDesign.brandYellow)",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out_brand_ok = compile_program([SourceFileInput { path: "BrandPalette.stebe", source: brand_src.clone() }])
+    assert !out_brand_ok.diagnostics.has_errors()
+
+    let bad_yellow_text = brand_src.replace(".foregroundStyle(BrandDesign.inkDark)", ".foregroundStyle(BrandDesign.brandYellow)").replace(".background(BrandDesign.brandYellow)", "")
+    let out_brand_bad = compile_program([SourceFileInput { path: "BrandPalette.stebe", source: bad_yellow_text }])
+    assert out_brand_bad.diagnostics.contains_code(DiagnosticCode.ContrastBelowWcag)
+
+    // 4. Garbage tokens on `type` declaration MUST be rejected
+    let bad_tok = brand_src.replace("bold condensed;", "banana wibble;")
+    let out_bad_tok = compile_program([SourceFileInput { path: "BrandPalette.stebe", source: bad_tok }])
+    assert out_bad_tok.diagnostics.contains_code(DiagnosticCode.ParseError)
+
+    // 5. Everyday SwiftUI `let name = ...`, compound `if let x = y, cond`, and `select <Tab>`
+    let swiftui_tab_src = std.text.join([
+        "module TabSlice;",
+        "export copydeck TCopy { plan = \"Plan\"; list = \"Shortlist\"; recipes = \"Recipes\"; }",
+        "export struct ShortlistView: View {",
+        "    let maybeTitle: String?",
+        "    emits { PlanNow; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            let heading = TCopy.list",
+        "            Text(heading)",
+        "            if let t = maybeTitle, !t.isEmpty {",
+        "                Text(t)",
+        "            }",
+        "            Button(TCopy.plan, emit: PlanNow)",
+        "        }",
+        "    }",
+        "}",
+        "export struct RecipesView: View {",
+        "    var body: some View { Text(TCopy.recipes) }",
+        "}",
+        "export screenflow ShortlistFlow() {",
+        "    initial state browsing;",
+        "    at browsing { show ShortlistView(maybeTitle: nil) { PlanNow -> select recipesTab; } }",
+        "}",
+        "export screenflow RecipesFlow() {",
+        "    initial state browsing;",
+        "    at browsing { show RecipesView() {} }",
+        "}",
+        "export screenflow RootTabsFlow() {",
+        "    tabs {",
+        "        shortlistTab(title: TCopy.list) -> ShortlistFlow();",
+        "        recipesTab(title: TCopy.recipes) -> RecipesFlow();",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out_tabs_ok = compile_program([SourceFileInput { path: "TabSlice.stebe", source: swiftui_tab_src.clone() }])
+    assert !out_tabs_ok.diagnostics.has_errors()
+    let out_tabs_bad = compile_program([SourceFileInput { path: "TabSlice.stebe", source: swiftui_tab_src.replace("select recipesTab;", "select missingTab;") }])
+    assert out_tabs_bad.diagnostics.contains_code(DiagnosticCode.UnknownStateTarget)
+}
+
 /// Benchmark pure compilation of the canonical FieldTasks module.
 pub fn bench_compile_field_tasks(mut b: std.perf.Bencher) -> u64 {
     let src = sample_valid_source()

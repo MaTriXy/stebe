@@ -428,6 +428,51 @@ fn Parser.parse_gesture_closure(mut p: Parser, mut spans: SpanTable, mut sink: D
     }
 }
 
+fn Parser.parse_value_closure(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ValueClosure {
+    let lbrace = p.peek()
+    let _ = p.eat(TokenKind.LBrace)
+    let saved = p.pos
+    let params: Vec<str> = []
+    let matched_in = false
+    while p.peek().kind == TokenKind.Ident {
+        let pt = p.bump()
+        params.push(token_text(p.source, pt))
+        if p.eat(TokenKind.Comma) {
+            continue
+        }
+        if p.eat(TokenKind.KwIn) {
+            matched_in = true
+        }
+        break
+    }
+    if !matched_in {
+        p.pos = saved
+        params = []
+    }
+    let body: Vec<ViewValueExpr> = []
+    if p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+        let expr = p.parse_view_value_expr(mut spans, mut sink)
+        body.push(expr)
+        if p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+            let bad = p.bump()
+            sink.push(
+                DiagnosticCode.ViewSideEffectForbidden,
+                SourceSpan { file: p.file, start: bad.start, end: bad.end },
+                "Collection closures in pure Views accept a single pure expression (unexpected `${token_text(p.source, bad)}`).",
+            )
+            while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                let _ = p.bump()
+            }
+        }
+    }
+    let _ = p.eat(TokenKind.RBrace)
+    ValueClosure {
+        params: params,
+        body: body,
+        span: p.span_of(lbrace.start, p.last_end, mut spans),
+    }
+}
+
 fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
     let tok = p.peek()
     if tok.kind == TokenKind.Question {
@@ -513,6 +558,20 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
     }
     if tok.kind == TokenKind.Dollar {
         let d = p.bump()
+        if p.peek().kind == TokenKind.IntLit {
+            let nt = p.bump()
+            let segs: Vec<str> = ["$${token_text(p.source, nt)}"]
+            let end_b = nt.end
+            while p.eat(TokenKind.Dot) {
+                let (seg, st) = p.expect_ident_like(mut sink)
+                segs.push(seg)
+                end_b = st.end
+            }
+            if segs.len() == 1u64 {
+                return ViewValueExpr.Ident { name: segs[0].clone(), span: p.span_of(d.start, end_b, mut spans) }
+            }
+            return ViewValueExpr.MemberPath { segments: segs, span: p.span_of(d.start, end_b, mut spans) }
+        }
         let (first, ft) = p.expect_ident_like(mut sink)
         let segs: Vec<str> = [first]
         let end_b = ft.end
@@ -554,11 +613,76 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
             segs.push(seg)
             end_b = st.end
         }
+        let last_seg = segs[segs.len() - 1u64].clone()
+        let is_closure_method = last_seg == "filter" || last_seg == "map" || last_seg == "compactMap"
+            || last_seg == "flatMap" || last_seg == "sorted" || last_seg == "first" || last_seg == "last"
+            || last_seg == "contains" || last_seg == "allSatisfy" || last_seg == "drop" || last_seg == "prefix"
+            || last_seg == "reduce" || last_seg == "onEnded" || last_seg == "onChanged" || last_seg == "updating"
         let base_expr = if p.peek().kind == TokenKind.LParen {
             let args = p.parse_call_args(mut spans, mut sink)
-            ViewValueExpr.Call {
-                callee: segs,
-                args: args,
+            if p.peek().kind == TokenKind.LBrace && is_closure_method && segs.len() >= 2u64 {
+                let prefix_segs: Vec<str> = []
+                let si: u64 = 0u64
+                while si + 1u64 < segs.len() {
+                    prefix_segs.push(segs[si].clone())
+                    si = si + 1u64
+                }
+                let recv = if prefix_segs.len() == 1u64 {
+                    ViewValueExpr.Ident { name: prefix_segs[0].clone(), span: p.span_of(first.start, end_b, mut spans) }
+                } else {
+                    ViewValueExpr.MemberPath { segments: prefix_segs, span: p.span_of(first.start, end_b, mut spans) }
+                }
+                let vclos: Option<ValueClosure> = .None
+                let gclos: Option<GestureClosure> = .None
+                if last_seg == "onEnded" || last_seg == "onChanged" || last_seg == "updating" {
+                    gclos = .Some(p.parse_gesture_closure(mut spans, mut sink))
+                } else {
+                    vclos = .Some(p.parse_value_closure(mut spans, mut sink))
+                }
+                ViewValueExpr.PostfixCall {
+                    base: [recv],
+                    method: last_seg,
+                    args: args,
+                    value_closure: vclos,
+                    gesture_closure: gclos,
+                    optional_chain: false,
+                    is_call: true,
+                    span: p.span_of(first.start, p.last_end, mut spans),
+                }
+            } else {
+                ViewValueExpr.Call {
+                    callee: segs,
+                    args: args,
+                    span: p.span_of(first.start, p.last_end, mut spans),
+                }
+            }
+        } else if p.peek().kind == TokenKind.LBrace && is_closure_method && segs.len() >= 2u64 {
+            let prefix_segs: Vec<str> = []
+            let si: u64 = 0u64
+            while si + 1u64 < segs.len() {
+                prefix_segs.push(segs[si].clone())
+                si = si + 1u64
+            }
+            let recv = if prefix_segs.len() == 1u64 {
+                ViewValueExpr.Ident { name: prefix_segs[0].clone(), span: p.span_of(first.start, end_b, mut spans) }
+            } else {
+                ViewValueExpr.MemberPath { segments: prefix_segs, span: p.span_of(first.start, end_b, mut spans) }
+            }
+            let vclos: Option<ValueClosure> = .None
+            let gclos: Option<GestureClosure> = .None
+            if last_seg == "onEnded" || last_seg == "onChanged" || last_seg == "updating" {
+                gclos = .Some(p.parse_gesture_closure(mut spans, mut sink))
+            } else {
+                vclos = .Some(p.parse_value_closure(mut spans, mut sink))
+            }
+            ViewValueExpr.PostfixCall {
+                base: [recv],
+                method: last_seg,
+                args: [],
+                value_closure: vclos,
+                gesture_closure: gclos,
+                optional_chain: false,
+                is_call: true,
                 span: p.span_of(first.start, p.last_end, mut spans),
             }
         } else if segs.len() == 1u64 {
@@ -581,19 +705,14 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
             } else {
                 []
             }
-            let rclos: Option<str> = .None
+            let vclos: Option<ValueClosure> = .None
             let gclos: Option<GestureClosure> = .None
             if p.peek().kind == TokenKind.LBrace {
                 is_call = true
                 if mname == "onEnded" || mname == "onChanged" || mname == "updating" {
                     gclos = .Some(p.parse_gesture_closure(mut spans, mut sink))
                 } else {
-                    let bs = p.peek().start
-                    p.skip_balanced_braces()
-                    let be = p.last_end
-                    if be > bs + 1u32 {
-                        rclos = .Some(p.source[(bs + 1u32).to_u64()..(be - 1u32).to_u64()].clone())
-                    }
+                    vclos = .Some(p.parse_value_closure(mut spans, mut sink))
                 }
             }
             let pe = if p.last_end > mt.end { p.last_end } else { mt.end }
@@ -601,7 +720,7 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
                 base: [base_expr],
                 method: mname,
                 args: margs,
-                raw_closure: rclos,
+                value_closure: vclos,
                 gesture_closure: gclos,
                 optional_chain: is_opt,
                 is_call: is_call,
@@ -810,7 +929,22 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         }
     }
 
-    // SwiftUI `if` / `if let x = expr` / `if let x {` / `if case <pattern> = expr {`
+    // SwiftUI local pure binding inside view body: `let name = expr`
+    if tok.kind == TokenKind.KwLet {
+        let lt = p.bump()
+        let (lname, _) = p.expect_ident_like(mut sink)
+        let _ = p.eat(TokenKind.Eq)
+        let val = p.parse_view_value_expr(mut spans, mut sink)
+        let _ = p.eat(TokenKind.Semicolon)
+        return ViewExpr.LetBinding {
+            id: p.alloc_node_id(),
+            name: lname,
+            value: val,
+            span: p.span_of(lt.start, p.last_end, mut spans),
+        }
+    }
+
+    // SwiftUI `if` / `if let x = expr, cond` / `if let x {` / `if case <pattern> = expr {`
     if tok.kind == TokenKind.KwIf {
         let it = p.bump()
         let bname: Option<str> = .None
@@ -841,6 +975,10 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         } else {
             p.parse_view_value_expr(mut spans, mut sink)
         }
+        let guards: Vec<ViewValueExpr> = []
+        while p.eat(TokenKind.Comma) {
+            guards.push(p.parse_view_value_expr(mut spans, mut sink))
+        }
         let then_b = p.parse_view_block(mut spans, mut sink)
         let else_b: Vec<ViewExpr> = []
         if p.eat(TokenKind.KwElse) {
@@ -855,6 +993,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
             binding_name: bname,
             case_pattern: cpat,
             condition: cond,
+            guards: guards,
             then_branch: then_b,
             else_branch: else_b,
             span: p.span_of(it.start, p.peek().start, mut spans),
@@ -1188,6 +1327,11 @@ fn Parser.parse_designsystem(mut p: Parser, is_exported: bool, doc: Option<str>,
                 else if kw == "motion" { TokenCategory.Motion }
                 else if kw == "icon" { TokenCategory.Icon }
                 else {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        SourceSpan { file: p.file, start: ktok.start, end: ktok.end },
+                        "Unknown designsystem token category `${kw}`; use color, surface, type, space, radius, stroke, hitTarget, motion, or icon.",
+                    )
                     while p.peek().kind != TokenKind.Semicolon && p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
                         let _ = p.bump()
                     }
@@ -1200,6 +1344,9 @@ fn Parser.parse_designsystem(mut p: Parser, is_exported: bool, doc: Option<str>,
             let reduced: Option<str> = .None
             let numeric: Option<i64> = .None
             let type_rank: Option<u64> = .None
+            let font_weight: Option<str> = .None
+            let font_width: Option<str> = .None
+            let font_design: Option<str> = .None
             let first_val = true
             let motion_start: u32 = 0u32
             let motion_end: u32 = 0u32
@@ -1235,13 +1382,37 @@ fn Parser.parse_designsystem(mut p: Parser, is_exported: bool, doc: Option<str>,
                     let rtok = p.bump()
                     if parse_i64_prefix(token_text(p.source, rtok)) is .Some(rv) {
                         if rv >= 0i64 { type_rank = .Some(rv.to_u64()) }
+                    } else {
+                        sink.push(
+                            DiagnosticCode.ParseError,
+                            SourceSpan { file: p.file, start: rtok.start, end: rtok.end },
+                            "Expected non-negative integer after `rank:` in `type ${ename}`.",
+                        )
                     }
                 } else if first_val {
                     primary = vtext.clone()
                     numeric = parse_i64_prefix(vtext)
                     first_val = false
-                } else if vt.kind == TokenKind.HexColorLit && dark.is_none() {
+                } else if (cat == TokenCategory.Color || cat == TokenCategory.Surface) && vt.kind == TokenKind.HexColorLit && dark.is_none() {
                     dark = .Some(vtext.clone())
+                } else if cat == TokenCategory.TypeStyle && (vtext == "ultraLight" || vtext == "thin" || vtext == "light" || vtext == "regular" || vtext == "medium" || vtext == "semibold" || vtext == "bold" || vtext == "heavy" || vtext == "black") {
+                    font_weight = .Some(vtext.clone())
+                } else if cat == TokenCategory.TypeStyle && (vtext == "compressed" || vtext == "condensed" || vtext == "standard" || vtext == "expanded") {
+                    font_width = .Some(vtext.clone())
+                } else if cat == TokenCategory.TypeStyle && (vtext == "default" || vtext == "rounded" || vtext == "serif" || vtext == "monospaced") {
+                    font_design = .Some(vtext.clone())
+                } else if (cat == TokenCategory.Color || cat == TokenCategory.Surface) && (vtext == "light" || vtext == "dark") && p.eat(TokenKind.Colon) {
+                    let ctok = p.bump()
+                    let cval = token_text(p.source, ctok)
+                    if vtext == "light" { primary = cval } else { dark = .Some(cval) }
+                } else if (cat == TokenCategory.Space || cat == TokenCategory.Radius || cat == TokenCategory.Stroke || cat == TokenCategory.HitTarget) && vtext == "pt" {
+                    // Explicit unit suffix already captured in numeric prefix or separate `pt` token.
+                } else {
+                    sink.push(
+                        DiagnosticCode.ParseError,
+                        SourceSpan { file: p.file, start: vt.start, end: vt.end },
+                        "Unexpected token `${vtext}` in `${kw} ${ename}` declaration.",
+                    )
                 }
             }
             let end_b = p.peek().start
@@ -1254,6 +1425,9 @@ fn Parser.parse_designsystem(mut p: Parser, is_exported: bool, doc: Option<str>,
                 reduced_motion: reduced,
                 numeric_value: numeric,
                 type_rank: type_rank,
+                font_weight: font_weight,
+                font_width: font_width,
+                font_design: font_design,
                 span: p.span_of(ktok.start, end_b, mut spans),
             })
         }
@@ -1855,6 +2029,15 @@ fn Parser.parse_transition_effect(mut p: Parser, mut spans: SpanTable, mut sink:
         let _ = p.bump()
         return TransitionEffect.ResetToRoot
     }
+    if tok.kind == TokenKind.Ident && token_text(p.source, tok) == "select" {
+        let _ = p.bump()
+        let (first, _) = p.expect_ident_like(mut sink)
+        if p.eat(TokenKind.Dot) {
+            let (tname, _) = p.expect_ident_like(mut sink)
+            return TransitionEffect.SelectTab { host_flow: .Some(first), tab_name: tname }
+        }
+        return TransitionEffect.SelectTab { host_flow: .None, tab_name: first }
+    }
     if tok.kind == TokenKind.KwReturn {
         let _ = p.bump()
         let val: Option<ViewValueExpr> = .None
@@ -2113,6 +2296,10 @@ fn effect_to_call_outcome(eff: TransitionEffect, span: SourceSpan, mut sink: Dia
         TransitionEffect.Return { value } => CallOutcomeTarget.Return { value: value.clone() },
         TransitionEffect.Pop => CallOutcomeTarget.Pop,
         TransitionEffect.ResetToRoot => CallOutcomeTarget.ResetToRoot,
+        TransitionEffect.SelectTab { host_flow, tab_name } => CallOutcomeTarget.SelectTab {
+            host_flow: host_flow.clone(),
+            tab_name: tab_name.clone(),
+        },
         TransitionEffect.DiscardDraft { draft_name, next_state, return_value } => CallOutcomeTarget.DiscardDraft {
             draft_name: draft_name.clone(),
             next_state: next_state.clone(),
@@ -2641,6 +2828,7 @@ pub fn parse_file(
     let design_systems: Vec<DesignSystemDecl> = []
     let palettes: Vec<PaletteDecl> = []
     let view_styles: Vec<ViewStyleDecl> = []
+    let module_holes: Vec<TypedHole> = []
     let copy_decks: Vec<CopyDeckDecl> = []
     let failures: Vec<FailureDecl> = []
     let enums: Vec<EnumDecl> = []
@@ -2732,6 +2920,9 @@ pub fn parse_file(
             guarantees.push(p.parse_guarantee(is_exported, doc, mut spans, mut sink))
         } else if decl_tok.kind == TokenKind.KwApplication {
             applications.push(p.parse_application(is_exported, doc, mut spans, mut sink))
+        } else if decl_tok.kind == TokenKind.Question {
+            module_holes.push(p.parse_typed_hole(mut spans, mut sink))
+            let _ = p.eat(TokenKind.Semicolon)
         } else if decl_tok.kind == TokenKind.KwSampledata {
             let st = p.bump()
             let (sname, _) = p.expect_ident_like(mut sink)
@@ -2793,6 +2984,7 @@ pub fn parse_file(
         screenflows: screenflows,
         guarantees: guarantees,
         applications: applications,
+        holes: module_holes,
     }
     ParseResult { tree: tree, module_hir: hir }
 }

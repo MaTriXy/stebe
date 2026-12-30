@@ -158,6 +158,9 @@ pub struct DesignTokenEntry {
     pub reduced_motion: Option<str>
     pub numeric_value: Option<i64>
     pub type_rank: Option<u64> = .None
+    pub font_weight: Option<str> = .None
+    pub font_width: Option<str> = .None
+    pub font_design: Option<str> = .None
     pub span: SpanId
 }
 
@@ -332,6 +335,13 @@ pub struct GestureClosure {
     pub span: SpanId
 }
 
+/// Parsed pure expression closure attached to collection postfix calls (`.filter { $0.isDone }`, `.map { x in x.title }`).
+pub struct ValueClosure {
+    pub params: Vec<str>
+    pub body: Vec<ViewValueExpr>
+    pub span: SpanId
+}
+
 /// Closed expression AST for view arguments (zero raw unparsed expression strings).
 pub enum ViewValueExpr {
     Ident { name: str, span: SpanId }
@@ -350,7 +360,7 @@ pub enum ViewValueExpr {
     Unary { op: UnaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
     Binary { op: BinaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
     Ternary { parts: Vec<ViewValueExpr>, span: SpanId }
-    PostfixCall { base: Vec<ViewValueExpr>, method: str, args: Vec<ViewCallArg>, raw_closure: Option<str> = .None, gesture_closure: Option<GestureClosure> = .None, optional_chain: bool = false, is_call: bool = true, span: SpanId }
+    PostfixCall { base: Vec<ViewValueExpr>, method: str, args: Vec<ViewCallArg>, value_closure: Option<ValueClosure> = .None, gesture_closure: Option<GestureClosure> = .None, optional_chain: bool = false, is_call: bool = true, span: SpanId }
     ArrayLit { elements: Vec<ViewValueExpr>, span: SpanId }
     Hole { hole: TypedHole }
     Unknown { span: SpanId }
@@ -395,8 +405,15 @@ pub enum ViewExpr {
         binding_name: Option<str> = .None
         case_pattern: Option<str> = .None
         condition: ViewValueExpr
+        guards: Vec<ViewValueExpr> = []
         then_branch: Vec<ViewExpr>
         else_branch: Vec<ViewExpr>
+        span: SpanId
+    }
+    LetBinding {
+        id: NodeId
+        name: str
+        value: ViewValueExpr
         span: SpanId
     }
     Switch {
@@ -515,6 +532,7 @@ pub enum CallOutcomeTarget {
     Return { value: Option<ViewValueExpr> = .None }
     Pop
     ResetToRoot
+    SelectTab { host_flow: Option<str> = .None, tab_name: str }
     DiscardDraft { draft_name: str, next_state: Option<str>, return_value: Option<ViewValueExpr> = .None }
     Present {
         style: PresentationStyle
@@ -537,6 +555,7 @@ pub enum TransitionEffect {
     Push { child_flow: str, args: Vec<ViewCallArg> }
     Pop
     ResetToRoot
+    SelectTab { host_flow: Option<str> = .None, tab_name: str }
     Return { value: Option<ViewValueExpr> = .None }
     Present {
         style: PresentationStyle
@@ -693,6 +712,7 @@ pub struct ModuleHir {
     pub screenflows: Vec<ScreenflowDecl>
     pub guarantees: Vec<GuaranteeDecl>
     pub applications: Vec<ApplicationDecl>
+    pub holes: Vec<TypedHole> = []
 }
 
 /// Single immutable resolved Stebe program shared by verify, swift emit/lift, rules, and driver.

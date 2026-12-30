@@ -57,18 +57,25 @@ fn lower_value_expr(expr: stebe.core.ViewValueExpr) -> ExprIr {
             for o in parts { lowered.push(lower_value_expr(o)) }
             ExprIr.Ternary { parts: lowered }
         },
-        stebe.core.ViewValueExpr.PostfixCall { base, method, args, raw_closure, gesture_closure, optional_chain, is_call, .. } => {
+        stebe.core.ViewValueExpr.PostfixCall { base, method, args, value_closure, gesture_closure, optional_chain, is_call, .. } => {
             let bases: Vec<ExprIr> = []
             for o in base { bases.push(lower_value_expr(o)) }
             let out_args: Vec<ArgIr> = []
             for a in args {
                 out_args.push(ArgIr { label: a.label.clone(), expr: lower_value_expr(a.value) })
             }
+            let vc_ir: Option<ValueClosureIr> = if value_closure is .Some(vc) {
+                let vbody: Vec<ExprIr> = []
+                for vb in vc.body { vbody.push(lower_value_expr(vb)) }
+                .Some(ValueClosureIr { params: vc.params.clone(), body: vbody })
+            } else {
+                .None
+            }
             ExprIr.PostfixCall {
                 base: bases,
                 method: method.clone(),
                 args: out_args,
-                raw_closure: raw_closure.clone(),
+                value_closure: vc_ir,
                 gesture_closure: gesture_closure.clone(),
                 optional_chain: optional_chain,
                 is_call: is_call,
@@ -149,13 +156,22 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
             hole_count = hole_count + 1u64
             NodeIr.Hole { kind: hole.kind, payload: hole.payload.clone() }
         },
-        stebe.core.ViewExpr.If { binding_name, case_pattern, condition, then_branch, else_branch, .. } => {
+        stebe.core.ViewExpr.If { binding_name, case_pattern, condition, guards, then_branch, else_branch, .. } => {
+            let out_guards: Vec<ExprIr> = []
+            for g in guards { out_guards.push(lower_value_expr(g)) }
             NodeIr.If {
                 binding_name: binding_name.clone(),
                 case_pattern: case_pattern.clone(),
                 condition: lower_value_expr(condition),
+                guards: out_guards,
                 then_nodes: lower_view_nodes(view_name, then_branch, locs, mut hole_count),
                 else_nodes: lower_view_nodes(view_name, else_branch, locs, mut hole_count),
+            }
+        },
+        stebe.core.ViewExpr.LetBinding { name, value, .. } => {
+            NodeIr.LetBinding {
+                name: name.clone(),
+                value: lower_value_expr(value),
             }
         },
         stebe.core.ViewExpr.Switch { subject, cases, .. } => {
@@ -398,6 +414,10 @@ fn lower_effect(eff: stebe.core.TransitionEffect) -> MachineEffectIr {
         },
         stebe.core.TransitionEffect.Pop => MachineEffectIr.Pop,
         stebe.core.TransitionEffect.ResetToRoot => MachineEffectIr.ResetToRoot,
+        stebe.core.TransitionEffect.SelectTab { host_flow, tab_name } => MachineEffectIr.SelectTab {
+            host_flow: host_flow.clone(),
+            tab_name: tab_name.clone(),
+        },
         stebe.core.TransitionEffect.Return { value } => MachineEffectIr.Return {
             value: if value is .Some(v) { .Some(lower_value_expr(v)) } else { .None },
         },
@@ -461,6 +481,7 @@ pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) ->
 }
 
 priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option<SourceLocTable>, mut hole_count: u64) -> FileIr {
+    hole_count = hole_count + m.holes.len()
     let tokens: Vec<TokenIr> = []
     for ds in m.design_systems {
         for e in ds.entries {
@@ -472,6 +493,9 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
                 design_system: ds.name.clone(),
                 reduced_motion: e.reduced_motion.clone(),
                 numeric_value: e.numeric_value,
+                font_weight: e.font_weight.clone(),
+                font_width: e.font_width.clone(),
+                font_design: e.font_design.clone(),
             })
         }
     }
@@ -1368,6 +1392,44 @@ public final class StebeNavigationCoordinator {
     public init() {}
 }
 
+public struct StebeTabSwitchRequest: Equatable, Sendable {
+    public let host: String
+    public let tab: String
+    public let nonce: UInt64
+    public init(host: String, tab: String, nonce: UInt64) {
+        self.host = host
+        self.tab = tab
+        self.nonce = nonce
+    }
+}
+
+@MainActor
+public final class StebeTabSwitchCoordinator {
+    private var handlers: [String: @MainActor (String) -> Void] = [:]
+    public init() {}
+    public func register(host: String, handler: @escaping @MainActor (String) -> Void) {
+        handlers[host] = handler
+    }
+    public func select(host: String, tab: String) {
+        if let h = handlers[host] {
+            h(tab)
+        } else if host.isEmpty, let first = handlers.values.first {
+            first(tab)
+        }
+    }
+}
+
+private struct StebeTabSwitchKey: EnvironmentKey {
+    static let defaultValue: StebeTabSwitchCoordinator? = nil
+}
+
+extension EnvironmentValues {
+    public var stebeTabSwitch: StebeTabSwitchCoordinator? {
+        get { self[StebeTabSwitchKey.self] }
+        set { self[StebeTabSwitchKey.self] = newValue }
+    }
+}
+
 public struct Id<Tag>: RawRepresentable, Codable, Equatable, Hashable, Sendable {
     public let rawValue: String
     public init(rawValue: String) { self.rawValue = rawValue }
@@ -1860,7 +1922,7 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
                 out.push_byte(41u8)
             }
         },
-        ExprIr.PostfixCall { base, method, args, raw_closure, gesture_closure, optional_chain, is_call } => {
+        ExprIr.PostfixCall { base, method, args, value_closure, gesture_closure, optional_chain, is_call } => {
             if base.len() > 0u64 {
                 render_swift_expr(base[0], copy_decks, mut out)
             }
@@ -1870,7 +1932,7 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
                 out.push_byte(46u8)
             }
             out.push_str(swift_ident(method))
-            if is_call && (args.len() > 0u64 || (raw_closure.is_none() && gesture_closure.is_none())) {
+            if is_call && (args.len() > 0u64 || (value_closure.is_none() && gesture_closure.is_none())) {
                 out.push_byte(40u8)
                 let ai: u64 = 0u64
                 while ai < args.len() {
@@ -1887,10 +1949,21 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
             }
             if gesture_closure is .Some(gc) {
                 render_gesture_closure(gc, copy_decks, mut out)
-            } else if raw_closure is .Some(rc) {
-                out.push_str(" {")
-                out.push_str(rc)
-                out.push_byte(125u8)
+            } else if value_closure is .Some(vc) {
+                out.push_str(" { ")
+                if !vc.params.is_empty() {
+                    let pi: u64 = 0u64
+                    while pi < vc.params.len() {
+                        if pi > 0u64 { out.push_str(", ") }
+                        out.push_str(swift_ident(vc.params[pi]))
+                        pi = pi + 1u64
+                    }
+                    out.push_str(" in ")
+                }
+                if !vc.body.is_empty() {
+                    render_swift_expr(vc.body[0], copy_decks, mut out)
+                }
+                out.push_str(" }")
             }
         },
         ExprIr.ArrayLit { elements } => {
@@ -2068,7 +2141,15 @@ fn render_swift_node(
             out.push_str(payload)
             out.push_str(" */\n")
         },
-        NodeIr.If { binding_name, case_pattern, condition, then_nodes, else_nodes } => {
+        NodeIr.LetBinding { name, value } => {
+            push_swift_indent(mut out, depth)
+            out.push_str("let ")
+            out.push_str(swift_ident(name))
+            out.push_str(" = ")
+            render_swift_expr(value, copy_decks, mut out)
+            out.push_byte(10u8)
+        },
+        NodeIr.If { binding_name, case_pattern, condition, guards, then_nodes, else_nodes } => {
             push_swift_indent(mut out, depth)
             out.push_str("if ")
             if case_pattern is .Some(cp) {
@@ -2081,6 +2162,10 @@ fn render_swift_node(
                 out.push_str(" = ")
             }
             render_swift_expr(condition, copy_decks, mut out)
+            for g in guards {
+                out.push_str(", ")
+                render_swift_expr(g, copy_decks, mut out)
+            }
             out.push_str(" {\n")
             for n in then_nodes { render_swift_node(n, depth + 1u32, copy_decks, view_sigs, row_item, mut out) }
             push_swift_indent(mut out, depth)
@@ -2499,8 +2584,27 @@ fn render_design_systems(file: FileIr, mut out: std.bytes.Bytes) {
                 stebe.core.TokenCategory.TypeStyle => {
                     out.push_str("    public static let ")
                     out.push_str(ident)
-                    out.push_str(": Font = .")
-                    out.push_str(swift_font_style(t.primary_value))
+                    if t.font_design.is_none() && t.font_weight.is_none() && t.font_width.is_none() {
+                        out.push_str(": Font = .")
+                        out.push_str(swift_font_style(t.primary_value))
+                    } else {
+                        out.push_str(": Font = Font.system(.")
+                        out.push_str(swift_font_style(t.primary_value))
+                        if t.font_design is .Some(fd) {
+                            out.push_str(", design: .")
+                            out.push_str(fd)
+                        }
+                        if t.font_weight is .Some(fw) {
+                            out.push_str(", weight: .")
+                            out.push_str(fw)
+                        }
+                        out.push_byte(41u8)
+                        if t.font_width is .Some(fwd) {
+                            out.push_str(".width(.")
+                            out.push_str(fwd)
+                            out.push_byte(41u8)
+                        }
+                    }
                     out.push_byte(10u8)
                 },
                 stebe.core.TokenCategory.Space | stebe.core.TokenCategory.Radius
@@ -2548,7 +2652,7 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str(swift_ident(e.key))
                 out.push_str(": String = ")
                 push_swift_string(mut out, e.template)
-                out.push_byte(10u8)
+                out.push_str(" // @stebe-copy-default\n")
             }
         }
         out.push_str("    public init() {}\n")
@@ -3713,6 +3817,28 @@ fn push_outcome_transition(
             out.push_str(swift_ident(initial))
             out.push_byte(10u8)
         },
+        stebe.core.CallOutcomeTarget.SelectTab { host_flow, tab_name } => {
+            let local_tab = for tb in m.tabs {
+                if tb.name == tab_name { break true }
+            } else {
+                false
+            }
+            if local_tab && (host_flow.is_none() || host_flow == .Some(m.name.clone())) {
+                out.push_str(indent)
+                out.push_str("selectedTab = .")
+                out.push_str(swift_ident(lower_camel(tab_name)))
+                out.push_byte(10u8)
+            } else {
+                out.push_str(indent)
+                out.push_str("tabSwitchNonce &+= 1\n")
+                out.push_str(indent)
+                out.push_str("pendingTabSwitch = StebeTabSwitchRequest(host: ")
+                push_swift_string(mut out, host_flow ?? "")
+                out.push_str(", tab: ")
+                push_swift_string(mut out, lower_camel(tab_name))
+                out.push_str(", nonce: tabSwitchNonce)\n")
+            }
+        },
         stebe.core.CallOutcomeTarget.Become { target_state } => {
             out.push_str(indent)
             out.push_str("phase = .")
@@ -3858,7 +3984,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("    }\n")
 
         if has_tabs {
-            out.push_str("    public enum TabId: Hashable, Sendable, Equatable {\n")
+            out.push_str("    public enum TabId: String, Hashable, Sendable, Equatable {\n")
             for tb in m.tabs {
                 out.push_str("        case ")
                 out.push_str(swift_ident(lower_camel(tb.name)))
@@ -4032,6 +4158,8 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         }
         out.push_str("    public private(set) var activeTicket: UInt64 = 0\n")
         out.push_str("    public private(set) var isCallInFlight: Bool = false\n")
+        out.push_str("    public var pendingTabSwitch: StebeTabSwitchRequest? = nil\n")
+        out.push_str("    private var tabSwitchNonce: UInt64 = 0\n")
         if has_modal {
             out.push_str("    public private(set) var modalEpoch: UInt64 = 0\n")
         }
@@ -4259,6 +4387,25 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                 out.push_str("                phase = .")
                                 out.push_str(swift_ident(initial))
                                 out.push_str("\n                return nil\n")
+                            },
+                            MachineEffectIr.SelectTab { host_flow, tab_name } => {
+                                let local_tab = for tb in m.tabs {
+                                    if tb.name == tab_name { break true }
+                                } else {
+                                    false
+                                }
+                                if local_tab && (host_flow.is_none() || host_flow == .Some(m.name.clone())) {
+                                    out.push_str("                selectedTab = .")
+                                    out.push_str(swift_ident(lower_camel(tab_name)))
+                                    out.push_str("\n                return nil\n")
+                                } else {
+                                    out.push_str("                tabSwitchNonce &+= 1\n")
+                                    out.push_str("                pendingTabSwitch = StebeTabSwitchRequest(host: ")
+                                    push_swift_string(mut out, host_flow ?? "")
+                                    out.push_str(", tab: ")
+                                    push_swift_string(mut out, lower_camel(tab_name))
+                                    out.push_str(", nonce: tabSwitchNonce)\n                return nil\n")
+                                }
                             },
                             MachineEffectIr.Return { value } => {
                                 out.push_str("                activeTicket &+= 1\n")
@@ -4941,6 +5088,10 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str(swift_ident("${m.name}Runtime"))
         out.push_byte(10u8)
         out.push_str("    @State private var ownedNav = StebeNavigationCoordinator()\n")
+        if has_tabs {
+            out.push_str("    @State private var tabSwitchCoordinator = StebeTabSwitchCoordinator()\n")
+        }
+        out.push_str("    @Environment(\\.stebeTabSwitch) private var envTabSwitch\n")
         if has_push {
             out.push_str("    @State private var navEntryDepth: Int = -1\n")
             out.push_str("    @State private var syncedRouteCount: Int = 0\n")
@@ -4979,11 +5130,13 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(swift_ident("${amd.child_flow}Machine"))
             out.push_str(".Phase? = nil")
         }
-        out.push_str(", skipOnEnter: Bool? = nil, navCoordinator: StebeNavigationCoordinator? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ")
+        out.push_str(", skipOnEnter: Bool? = nil, navCoordinator: StebeNavigationCoordinator? = nil, configureMachine: ((inout ")
+        out.push_str(swift_ident("${m.name}Machine"))
+        out.push_str(") -> Void)? = nil, onReturn: (() -> Void)? = nil, onModalReturn: ")
         out.push_str(modal_ret_sig)
         out.push_str(" = nil) {\n")
         out.push_str("        self.navCoordinator = navCoordinator\n")
-        out.push_str("        _runtime = State(initialValue: ")
+        out.push_str("        let _initialRuntime = ")
         out.push_str(swift_ident("${m.name}Runtime"))
         out.push_byte(40u8)
         let hcall_first = true
@@ -5012,7 +5165,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str(": initialAlertPhase_")
             out.push_str(swift_ident(amd.child_flow))
         }
-        out.push_str(", skipOnEnter: skipOnEnter, onReturn: onReturn, onModalReturn: onModalReturn))\n    }\n}\n")
+        out.push_str(", skipOnEnter: skipOnEnter, onReturn: onReturn, onModalReturn: onModalReturn)\n")
+        out.push_str("        if let configureMachine { configureMachine(&_initialRuntime.machine) }\n")
+        out.push_str("        _runtime = State(initialValue: _initialRuntime)\n    }\n}\n")
 
         out.push_str("extension ")
         out.push_str(swift_ident(host_name))
@@ -5108,6 +5263,15 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("\n            }\n")
             }
             out.push_str("        }\n")
+            out.push_str("        .environment(\\.stebeTabSwitch, tabSwitchCoordinator)\n")
+            out.push_str("        .onAppear {\n")
+            out.push_str("            tabSwitchCoordinator.register(host: ")
+            push_swift_string(mut out, m.name)
+            out.push_str(") { rawTab in\n")
+            out.push_str("                if let tid = ")
+            out.push_str(swift_ident("${m.name}Machine"))
+            out.push_str(".TabId(rawValue: rawTab) { runtime.machine.selectedTab = tid }\n")
+            out.push_str("            }\n        }\n")
         } else {
             out.push_str("        Group {\n            if navCoordinator != nil {\n                phaseContent\n")
             if has_push {
@@ -5179,6 +5343,10 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("        .task(id: runtime.machine.phase) {\n")
             out.push_str("            if !runtime.skipOnEnter { await runtime.runOnEnter() }\n        }\n")
         }
+        out.push_str("        .onChange(of: runtime.machine.pendingTabSwitch) { _, req in\n")
+        out.push_str("            guard let req else { return }\n")
+        out.push_str("            envTabSwitch?.select(host: req.host, tab: req.tab)\n")
+        out.push_str("            runtime.machine.pendingTabSwitch = nil\n        }\n")
         if has_modal {
             let sheet_modals: Vec<ModalSpec> = []
             let cover_modals: Vec<ModalSpec> = []
@@ -5581,6 +5749,55 @@ fn resolve_sample_param_swift_expr(
     default_swift_value(base)
 }
 
+fn unwrap_draft_inner_type(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("Draft<") && t.ends_with(">") && t.len() > 7u64 {
+        return t[6..(t.len() - 1u64)].trim()
+    }
+    t
+}
+
+priv fn draft_local_title_configure_expr(
+    program: stebe.core.Program,
+    sf: stebe.core.ScreenflowDecl,
+    mode_empty_title: bool,
+    mode_dirty_draft: bool,
+) -> Option<str> {
+    if !mode_empty_title && !mode_dirty_draft { return .None }
+    for loc in sf.locals {
+        if !loc.is_draft { continue }
+        let inner = unwrap_draft_inner_type(loc.type_name)
+        let has_title = for sc in program.proto_schemas {
+            let found = for msg in sc.messages {
+                if msg.name == inner {
+                    let hf = for f in msg.fields {
+                        if f.name == "title" { break true }
+                    } else {
+                        false
+                    }
+                    if hf { break true }
+                }
+            } else {
+                false
+            }
+            if found { break true }
+        } else {
+            false
+        }
+        let lname = swift_ident(loc.name)
+        if mode_empty_title && has_title {
+            return .Some("{ $$0.${lname}.value.title = \"\" }")
+        }
+        if mode_dirty_draft {
+            if has_title {
+                return .Some("{ $$0.${lname}.value.title = \"Unsaved draft\"; $$0.${lname}.isDirty = true }")
+            }
+            return .Some("{ $$0.${lname}.isDirty = true }")
+        }
+    }
+    .None
+}
+
 fn emit_host_call_expr(
     program: stebe.core.Program,
     sf: stebe.core.ScreenflowDecl,
@@ -5591,6 +5808,8 @@ fn emit_host_call_expr(
     nav_var_expr: Option<str>,
     initial_modal_expr: Option<str>,
     initial_alert_phase_arg: Option<(str, str)>,
+    configure_expr: Option<str>,
+    iface_prefix: str,
     mut out: std.bytes.Bytes,
 ) {
     out.push_str(swift_ident("${sf.name}Host"))
@@ -5613,6 +5832,7 @@ fn emit_host_call_expr(
         first_arg = false
         out.push_str(lower_camel(iface))
         out.push_str(": ")
+        out.push_str(iface_prefix)
         out.push_str(lower_camel(iface))
     }
     if !first_arg { out.push_str(", ") }
@@ -5633,6 +5853,10 @@ fn emit_host_call_expr(
     if nav_var_expr is .Some(nvar) {
         out.push_str(", navCoordinator: ")
         out.push_str(nvar)
+    }
+    if configure_expr is .Some(cfg) {
+        out.push_str(", configureMachine: ")
+        out.push_str(cfg)
     }
     out.push_byte(41u8)
 }
@@ -5672,16 +5896,28 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
         }
     }
 
-    // Derive mount context purely from TORSM flow graph (pushed nav depth, alert presenters, error-entered states).
+    // Derive mount context purely from TORSM flow graph (pushed nav depth, tab hosts, alert presenters, dirty-dismiss alerts, error-entered states).
     let flow_by_name = Map.new<str, stebe.core.ScreenflowDecl>()
     let pushed_flows = Set.new<str>()
+    let tab_host_by_child = Map.new<str, (str, str)>()
     let alert_presenters = Map.new<str, (str, str)>()
+    let dirty_dismiss_alerts = Set.new<str>()
     let err_entered = Set.new<str>()
     let normal_entered = Set.new<str>()
+    let all_copy_deck_names: Vec<str> = []
     for m in program.modules {
+        for cd in m.copy_decks {
+            if !all_copy_deck_names.contains(cd.name) { all_copy_deck_names.push(cd.name.clone()) }
+        }
         for sf in m.screenflows {
             flow_by_name.insert(sf.name.clone(), sf.clone())
+            for tb in sf.tab_decls {
+                if !tab_host_by_child.contains(tb.child_flow) {
+                    tab_host_by_child.insert(tb.child_flow.clone(), (sf.name.clone(), tb.name.clone()))
+                }
+            }
             if sf.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, .. }) {
+                let _ = dirty_dismiss_alerts.insert(alert_flow.clone())
                 let first_st = if !sf.states.is_empty() { sf.states[0].name.clone() } else { "idle" }
                 if !alert_presenters.contains(alert_flow) {
                     alert_presenters.insert(alert_flow.clone(), (sf.name.clone(), first_st))
@@ -5771,6 +6007,19 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     out.push_str("        let requestedDevice = env[\"STEBE_STORYBOARD_DEVICE\"] ?? RenderDeviceProfile.iphone17Pro.profileId\n")
     out.push_str("        let textSize = RenderDynamicTypePreset.requested\n")
     out.push_str("        let device = profiles.first(where: { $$0.profileId == requestedDevice }) ?? .iphone17Pro\n")
+    if !all_copy_deck_names.is_empty() {
+        out.push_str("        if let catPath = env[\"STEBE_COPY_CATALOG_PATH\"], let catData = FileManager.default.contents(atPath: catPath),\n")
+        out.push_str("           let json = try? JSONSerialization.jsonObject(with: catData) as? [String: Any],\n")
+        out.push_str("           let decks = json[\"decks\"] as? [String: [String: String]] {\n")
+        for cdn in all_copy_deck_names {
+            out.push_str("            if let entries = decks[")
+            push_swift_string(mut out, cdn)
+            out.push_str("] { ")
+            out.push_str(swift_ident(cdn))
+            out.push_str(".shared.applyCatalog(entries) }\n")
+        }
+        out.push_str("        }\n")
+    }
     for iface in all_ifaces.clone() {
         out.push_str("        let ")
         out.push_str(lower_camel(iface))
@@ -5856,6 +6105,8 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                 let is_alert_child = alert_presenters.contains(sf.name)
                 let settle_delay = if is_alert_child { "0.25" } else { "0.10" }
                 let use_nil_opt_id = err_entered.contains(site_id) && !normal_entered.contains(site_id)
+                let is_invalid_state = st.name.lower().contains("invalid")
+                let self_cfg = draft_local_title_configure_expr(program, sf, is_invalid_state, false)
 
                 out.push_str("        for appearance in appearances {\n")
                 out.push_str("            jobs.append(\n")
@@ -5887,6 +6138,7 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                             let (fname, needs) = pair
                             if fname == parent_name { parent_needs = needs.clone() }
                         }
+                        let parent_cfg = draft_local_title_configure_expr(program, parent_sf, false, dirty_dismiss_alerts.contains(sf.name))
                         let modal_buf = std.bytes.Bytes.new()
                         modal_buf.push_byte(46u8)
                         modal_buf.push_str(swift_ident(lower_camel(sf.name)))
@@ -5916,6 +6168,8 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                                 .Some("nav"),
                                 .Some(modal_expr),
                                 .Some((sf.name.clone(), st.name.clone())),
+                                parent_cfg,
+                                "",
                                 mut out,
                             )
                             out.push_str("\n                            }\n")
@@ -5931,22 +6185,59 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                                 .None,
                                 .Some(modal_expr),
                                 .Some((sf.name.clone(), st.name.clone())),
+                                parent_cfg,
+                                "",
                                 mut out,
                             )
                             out.push_byte(10u8)
                         }
                     } else {
                         out.push_str("                            ")
-                        emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .None, .None, .None, mut out)
+                        emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .None, .None, .None, self_cfg, "", mut out)
+                        out.push_byte(10u8)
+                    }
+                } else if tab_host_by_child.lookup(sf.name) is .Some(tab_pair) {
+                    let (host_name, active_tab_name) = tab_pair
+                    if flow_by_name.lookup(host_name) is .Some(host_sf) {
+                        out.push_str("                            TabView(selection: .constant(")
+                        push_swift_string(mut out, active_tab_name)
+                        out.push_str(")) {\n")
+                        for tb in host_sf.tab_decls {
+                            out.push_str("                                Tab(")
+                            if tb.title_expr is .Some(tex) {
+                                render_swift_expr(lower_value_expr(tex), all_copy_deck_names, mut out)
+                            } else {
+                                push_swift_string(mut out, tb.name)
+                            }
+                            if tb.icon_expr is .Some(iex) {
+                                out.push_str(", systemImage: ")
+                                render_swift_expr(lower_value_expr(iex), all_copy_deck_names, mut out)
+                            }
+                            out.push_str(", value: ")
+                            push_swift_string(mut out, tb.name)
+                            out.push_str(") {\n")
+                            if tb.name == active_tab_name {
+                                out.push_str("                                    ")
+                                emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .None, .None, .None, self_cfg, "", mut out)
+                                out.push_byte(10u8)
+                            } else {
+                                out.push_str("                                    Color.clear\n")
+                            }
+                            out.push_str("                                }\n")
+                        }
+                        out.push_str("                            }\n")
+                    } else {
+                        out.push_str("                            ")
+                        emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .None, .None, .None, self_cfg, "", mut out)
                         out.push_byte(10u8)
                     }
                 } else if pushed_flows.contains(sf.name) {
                     out.push_str("                            StebePreviewNavStack { nav in\n                                ")
-                    emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .Some("nav"), .None, .None, mut out)
+                    emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .Some("nav"), .None, .None, self_cfg, "", mut out)
                     out.push_str("\n                            }\n")
                 } else {
                     out.push_str("                            ")
-                    emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .None, .None, .None, mut out)
+                    emit_host_call_expr(program, sf, sf_needs, seed_name, st.name, use_nil_opt_id, .None, .None, .None, self_cfg, "", mut out)
                     out.push_byte(10u8)
                 }
                 out.push_str("                        )\n")
@@ -5954,6 +6245,69 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                 out.push_str("                )\n")
                 out.push_str("            )\n")
                 out.push_str("        }\n")
+            }
+        }
+    }
+    // Capture declared alternate non-live worlds (e.g. `failingPersistence`, `offline`) for root flow states.
+    for alt_world in app.worlds {
+        if alt_world.name == "live" || alt_world.name == preview_name { continue }
+        if find_resolved_world(program, app.name, alt_world.name) is .Some(alt_rw) {
+            let alt_prov_map = Map.new<str, str>()
+            for pb in alt_rw.providers { alt_prov_map.insert(pb.interface_name.clone(), pb.provider_name.clone()) }
+            let alt_prefix = "world_${swift_ident(alt_world.name)}_"
+            for iface in all_ifaces.clone() {
+                out.push_str("        let ")
+                out.push_str(alt_prefix)
+                out.push_str(lower_camel(iface))
+                out.push_str(": any ")
+                out.push_str(swift_ident(iface))
+                out.push_str(" = ")
+                if alt_prov_map.lookup(iface.clone()) is .Some(prov) {
+                    out.push_str(swift_ident(prov))
+                    out.push_str("()\n")
+                } else if provider_map.lookup(iface.clone()) is .Some(prov) {
+                    out.push_str(swift_ident(prov))
+                    out.push_str("()\n")
+                } else {
+                    out.push_str("/* missing provider */\n")
+                }
+            }
+            if flow_by_name.lookup(app.root_flow) is .Some(root_sf) {
+                let root_needs: Vec<str> = []
+                for pair in flow_needs_all {
+                    let (fname, needs) = pair
+                    if fname == root_sf.name { root_needs = needs.clone() }
+                }
+                for st in root_sf.states {
+                    if st.rendered_view.is_none() { continue }
+                    let site_id = "${root_sf.name}.${st.name}"
+                    out.push_str("        for appearance in appearances {\n")
+                    out.push_str("            jobs.append(\n")
+                    out.push_str("                ScreenRenderJob(\n")
+                    out.push_str("                    screenSiteId: ")
+                    push_swift_string(mut out, site_id)
+                    out.push_str(",\n")
+                    out.push_str("                    stateId: ")
+                    push_swift_string(mut out, alt_world.name)
+                    out.push_str(",\n")
+                    out.push_str("                    scenarioId: ")
+                    push_swift_string(mut out, alt_world.name)
+                    out.push_str(",\n")
+                    out.push_str("                    deviceProfile: device,\n")
+                    out.push_str("                    appearance: appearance,\n")
+                    out.push_str("                    dynamicTypePreset: textSize,\n")
+                    out.push_str("                    settleDelaySeconds: 0.10,\n")
+                    out.push_str("                    captureReferencePng: true,\n")
+                    out.push_str("                    nativeOnly: true,\n")
+                    out.push_str("                    viewBuilder: {\n")
+                    out.push_str("                        AnyView(\n                            ")
+                    emit_host_call_expr(program, root_sf, root_needs, alt_rw.seed_name, st.name, false, .None, .None, .None, .None, alt_prefix, mut out)
+                    out.push_str("\n                        )\n")
+                    out.push_str("                    }\n")
+                    out.push_str("                )\n")
+                    out.push_str("            )\n")
+                    out.push_str("        }\n")
+                }
             }
         }
     }

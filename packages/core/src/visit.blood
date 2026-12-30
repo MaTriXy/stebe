@@ -46,6 +46,7 @@ pub fn walk_view_expr(node: ViewExpr, on_node: |ViewExpr| -> ()) {
                 walk_view_expr(child, on_node)
             }
         },
+        ViewExpr.LetBinding { .. } => {},
         ViewExpr.Switch { cases, .. } => {
             for c in cases {
                 for child in c.body {
@@ -185,20 +186,31 @@ fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalk
                 collect_summary_list(ec.children, in_indirect, mut summary)
             }
         },
-        ViewExpr.If { condition, then_branch, else_branch, .. } => {
+        ViewExpr.If { condition, guards, then_branch, else_branch, .. } => {
             collect_value_holes(condition, false, false, mut summary)
+            for g in guards {
+                collect_value_holes(g, false, false, mut summary)
+            }
             match condition {
                 ViewValueExpr.BoolLit { value: false, .. } => {
                     collect_summary_list(else_branch, in_indirect, mut summary)
                 },
                 ViewValueExpr.BoolLit { value: true, .. } => {
-                    collect_summary_list(then_branch, in_indirect, mut summary)
+                    if guards.is_empty() {
+                        collect_summary_list(then_branch, in_indirect, mut summary)
+                    } else {
+                        collect_summary_list(then_branch, in_indirect, mut summary)
+                        collect_summary_list(else_branch, in_indirect, mut summary)
+                    }
                 },
                 _ => {
                     collect_summary_list(then_branch, in_indirect, mut summary)
                     collect_summary_list(else_branch, in_indirect, mut summary)
                 },
             }
+        },
+        ViewExpr.LetBinding { value, .. } => {
+            collect_value_holes(value, false, false, mut summary)
         },
         ViewExpr.Switch { subject, cases, .. } => {
             collect_value_holes(subject, false, false, mut summary)
@@ -270,9 +282,12 @@ priv fn collect_value_holes(val: ViewValueExpr, collect_gesture_emits: bool, is_
                 collect_value_holes(a.value, false, false, mut summary)
             }
         },
-        ViewValueExpr.PostfixCall { base, args, gesture_closure, .. } => {
+        ViewValueExpr.PostfixCall { base, args, value_closure, gesture_closure, .. } => {
             for b in base { collect_value_holes(b, collect_gesture_emits, is_direct, mut summary) }
             for a in args { collect_value_holes(a.value, collect_gesture_emits, is_direct, mut summary) }
+            if value_closure is .Some(vc) {
+                for vb in vc.body { collect_value_holes(vb, false, false, mut summary) }
+            }
             if collect_gesture_emits && gesture_closure is .Some(gc) {
                 collect_gesture_stmts(gc.stmts, is_direct, mut summary)
             }

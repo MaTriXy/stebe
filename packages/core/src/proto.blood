@@ -656,25 +656,36 @@ fn ProtoParser.parse_enum(mut p: ProtoParser, mut sink: DiagnosticSink, file: Fi
     ProtoEnum { name: ename, values: values }
 }
 
-fn resolve_proto_types(mut schema: ProtoSchema) {
+fn proto_short_type_name(type_name: str) -> str {
+    let bytes: [u8] = type_name
+    let last_dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 46u8 { last_dot = .Some(i) }
+        i = i + 1u64
+    }
+    if last_dot is .Some(di) && di + 1u64 < type_name.len() {
+        return type_name[(di + 1u64)..type_name.len()].clone()
+    }
+    type_name.clone()
+}
+
+fn resolve_proto_types_against(mut schema: ProtoSchema, all_enums: Set<str>, all_msgs: Set<str>) {
     let i: u64 = 0u64
     while i < schema.messages.len() {
         let j: u64 = 0u64
         while j < schema.messages[i].fields.len() {
             let ft = schema.messages[i].fields[j].field_type.clone()
             if ft is ProtoFieldType.Named { type_name } {
-                let mut_is_enum = false
-                for e in schema.enums {
-                    if e.name == type_name { mut_is_enum = true }
-                }
-                let mut_is_msg = false
-                for m in schema.messages {
-                    if m.name == type_name { mut_is_msg = true }
-                }
-                let resolved = if mut_is_enum {
+                let short_name = proto_short_type_name(type_name)
+                let resolved = if all_enums.contains(type_name) {
                     ProtoFieldType.EnumType { enum_name: type_name.clone() }
-                } else if mut_is_msg {
+                } else if all_enums.contains(short_name) {
+                    ProtoFieldType.EnumType { enum_name: short_name.clone() }
+                } else if all_msgs.contains(type_name) {
                     ProtoFieldType.MessageType { message_name: type_name.clone() }
+                } else if all_msgs.contains(short_name) {
+                    ProtoFieldType.MessageType { message_name: short_name.clone() }
                 } else {
                     ProtoFieldType.Named { type_name: type_name.clone() }
                 }
@@ -684,6 +695,21 @@ fn resolve_proto_types(mut schema: ProtoSchema) {
         }
         i = i + 1u64
     }
+}
+
+fn resolve_proto_types(mut schema: ProtoSchema) {
+    let enums = Set.new<str>()
+    let msgs = Set.new<str>()
+    for e in schema.enums { let _ = enums.insert(e.name.clone()) }
+    for m in schema.messages { let _ = msgs.insert(m.name.clone()) }
+    resolve_proto_types_against(mut schema, enums, msgs)
+}
+
+/// Extract declared `import "...";` paths from a `.proto` source string (pure, zero IO).
+pub fn extract_proto_imports(source: str) -> Vec<str> {
+    let dummy = DiagnosticSink.new()
+    let sc = parse_proto_schema(source, mut dummy, FileId { raw: 0u32 })
+    sc.imports
 }
 
 /// Parse a `.proto` source string into a validated `ProtoSchema` (pure, zero IO).
@@ -1307,7 +1333,7 @@ pub struct ProtoContractInput {
     pub sample_name: str = ""
 }
 
-/// Parse and validate a batch of schema/sample pairs pure in memory, retaining parsed schemas and fixtures.
+/// Parse and validate a batch of schema/sample pairs pure in memory, resolving cross-file proto imports.
 pub fn parse_and_validate_proto_contracts(
     inputs: [ProtoContractInput],
 ) -> (Vec<ProtoSchema>, Vec<ProtoSampleFixture>, DiagnosticSink) {
@@ -1315,34 +1341,76 @@ pub fn parse_and_validate_proto_contracts(
     let fixtures: Vec<ProtoSampleFixture> = []
     let seen_protos = Set.new<str>()
     let sink = DiagnosticSink.new()
+    let all_enums = Set.new<str>()
+    let all_msgs = Set.new<str>()
+    let merged = ProtoSchema {
+        package_name: "",
+        imports: [],
+        enums: [],
+        messages: [],
+    }
+    let seen_enum_names = Set.new<str>()
+    let seen_msg_names = Set.new<str>()
+
+    // Pass 1: parse all distinct `.proto` sources and collect the combined enum/message registry.
     let i: u64 = 0u64
     while i < inputs.len() {
         let input = inputs[i]
         let file = FileId { raw: i.to_u32() }
-        let local = DiagnosticSink.new()
-        let schema = parse_proto_schema(input.proto_source, mut local, file)
-        if local.has_errors() {
-            for item in local.items { sink.items.push(item.clone()) }
-        } else {
-            if seen_protos.insert(input.proto_path.clone()) {
-                schemas.push(schema.clone())
-            }
-            if !input.sample_source.is_empty() && !input.message_name.is_empty() {
-                let summary = validate_textproto_sample(schema, input.message_name, input.sample_source, mut sink, file)
-                let _ = summary
-                let tokens = proto_tokenize(input.sample_source)
-                let p = ProtoParser.new(move tokens)
-                let dummy = DiagnosticSink.new()
-                let parsed_fields = p.parse_sample_record(mut dummy, file)
-                let sname = if input.sample_name.is_empty() { input.message_name.clone() } else { input.sample_name.clone() }
-                fixtures.push(ProtoSampleFixture {
-                    sample_name: sname,
-                    message_name: input.message_name.clone(),
-                    fields: parsed_fields,
-                })
+        if !input.proto_source.is_empty() && seen_protos.insert(input.proto_path.clone()) {
+            let local = DiagnosticSink.new()
+            let schema = parse_proto_schema(input.proto_source, mut local, file)
+            if local.has_errors() {
+                for item in local.items { sink.items.push(item.clone()) }
+            } else {
+                for e in schema.enums {
+                    let _ = all_enums.insert(e.name.clone())
+                    if seen_enum_names.insert(e.name.clone()) {
+                        merged.enums.push(e.clone())
+                    }
+                }
+                for m in schema.messages {
+                    let _ = all_msgs.insert(m.name.clone())
+                    if seen_msg_names.insert(m.name.clone()) {
+                        merged.messages.push(m.clone())
+                    }
+                }
+                schemas.push(schema)
             }
         }
         i = i + 1u64
+    }
+
+    // Pass 2: resolve cross-file imported types across every schema and the merged schema.
+    let si: u64 = 0u64
+    while si < schemas.len() {
+        let sc = schemas[si].clone()
+        resolve_proto_types_against(mut sc, all_enums, all_msgs)
+        schemas[si] = sc
+        si = si + 1u64
+    }
+    resolve_proto_types_against(mut merged, all_enums, all_msgs)
+
+    // Pass 3: validate `.textproto` fixtures against the combined imported schema set.
+    let k: u64 = 0u64
+    while k < inputs.len() {
+        let input = inputs[k]
+        let file = FileId { raw: k.to_u32() }
+        if !input.sample_source.is_empty() && !input.message_name.is_empty() {
+            let summary = validate_textproto_sample(merged, input.message_name, input.sample_source, mut sink, file)
+            let _ = summary
+            let tokens = proto_tokenize(input.sample_source)
+            let p = ProtoParser.new(move tokens)
+            let dummy = DiagnosticSink.new()
+            let parsed_fields = p.parse_sample_record(mut dummy, file)
+            let sname = if input.sample_name.is_empty() { input.message_name.clone() } else { input.sample_name.clone() }
+            fixtures.push(ProtoSampleFixture {
+                sample_name: sname,
+                message_name: input.message_name.clone(),
+                fields: parsed_fields,
+            })
+        }
+        k = k + 1u64
     }
     (schemas, fixtures, sink)
 }

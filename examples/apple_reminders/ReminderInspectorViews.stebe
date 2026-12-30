@@ -9,12 +9,11 @@ export struct ReminderInspectorView: View {
     @Binding var draftTitle: String
     @Binding var draftNotes: String
     @Binding var draftFlagged: Bool
-    let draftPriority: ReminderPriority
+    @Binding var draftPriority: ReminderPriority
     @Binding var hasDueDate: Bool
     @Binding var dueDate: Date
     let showValidationError: Bool
     emits {
-        CyclePriority;
         SaveChanges;
         RequestDelete;
         CloseInspector;
@@ -39,21 +38,25 @@ export struct ReminderInspectorView: View {
                 }
             }
             Section(ReminderCopy.priorityPicker) {
-                switch draftPriority {
-                    case .none:
-                    Text(ReminderCopy.priorityNone)
-                    .viewstyle(ReminderRowMetaStyle)
-                    case .low:
-                    Text(ReminderCopy.priorityLow)
-                    .viewstyle(ReminderRowMetaStyle)
-                    case .medium:
-                    Text(ReminderCopy.priorityMedium)
-                    .viewstyle(ReminderRowMetaStyle)
-                    case .high:
-                    Text(ReminderCopy.priorityHigh)
-                    .viewstyle(ReminderRowMetaStyle)
+                Picker(ReminderCopy.priorityPicker, selection: $draftPriority) {
+                    ForEach(ReminderPriority.allCases, id: \.rawValue) { priority in
+                        switch priority {
+                            case .none:
+                            Text(ReminderCopy.priorityNone)
+                            .tag(priority)
+                            case .low:
+                            Text(ReminderCopy.priorityLow)
+                            .tag(priority)
+                            case .medium:
+                            Text(ReminderCopy.priorityMedium)
+                            .tag(priority)
+                            case .high:
+                            Text(ReminderCopy.priorityHigh)
+                            .tag(priority)
+                        }
+                    }
                 }
-                Button(ReminderCopy.cyclePriorityAction, emit: CyclePriority)
+                .pickerStyle(.segmented)
             }
             Section {
                 Button(ReminderCopy.deleteReminderAction, role: .destructive, emit: RequestDelete)

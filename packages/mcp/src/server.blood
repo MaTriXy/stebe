@@ -30,6 +30,8 @@ pub enum ToolName {
     StebeWitnesses
     @std.Json(rename: "stebe_comments")
     StebeComments
+    @std.Json(rename: "stebe_screenshot")
+    StebeScreenshot
 }
 
 @derive(std.Json)
@@ -47,6 +49,12 @@ struct ToolArguments {
     symbol: Option<str>
     @std.Json(omit_empty)
     topic: Option<str>
+    @std.Json(omit_empty)
+    screen: Option<str>
+    @std.Json(omit_empty)
+    appearance: Option<str>
+    @std.Json(omit_empty)
+    artifacts_dir: Option<str>
 }
 
 @derive(std.Json)
@@ -120,7 +128,12 @@ struct InitializeResult {
 pub struct ToolTextContent {
     @std.Json(rename: "type")
     pub content_format: str
-    pub text: str
+    @std.Json(omit_empty)
+    pub text: Option<str> = .None
+    @std.Json(omit_empty)
+    pub data: Option<str> = .None
+    @std.Json(rename: "mimeType", omit_empty)
+    pub mime_type: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -152,8 +165,10 @@ struct ErrorEnvelope {
 
 /// Incremental MCP server state; one `FacetStore` survives across all agent tool calls.
 pub struct StdioServer {
+    priv project_dir: str,
     priv sources: Vec<stebe.core.SourceFileInput>,
     priv comments_jsonl: str,
+    priv screenshots: Vec<(str, str)>,
     priv store: stebe.core.FacetStore,
     pub last_stats: stebe.core.IncrementalStats,
     priv last_check_digest: Option<stebe.core.ContentDigest>,
@@ -164,8 +179,10 @@ pub struct StdioServer {
 
 pub fn StdioServer.new() -> StdioServer {
     StdioServer {
+        project_dir: ".",
         sources: [],
         comments_jsonl: "",
+        screenshots: [],
         store: stebe.core.FacetStore.new(),
         last_stats: stebe.core.IncrementalStats {
             total_modules: 0u64,
@@ -179,6 +196,15 @@ pub fn StdioServer.new() -> StdioServer {
         last_witness_digest: .None,
         last_witness_json: .None,
     }
+}
+
+/// Set the project directory and preloaded rendered PNG base64 screenshots `(path, base64_png)`.
+pub fn StdioServer.set_project_dir(mut server: StdioServer, dir: str) {
+    server.project_dir = dir.clone()
+}
+
+pub fn StdioServer.set_screenshots(mut server: StdioServer, items: Vec<(str, str)>) {
+    server.screenshots = items.clone()
 }
 
 /// Replace the source snapshot; the next tool call incrementally reuses unchanged facets.
@@ -231,10 +257,71 @@ fn text_result(text: str, is_error: bool) -> ToolCallResult {
         content: [
             ToolTextContent {
                 content_format: "text",
-                text: text.clone(),
+                text: .Some(text.clone()),
+                data: .None,
+                mime_type: .None,
             },
         ],
         is_error: is_error,
+    }
+}
+
+fn encode_base64(input: [u8]) -> str {
+    let table: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        let b0 = input[i].to_u64()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { input[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if has2 { input[i + 2u64].to_u64() } else { 0u64 }
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(table[(triple >> 18u64) & 63u64])
+        out.push_byte(table[(triple >> 12u64) & 63u64])
+        if has1 {
+            out.push_byte(table[(triple >> 6u64) & 63u64])
+        } else {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(table[triple & 63u64])
+        } else {
+            out.push_byte(61u8)
+        }
+        i = i + 3u64
+    }
+    out.to_str() ?? ""
+}
+
+fn screenshot_input_schema() -> InputSchema {
+    let props = Map.new<str, PropertyDescriptor>()
+    props.insert(
+        "screen",
+        PropertyDescriptor {
+            json_shape: "string",
+            description: "Screen site ID or substring to capture (omit to list available rendered screens and return the first).",
+        },
+    )
+    props.insert(
+        "appearance",
+        PropertyDescriptor {
+            json_shape: "string",
+            description: "Appearance mode: light (default) or dark.",
+        },
+    )
+    props.insert(
+        "artifacts_dir",
+        PropertyDescriptor {
+            json_shape: "string",
+            description: "Optional path to a `stebe build` output directory containing `renders/`.",
+        },
+    )
+    InputSchema {
+        json_shape: "object",
+        properties: props,
+        required: .None,
     }
 }
 
@@ -327,6 +414,11 @@ fn tools_list() -> Vec<ToolDescriptor> {
             ToolName.StebeComments,
             "Return spatial review comments pinned on the visual board for this project so agents can act on human feedback.",
             empty_input_schema(),
+        ),
+        tool_descriptor(
+            ToolName.StebeScreenshot,
+            "Return a rendered native PNG screenshot (as an MCP image content block) for a compiled screen and appearance.",
+            screenshot_input_schema(),
         ),
     ]
 }
@@ -425,7 +517,109 @@ fn StdioServer.call_comments(server: StdioServer) -> ToolCallResult {
     text_result(out.to_str() ?? "[]", false)
 }
 
-fn StdioServer.call_tool(mut server: StdioServer, name: ToolName, symbol: str, topic: str) -> ToolCallResult {
+fn collect_pngs_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let exists_opt: Option<bool> = try std.sys.Fs.exists(dir)
+    if !(exists_opt ?? false) { return }
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    if list_opt is .Some(entries) {
+        let names: Vec<str> = []
+        for e in entries { names.push(e.name.clone()) }
+        names.sort()
+        for name in names {
+            let full = std.path.join(dir, name)
+            if name.ends_with(".png") {
+                out.push(full)
+            } else if !name.contains(".") {
+                collect_pngs_recursive(full, mut out)
+            }
+        }
+    }
+}
+
+fn load_project_screenshots(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        std.path.join(std.path.join(dir, ".stebe-build"), "renders"),
+        std.path.join(dir, "renders"),
+        std.path.join(std.path.join(dir, "dist"), "renders"),
+    ]
+    let pngs: Vec<str> = []
+    for c in candidates {
+        collect_pngs_recursive(c, mut pngs)
+        if !pngs.is_empty() { break }
+    }
+    let out: Vec<(str, str)> = []
+    for p in pngs {
+        let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(p)
+        if bytes_opt is .Some(raw_bytes) {
+            out.push((p.clone(), encode_base64(raw_bytes)))
+        }
+    }
+    out
+}
+
+fn StdioServer.call_screenshot(server: StdioServer, screen_query: str, appearance: str) -> ToolCallResult {
+    if server.screenshots.is_empty() {
+        return text_result(
+            "no rendered PNG screenshots found under `${server.project_dir}/.stebe-build/renders`; run `stebe build ${server.project_dir} --out ${server.project_dir}/.stebe-build` first.",
+            true,
+        )
+    }
+    let want_app = if appearance.is_empty() { "light" } else { appearance.lower() }
+    let q_lower = screen_query.lower()
+    let chosen: Option<(str, str)> = .None
+    for pair in server.screenshots {
+        let (p, b64) = pair
+        let pl = p.lower()
+        let app_match = pl.contains(want_app)
+        let q_match = q_lower.is_empty() || pl.contains(q_lower)
+        if app_match && q_match {
+            chosen = .Some((p.clone(), b64.clone()))
+            break
+        }
+    }
+    if chosen.is_none() {
+        for pair in server.screenshots {
+            let (p, b64) = pair
+            if q_lower.is_empty() || p.lower().contains(q_lower) {
+                chosen = .Some((p.clone(), b64.clone()))
+                break
+            }
+        }
+    }
+    if chosen is .Some(found) {
+        let (png_path, b64) = found
+        let names: Vec<str> = []
+        for pair in server.screenshots {
+            let (p, _) = pair
+            names.push(p.clone())
+        }
+        let avail = std.text.join(names, "\n")
+        return ToolCallResult {
+            content: [
+                ToolTextContent {
+                    content_format: "image",
+                    text: .None,
+                    data: .Some(b64),
+                    mime_type: .Some("image/png"),
+                },
+                ToolTextContent {
+                    content_format: "text",
+                    text: .Some("Rendered screenshot: ${png_path}\nAvailable (${names.len()}):\n${avail}"),
+                    data: .None,
+                    mime_type: .None,
+                },
+            ],
+            is_error: false,
+        }
+    }
+    text_result("could not match screenshot for screen='${screen_query}' appearance='${want_app}'", true)
+}
+
+fn StdioServer.call_tool(mut server: StdioServer, name: ToolName, args: ToolArguments) -> ToolCallResult {
+    let symbol = args.symbol ?? ""
+    let topic = if args.topic is .Some(t) { t } else { "overview" }
+    let screen = args.screen ?? ""
+    let appearance = args.appearance ?? "light"
     match name {
         ToolName.StebeCheck => server.call_check(),
         ToolName.StebeMap => server.call_map(),
@@ -435,6 +629,7 @@ fn StdioServer.call_tool(mut server: StdioServer, name: ToolName, symbol: str, t
         ToolName.StebeGuide => guide_result(topic),
         ToolName.StebeWitnesses => server.call_witnesses(),
         ToolName.StebeComments => server.call_comments(),
+        ToolName.StebeScreenshot => server.call_screenshot(screen, appearance),
     }
 }
 
@@ -512,10 +707,14 @@ pub fn handle_line(mut server: StdioServer, line: str) -> Option<str> {
                     params: ToolCallParams { name: ToolName.StebeCheck, arguments: .None },
                 },
             }
-            let arguments = tool_req.params.arguments ?? ToolArguments { symbol: .None, topic: .None }
-            let symbol_arg = arguments.symbol ?? ""
-            let topic_arg = if arguments.topic is .Some(t) { t } else { "overview" }
-            let tool_result = server.call_tool(tool_req.params.name, symbol_arg, topic_arg)
+            let arguments = tool_req.params.arguments ?? ToolArguments {
+                symbol: .None,
+                topic: .None,
+                screen: .None,
+                appearance: .None,
+                artifacts_dir: .None,
+            }
+            let tool_result = server.call_tool(tool_req.params.name, arguments)
             return .Some(encode_result(id_value, move tool_result))
         },
         RpcMethod.NotificationsInitialized => .None,
@@ -546,6 +745,7 @@ fn load_stebe_sources(dir: str) -> Vec<stebe.core.SourceFileInput> needs { std.s
 /// Serve newline-delimited JSON-RPC 2.0 MCP requests for `dir` on stdio.
 pub fn serve_dir(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
     let server = StdioServer.new()
+    server.set_project_dir(dir)
     let reader = std.io.StdinLineReader.new(std.io.Options.default())
     loop {
         let next = reader.next_line()?
@@ -557,6 +757,9 @@ pub fn serve_dir(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std
         let comments_path = std.path.join(std.path.join(dir, ".stebe-review"), "comments.jsonl")
         let comments_raw: Option<str> = try std.sys.Fs.read_text(comments_path)
         server.set_comments_jsonl(comments_raw ?? "")
+        if line.contains("stebe_screenshot") {
+            server.set_screenshots(load_project_screenshots(dir))
+        }
         if handle_line(mut server, line) is .Some(reply) {
             std.sys.Stdio.write_out("${reply}\n")?
         }

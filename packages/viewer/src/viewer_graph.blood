@@ -364,8 +364,12 @@ fn append_node_reference(node: stebe.core.ViewExpr, mut out: Vec<str>) {
                 }
             }
         },
-        stebe.core.ViewExpr.If { condition, .. } => {
+        stebe.core.ViewExpr.If { condition, guards, .. } => {
             append_value_reference(condition, mut out)
+            for g in guards { append_value_reference(g, mut out) }
+        },
+        stebe.core.ViewExpr.LetBinding { value, .. } => {
+            append_value_reference(value, mut out)
         },
         stebe.core.ViewExpr.Switch { subject, .. } => {
             append_value_reference(subject, mut out)
@@ -687,6 +691,34 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
     let transitions: Vec<TransitionRecord> = []
     for m in program.modules {
         for sf in m.screenflows {
+            if sf.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, span: dspan, .. }) {
+                let src_state = flow_initial_state.lookup(sf.name.clone()) ?? ""
+                let src_site = flow_initial_screen.lookup(sf.name.clone()) ?? src_state.clone()
+                let tgt_state = flow_initial_state.lookup(alert_flow.clone()) ?? ""
+                let tgt_site = flow_initial_screen.lookup(alert_flow.clone())
+                if !src_state.is_empty() {
+                    transitions.push(TransitionRecord {
+                        edge_id: "${src_state}.dirtyDismiss.confirm",
+                        source_flow: sf.name.clone(),
+                        source_state_id: src_state,
+                        source_screen_site_id: src_site,
+                        trigger_event: "dirtyDismiss",
+                        is_user_controlled: true,
+                        transition_kind: presentation_kind_record(stebe.core.PresentationStyle.Alert),
+                        target_flow: .Some(alert_flow.clone()),
+                        target_state_id: if tgt_state.is_empty() { .None } else { .Some(tgt_state) },
+                        target_screen_site_id: tgt_site,
+                        store_name: .None,
+                        operation_name: .None,
+                        handled_failures: [],
+                        has_wildcard_err: false,
+                        has_cancel_arm: true,
+                        draft_name: .None,
+                        return_value: .None,
+                        source: locate_source(program, dspan),
+                    })
+                }
+            }
             for st in sf.states {
                 let source_state_id = "${sf.name}.${st.name}"
                 let source_screen_site_id = state_screen_map.lookup(source_state_id.clone()) ?? st.name.clone()
@@ -726,6 +758,7 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                         },
                         stebe.core.TransitionEffect.Pop => { kind = TransitionKindRecord.Pop },
                         stebe.core.TransitionEffect.ResetToRoot => { kind = TransitionKindRecord.ResetToRoot },
+                        stebe.core.TransitionEffect.SelectTab { .. } => { kind = TransitionKindRecord.Stay },
                         stebe.core.TransitionEffect.Return { value } => {
                             kind = TransitionKindRecord.Return
                             return_value = match value {

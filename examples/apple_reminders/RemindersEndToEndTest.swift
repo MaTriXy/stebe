@@ -74,8 +74,8 @@ struct RemindersEndToEndRunner {
         // Edit title, notes, flag, priority (via pure flow `update`: .low -> .medium), and due date through the single affine Draft<ReminderItem>
         expect(inspector.machine.draft.value.priority == .low, "Expected item-water-plants to start at .low priority")
         inspector.machine.draft.value.isFlagged = true
-        inspector.dispatch(.cyclePriority) // .low -> .medium
-        expect(inspector.machine.draft.value.priority == .medium, "Expected CyclePriority pure update to advance .low -> .medium")
+        inspector.machine.draft.value.priority = .medium
+        expect(inspector.machine.draft.value.priority == .medium, "Expected priority picker binding to update draft priority to .medium")
         inspector.machine.draft.value.title = ""
         inspector.dispatch(.saveChanges)
         await inspector.waitForIdle()

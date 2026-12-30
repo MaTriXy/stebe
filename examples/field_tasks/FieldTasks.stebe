@@ -39,6 +39,7 @@ export copydeck FieldTaskCopy {
     saveAction = "Save";
     cancelAction = "Cancel";
     retryAction = "Try Again";
+    backToTasks = "All Tasks";
     offlineNotice = "Offline. Saved locally.";
     openCount(count: Int) = {
         one: "{count} open task";
@@ -61,6 +62,7 @@ export capability FieldTaskClock {
 /// Observable field task datastore using both closed failure enums and inline narrowable failure sets.
 export datastore FieldTaskStore needs { FieldTaskClock } {
     query tasks: [FieldTask];
+    query task(id: Id<FieldTask>) -> FieldTask;
     request refresh() fails { offline, timeout };
     command saveTask(commit draft: Draft<FieldTask>) fails SaveTaskFailure;
 }
@@ -87,14 +89,14 @@ export struct CompletionRingShape: Shape {
 export struct FieldTaskListView: View {
     let tasks: [FieldTask]
     emits {
-        OpenTask from tasks;
+        OpenTask(Id<FieldTask>) from tasks;
         CreateTask;
         RefreshTasks;
     }
     var body: some View {
         List {
             ForEach(tasks, id: \.id) { task in
-                Button(emit: OpenTask) {
+                Button(emit: OpenTask(task.id)) {
                     HStack(spacing: FieldTaskDesign.s) {
                         CompletionRingShape(progress: task.progress)
                         .stroke(FieldTaskDesign.accent)
@@ -110,6 +112,25 @@ export struct FieldTaskListView: View {
             Button(FieldTaskCopy.newTaskAction, emit: CreateTask)
             Button(FieldTaskCopy.retryAction, emit: RefreshTasks)
         }
+    }
+}
+
+/// Detail screen pushed when tapping a task row.
+export struct FieldTaskDetailView: View {
+    let task: FieldTask
+    emits {
+        BackToTasks;
+    }
+    var body: some View {
+        VStack(spacing: FieldTaskDesign.m) {
+            CompletionRingShape(progress: task.progress)
+            .stroke(FieldTaskDesign.accent)
+            Text(task.title)
+            .viewstyle(TaskRowTitleStyle)
+            Button(FieldTaskCopy.backToTasks, emit: BackToTasks)
+        }
+        .padding(FieldTaskDesign.m)
+        .navigationTitle(task.title)
     }
 }
 
@@ -175,13 +196,23 @@ export screenflow FieldTaskEditorFlow() needs { FieldTaskStore } {
     }
 }
 
+/// Detail screenflow pushed for a selected FieldTask.
+export screenflow FieldTaskDetailFlow(taskId: Id<FieldTask>) needs { FieldTaskStore } {
+    initial state viewing;
+    at viewing {
+        show FieldTaskDetailView(task: FieldTaskStore.task(id: taskId)) {
+            BackToTasks -> pop;
+        }
+    }
+}
+
 /// Root screenflow with explicit initial state, single modal slot, and ATL user-forced recovery.
 export screenflow FieldTasksRootFlow() needs { FieldTaskStore } {
     initial state ready;
     state offlineError;
     at ready {
         show FieldTaskListView(tasks: FieldTaskStore.tasks) {
-            OpenTask -> stay;
+            OpenTask(taskId) -> push FieldTaskDetailFlow(taskId: taskId);
             CreateTask -> present sheet FieldTaskEditorFlow();
             RefreshTasks -> call FieldTaskStore.refresh() {
                 Ok -> stay;

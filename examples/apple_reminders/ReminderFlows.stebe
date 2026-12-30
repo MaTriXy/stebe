@@ -144,8 +144,7 @@ export screenflow ReminderInspectorFlow(reminderId: Id<ReminderItem>) needs { Re
     initial state inspecting;
     state invalidTitle;
     at inspecting {
-        show ReminderInspectorView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, draftPriority: draft.priority, hasDueDate: $hasDueDate, dueDate: $dueDate, showValidationError: false) {
-            CyclePriority -> update draft = RemindersStore.draftCyclingPriority(draft: draft);
+        show ReminderInspectorView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, draftPriority: $draft.priority, hasDueDate: $hasDueDate, dueDate: $dueDate, showValidationError: false) {
             SaveChanges -> call RemindersStore.saveReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) {
                 Ok -> return;
                 Err(.invalidTitle) -> become invalidTitle;
@@ -162,8 +161,7 @@ export screenflow ReminderInspectorFlow(reminderId: Id<ReminderItem>) needs { Re
         }
     }
     at invalidTitle {
-        show ReminderInspectorView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, draftPriority: draft.priority, hasDueDate: $hasDueDate, dueDate: $dueDate, showValidationError: true) {
-            CyclePriority -> update draft = RemindersStore.draftCyclingPriority(draft: draft);
+        show ReminderInspectorView(draftTitle: $draft.title, draftNotes: $draft.notes, draftFlagged: $draft.isFlagged, draftPriority: $draft.priority, hasDueDate: $hasDueDate, dueDate: $dueDate, showValidationError: true) {
             SaveChanges -> call RemindersStore.saveReminder(draft: draft, hasDueDate: hasDueDate, dueDate: dueDate) {
                 Ok -> return;
                 Err(.invalidTitle) -> stay;

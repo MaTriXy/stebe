@@ -2,10 +2,17 @@ import Foundation
 import SwiftParser
 import SwiftSyntax
 
+struct SyntaxUnconvertedDeclJson: Encodable {
+    let name: String
+    let hole: String
+    let summary: String
+}
+
 /// JSON wire structs matching `packages/swift/src/lift.blood` (`SyntaxSnapshotJson`).
 struct SyntaxSnapshotJson: Encodable {
     let comments: [String]
     let views: [SyntaxViewJson]
+    let unconverted_decls: [SyntaxUnconvertedDeclJson]
 }
 
 struct SyntaxViewJson: Encodable {
@@ -445,7 +452,31 @@ func parseCodeBlockItems(_ items: CodeBlockItemListSyntax) -> [SyntaxNodeJson] {
                 nodes.append(makeHoleNode("?view", stmt.trimmedDescription, comments: itemComments))
             }
         case .decl(let decl):
-            if let ifCfg = decl.as(IfConfigDeclSyntax.self) {
+            if let varDecl = decl.as(VariableDeclSyntax.self),
+               varDecl.bindingSpecifier.text == "let",
+               varDecl.bindings.count == 1,
+               let b = varDecl.bindings.first,
+               b.accessorBlock == nil,
+               let initClause = b.initializer
+            {
+                nodes.append(SyntaxNodeJson(
+                    kind: "LetBinding",
+                    name: b.pattern.trimmedDescription,
+                    args: [],
+                    has_parens: false,
+                    closure_param: "",
+                    closure_params: [],
+                    action_body: "",
+                    binding_name: b.pattern.trimmedDescription,
+                    condition: initClause.value.trimmedDescription,
+                    leading_comments: itemComments,
+                    children: [],
+                    else_children: [],
+                    extra_closures: [],
+                    switch_cases: [],
+                    modifiers: []
+                ))
+            } else if let ifCfg = decl.as(IfConfigDeclSyntax.self) {
                 nodes.append(makeHoleNode("?view", "#if \(ifCfg.clauses.first?.condition?.trimmedDescription ?? "cond")", comments: itemComments))
             } else {
                 nodes.append(makeHoleNode("?view", decl.trimmedDescription, comments: itemComments))
@@ -656,13 +687,150 @@ func extractStructViews(_ decl: StructDeclSyntax) -> [SyntaxViewJson] {
     return out
 }
 
-func collectViews(from decl: DeclSyntax, into views: inout [SyntaxViewJson]) {
-    if let structDecl = decl.as(StructDeclSyntax.self) {
-        views.append(contentsOf: extractStructViews(structDecl))
-    } else if let extDecl = decl.as(ExtensionDeclSyntax.self) {
-        for member in extDecl.memberBlock.members {
-            collectViews(from: member.decl, into: &views)
+func classifyUnconvertedHoleKind(kind: String, name: String, text: String) -> String {
+    let lower = (name + " " + text).lowercased()
+    if lower.contains("token") || lower.contains("color") || lower.contains("colour") || lower.contains("font")
+        || lower.contains("motion") || lower.contains("spacing") || lower.contains("radius") || lower.contains("palette")
+        || lower.contains("theme") || lower.contains("typography")
+    {
+        return "Token"
+    }
+    if lower.contains("environment") || lower.contains("state") || lower.contains("observable") || lower.contains("preferencekey") {
+        return "State"
+    }
+    if kind == "class" || kind == "actor" || kind == "func" || lower.contains("store") || lower.contains("service") || lower.contains("client") {
+        return "Effect"
+    }
+    return "View"
+}
+
+func summarizeMemberNames(_ members: MemberBlockItemListSyntax) -> String {
+    var names: [String] = []
+    for m in members {
+        if let v = m.decl.as(VariableDeclSyntax.self) {
+            for b in v.bindings {
+                names.append(b.pattern.trimmedDescription)
+            }
+        } else if let f = m.decl.as(FunctionDeclSyntax.self) {
+            names.append(f.name.text)
+        } else if let e = m.decl.as(EnumCaseDeclSyntax.self) {
+            for el in e.elements {
+                names.append(el.name.text)
+            }
+        } else if let s = m.decl.as(StructDeclSyntax.self) {
+            names.append(s.name.text)
+        } else if let en = m.decl.as(EnumDeclSyntax.self) {
+            names.append(en.name.text)
+        } else if let ta = m.decl.as(TypeAliasDeclSyntax.self) {
+            names.append(ta.name.text)
         }
+        if names.count >= 8 { break }
+    }
+    return names.joined(separator: ", ")
+}
+
+func collectViews(from decl: DeclSyntax, into views: inout [SyntaxViewJson], unconverted: inout [SyntaxUnconvertedDeclJson]) {
+    if decl.is(ImportDeclSyntax.self) {
+        return
+    }
+    if let structDecl = decl.as(StructDeclSyntax.self) {
+        let extracted = extractStructViews(structDecl)
+        if !extracted.isEmpty {
+            views.append(contentsOf: extracted)
+        } else {
+            let name = structDecl.name.text
+            let members = summarizeMemberNames(structDecl.memberBlock.members)
+            let summary = members.isEmpty ? "struct \(name)" : "struct \(name): \(members)"
+            unconverted.append(SyntaxUnconvertedDeclJson(
+                name: name,
+                hole: classifyUnconvertedHoleKind(kind: "struct", name: name, text: summary),
+                summary: summary
+            ))
+        }
+    } else if let enumDecl = decl.as(EnumDeclSyntax.self) {
+        let name = enumDecl.name.text
+        let members = summarizeMemberNames(enumDecl.memberBlock.members)
+        let summary = members.isEmpty ? "enum \(name)" : "enum \(name): \(members)"
+        unconverted.append(SyntaxUnconvertedDeclJson(
+            name: name,
+            hole: classifyUnconvertedHoleKind(kind: "enum", name: name, text: summary),
+            summary: summary
+        ))
+    } else if let classDecl = decl.as(ClassDeclSyntax.self) {
+        let name = classDecl.name.text
+        let members = summarizeMemberNames(classDecl.memberBlock.members)
+        let summary = members.isEmpty ? "class \(name)" : "class \(name): \(members)"
+        unconverted.append(SyntaxUnconvertedDeclJson(
+            name: name,
+            hole: classifyUnconvertedHoleKind(kind: "class", name: name, text: summary),
+            summary: summary
+        ))
+    } else if let actorDecl = decl.as(ActorDeclSyntax.self) {
+        let name = actorDecl.name.text
+        let members = summarizeMemberNames(actorDecl.memberBlock.members)
+        let summary = members.isEmpty ? "actor \(name)" : "actor \(name): \(members)"
+        unconverted.append(SyntaxUnconvertedDeclJson(
+            name: name,
+            hole: classifyUnconvertedHoleKind(kind: "actor", name: name, text: summary),
+            summary: summary
+        ))
+    } else if let protoDecl = decl.as(ProtocolDeclSyntax.self) {
+        let name = protoDecl.name.text
+        let members = summarizeMemberNames(protoDecl.memberBlock.members)
+        let summary = members.isEmpty ? "protocol \(name)" : "protocol \(name): \(members)"
+        unconverted.append(SyntaxUnconvertedDeclJson(
+            name: name,
+            hole: classifyUnconvertedHoleKind(kind: "protocol", name: name, text: summary),
+            summary: summary
+        ))
+    } else if let extDecl = decl.as(ExtensionDeclSyntax.self) {
+        let target = extDecl.extendedType.trimmedDescription
+        var hadNonStruct = false
+        for member in extDecl.memberBlock.members {
+            if let nestedStruct = member.decl.as(StructDeclSyntax.self) {
+                let extracted = extractStructViews(nestedStruct)
+                if !extracted.isEmpty {
+                    views.append(contentsOf: extracted)
+                } else {
+                    hadNonStruct = true
+                }
+            } else {
+                hadNonStruct = true
+            }
+        }
+        if hadNonStruct {
+            let members = summarizeMemberNames(extDecl.memberBlock.members)
+            let summary = members.isEmpty ? "extension \(target)" : "extension \(target): \(members)"
+            unconverted.append(SyntaxUnconvertedDeclJson(
+                name: target,
+                hole: classifyUnconvertedHoleKind(kind: "extension", name: target, text: summary),
+                summary: summary
+            ))
+        }
+    } else if let funcDecl = decl.as(FunctionDeclSyntax.self) {
+        let name = funcDecl.name.text
+        let summary = "func \(name)\(funcDecl.signature.trimmedDescription)"
+        unconverted.append(SyntaxUnconvertedDeclJson(
+            name: name,
+            hole: classifyUnconvertedHoleKind(kind: "func", name: name, text: summary),
+            summary: summary
+        ))
+    } else if let varDecl = decl.as(VariableDeclSyntax.self) {
+        let name = varDecl.bindings.first?.pattern.trimmedDescription ?? "var"
+        let summary = "\(varDecl.bindingSpecifier.text) \(name)"
+        unconverted.append(SyntaxUnconvertedDeclJson(
+            name: name,
+            hole: classifyUnconvertedHoleKind(kind: "var", name: name, text: summary),
+            summary: summary
+        ))
+    } else if let taDecl = decl.as(TypeAliasDeclSyntax.self) {
+        let name = taDecl.name.text
+        let summary = "typealias \(name) = \(taDecl.initializer.value.trimmedDescription)"
+        unconverted.append(SyntaxUnconvertedDeclJson(
+            name: name,
+            hole: classifyUnconvertedHoleKind(kind: "typealias", name: name, text: summary),
+            summary: summary
+        ))
     } else if let ifCfg = decl.as(IfConfigDeclSyntax.self) {
         for clause in ifCfg.clauses {
             if let elements = clause.elements {
@@ -670,18 +838,25 @@ func collectViews(from decl: DeclSyntax, into views: inout [SyntaxViewJson]) {
                 case .statements(let stmts):
                     for s in stmts {
                         if case .decl(let inner) = s.item {
-                            collectViews(from: inner, into: &views)
+                            collectViews(from: inner, into: &views, unconverted: &unconverted)
                         }
                     }
                 case .decls(let decls):
                     for m in decls {
-                        collectViews(from: m.decl, into: &views)
+                        collectViews(from: m.decl, into: &views, unconverted: &unconverted)
                     }
                 default:
                     break
                 }
             }
         }
+    } else {
+        let raw = decl.trimmedDescription.prefix(120)
+        unconverted.append(SyntaxUnconvertedDeclJson(
+            name: "decl",
+            hole: "View",
+            summary: String(raw)
+        ))
     }
 }
 
@@ -701,6 +876,7 @@ func main() {
     var comments: [String] = []
     var seenComments: Set<String> = []
     var views: [SyntaxViewJson] = []
+    var unconverted: [SyntaxUnconvertedDeclJson] = []
 
     for c in extractLeadingComments(from: tree.leadingTrivia) where seenComments.insert(c).inserted {
         comments.append(c)
@@ -710,11 +886,11 @@ func main() {
             comments.append(c)
         }
         if case .decl(let decl) = stmt.item {
-            collectViews(from: decl, into: &views)
+            collectViews(from: decl, into: &views, unconverted: &unconverted)
         }
     }
 
-    let snapshot = SyntaxSnapshotJson(comments: comments, views: views)
+    let snapshot = SyntaxSnapshotJson(comments: comments, views: views, unconverted_decls: unconverted)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     guard let data = try? encoder.encode(snapshot), let text = String(data: data, encoding: .utf8) else {

@@ -900,6 +900,30 @@ func auditScreen(_ entry: ManifestEntry, baseDir: URL, expectedSpec: ExpectedScr
         }
     }
 
+    // Toolbar overflow detection: UIKit collapses overflowing toolbar actions into a system "…" / "More" button.
+    for el in initialElements {
+        let trimmed = el.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inBar = isElementPartOfFixedChrome(el)
+            || (el.swift_component_name?.contains("_UIBarButtonItem") == true)
+            || (el.swift_component_name?.contains("ButtonBar") == true)
+            || (el.swift_component_name?.contains("NavigationBar") == true)
+        if inBar && el.is_interactive == true && (trimmed == "…" || trimmed == "..." || trimmed == "More") {
+            let f = el.frame_pt
+            findings.append(OpticalFinding(
+                severity: .error,
+                code: "TOOLBAR_OVERFLOW",
+                rect: f,
+                affectedNodeId: el.node_id,
+                affectedComponentName: componentName(el),
+                detail: "toolbar action(s) overflowed into a system \"\(trimmed)\" menu at (\(Int(f.x)),\(Int(f.y)))",
+                measuredValue: trimmed,
+                expectedValue: "all toolbar actions visible without overflow",
+                fix: "shorten toolbar labels or move secondary actions into an explicit menu",
+                scrollStepIndex: 0
+            ))
+        }
+    }
+
     if let file = entry.reference_png_path,
        let pixels = TextContrast(baseDir.appendingPathComponent(file), width: W, height: H) {
         for label in textBoxes where label.step == 0 && label.design_token_names?.isEmpty == false {

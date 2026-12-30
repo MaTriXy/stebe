@@ -25,7 +25,7 @@ fn tool_text(reply: Option<str>) -> str {
     if parsed.result.content.is_empty() {
         return ""
     }
-    parsed.result.content[0].text.clone()
+    (parsed.result.content[0].text ?? "").clone()
 }
 
 fn sample_program_source() -> str {
@@ -362,6 +362,18 @@ test "load_stebe_sources reads sorted .stebe files from the filesystem" {
         assert files[0].path.ends_with("A.stebe")
         assert files[1].path.ends_with("B.stebe")
     }
+}
+
+test "stebe_screenshot returns an MCP image block with base64 PNG data" {
+    let server = new_sample_server()
+    let b64 = encode_base64([137u8, 80u8, 78u8, 71u8])
+    server.set_screenshots([("renders/FieldTasksRootFlow.ready.light.png", b64.clone())])
+    let reply = handle_line(mut server, call_request(42u64, "stebe_screenshot", "{\"screen\":\"ready\",\"appearance\":\"light\"}"))
+    assert reply.is_some()
+    let raw = reply ?? ""
+    assert raw.contains("\"type\":\"image\"")
+    assert raw.contains("\"mimeType\":\"image/png\"")
+    assert raw.contains(b64)
 }
 
 /// Benchmark cached incremental `stebe_map` tool calls across repeated agent requests.

@@ -196,9 +196,11 @@ priv struct SymbolTables {
     design_tokens: Map<str, Set<str>>
     design_token_categories: Map<str, TokenCategory>
     design_token_entries: Map<str, DesignTokenEntry>
+    default_surface_key: Option<str>
     view_styles: Set<str>
     proto_fields: Map<str, Set<str>>
     views: Map<str, ViewDecl>
+    view_helper_funcs: Set<str>
     access: Map<str, SymbolAccess>
 }
 
@@ -541,6 +543,16 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
         for vs in m.view_styles {
             check_viewstyle_contrast(vs, design_systems, spans, mut sink)
         }
+        let default_surface_key: Option<str> = .None
+        for ds in design_systems.values_view() {
+            for e in ds.entries {
+                if e.category == TokenCategory.Surface && e.primary_value.starts_with("#") {
+                    default_surface_key = .Some("${ds.name}.${e.name}")
+                    break
+                }
+            }
+            if default_surface_key.is_some() { break }
+        }
         let syms = SymbolTables {
             current_module: m.name.clone(),
             copy_decks: copy_decks.clone(),
@@ -548,9 +560,11 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             design_tokens: design_tokens.clone(),
             design_token_categories: design_token_categories.clone(),
             design_token_entries: design_token_entries.clone(),
+            default_surface_key: default_surface_key,
             view_styles: view_styles.clone(),
             proto_fields: proto_fields.clone(),
             views: views.clone(),
+            view_helper_funcs: Set.new<str>(),
             access: access.clone(),
         }
         for v in m.views {
@@ -562,6 +576,9 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
         for app in m.applications {
             let rws = check_application_soundness(app, flows, stores, spans, mut sink)
             for rw in rws { resolved_worlds_out.push(rw.clone()) }
+        }
+        for h in m.holes {
+            report_typed_hole(h, spans, mut sink)
         }
     }
     check_alert_flow_views(modules, views, spans, mut sink)
@@ -872,33 +889,8 @@ priv fn check_designsystem(ds: DesignSystemDecl, spans: SpanTable, mut sink: Dia
                 )
             }
         }
-        if e.category == TokenCategory.Color {
-            if e.primary_value.starts_with("#") {
-                if e.dark_value is .Some(dark_hex) {
-                    for surf in surfaces {
-                        let (sname, sl, sd) = surf
-                        if wcag_contrast_ratio_x100(e.primary_value, sl) is .Some(rl) {
-                            if rl < 450u64 {
-                                sink.push(
-                                    DiagnosticCode.ContrastBelowWcag,
-                                    spans.get(e.span),
-                                    "Light colour `${e.name}` (${e.primary_value}) has contrast below 4.5:1 against surface `${sname}` (${sl}).",
-                                )
-                            }
-                        }
-                        if wcag_contrast_ratio_x100(dark_hex, sd) is .Some(rd) {
-                            if rd < 450u64 {
-                                sink.push(
-                                    DiagnosticCode.ContrastBelowWcag,
-                                    spans.get(e.span),
-                                    "Dark colour `${e.name}` (${dark_hex}) has contrast below 4.5:1 against surface `${sname}` (${sd}).",
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Color contrast is checked on actual paired usages (palettes, viewstyles, and views against their local or default surface),
+        // never as a blind Cartesian product against unrelated surfaces.
     }
 
     // Typography hierarchy check: higher-rank heading/title token cannot be smaller than lower-rank text
@@ -1042,6 +1034,46 @@ priv fn check_list_row_buttons(nodes: [ViewExpr], in_list: bool, view_name: str,
     }
 }
 
+priv fn extract_helper_func_name(raw_swift: str) -> Option<str> {
+    if (try raw_swift.find("func ")) is .Ok(pos) {
+        let rest = raw_swift[(pos + 5u64)..raw_swift.len()].trim()
+        let bytes: [u8] = rest
+        let end: u64 = 0u64
+        while end < bytes.len() {
+            let b = bytes[end]
+            let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+            if !ok { break }
+            end = end + 1u64
+        }
+        if end > 0u64 {
+            return .Some(rest[0..end].clone())
+        }
+    }
+    .None
+}
+
+priv fn is_allowed_pure_view_call(name: str, owner_emits: Set<str>, owner_actions: Map<str, Option<str>>, syms: SymbolTables) -> bool {
+    if name.starts_with(".") { return true }
+    if owner_emits.contains(name) { return true }
+    if owner_actions.lookup(name).is_some() { return true }
+    if syms.view_helper_funcs.contains(name) { return true }
+    if syms.views.lookup(name).is_some() { return true }
+    if syms.proto_fields.lookup(name).is_some() { return true }
+    name == "String" || name == "Int" || name == "Double" || name == "Float" || name == "CGFloat" || name == "Bool"
+        || name == "min" || name == "max" || name == "abs" || name == "sin" || name == "cos" || name == "tan"
+        || name == "sqrt" || name == "floor" || name == "ceil" || name == "round"
+        || name == "CGPoint" || name == "CGSize" || name == "CGRect" || name == "Angle" || name == "EdgeInsets"
+        || name == "UnitPoint" || name == "StrokeStyle" || name == "LinearGradient" || name == "RadialGradient"
+        || name == "AngularGradient" || name == "Animation"
+        || name == "DragGesture" || name == "TapGesture" || name == "LongPressGesture" || name == "MagnifyGesture"
+        || name == "RotateGesture" || name == "SpatialTapGesture"
+        || name == "Circle" || name == "Capsule" || name == "Rectangle" || name == "RoundedRectangle"
+        || name == "Ellipse" || name == "UnevenRoundedRectangle" || name == "Path" || name == "GridItem"
+        || name == "AnyTransition" || name == "Color" || name == "Image" || name == "Text" || name == "Label"
+        || name == "Id" || name == "Ref" || name == "Draft" || name == "Optional" || name == "Array" || name == "Set"
+        || name == "stebeFormatIsoDate"
+}
+
 fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink: DiagnosticSink) {
     let is_drawing = v.conformance == ViewConformance.Shape || v.conformance == ViewConformance.Layout
     let helper_mode = if v.conformance == ViewConformance.View { SnippetCheckMode.ViewHelper } else { SnippetCheckMode.Drawing }
@@ -1050,6 +1082,7 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
     let var_types = Map.new<str, str>()
     let owner_actions = Map.new<str, Option<str>>()
     let view_builder_names = Set.new<str>()
+    let helper_funcs = Set.new<str>()
     for inp in v.inputs {
         if inp.is_binding {
             let _ = binding_names.insert(inp.name.clone())
@@ -1074,10 +1107,15 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
         owner_emit_payloads.insert(ev.name.clone(), ev.payload_type.clone())
     }
     for rm in v.raw_members {
+        if extract_helper_func_name(rm.raw_swift) is .Some(fn_name) {
+            let _ = helper_funcs.insert(fn_name)
+        }
         let sp = spans.get(rm.span)
         check_pure_swift_drawing_snippet(sp.file, sp.start, rm.raw_swift, v.name, helper_mode, binding_names, state_names, mut sink)
     }
-    check_view_expr_list(v.body, is_drawing, false, false, v.name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+    let view_syms = syms.clone()
+    view_syms.view_helper_funcs = helper_funcs
+    check_view_expr_list(v.body, is_drawing, false, false, view_syms.default_surface_key, v.name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, view_syms, var_types, binding_names, state_names, spans, mut sink)
     check_list_row_buttons(v.body, false, v.name, spans, mut sink)
 
     let sum = summarize_view_body(v.body)
@@ -1130,6 +1168,7 @@ priv fn check_view_expr_list(
     is_drawing: bool,
     in_dead_branch: bool,
     in_button: bool,
+    inherited_bg_key: Option<str>,
     owner_view_name: str,
     owner_emits: Set<str>,
     owner_emit_payloads: Map<str, Option<str>>,
@@ -1142,8 +1181,15 @@ priv fn check_view_expr_list(
     spans: SpanTable,
     mut sink: DiagnosticSink,
 ) {
+    let active_vars = var_types.clone()
     for node in nodes {
-        check_view_expr_node(node, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+        if node is ViewExpr.LetBinding { name, value, .. } {
+            check_value_holes_only(value, spans, mut sink)
+            check_value_refs(value, owner_view_name, owner_emits, owner_actions, syms, active_vars, binding_names, state_names, spans, mut sink)
+            active_vars.insert(name.clone(), "")
+        } else {
+            check_view_expr_node(node, is_drawing, in_dead_branch, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, active_vars, binding_names, state_names, spans, mut sink)
+        }
     }
 }
 
@@ -1271,6 +1317,7 @@ priv fn check_action_value(
 priv fn check_gesture_stmts(
     stmts: [GestureStmt],
     site_label: str,
+    allow_app_actions: bool,
     owner_view_name: str,
     owner_emits: Set<str>,
     owner_actions: Map<str, Option<str>>,
@@ -1284,7 +1331,13 @@ priv fn check_gesture_stmts(
     for st in stmts {
         match st {
             GestureStmt.Emit { event, args, span } => {
-                if !owner_emits.contains(event) {
+                if !allow_app_actions {
+                    sink.push(
+                        DiagnosticCode.ViewSideEffectForbidden,
+                        spans.get(span),
+                        "Gesture `${site_label}` fires on every drag frame and cannot emit `${event}`; update local `@State`/`@GestureState` in `${site_label}` and emit in `.onEnded`.",
+                    )
+                } else if !owner_emits.contains(event) {
                     sink.push(
                         DiagnosticCode.UnresolvedSymbol,
                         spans.get(span),
@@ -1296,7 +1349,13 @@ priv fn check_gesture_stmts(
                 }
             },
             GestureStmt.InvokeAction { name, args, span } => {
-                if owner_actions.lookup(name) is .Some(payload) {
+                if !allow_app_actions {
+                    sink.push(
+                        DiagnosticCode.ViewSideEffectForbidden,
+                        spans.get(span),
+                        "Gesture `${site_label}` fires on every drag frame and cannot invoke Action `${name}`; update local `@State`/`@GestureState` in `${site_label}` and invoke `${name}` in `.onEnded`.",
+                    )
+                } else if owner_actions.lookup(name) is .Some(payload) {
                     if payload.is_some() && args.is_empty() {
                         sink.push(
                             DiagnosticCode.ParseError,
@@ -1323,8 +1382,8 @@ priv fn check_gesture_stmts(
             },
             GestureStmt.If { condition, then_stmts, else_stmts, .. } => {
                 check_value_refs(condition, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
-                check_gesture_stmts(then_stmts, site_label, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
-                check_gesture_stmts(else_stmts, site_label, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_gesture_stmts(then_stmts, site_label, allow_app_actions, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_gesture_stmts(else_stmts, site_label, allow_app_actions, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
             },
             GestureStmt.RawVisual { swift, span } => {
                 let sp = spans.get(span)
@@ -1481,14 +1540,23 @@ fn check_value_refs(
             }
         },
         ViewValueExpr.Call { callee, args, span } => {
-            if callee.len() == 1u64 && callee[0] == "String" {
-                for a in args {
-                    if a.value is ViewValueExpr.StringLit { span: vspan, .. } {
-                        sink.push(
-                            DiagnosticCode.RawCopyLiteral,
-                            spans.get(vspan),
-                            "Raw string wrapped in `String(\"...\")` inside `${owner_view_name}`; move user-facing text into a `copydeck`.",
-                        )
+            if callee.len() == 1u64 {
+                if !is_allowed_pure_view_call(callee[0], owner_emits, owner_actions, syms) {
+                    sink.push(
+                        DiagnosticCode.ViewSideEffectForbidden,
+                        spans.get(span),
+                        "Call `${callee[0]}(...)` is not an allowed pure visual function or value constructor inside `${owner_view_name}`.",
+                    )
+                }
+                if callee[0] == "String" {
+                    for a in args {
+                        if a.value is ViewValueExpr.StringLit { span: vspan, .. } {
+                            sink.push(
+                                DiagnosticCode.RawCopyLiteral,
+                                spans.get(vspan),
+                                "Raw string wrapped in `String(\"...\")` inside `${owner_view_name}`; move user-facing text into a `copydeck`.",
+                            )
+                        }
                     }
                 }
             }
@@ -1532,15 +1600,21 @@ fn check_value_refs(
         ViewValueExpr.Ternary { parts, .. } => {
             for pt in parts { check_value_refs(pt, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink) }
         },
-        ViewValueExpr.PostfixCall { base, method, args, raw_closure, gesture_closure, span, .. } => {
+        ViewValueExpr.PostfixCall { base, method, args, value_closure, gesture_closure, .. } => {
             for b in base { check_value_refs(b, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink) }
             for a in args { check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink) }
             if gesture_closure is .Some(gc) {
-                check_gesture_stmts(gc.stmts, ".${method}", owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                let allow_act = method != "onChanged" && method != "updating"
+                check_gesture_stmts(gc.stmts, ".${method}", allow_act, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
             }
-            if raw_closure is .Some(rc) {
-                let sp = spans.get(span)
-                check_pure_swift_drawing_snippet(sp.file, sp.start, rc, owner_view_name, SnippetCheckMode.GestureClosure, binding_names, state_names, mut sink)
+            if value_closure is .Some(vc) {
+                let clos_vars = var_types.clone()
+                for vp in vc.params {
+                    clos_vars.insert(vp.clone(), "")
+                }
+                for vb in vc.body {
+                    check_value_refs(vb, owner_view_name, owner_emits, owner_actions, syms, clos_vars, binding_names, state_names, spans, mut sink)
+                }
             }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
@@ -1598,6 +1672,7 @@ priv fn check_view_expr_node(
     is_drawing: bool,
     in_dead_branch: bool,
     in_button: bool,
+    inherited_bg_key: Option<str>,
     owner_view_name: str,
     owner_emits: Set<str>,
     owner_emit_payloads: Map<str, Option<str>>,
@@ -1614,7 +1689,13 @@ priv fn check_view_expr_node(
         ViewExpr.Hole { hole, .. } => {
             report_typed_hole(hole, spans, mut sink)
         },
+        ViewExpr.LetBinding { value, .. } => {
+            check_value_holes_only(value, spans, mut sink)
+            check_value_refs(value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+        },
         ViewExpr.ForEach { collection, id_keypath, item_name, body, modifiers, span, .. } => {
+            check_value_holes_only(collection, spans, mut sink)
+            check_value_refs(collection, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
             if id_keypath is .Some(kp) {
                 match kp {
                     ViewValueExpr.KeyPath { segments, .. } => {
@@ -1635,7 +1716,7 @@ priv fn check_view_expr_node(
                     inner_vars.insert(item_name.clone(), unwrap_proto_element_type(cty))
                 }
             }
-            check_view_expr_list(body, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(body, is_drawing, in_dead_branch, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
             for m in modifiers {
                 let cls = classify_sdk_modifier(m.name)
                 match cls {
@@ -1660,30 +1741,45 @@ priv fn check_view_expr_node(
                     check_value_refs(ma.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
                 }
                 if m.gesture_closure is .Some(gc) {
-                    check_gesture_stmts(gc.stmts, ".${m.name}", owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                    let allow_act = m.name != "onChanged" && m.name != "updating"
+                    check_gesture_stmts(gc.stmts, ".${m.name}", allow_act, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
                 }
                 if m.raw_closure is .Some(rc) {
                     let msp = spans.get(m.span)
                     let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, is_drawing, in_dead_branch, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
             }
         },
-        ViewExpr.If { condition, then_branch, else_branch, .. } => {
+        ViewExpr.If { binding_name, condition, guards, then_branch, else_branch, .. } => {
             check_value_holes_only(condition, spans, mut sink)
             check_value_refs(condition, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
-            let cb = eval_const_bool(condition)
+            let then_vars = var_types.clone()
+            if binding_name is .Some(bn) {
+                let bound_ty = ""
+                if condition is ViewValueExpr.Ident { name: cname, .. } {
+                    if var_types.lookup(cname) is .Some(cty) {
+                        bound_ty = if cty.ends_with("?") { cty[0..cty.len() - 1u64].clone() } else { cty.clone() }
+                    }
+                }
+                then_vars.insert(bn.clone(), bound_ty)
+            }
+            for g in guards {
+                check_value_holes_only(g, spans, mut sink)
+                check_value_refs(g, owner_view_name, owner_emits, owner_actions, syms, then_vars, binding_names, state_names, spans, mut sink)
+            }
+            let cb: Option<bool> = if guards.is_empty() { eval_const_bool(condition) } else { .None }
             let then_dead = in_dead_branch || cb == .Some(false)
             let else_dead = in_dead_branch || cb == .Some(true)
-            check_view_expr_list(then_branch, is_drawing, then_dead, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
-            check_view_expr_list(else_branch, is_drawing, else_dead, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(then_branch, is_drawing, then_dead, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, then_vars, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(else_branch, is_drawing, else_dead, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
         },
         ViewExpr.Switch { subject, cases, .. } => {
             check_value_holes_only(subject, spans, mut sink)
             check_value_refs(subject, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
             for c in cases {
-                check_view_expr_list(c.body, is_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(c.body, is_drawing, in_dead_branch, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
         ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, extra_closures, modifiers, span, .. } => {
@@ -2005,9 +2101,10 @@ priv fn check_view_expr_node(
                 }
             }
 
-            // Check icon-only Button accessibility label and view-level (foregroundStyle, background) WCAG contrast + <44pt button frame
+            // Check icon-only Button accessibility label and view-level (foregroundStyle, background/inherited surface) WCAG contrast + <44pt button frame
             let fg_token_key: Option<str> = .None
             let bg_token_key: Option<str> = .None
+            let has_bg_modifier = false
             let has_a11y_label = false
             for m in modifiers {
                 if m.name == "accessibilityLabel" { has_a11y_label = true }
@@ -2015,6 +2112,7 @@ priv fn check_view_expr_node(
                     if extract_member_token_key(m.args[0].value) is .Some(tk) { fg_token_key = .Some(tk) }
                 }
                 if m.name == "background" {
+                    has_bg_modifier = true
                     if !m.args.is_empty() {
                         if extract_member_token_key(m.args[0].value) is .Some(tk) { bg_token_key = .Some(tk) }
                     } else if m.children.len() == 1u64 {
@@ -2028,7 +2126,8 @@ priv fn check_view_expr_node(
                     }
                 }
             }
-            if fg_token_key is .Some(fg_k) && bg_token_key is .Some(bg_k) {
+            let effective_bg_key: Option<str> = if has_bg_modifier { bg_token_key.clone() } else { inherited_bg_key.clone() }
+            if fg_token_key is .Some(fg_k) && effective_bg_key is .Some(bg_k) {
                 if syms.design_token_entries.lookup(fg_k.clone()) is .Some(fg_e) {
                     if syms.design_token_entries.lookup(bg_k.clone()) is .Some(bg_e) {
                         if fg_e.primary_value.starts_with("#") && bg_e.primary_value.starts_with("#") {
@@ -2211,19 +2310,20 @@ priv fn check_view_expr_node(
                     }
                 }
                 if m.gesture_closure is .Some(gc) {
-                    check_gesture_stmts(gc.stmts, ".${m.name}", owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                    let allow_act = m.name != "onChanged" && m.name != "updating"
+                    check_gesture_stmts(gc.stmts, ".${m.name}", allow_act, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
                 }
                 if m.raw_closure is .Some(rc) {
                     let msp = spans.get(m.span)
                     let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, child_drawing, in_dead_branch, in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, child_drawing, in_dead_branch, in_button, effective_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             }
 
-            check_view_expr_list(children, child_drawing, in_dead_branch, child_in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(children, child_drawing, in_dead_branch, child_in_button, effective_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             for ec in extra_closures {
-                check_view_expr_list(ec.children, child_drawing, in_dead_branch, child_in_button, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(ec.children, child_drawing, in_dead_branch, child_in_button, effective_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
     }
@@ -2751,6 +2851,9 @@ priv fn check_call_outcome_target(
         CallOutcomeTarget.Stay => {},
         CallOutcomeTarget.Pop => {},
         CallOutcomeTarget.ResetToRoot => {},
+        CallOutcomeTarget.SelectTab { host_flow, tab_name } => {
+            check_select_tab_target(sf, host_flow, tab_name, flows, span, mut sink)
+        },
         CallOutcomeTarget.Become { target_state } => {
             if !state_names.contains(target_state) {
                 sink.push(
@@ -2811,6 +2914,56 @@ priv fn check_call_outcome_target(
                 )
             }
         },
+    }
+}
+
+priv fn check_select_tab_target(
+    sf: ScreenflowDecl,
+    host_flow: Option<str>,
+    tab_name: str,
+    flows: Map<str, ScreenflowDecl>,
+    span: SourceSpan,
+    mut sink: DiagnosticSink,
+) {
+    if host_flow is .Some(hf) {
+        if flows.lookup(hf) is .Some(host_sf) {
+            if !host_sf.tabs.contains(tab_name) {
+                sink.push(
+                    DiagnosticCode.UnknownStateTarget,
+                    span,
+                    "`select ${hf}.${tab_name}` references unknown tab `${tab_name}` on `${hf}`.",
+                )
+            }
+        } else {
+            sink.push(
+                DiagnosticCode.UnknownStateTarget,
+                span,
+                "`select ${hf}.${tab_name}` references unknown tab host screenflow `${hf}`.",
+            )
+        }
+        return
+    }
+    if sf.tabs.contains(tab_name) {
+        return
+    }
+    let owners: Vec<str> = []
+    for (fname, fdecl) in flows.entries() {
+        if fdecl.tabs.contains(tab_name) {
+            owners.push(fname.clone())
+        }
+    }
+    if owners.is_empty() {
+        sink.push(
+            DiagnosticCode.UnknownStateTarget,
+            span,
+            "`select ${tab_name}` in `${sf.name}` does not match any declared tab.",
+        )
+    } else if owners.len() > 1u64 {
+        sink.push(
+            DiagnosticCode.UnknownStateTarget,
+            span,
+            "`select ${tab_name}` is ambiguous across multiple tab hosts; qualify it as `select HostFlow.${tab_name}`.",
+        )
     }
 }
 
@@ -3150,6 +3303,9 @@ fn check_screenflow_soundness(
                             "Transition in `${sf.name}.${st.name}` targets unknown state `${target_state}`.",
                         )
                     }
+                },
+                TransitionEffect.SelectTab { host_flow, tab_name } => {
+                    check_select_tab_target(sf, host_flow, tab_name, flows, spans.get(tr.span), mut sink)
                 },
                 TransitionEffect.Push { child_flow, args } => {
                     check_symbol_visibility(child_flow, current_module, access, spans.get(tr.span), mut sink)
@@ -3716,12 +3872,15 @@ fn hash_value_expr(val: ViewValueExpr, mut b: DigestBuilder) {
             b.push_str(event)
             hash_call_args(args, mut b)
         },
-        ViewValueExpr.PostfixCall { base, method, args, raw_closure, gesture_closure, .. } => {
+        ViewValueExpr.PostfixCall { base, method, args, value_closure, gesture_closure, .. } => {
             b.push_u64(19u64)
             for x in base { hash_value_expr(x, mut b) }
             b.push_str(method)
             hash_call_args(args, mut b)
-            b.push_str(raw_closure ?? "")
+            if value_closure is .Some(vc) {
+                for vp in vc.params { b.push_str(vp) }
+                for vb in vc.body { hash_value_expr(vb, mut b) }
+            }
             if gesture_closure is .Some(gc) { hash_gesture_stmts(gc.stmts, mut b) }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
@@ -3781,13 +3940,19 @@ fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
                     hash_view_nodes(ec.children, mut b)
                 }
             },
-            ViewExpr.If { binding_name, case_pattern, condition, then_branch, else_branch, .. } => {
+            ViewExpr.If { binding_name, case_pattern, condition, guards, then_branch, else_branch, .. } => {
                 b.push_u64(2u64)
                 b.push_str(binding_name ?? "")
                 b.push_str(case_pattern ?? "")
                 hash_value_expr(condition, mut b)
+                for g in guards { hash_value_expr(g, mut b) }
                 hash_view_nodes(then_branch, mut b)
                 hash_view_nodes(else_branch, mut b)
+            },
+            ViewExpr.LetBinding { name, value, .. } => {
+                b.push_u64(6u64)
+                b.push_str(name)
+                hash_value_expr(value, mut b)
             },
             ViewExpr.Switch { subject, cases, .. } => {
                 b.push_u64(3u64)
@@ -3842,6 +4007,9 @@ fn hash_call_outcome(target: CallOutcomeTarget, mut b: DigestBuilder) {
         },
         CallOutcomeTarget.Pop => b.push_u64(4u64),
         CallOutcomeTarget.ResetToRoot => b.push_u64(5u64),
+        CallOutcomeTarget.SelectTab { host_flow, tab_name } => {
+            b.push_u64(8u64); b.push_str(host_flow ?? ""); b.push_str(tab_name)
+        },
         CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_value } => {
             b.push_u64(6u64); b.push_str(draft_name); b.push_str(next_state ?? "")
             if return_value is .Some(rv) { hash_value_expr(rv, mut b) }
@@ -3863,6 +4031,9 @@ fn hash_transition_effect(eff: TransitionEffect, mut b: DigestBuilder) {
         TransitionEffect.Push { child_flow, args } => { b.push_u64(3u64); b.push_str(child_flow); hash_call_args(args, mut b) },
         TransitionEffect.Pop => b.push_u64(4u64),
         TransitionEffect.ResetToRoot => b.push_u64(5u64),
+        TransitionEffect.SelectTab { host_flow, tab_name } => {
+            b.push_u64(12u64); b.push_str(host_flow ?? ""); b.push_str(tab_name)
+        },
         TransitionEffect.Return { value } => {
             b.push_u64(6u64)
             if value is .Some(v) { hash_value_expr(v, mut b) }

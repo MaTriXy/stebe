@@ -235,3 +235,29 @@ test "compile_program_with_contracts appends pure proto diagnostics to compilati
     let bad_out = compile_program_with_contracts([SourceFileInput { path: "ContractDemo.stebe", source: stebe_src }], [bad])
     assert bad_out.diagnostics.contains_code(DiagnosticCode.InvalidProtoContract)
 }
+
+test "cross-file imported proto messages and enums resolve cleanly across schemas" {
+    let common_proto = std.text.join([
+        "syntax = \"proto3\";",
+        "package meals.v2;",
+        "enum MealSlot { MEAL_SLOT_UNSPECIFIED = 0; MEAL_SLOT_DINNER = 1; }",
+        "message Recipe { string id = 1; string title = 2; }",
+        "",
+    ], "\n")
+    let week_proto = std.text.join([
+        "syntax = \"proto3\";",
+        "package meals.v2;",
+        "import \"common.proto\";",
+        "message MealEntry { string id = 1; MealSlot slot = 2; Recipe recipe = 3; }",
+        "message WeekPlan { repeated MealEntry entries = 1; }",
+        "",
+    ], "\n")
+    let sample = "entries { id: \"e1\" slot: MEAL_SLOT_DINNER recipe { id: \"r1\" title: \"Pasta\" } }"
+    let (schemas, fixtures, sink) = parse_and_validate_proto_contracts([
+        ProtoContractInput { proto_path: "common.proto", proto_source: common_proto, sample_path: "", sample_source: "", message_name: "" },
+        ProtoContractInput { proto_path: "week.proto", proto_source: week_proto, sample_path: "week.textproto", sample_source: sample, message_name: "WeekPlan" },
+    ])
+    assert !sink.has_errors()
+    assert schemas.len() == 2u64
+    assert fixtures.len() == 1u64
+}
