@@ -120,6 +120,13 @@ public final class LiveSyncUpsStore: SyncUpsStore {
         }
     }
 
+    public func resumeRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreResumeRecordingFailure) {
+        guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
+            throw .teamRemoved
+        }
+        endedEpochBySyncUp.removeValue(forKey: syncUpId)
+    }
+
     public func discardRecording(syncUpId: Id<SyncUp>) async throws(SyncUpsStoreDiscardRecordingFailure) {
         guard catalog.syncUps.contains(where: { $0.id == syncUpId }) else {
             throw .teamRemoved

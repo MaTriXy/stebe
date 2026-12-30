@@ -158,6 +158,38 @@ struct SyncUpsEndToEndRunner {
         await tRec.waitForIdle()
         let savedTimedMeetings = timedStore.meetings(syncUpId: engId)
         expect(savedTimedMeetings.last?.durationSeconds == 73, "Expected saved meeting durationSeconds == 73 even after 45s queue delay, got \(savedTimedMeetings.last?.durationSeconds ?? -1)")
+
+        // 5a2. Resumed meeting proof: record 73s -> fail save -> ResumeMeeting -> speak 45s more -> save MUST persist 118s!
+        timedPersist.failNextSaveCount = 1
+        tDetail.dispatch(.startMeeting)
+        guard let tRecRoute2 = tDetail.machine.navigationPath.last,
+              case .syncUpsRecordingFlow(let tRec2) = tDetail.makeChildRuntime(for: tRecRoute2) else {
+            fail("Expected second timed recording route")
+        }
+        await tRec2.runOnEnter()
+        expect(tRec2.machine.phase == .recording, "Expected second timed recording active")
+        timedClock.nowEpochSeconds += 73
+        tRec2.dispatch(.endMeeting)
+        guard let tEndModal2 = tRec2.machine.activeModal,
+              case .syncUpsEndMeetingAlertFlow(let tEndAlert2) = tRec2.makeModalRuntime(for: tEndModal2) else {
+            fail("Expected end-meeting alert on second timed recording")
+        }
+        tEndAlert2.dispatch(.saveAndEnd)
+        await tRec2.waitForIdle()
+        expect(tRec2.machine.phase == .unsaved, "Expected .unsaved on first failed save")
+        tRec2.dispatch(.resumeMeeting)
+        await tRec2.waitForIdle()
+        expect(tRec2.machine.phase == .recording, "Expected ResumeMeeting to clear end-time and return to .recording")
+        timedClock.nowEpochSeconds += 45
+        tRec2.dispatch(.endMeeting)
+        guard let tEndModal3 = tRec2.machine.activeModal,
+              case .syncUpsEndMeetingAlertFlow(let tEndAlert3) = tRec2.makeModalRuntime(for: tEndModal3) else {
+            fail("Expected end-meeting alert after resuming")
+        }
+        tEndAlert3.dispatch(.saveAndEnd)
+        await tRec2.waitForIdle()
+        let resumedMeetings = timedStore.meetings(syncUpId: engId)
+        expect(resumedMeetings.last?.durationSeconds == 118, "Expected resumed meeting durationSeconds == 118 (73 + 45), got \(resumedMeetings.last?.durationSeconds ?? -1)")
         let elapsedBefore = previewStore.recordingElapsedSeconds(syncUpId: engId)
         recording.dispatch(.nextSpeaker)
         expect(recording.machine.phase == .advancingSpeaker, "Expected NextSpeaker to enter explicit .advancingSpeaker state")

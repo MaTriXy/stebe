@@ -814,8 +814,36 @@ priv fn remove_dir_recursive_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-/// Sign a complete staged `.app` directory, verify its signature strictly, and atomically swap it into `final_app_path`.
+/// Ensure a tiny cached native macOS `renamex_np(..., RENAME_SWAP)` helper binary exists for true single-syscall atomic bundle replacement.
+priv fn ensure_atomic_swap_helper() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let bin_path = "/tmp/stebe-atomic-swap-v1"
+    if (match try std.sys.Fs.exists(bin_path) { .Ok(v) => v, .Err(_) => false }) {
+        return .Some(bin_path)
+    }
+    let src_path = "/tmp/stebe-atomic-swap-v1.c"
+    let c_src = "#include <stdio.h>\nint main(int argc, char **argv) {\n    if (argc != 3) return 2;\n    return renamex_np(argv[1], argv[2], RENAME_SWAP) == 0 ? 0 : 1;\n}\n"
+    let wrote = match try std.sys.write_text(src_path, c_src) { .Ok(_) => true, .Err(_) => false }
+    if !wrote { return .None }
+    let tmp_bin = "/tmp/stebe-atomic-swap-v1.tmp"
+    let cc = std.sys.command("/usr/bin/xcrun")
+    std.sys.arg(mut cc, "clang")
+    std.sys.arg(mut cc, "-O2")
+    std.sys.arg(mut cc, src_path)
+    std.sys.arg(mut cc, "-o")
+    std.sys.arg(mut cc, tmp_bin)
+    let run = run_tool_process(cc)
+    let _ = try { std.sys.Fs.remove(src_path)?; true } catch { std.sys.IoError { .. } => false }
+    if !run.succeeded {
+        let _ = try { std.sys.Fs.remove(tmp_bin)?; true } catch { std.sys.IoError { .. } => false }
+        return .None
+    }
+    let _ = try { std.sys.Fs.rename(tmp_bin, bin_path)?; true } catch { std.sys.IoError { .. } => false }
+    .Some(bin_path)
+}
+
+/// Sign a complete staged `.app` directory and atomically swap it into `final_app_path` in a single `RENAME_SWAP` syscall.
 /// If signing fails, deletes `stage_dir` and leaves any existing `final_app_path` completely untouched.
+/// Concurrent readers never observe `final_app_path` missing or partially signed.
 priv fn sign_and_publish_staged_app(
     stage_dir: str,
     final_app_path: str,
@@ -830,20 +858,21 @@ priv fn sign_and_publish_staged_app(
         remove_dir_recursive_quiet(stage_dir)
         return (false, sign_run.elapsed_ms, sign_run.exit, sign_run.failure, "codesign failed: ${sign_run.failure_message}", sign_run.stdout, sign_run.stderr)
     }
-    let backup_dir = "${final_app_path}.prev_publish"
-    remove_dir_recursive_quiet(backup_dir)
     let had_existing = match try std.sys.Fs.exists(final_app_path) { .Ok(v) => v, .Err(_) => false }
     if had_existing {
-        let mv_old: Option<str> = try {
-            std.sys.Fs.rename(final_app_path, backup_dir)?
-            std.Option.None
-        } catch {
-            std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
+        if ensure_atomic_swap_helper() is .Some(swap_bin) {
+            let sw = std.sys.command(swap_bin)
+            std.sys.arg(mut sw, stage_dir)
+            std.sys.arg(mut sw, final_app_path)
+            let sw_run = run_tool_process(sw)
+            if sw_run.succeeded {
+                // `stage_dir` now holds the previous bundle; remove it cleanly after the atomic swap.
+                remove_dir_recursive_quiet(stage_dir)
+                return (true, sign_run.elapsed_ms, sign_run.exit, ToolFailureKind.None, "", sign_run.stdout, sign_run.stderr)
+            }
         }
-        if mv_old is .Some(reason) {
-            remove_dir_recursive_quiet(stage_dir)
-            return (false, sign_run.elapsed_ms, std.sys.Exit.Unknown, ToolFailureKind.FileSystem, "failed to move existing bundle aside: ${reason}", "", "")
-        }
+        remove_dir_recursive_quiet(stage_dir)
+        return (false, sign_run.elapsed_ms, std.sys.Exit.Unknown, ToolFailureKind.FileSystem, "atomic RENAME_SWAP failed publishing ${final_app_path}", "", "")
     }
     let mv_new: Option<str> = try {
         std.sys.Fs.rename(stage_dir, final_app_path)?
@@ -852,14 +881,8 @@ priv fn sign_and_publish_staged_app(
         std.sys.IoError { path, kind } => .Some("${path}: ${std.sys.IoKind.message(kind)}"),
     }
     if mv_new is .Some(reason) {
-        if had_existing {
-            let _ = try { std.sys.Fs.rename(backup_dir, final_app_path)?; true } catch { std.sys.IoError { .. } => false }
-        }
         remove_dir_recursive_quiet(stage_dir)
         return (false, sign_run.elapsed_ms, std.sys.Exit.Unknown, ToolFailureKind.FileSystem, "failed to publish signed bundle: ${reason}", "", "")
-    }
-    if had_existing {
-        remove_dir_recursive_quiet(backup_dir)
     }
     (true, sign_run.elapsed_ms, sign_run.exit, ToolFailureKind.None, "", sign_run.stdout, sign_run.stderr)
 }

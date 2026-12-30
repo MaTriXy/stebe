@@ -142,6 +142,7 @@ export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStor
     state recording;
     state advancingSpeaker;
     state savingMeeting;
+    state resumingRecording;
     state discardingMeeting;
     state unsaved;
     state openingSettings;
@@ -167,6 +168,10 @@ export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStor
             Err(.teamRemoved) -> become orphaned;
             Err(.writeFailed) -> become unsaved;
         };
+        Err(.teamRemoved) -> become orphaned;
+    };
+    on enter resumingRecording -> call SyncUpsStore.resumeRecording(syncUpId: syncUpId) {
+        Ok -> become recording;
         Err(.teamRemoved) -> become orphaned;
     };
     on enter discardingMeeting -> call SyncUpsStore.discardRecording(syncUpId: syncUpId) {
@@ -205,6 +210,10 @@ export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStor
             DiscardQueue -> discard SyncUpsStore.catalog;
         }
     }
+    at resumingRecording {
+        show SyncUpsActivityView(message: SyncUpCopy.resumeMeetingAction) {
+        }
+    }
     at discardingMeeting {
         show SyncUpsActivityView(message: SyncUpCopy.discardingLabel) {
         }
@@ -213,7 +222,7 @@ export screenflow SyncUpsRecordingFlow(syncUpId: Id<SyncUp>) needs { SyncUpsStor
         show SyncUpsUnsavedView() {
             RetrySave -> become savingMeeting;
             DiscardRecording -> discard meetingDraft, pop;
-            ResumeMeeting -> become recording;
+            ResumeMeeting -> become resumingRecording;
         }
     }
     at openingSettings {

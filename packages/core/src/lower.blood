@@ -718,10 +718,53 @@ priv fn state_commits_draft(st: FlowStateDecl, stores: Map<str, DataStoreDecl>) 
     false
 }
 
-priv fn view_nodes_emit_event_unconditionally_under_false_props(
+priv fn expr_binds_draft(val: ViewValueExpr, draft_locals: Set<str>) -> bool {
+    match val {
+        ViewValueExpr.BindingPath { segments, .. } => {
+            if !segments.is_empty() && draft_locals.contains(segments[0]) {
+                return true
+            }
+            false
+        },
+        ViewValueExpr.Call { args, .. } => {
+            for a in args { if expr_binds_draft(a.value, draft_locals) { return true } }
+            false
+        },
+        ViewValueExpr.Unary { operands, .. } => {
+            for op in operands { if expr_binds_draft(op, draft_locals) { return true } }
+            false
+        },
+        ViewValueExpr.Binary { operands, .. } => {
+            for op in operands { if expr_binds_draft(op, draft_locals) { return true } }
+            false
+        },
+        ViewValueExpr.Ternary { parts, .. } => {
+            for pt in parts { if expr_binds_draft(pt, draft_locals) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn expr_is_queue_failure_flag(val: ViewValueExpr, store_name: str, group_name: str) -> bool {
+    match val {
+        ViewValueExpr.BoolLit { value: true, .. } => true,
+        ViewValueExpr.MemberPath { segments, .. } => {
+            segments.len() == 3u64
+                && segments[0] == store_name
+                && segments[1] == "${group_name}Queue"
+                && segments[2] == "hasFailure"
+        },
+        _ => false,
+    }
+}
+
+priv fn view_nodes_emit_event_when_paused(
     nodes: [ViewExpr],
     event_name: str,
-    false_props: Set<str>,
+    paused_true_props: Set<str>,
+    store_name: str,
+    group_name: str,
 ) -> bool {
     for node in nodes {
         match node {
@@ -734,36 +777,30 @@ priv fn view_nodes_emit_event_unconditionally_under_false_props(
                         return true
                     }
                 }
-                if view_nodes_emit_event_unconditionally_under_false_props(children, event_name, false_props) { return true }
+                if view_nodes_emit_event_when_paused(children, event_name, paused_true_props, store_name, group_name) { return true }
                 for ec in extra_closures {
-                    if view_nodes_emit_event_unconditionally_under_false_props(ec.children, event_name, false_props) { return true }
+                    if view_nodes_emit_event_when_paused(ec.children, event_name, paused_true_props, store_name, group_name) { return true }
                 }
                 for m in modifiers {
-                    if view_nodes_emit_event_unconditionally_under_false_props(m.children, event_name, false_props) { return true }
+                    if view_nodes_emit_event_when_paused(m.children, event_name, paused_true_props, store_name, group_name) { return true }
                 }
             },
             ViewExpr.If { condition, then_branch, else_branch, .. } => {
-                let cond_is_false = match condition {
-                    ViewValueExpr.BoolLit { value: false, .. } => true,
-                    ViewValueExpr.Ident { name, .. } => false_props.contains(name),
-                    _ => false,
+                let known_true_when_paused = match condition {
+                    ViewValueExpr.BoolLit { value: true, .. } => true,
+                    ViewValueExpr.Ident { name, .. } => paused_true_props.contains(name),
+                    _ => expr_is_queue_failure_flag(condition, store_name, group_name),
                 }
-                if cond_is_false {
-                    if view_nodes_emit_event_unconditionally_under_false_props(else_branch, event_name, false_props) { return true }
+                if known_true_when_paused {
+                    if view_nodes_emit_event_when_paused(then_branch, event_name, paused_true_props, store_name, group_name) { return true }
                 } else {
-                    if view_nodes_emit_event_unconditionally_under_false_props(then_branch, event_name, false_props) { return true }
-                    if view_nodes_emit_event_unconditionally_under_false_props(else_branch, event_name, false_props) { return true }
-                }
-            },
-            ViewExpr.Switch { cases, .. } => {
-                for c in cases {
-                    if view_nodes_emit_event_unconditionally_under_false_props(c.body, event_name, false_props) { return true }
-                }
-            },
-            ViewExpr.ForEach { body, modifiers, .. } => {
-                if view_nodes_emit_event_unconditionally_under_false_props(body, event_name, false_props) { return true }
-                for m in modifiers {
-                    if view_nodes_emit_event_unconditionally_under_false_props(m.children, event_name, false_props) { return true }
+                    // If condition is NOT guaranteed true when paused, the control is only guaranteed reachable
+                    // if BOTH branches emit it (i.e. independent of the condition).
+                    if view_nodes_emit_event_when_paused(then_branch, event_name, paused_true_props, store_name, group_name)
+                        && view_nodes_emit_event_when_paused(else_branch, event_name, paused_true_props, store_name, group_name)
+                    {
+                        return true
+                    }
                 }
             },
             _ => {},
@@ -775,30 +812,32 @@ priv fn view_nodes_emit_event_unconditionally_under_false_props(
 priv fn state_has_queue_control(
     st: FlowStateDecl,
     views: Map<str, ViewDecl>,
-    group_key: str,
+    store_name: str,
+    group_name: str,
     want_retry: bool,
 ) -> bool {
-    let false_props = Set.new<str>()
+    let group_key = "${store_name}.${group_name}"
+    let paused_true_props = Set.new<str>()
     for a in st.rendered_view_args {
-        if a.label is .Some(lbl) && a.value is ViewValueExpr.BoolLit { value: false, .. } {
-            let _ = false_props.insert(lbl.clone())
+        if a.label is .Some(lbl) && expr_is_queue_failure_flag(a.value, store_name, group_name) {
+            let _ = paused_true_props.insert(lbl.clone())
         }
     }
     for tr in st.transitions {
         if !tr.is_user_controlled { continue }
         let matched = match tr.effect {
-            TransitionEffect.RetryQueue { store_name, serial_group } => {
-                want_retry && "${store_name}.${serial_group}" == group_key
+            TransitionEffect.RetryQueue { store_name: sn, serial_group: sg } => {
+                want_retry && "${sn}.${sg}" == group_key
             },
-            TransitionEffect.DiscardQueue { store_name, serial_group } => {
-                !want_retry && "${store_name}.${serial_group}" == group_key
+            TransitionEffect.DiscardQueue { store_name: sn, serial_group: sg } => {
+                !want_retry && "${sn}.${sg}" == group_key
             },
             _ => false,
         }
         if matched {
             if st.rendered_view is .Some(vname) {
                 if views.lookup(vname) is .Some(vdecl) {
-                    if !view_nodes_emit_event_unconditionally_under_false_props(vdecl.body, tr.trigger_event, false_props) {
+                    if !view_nodes_emit_event_when_paused(vdecl.body, tr.trigger_event, paused_true_props, store_name, group_name) {
                         continue
                     }
                 }
@@ -816,12 +855,34 @@ priv fn check_serial_queue_ownership(
     spans: SpanTable,
     mut sink: DiagnosticSink,
 ) {
-    // 1. Invariant: Any state committing an affine `Draft<T>` in flight MUST NOT allow user transitions
-    //    that could discard, exit, or leave the state while the commit runs (only `retry`/`discard` queue controls).
+    // 1. Invariant: Any state committing an affine `Draft<T>` in flight RESERVES the draft completely:
+    //    - No user transitions other than `retry`/`discard` queue recovery controls.
+    //    - No `after` timers that could leave the state while the commit is in flight.
+    //    - No writable `$draft` bindings passed to the rendered view while the commit runs.
     for m in modules {
         for sf in m.screenflows {
+            let draft_locals = Set.new<str>()
+            for loc in sf.locals {
+                if loc.is_draft { let _ = draft_locals.insert(loc.name.clone()) }
+            }
             for st in sf.states {
                 if state_commits_draft(st, stores) {
+                    if st.after_target.is_some() {
+                        sink.push(
+                            DiagnosticCode.DraftNotDischarged,
+                            spans.get(st.span),
+                            "State `${sf.name}.${st.name}` commits an affine `Draft<T>` in flight and cannot declare an `after` timer that could leave the state while the commit runs.",
+                        )
+                    }
+                    for a in st.rendered_view_args {
+                        if expr_binds_draft(a.value, draft_locals) {
+                            sink.push(
+                                DiagnosticCode.DraftNotDischarged,
+                                spans.get(a.span),
+                                "State `${sf.name}.${st.name}` commits an affine `Draft<T>` in flight and cannot pass a writable `$$draft` binding to its view while the commit runs.",
+                            )
+                        }
+                    }
                     for tr in st.transitions {
                         if !tr.is_user_controlled { continue }
                         let is_queue_ctrl = match tr.effect {
@@ -896,8 +957,8 @@ priv fn check_serial_queue_ownership(
                     for sf in m.screenflows {
                         for st in sf.states {
                             let awaits_group = state_awaits_serial_group(st, key)
-                            let has_r = state_has_queue_control(st, views, key, true)
-                            let has_d = state_has_queue_control(st, views, key, false)
+                            let has_r = state_has_queue_control(st, views, sname, gname, true)
+                            let has_d = state_has_queue_control(st, views, sname, gname, false)
                             if !awaits_group && has_r && has_d {
                                 has_resting_recovery = true
                             }

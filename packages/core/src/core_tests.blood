@@ -1357,8 +1357,60 @@ test "explicit async model bans resting-state calls, requires serial queue failu
         "}",
         "",
     ], "\n")
-    let r_hidden_rec = compile_program([SourceFileInput { path: "HiddenQueueRecovery.stebe", source: hidden_recovery }])
+    let r_hidden_rec = compile_program([SourceFileInput { path: "HiddenQueueRecovery.stebe", source: hidden_recovery.clone() }])
     assert r_hidden_rec.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // P0-3: Passing unrelated queue property `QStore.editsQueue.isRunning` instead of `.hasFailure` MUST be rejected!
+    let wrong_flag_rec = hidden_recovery.replace("hasQueueFailure: false", "hasQueueFailure: QStore.editsQueue.isRunning")
+    let r_wrong_flag = compile_program([SourceFileInput { path: "WrongQueueFlag.stebe", source: wrong_flag_rec }])
+    assert r_wrong_flag.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // Positive check: Passing the compiler-owned `QStore.editsQueue.hasFailure` MUST pass!
+    let good_flag_rec = hidden_recovery.replace("hasQueueFailure: false", "hasQueueFailure: QStore.editsQueue.hasFailure")
+    let r_good_flag = compile_program([SourceFileInput { path: "GoodQueueFlag.stebe", source: good_flag_rec }])
+    assert !r_good_flag.diagnostics.has_errors()
+
+    // P0-1: Timer `after 50ms -> become editing;` on a draft-committing `saving` state MUST be rejected!
+    let bad_saving_timer = std.text.join([
+        "module SavingTimerBan;",
+        "export copydeck SC { save = \"Save\"; cancel = \"Cancel\"; }",
+        "export datastore SStore { command save(commit draft: Draft<String>) fails { offline }; }",
+        "export struct EditV: View { emits { Save; Cancel; } var body: some View { VStack { Button(SC.save, action: emit Save); Button(SC.cancel, action: emit Cancel) } } }",
+        "export struct SavingV: View { var body: some View { Text(SC.save) } }",
+        "export screenflow SF() needs { SStore } {",
+        "    local draft: Draft<String>;",
+        "    on dirtyDismiss block;",
+        "    initial state editing;",
+        "    state saving;",
+        "    on enter saving -> call SStore.save(draft: draft) { Ok -> return; Err(.offline) -> become editing; };",
+        "    at editing { show EditV() { Save -> become saving; Cancel -> discard draft, return; } }",
+        "    at saving { show SavingV() {} after 50ms -> become editing; }",
+        "}",
+        "",
+    ], "\n")
+    let r_save_timer = compile_program([SourceFileInput { path: "SavingTimerBan.stebe", source: bad_saving_timer }])
+    assert r_save_timer.diagnostics.contains_code(DiagnosticCode.DraftNotDischarged)
+
+    // P0-2: Writable `$draft` binding passed to a draft-committing `saving` state view MUST be rejected!
+    let bad_saving_bind = std.text.join([
+        "module SavingBindBan;",
+        "export copydeck SC { save = \"Save\"; cancel = \"Cancel\"; }",
+        "export datastore SStore { command save(commit draft: Draft<String>) fails { offline }; }",
+        "export struct EditV: View { emits { Save; Cancel; } var body: some View { VStack { Button(SC.save, action: emit Save); Button(SC.cancel, action: emit Cancel) } } }",
+        "export struct SavingBindV: View { @Binding var title: String var body: some View { TextField(SC.save, text: $$title, purpose: .shortTitle) } }",
+        "export screenflow SF() needs { SStore } {",
+        "    local draft: Draft<String>;",
+        "    on dirtyDismiss block;",
+        "    initial state editing;",
+        "    state saving;",
+        "    on enter saving -> call SStore.save(draft: draft) { Ok -> return; Err(.offline) -> become editing; };",
+        "    at editing { show EditV() { Save -> become saving; Cancel -> discard draft, return; } }",
+        "    at saving { show SavingBindV(title: $$draft.title) {} }",
+        "}",
+        "",
+    ], "\n")
+    let r_save_bind = compile_program([SourceFileInput { path: "SavingBindBan.stebe", source: bad_saving_bind }])
+    assert r_save_bind.diagnostics.contains_code(DiagnosticCode.DraftNotDischarged)
 
     // Invariant 4 (P1-4): Flow local initialized from a copy key marks that flow's screens dirty on copy edit!
     let loc_copy_before = std.text.join([

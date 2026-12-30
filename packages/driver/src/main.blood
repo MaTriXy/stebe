@@ -470,13 +470,83 @@ fn locate_repo_tool(rel_path: str) -> str needs { std.sys.Env, std.sys.Fs, std.s
 @derive(std.Json)
 priv struct ManifestEntryCheckJson {
     screen_site_id: str = ""
+    appearance: str = ""
+    scenario_id: str = ""
     reference_png_path: str = ""
+}
+
+priv fn expected_storyboard_tuples(
+    program: stebe.core.Program,
+    all_sites: [str],
+    app_env: str,
+) -> Vec<str> {
+    let appearances: Vec<str> = []
+    if !app_env.trim().is_empty() {
+        for part in app_env.split(",") {
+            let norm = part.trim().lower()
+            if !norm.is_empty() && !appearances.contains(norm) {
+                appearances.push(norm)
+            }
+        }
+    }
+    if appearances.is_empty() {
+        appearances.push("light")
+        appearances.push("dark")
+    }
+    let app_opt: Option<stebe.core.ApplicationDecl> = .None
+    for m in program.modules {
+        for app in m.applications {
+            if app_opt is .None { app_opt = .Some(app.clone()) }
+        }
+    }
+    let preview_name = "preview"
+    let alt_worlds: Vec<str> = []
+    let root_sites: Vec<str> = []
+    if app_opt is .Some(app) {
+        let has_preview = false
+        for w in app.worlds {
+            if w.name == "preview" { has_preview = true }
+        }
+        if !has_preview && !app.worlds.is_empty() {
+            preview_name = app.worlds[0].name.clone()
+        }
+        for w in app.worlds {
+            if w.name != "live" && w.name != preview_name && !alt_worlds.contains(w.name) {
+                alt_worlds.push(w.name.clone())
+            }
+        }
+        for m in program.modules {
+            for sf in m.screenflows {
+                if sf.name == app.root_flow {
+                    for st in sf.states {
+                        if st.rendered_view.is_some() {
+                            root_sites.push("${sf.name}.${st.name}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let expected: Vec<str> = []
+    for site in all_sites {
+        for ap in appearances {
+            expected.push("${site}|${ap}|${preview_name}")
+        }
+    }
+    for aw in alt_worlds {
+        for rsite in root_sites {
+            for ap in appearances {
+                expected.push("${rsite}|${ap}|${aw}")
+            }
+        }
+    }
+    expected
 }
 
 priv fn validate_render_manifest(
     manifest_path: str,
     renders_dir: str,
-    expected_sites: [str],
+    expected_tuples: [str],
 ) -> bool needs { std.sys.Fs } {
     let raw_opt: Option<str> = try std.sys.Fs.read_text(manifest_path)
     let raw = match raw_opt {
@@ -498,10 +568,12 @@ priv fn validate_render_manifest(
         if !file_exists_bool(png_path) {
             return false
         }
-        let _ = present.insert(e.screen_site_id.clone())
+        let ap = if e.appearance.trim().is_empty() { "light" } else { e.appearance.trim().lower() }
+        let sc = if e.scenario_id.trim().is_empty() { "preview" } else { e.scenario_id.trim().clone() }
+        let _ = present.insert("${e.screen_site_id}|${ap}|${sc}")
     }
-    for site in expected_sites {
-        if !present.contains(site) {
+    for tup in expected_tuples {
+        if !present.contains(tup) {
             return false
         }
     }
@@ -892,8 +964,9 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         .None
     }
     let cached_audit_valid = if cached_audit_summary is .Some(s) { s.total_screens > 0u64 } else { false }
+    let expected_tuples = expected_storyboard_tuples(out.program, cur_snap.screen_sites, app_env)
     let manifest_valid = if effective_render && !emitted.storyboard_host_swift.is_empty() {
-        validate_render_manifest(manifest_path, renders_dir_check, cur_snap.screen_sites)
+        validate_render_manifest(manifest_path, renders_dir_check, expected_tuples)
     } else {
         true
     }
