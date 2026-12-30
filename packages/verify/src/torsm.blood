@@ -59,10 +59,47 @@ pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, 
         }
     }
 
+    // Collect pushed flows (which inherit iOS's native navigation Back button unless presented modally or hiding back).
+    let pushed_flows = Set.new<str>()
+    let modal_flows = Set.new<str>()
+    for m in program.modules {
+        for sf in m.screenflows {
+            if sf.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, .. }) {
+                let _ = modal_flows.insert(alert_flow.clone())
+            }
+            for st in sf.states {
+                for tr in st.transitions {
+                    match tr.effect {
+                        stebe.core.TransitionEffect.Push { child_flow, .. } => { let _ = pushed_flows.insert(child_flow.clone()) },
+                        stebe.core.TransitionEffect.Present { child_flow, .. } => { let _ = modal_flows.insert(child_flow.clone()) },
+                        stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            if ok_target is stebe.core.CallOutcomeTarget.Push { child_flow, .. } { let _ = pushed_flows.insert(child_flow.clone()) }
+                            if ok_target is stebe.core.CallOutcomeTarget.Present { child_flow, .. } { let _ = modal_flows.insert(child_flow.clone()) }
+                            for arm in err_arms {
+                                if arm.target is stebe.core.CallOutcomeTarget.Push { child_flow, .. } { let _ = pushed_flows.insert(child_flow.clone()) }
+                                if arm.target is stebe.core.CallOutcomeTarget.Present { child_flow, .. } { let _ = modal_flows.insert(child_flow.clone()) }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
     for m in program.modules {
         for sf in m.screenflows {
             let is_root = root_flows.contains(sf.name)
-            let report = verify_screenflow_with_role(sf, program.spans, is_root)
+            let hides_back = false
+            for st in sf.states {
+                if st.rendered_view is .Some(vn) {
+                    if views.lookup(vn) is .Some(vd) {
+                        if view_nodes_hide_back_button(vd.body) { hides_back = true }
+                    }
+                }
+            }
+            let has_native_back = pushed_flows.contains(sf.name) && !modal_flows.contains(sf.name) && !hides_back
+            let report = verify_screenflow_with_roles(sf, program.spans, is_root, has_native_back)
             for d in report.violations {
                 sink.items.push(d.clone())
             }
@@ -136,12 +173,56 @@ fn dfs_flow_cycle(
     color.insert(u.clone(), 2u8)
 }
 
-fn outcome_target_state(target: stebe.core.CallOutcomeTarget) -> Option<str> {
+fn collect_outcome_target_states(target: stebe.core.CallOutcomeTarget, mut out: Vec<str>) {
     match target {
-        stebe.core.CallOutcomeTarget.Become { target_state } => .Some(target_state.clone()),
-        stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => next_state.clone(),
-        _ => .None,
+        stebe.core.CallOutcomeTarget.Become { target_state } => out.push(target_state.clone()),
+        stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => {
+            if next_state is .Some(ns) { out.push(ns.clone()) }
+        },
+        stebe.core.CallOutcomeTarget.Present { return_arms, .. } => {
+            for arm in return_arms { collect_outcome_target_states(arm.target, mut out) }
+        },
+        stebe.core.CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            for ok_t in ok_target { collect_outcome_target_states(ok_t, mut out) }
+            for arm in err_arms { collect_outcome_target_states(arm.target, mut out) }
+        },
+        _ => {},
     }
+}
+
+fn outcome_target_state(target: stebe.core.CallOutcomeTarget) -> Option<str> {
+    let found: Vec<str> = []
+    collect_outcome_target_states(target, mut found)
+    if !found.is_empty() { .Some(found[0].clone()) } else { .None }
+}
+
+fn view_nodes_hide_back_button(nodes: [stebe.core.ViewExpr]) -> bool {
+    for n in nodes {
+        match n {
+            stebe.core.ViewExpr.Control { children, extra_closures, modifiers, .. } => {
+                for m in modifiers {
+                    if m.name == "navigationBarBackButtonHidden" {
+                        if m.args.is_empty() { return true }
+                        if m.args[0].value is stebe.core.ViewValueExpr.BoolLit { value: true, .. } { return true }
+                    }
+                    if view_nodes_hide_back_button(m.children) { return true }
+                }
+                if view_nodes_hide_back_button(children) { return true }
+                for ec in extra_closures { if view_nodes_hide_back_button(ec.children) { return true } }
+            },
+            stebe.core.ViewExpr.If { then_branch, else_branch, .. } => {
+                if view_nodes_hide_back_button(then_branch) || view_nodes_hide_back_button(else_branch) { return true }
+            },
+            stebe.core.ViewExpr.Switch { cases, .. } => {
+                for c in cases { if view_nodes_hide_back_button(c.body) { return true } }
+            },
+            stebe.core.ViewExpr.ForEach { body, .. } => {
+                if view_nodes_hide_back_button(body) { return true }
+            },
+            _ => {},
+        }
+    }
+    false
 }
 
 fn outcome_wins(target: stebe.core.CallOutcomeTarget, state_idx: Map<str, u64>, winning: [bool]) -> bool {
@@ -151,7 +232,13 @@ fn outcome_wins(target: stebe.core.CallOutcomeTarget, state_idx: Map<str, u64>, 
         stebe.core.CallOutcomeTarget.ResetToRoot => true,
         stebe.core.CallOutcomeTarget.SelectTab { .. } => true,
         stebe.core.CallOutcomeTarget.Stay => false,
+        stebe.core.CallOutcomeTarget.Push { .. } => true,
         stebe.core.CallOutcomeTarget.Present { .. } => true,
+        stebe.core.CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            let ok_w = for ok_t in ok_target { if !outcome_wins(ok_t, state_idx, winning) { break false } } else { true }
+            let err_w = for arm in err_arms { if !outcome_wins(arm.target, state_idx, winning) { break false } } else { true }
+            ok_w && err_w
+        },
         stebe.core.CallOutcomeTarget.Become { target_state } => {
             if state_idx.lookup(target_state) is .Some(v) { winning[v] } else { false }
         },
@@ -167,13 +254,22 @@ fn outcome_wins(target: stebe.core.CallOutcomeTarget, state_idx: Map<str, u64>, 
 
 /// Verify one TORSM screenflow: reachability, single modal slot, nav cycles, and ATL user-forced recovery.
 pub fn verify_screenflow(sf: stebe.core.ScreenflowDecl, spans: stebe.core.SpanTable) -> ScreenflowProofReport {
-    verify_screenflow_with_role(sf, spans, false)
+    verify_screenflow_with_roles(sf, spans, false, false)
 }
 
 pub fn verify_screenflow_with_role(
     sf: stebe.core.ScreenflowDecl,
     spans: stebe.core.SpanTable,
     is_root_flow: bool,
+) -> ScreenflowProofReport {
+    verify_screenflow_with_roles(sf, spans, is_root_flow, false)
+}
+
+priv fn verify_screenflow_with_roles(
+    sf: stebe.core.ScreenflowDecl,
+    spans: stebe.core.SpanTable,
+    is_root_flow: bool,
+    has_native_back: bool,
 ) -> ScreenflowProofReport {
     let violations: Vec<stebe.core.Diagnostic> = []
     let n = sf.states.len()
@@ -235,21 +331,14 @@ pub fn verify_screenflow_with_role(
                     }
                 },
                 stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
-                    if outcome_target_state(ok_target) is .Some(ts) {
+                    let targets: Vec<str> = []
+                    collect_outcome_target_states(ok_target, mut targets)
+                    for arm in err_arms { collect_outcome_target_states(arm.target, mut targets) }
+                    for ts in targets {
                         if state_idx.lookup(ts) is .Some(v) {
                             if !reachable[v] {
                                 reachable[v] = true
                                 queue.push(v)
-                            }
-                        }
-                    }
-                    for arm in err_arms {
-                        if outcome_target_state(arm.target) is .Some(ets) {
-                            if state_idx.lookup(ets) is .Some(ev) {
-                                if !reachable[ev] {
-                                    reachable[ev] = true
-                                    queue.push(ev)
-                                }
                             }
                         }
                     }
@@ -349,7 +438,9 @@ pub fn verify_screenflow_with_role(
                         stebe.core.CallOutcomeTarget.SelectTab { .. } => true,
                         stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => next_state.is_none(),
                         stebe.core.CallOutcomeTarget.Become { .. } => false,
+                        stebe.core.CallOutcomeTarget.Push { .. } => false,
                         stebe.core.CallOutcomeTarget.Present { .. } => false,
+                        stebe.core.CallOutcomeTarget.Call { .. } => false,
                     }
                     if is_silent {
                         let meta = stebe.core.diagnostic_meta(stebe.core.DiagnosticCode.SilentFailure)
@@ -378,6 +469,9 @@ pub fn verify_screenflow_with_role(
     while j < n {
         let st = sf.states[j]
         if st.is_terminal {
+            winning[j] = true
+        } else if has_native_back && !has_draft && !err_target_states.contains(st.name) {
+            // A pushed flow without an undischarged Draft or hidden back button has iOS's native Back navigation exit.
             winning[j] = true
         } else {
             for tr in st.transitions {

@@ -169,6 +169,7 @@ pub struct StdioServer {
     priv sources: Vec<stebe.core.SourceFileInput>,
     priv comments_jsonl: str,
     priv screenshots: Vec<(str, str)>,
+    priv render_digest: str,
     priv store: stebe.core.FacetStore,
     pub last_stats: stebe.core.IncrementalStats,
     priv last_check_digest: Option<stebe.core.ContentDigest>,
@@ -183,6 +184,7 @@ pub fn StdioServer.new() -> StdioServer {
         sources: [],
         comments_jsonl: "",
         screenshots: [],
+        render_digest: "",
         store: stebe.core.FacetStore.new(),
         last_stats: stebe.core.IncrementalStats {
             total_modules: 0u64,
@@ -205,6 +207,10 @@ pub fn StdioServer.set_project_dir(mut server: StdioServer, dir: str) {
 
 pub fn StdioServer.set_screenshots(mut server: StdioServer, items: Vec<(str, str)>) {
     server.screenshots = items.clone()
+}
+
+pub fn StdioServer.set_render_digest(mut server: StdioServer, digest: str) {
+    server.render_digest = digest.trim().clone()
 }
 
 /// Replace the source snapshot; the next tool call incrementally reuses unchanged facets.
@@ -557,30 +563,63 @@ fn load_project_screenshots(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     out
 }
 
-fn StdioServer.call_screenshot(server: StdioServer, screen_query: str, appearance: str) -> ToolCallResult {
+fn is_failure_world_path(pl: str) -> bool {
+    pl.contains("failing") || pl.contains("offline") || pl.contains("hostile")
+}
+
+fn StdioServer.call_screenshot(mut server: StdioServer, screen_query: str, appearance: str) -> ToolCallResult {
     if server.screenshots.is_empty() {
         return text_result(
             "no rendered PNG screenshots found under `${server.project_dir}/.stebe-build/renders`; run `stebe build ${server.project_dir} --out ${server.project_dir}/.stebe-build` first.",
             true,
         )
     }
-    let want_app = if appearance.is_empty() { "light" } else { appearance.lower() }
-    let q_lower = screen_query.lower()
-    let chosen: Option<(str, str)> = .None
-    for pair in server.screenshots {
-        let (p, b64) = pair
-        let pl = p.lower()
-        let app_match = pl.contains(want_app)
-        let q_match = q_lower.is_empty() || pl.contains(q_lower)
-        if app_match && q_match {
-            chosen = .Some((p.clone(), b64.clone()))
-            break
+    let stale_banner = ""
+    let is_stale = false
+    if !server.sources.is_empty() {
+        let cur_out = server.compile_current()
+        let cur_digest = cur_out.program.semantic_digest.to_hex()
+        if !server.render_digest.is_empty() && !cur_digest.is_empty() && server.render_digest != cur_digest {
+            is_stale = true
+            stale_banner = "STALE SCREENSHOT: rendered build digest `${server.render_digest}` does not match current sources `${cur_digest}`. Re-run `stebe build ${server.project_dir} --out ${server.project_dir}/.stebe-build` before trusting visual output.\n"
         }
     }
+    let want_app = if appearance.is_empty() { "light" } else { appearance.lower() }
+    let q_lower = screen_query.lower()
+    let wants_failure_world = q_lower.contains("fail") || q_lower.contains("offline") || q_lower.contains("hostile") || q_lower.contains("error")
+    let chosen: Option<(str, str)> = .None
+    // Pass 1: exact appearance + query match in non-failure world (preferring `preview`)
+    if !wants_failure_world {
+        for pair in server.screenshots {
+            let (p, b64) = pair
+            let pl = p.lower()
+            let app_match = pl.contains(want_app)
+            let q_match = q_lower.is_empty() || pl.contains(q_lower)
+            if app_match && q_match && !is_failure_world_path(pl) {
+                chosen = .Some((p.clone(), b64.clone()))
+                if pl.contains("preview") { break }
+            }
+        }
+    }
+    // Pass 2: any world matching appearance + query
     if chosen.is_none() {
         for pair in server.screenshots {
             let (p, b64) = pair
-            if q_lower.is_empty() || p.lower().contains(q_lower) {
+            let pl = p.lower()
+            let app_match = pl.contains(want_app)
+            let q_match = q_lower.is_empty() || pl.contains(q_lower)
+            if app_match && q_match {
+                chosen = .Some((p.clone(), b64.clone()))
+                break
+            }
+        }
+    }
+    // Pass 3: fallback ignoring appearance
+    if chosen.is_none() {
+        for pair in server.screenshots {
+            let (p, b64) = pair
+            let pl = p.lower()
+            if (q_lower.is_empty() || pl.contains(q_lower)) && (wants_failure_world || !is_failure_world_path(pl)) {
                 chosen = .Some((p.clone(), b64.clone()))
                 break
             }
@@ -604,12 +643,12 @@ fn StdioServer.call_screenshot(server: StdioServer, screen_query: str, appearanc
                 },
                 ToolTextContent {
                     content_format: "text",
-                    text: .Some("Rendered screenshot: ${png_path}\nAvailable (${names.len()}):\n${avail}"),
+                    text: .Some("${stale_banner}Rendered screenshot: ${png_path}\nAvailable (${names.len()}):\n${avail}"),
                     data: .None,
                     mime_type: .None,
                 },
             ],
-            is_error: false,
+            is_error: is_stale,
         }
     }
     text_result("could not match screenshot for screen='${screen_query}' appearance='${want_app}'", true)
@@ -759,6 +798,9 @@ pub fn serve_dir(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std
         server.set_comments_jsonl(comments_raw ?? "")
         if line.contains("stebe_screenshot") {
             server.set_screenshots(load_project_screenshots(dir))
+            let digest_path = std.path.join(std.path.join(dir, ".stebe-build"), "build_digest.txt")
+            let digest_raw: Option<str> = try std.sys.Fs.read_text(digest_path)
+            server.set_render_digest(digest_raw ?? "")
         }
         if handle_line(mut server, line) is .Some(reply) {
             std.sys.Stdio.write_out("${reply}\n")?

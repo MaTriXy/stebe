@@ -555,6 +555,22 @@ priv fn lift_expr_to_stebe(expr: ExprIr, expect: LiftExprExpect, mut out: std.by
                 out.push_byte(41u8)
             }
         },
+        ExprIr.Closure { closure } => {
+            out.push_str("{ ")
+            if !closure.params.is_empty() {
+                let pi: u64 = 0u64
+                while pi < closure.params.len() {
+                    if pi > 0u64 { out.push_str(", ") }
+                    out.push_str(closure.params[pi])
+                    pi = pi + 1u64
+                }
+                out.push_str(" in ")
+            }
+            if !closure.body.is_empty() {
+                lift_expr_to_stebe(closure.body[0], LiftExprExpect.Plain, mut out, mut holes)
+            }
+            out.push_str(" }")
+        },
         ExprIr.ArrayLit { elements } => {
             out.push_byte(91u8)
             let ei: u64 = 0u64

@@ -477,6 +477,88 @@ test "emits valid Swift if case and lift preserves ViewModifier, honest multi_if
     }
 }
 
+test "emit live store reads at dispatch time, after timers, push/call in outcome arms, and ForEach($items)" {
+    let src = std.text.join([
+        "module LiveEmit;",
+        "export copydeck C { title = \"Plan\"; pick = \"Pick\"; done = \"Done\"; }",
+        "export datastore MealStore {",
+        "    query activeWeekId: String;",
+        "    command checkReady();",
+        "    command commitMeal(weekId: String);",
+        "}",
+        "export struct PlanView: View {",
+        "    @Binding var rows: [String]",
+        "    emits { OpenRecipe; RunCheck; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Button(C.pick, action: emit OpenRecipe)",
+        "            Button(C.title, action: emit RunCheck)",
+        "            ForEach($$rows, id: \\.hashValue) { $$row in TextField(C.title, text: $$row, purpose: .shortTitle) }",
+        "        }",
+        "    }",
+        "}",
+        "export struct ToastView: View { var body: some View { Text(C.done) } }",
+        "export struct RecipeView: View {",
+        "    let weekId: String",
+        "    emits { Confirm; Cancel; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Text(weekId)",
+        "            Button(C.done, action: emit Confirm)",
+        "            Button(C.pick, action: emit Cancel)",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow RecipeFlow(weekId: String) -> String? {",
+        "    initial state viewing;",
+        "    at viewing {",
+        "        show RecipeView(weekId: weekId) {",
+        "            Confirm -> return weekId;",
+        "            Cancel -> return nil;",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow DetailFlow(weekId: String) {",
+        "    initial state viewing;",
+        "    at viewing { show ToastView() {} }",
+        "}",
+        "export screenflow PlanFlow() needs { MealStore } {",
+        "    local rows: [String];",
+        "    initial state ready;",
+        "    state toast;",
+        "    at ready {",
+        "        show PlanView(rows: $$rows) {",
+        "            OpenRecipe -> present sheet RecipeFlow(weekId: MealStore.activeWeekId) {",
+        "                .some(w) -> call MealStore.commitMeal(weekId: w) { Ok -> become toast; };",
+        "                .none -> stay;",
+        "            };",
+        "            RunCheck -> call MealStore.checkReady() { Ok -> push DetailFlow(weekId: MealStore.activeWeekId); };",
+        "        }",
+        "    }",
+        "    at toast {",
+        "        show ToastView() {}",
+        "        after 5s -> become ready;",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "LiveEmit.stebe", source: src }])
+    assert !compiled.diagnostics.has_errors()
+    let (verified, vsink) = stebe.verify.verify_program(compiled.program)
+    assert !vsink.has_errors()
+    let emitted = emit_verified_program(compiled.program, move verified)
+    let swift_src = emitted_file_contents(emitted.files, "LiveEmit.swift")
+    assert swift_src.contains("public struct LiveStoreReads: Sendable, Equatable")
+    assert swift_src.contains("private func snapshotLiveStoreReads() -> PlanFlowMachine.LiveStoreReads")
+    assert swift_src.contains("self.mealStore.activeWeekId")
+    assert !swift_src.contains("MealStore.activeWeekId")
+    assert swift_src.contains("public mutating func triggerAfter()")
+    assert swift_src.contains("Task.sleep(nanoseconds: 5000 * 1_000_000)")
+    assert swift_src.contains("ForEach($$rows, id: \\.hashValue) { $$row in")
+    assert swift_src.contains("navigationPath.append(.detailFlow(weekId: live.s0))")
+    assert swift_src.contains("pendingChainedEffect = .call(")
+}
+
 
 fn emitted_file_contents(files: Vec<EmittedSwiftFile>, name: str) -> str {
     for f in files {

@@ -81,6 +81,11 @@ fn lower_value_expr(expr: stebe.core.ViewValueExpr) -> ExprIr {
                 is_call: is_call,
             }
         },
+        stebe.core.ViewValueExpr.Closure { closure, .. } => {
+            let vbody: Vec<ExprIr> = []
+            for vb in closure.body { vbody.push(lower_value_expr(vb)) }
+            ExprIr.Closure { closure: ValueClosureIr { params: closure.params.clone(), body: vbody } }
+        },
         stebe.core.ViewValueExpr.ArrayLit { elements, .. } => {
             let lowered: Vec<ExprIr> = []
             for el in elements { lowered.push(lower_value_expr(el)) }
@@ -631,6 +636,8 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
                 rendered_view: st.rendered_view.clone(),
                 rendered_view_args: lower_call_args(st.rendered_view_args),
                 transitions: transitions,
+                after_ms: st.after_ms,
+                after_target: st.after_target.clone(),
             })
         }
         let locals: Vec<MachineLocalIr> = []
@@ -1966,6 +1973,22 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
                 out.push_str(" }")
             }
         },
+        ExprIr.Closure { closure } => {
+            out.push_str("{ ")
+            if !closure.params.is_empty() {
+                let pi: u64 = 0u64
+                while pi < closure.params.len() {
+                    if pi > 0u64 { out.push_str(", ") }
+                    out.push_str(swift_ident(closure.params[pi]))
+                    pi = pi + 1u64
+                }
+                out.push_str(" in ")
+            }
+            if !closure.body.is_empty() {
+                render_swift_expr(closure.body[0], copy_decks, mut out)
+            }
+            out.push_str(" }")
+        },
         ExprIr.ArrayLit { elements } => {
             out.push_byte(91u8)
             let ei: u64 = 0u64
@@ -2062,6 +2085,17 @@ fn render_gesture_stmts(stmts: [stebe.core.GestureStmt], copy_decks: Vec<str>, m
                     render_gesture_stmts(else_stmts, copy_decks, mut out)
                     out.push_str(" }")
                 }
+            },
+            stebe.core.GestureStmt.WithAnimation { animation, body, .. } => {
+                out.push_str("withAnimation")
+                if !animation.is_empty() {
+                    out.push_byte(40u8)
+                    render_swift_expr(lower_value_expr(animation[0]), copy_decks, mut out)
+                    out.push_byte(41u8)
+                }
+                out.push_str(" { ")
+                render_gesture_stmts(body, copy_decks, mut out)
+                out.push_str(" }")
             },
             stebe.core.GestureStmt.RawVisual { swift, .. } => {
                 out.push_str(swift)
@@ -2205,7 +2239,19 @@ fn render_swift_node(
                 render_swift_expr(kp, copy_decks, mut out)
             }
             out.push_str(") { ")
-            out.push_str(swift_ident(item_name))
+            let item_parts = std.text.split(item_name, ",")
+            let ipi: u64 = 0u64
+            while ipi < item_parts.len() {
+                if ipi > 0u64 { out.push_str(", ") }
+                let part = item_parts[ipi].trim()
+                if part.starts_with("$") && part.len() > 1u64 {
+                    out.push_byte(36u8)
+                    out.push_str(swift_ident(part[1..part.len()].clone()))
+                } else {
+                    out.push_str(swift_ident(part))
+                }
+                ipi = ipi + 1u64
+            }
             out.push_str(" in\n")
             let next_row: Option<str> = .Some(item_name.clone())
             for n in body { render_swift_node(n, depth + 1u32, copy_decks, view_sigs, next_row, mut out) }
@@ -3410,12 +3456,38 @@ fn collect_program_field_constraints(program: stebe.core.Program) -> Vec<FieldCo
     out
 }
 
+fn collect_outcome_push_targets(target: stebe.core.CallOutcomeTarget, mut names: Vec<str>) {
+    match target {
+        stebe.core.CallOutcomeTarget.Push { child_flow, .. } => {
+            if !names.contains(child_flow.clone()) { names.push(child_flow.clone()) }
+        },
+        stebe.core.CallOutcomeTarget.Present { return_arms, .. } => {
+            for arm in return_arms { collect_outcome_push_targets(arm.target, mut names) }
+        },
+        stebe.core.CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            for ok_t in ok_target { collect_outcome_push_targets(ok_t, mut names) }
+            for arm in err_arms { collect_outcome_push_targets(arm.target, mut names) }
+        },
+        _ => {},
+    }
+}
+
 fn machine_push_targets(m: MachineIr) -> Vec<str> {
     let names: Vec<str> = []
     for st in m.states {
         for tr in st.transitions {
-            if tr.effect is MachineEffectIr.Push { child_flow: cf, .. } {
-                if !names.contains(cf.clone()) { names.push(cf.clone()) }
+            match tr.effect {
+                MachineEffectIr.Push { child_flow: cf, .. } => {
+                    if !names.contains(cf.clone()) { names.push(cf.clone()) }
+                },
+                MachineEffectIr.Present { return_arms, .. } => {
+                    for arm in return_arms { collect_outcome_push_targets(arm.target, mut names) }
+                },
+                MachineEffectIr.Call { ok_target, err_arms, .. } => {
+                    collect_outcome_push_targets(ok_target, mut names)
+                    for arm in err_arms { collect_outcome_push_targets(arm.target, mut names) }
+                },
+                _ => {},
             }
         }
     }
@@ -3459,14 +3531,62 @@ fn machine_modal_specs(m: MachineIr) -> Vec<ModalSpec> {
     out
 }
 
+fn collect_outcome_call_sites(
+    target: stebe.core.CallOutcomeTarget,
+    prefix: str,
+    state_name: str,
+    mut out: Vec<CallSiteSpec>,
+) {
+    match target {
+        stebe.core.CallOutcomeTarget.Call { store_name, operation_name, args, ok_target, err_arms, .. } => {
+            let cid = "${prefix}_call"
+            let ok_t = if !ok_target.is_empty() { ok_target[0].clone() } else { stebe.core.CallOutcomeTarget.Stay }
+            let lowered_errs: Vec<CallErrArmIr> = []
+            for arm in err_arms {
+                lowered_errs.push(CallErrArmIr { case_name: arm.case_name.clone(), target: arm.target.clone() })
+            }
+            out.push(CallSiteSpec {
+                id: cid.clone(),
+                store_name: store_name.clone(),
+                operation_name: operation_name.clone(),
+                args: lower_call_args(args),
+                ok_target: ok_t.clone(),
+                err_arms: lowered_errs,
+                state_name: state_name.clone(),
+            })
+            collect_outcome_call_sites(ok_t, "${cid}_ok", state_name, mut out)
+            for arm in err_arms {
+                collect_outcome_call_sites(arm.target, "${cid}_err_${arm.case_name}", state_name, mut out)
+            }
+        },
+        stebe.core.CallOutcomeTarget.Present { child_flow, return_arms, .. } => {
+            let ai: u64 = 0u64
+            while ai < return_arms.len() {
+                collect_outcome_call_sites(return_arms[ai].target, "${prefix}_modal_${child_flow}_${ai}", state_name, mut out)
+                ai = ai + 1u64
+            }
+        },
+        _ => {},
+    }
+}
+
 fn machine_call_sites(m: MachineIr) -> Vec<CallSiteSpec> {
     let out: Vec<CallSiteSpec> = []
     let idx: u64 = 0u64
+    let modals = machine_modal_specs(m)
+    for md in modals {
+        let ai: u64 = 0u64
+        while ai < md.return_arms.len() {
+            collect_outcome_call_sites(md.return_arms[ai].target, "modal_${md.child_flow}_${ai}", "modal", mut out)
+            ai = ai + 1u64
+        }
+    }
     for st in m.states {
         for tr in st.transitions {
             if tr.effect is MachineEffectIr.Call { store_name, operation_name, args, ok_target, err_arms } {
+                let cid = "call_${st.name}_${tr.event}_${idx}"
                 out.push(CallSiteSpec {
-                    id: "call_${st.name}_${tr.event}_${idx}",
+                    id: cid.clone(),
                     store_name: store_name.clone(),
                     operation_name: operation_name.clone(),
                     args: args.clone(),
@@ -3474,11 +3594,285 @@ fn machine_call_sites(m: MachineIr) -> Vec<CallSiteSpec> {
                     err_arms: err_arms.clone(),
                     state_name: st.name.clone(),
                 })
+                collect_outcome_call_sites(ok_target, "${cid}_ok", st.name, mut out)
+                for arm in err_arms {
+                    collect_outcome_call_sites(arm.target, "${cid}_err_${arm.case_name}", st.name, mut out)
+                }
                 idx = idx + 1u64
             }
         }
     }
     out
+}
+
+fn machine_has_after(m: MachineIr) -> bool {
+    for st in m.states {
+        if st.after_target.is_some() { return true }
+    }
+    false
+}
+
+struct LiveStoreReadSlot {
+    slot_name: str
+    expr_key: str
+    type_name: str
+    expr: ExprIr
+}
+
+fn expr_references_interface(expr: ExprIr, iface_names: Set<str>) -> bool {
+    match expr {
+        ExprIr.Member { segments } => !segments.is_empty() && iface_names.contains(segments[0]),
+        ExprIr.Call { callee, args } => {
+            if !callee.is_empty() && iface_names.contains(callee[0]) { return true }
+            for a in args { if expr_references_interface(a.expr, iface_names) { return true } }
+            false
+        },
+        ExprIr.Unary { operands, .. } => {
+            for op in operands { if expr_references_interface(op, iface_names) { return true } }
+            false
+        },
+        ExprIr.Binary { operands, .. } => {
+            for op in operands { if expr_references_interface(op, iface_names) { return true } }
+            false
+        },
+        ExprIr.Ternary { parts } => {
+            for pt in parts { if expr_references_interface(pt, iface_names) { return true } }
+            false
+        },
+        ExprIr.PostfixCall { base, args, .. } => {
+            for b in base { if expr_references_interface(b, iface_names) { return true } }
+            for a in args { if expr_references_interface(a.expr, iface_names) { return true } }
+            false
+        },
+        ExprIr.ArrayLit { elements } => {
+            for el in elements { if expr_references_interface(el, iface_names) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn canonical_expr_key(expr: ExprIr, copy_decks: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    render_swift_expr(expr, copy_decks, mut b)
+    b.to_str() ?? ""
+}
+
+fn register_live_store_read(
+    expr: ExprIr,
+    type_name: str,
+    file: FileIr,
+    iface_names: Set<str>,
+    mut slots: Vec<LiveStoreReadSlot>,
+) {
+    if !expr_references_interface(expr, iface_names) { return }
+    let key = canonical_expr_key(expr, file.known_copy_decks)
+    for s in slots {
+        if s.expr_key == key { return }
+    }
+    let idx = slots.len()
+    let ty = if type_name.is_empty() { "String" } else { type_name.clone() }
+    slots.push(LiveStoreReadSlot {
+        slot_name: "s${idx}",
+        expr_key: key,
+        type_name: ty,
+        expr: expr.clone(),
+    })
+}
+
+fn collect_args_live_reads(
+    args: [ArgIr],
+    params: [ParamIr],
+    file: FileIr,
+    iface_names: Set<str>,
+    mut slots: Vec<LiveStoreReadSlot>,
+) {
+    let ci: u64 = 0u64
+    while ci < params.len() {
+        let cp = params[ci]
+        if find_explicit_arg(args, cp.name, ci) is .Some(ex) {
+            register_live_store_read(ex, cp.type_name, file, iface_names, mut slots)
+        }
+        ci = ci + 1u64
+    }
+}
+
+fn collect_outcome_live_reads(
+    target: stebe.core.CallOutcomeTarget,
+    file: FileIr,
+    m: MachineIr,
+    iface_names: Set<str>,
+    mut slots: Vec<LiveStoreReadSlot>,
+) {
+    match target {
+        stebe.core.CallOutcomeTarget.Push { child_flow, args } => {
+            collect_args_live_reads(lower_call_args(args), find_flow_params(file, child_flow), file, iface_names, mut slots)
+        },
+        stebe.core.CallOutcomeTarget.Present { child_flow, args, return_arms, .. } => {
+            collect_args_live_reads(lower_call_args(args), find_flow_params(file, child_flow), file, iface_names, mut slots)
+            for arm in return_arms { collect_outcome_live_reads(arm.target, file, m, iface_names, mut slots) }
+        },
+        stebe.core.CallOutcomeTarget.Call { store_name, operation_name, args, ok_target, err_arms, .. } => {
+            if find_interface_member(file, store_name, operation_name) is .Some(mem) {
+                collect_args_live_reads(lower_call_args(args), mem.params, file, iface_names, mut slots)
+            }
+            for ok_t in ok_target { collect_outcome_live_reads(ok_t, file, m, iface_names, mut slots) }
+            for arm in err_arms { collect_outcome_live_reads(arm.target, file, m, iface_names, mut slots) }
+        },
+        stebe.core.CallOutcomeTarget.Return { value } => {
+            if value is .Some(v) {
+                if flow_return_swift_type(m.return_type) is .Some(rt) {
+                    register_live_store_read(lower_value_expr(v), rt, file, iface_names, mut slots)
+                }
+            }
+        },
+        stebe.core.CallOutcomeTarget.DiscardDraft { return_value, .. } => {
+            if return_value is .Some(rv) {
+                if flow_return_swift_type(m.return_type) is .Some(rt) {
+                    register_live_store_read(lower_value_expr(rv), rt, file, iface_names, mut slots)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn collect_machine_live_store_reads(file: FileIr, m: MachineIr) -> Vec<LiveStoreReadSlot> {
+    let iface_names = Set.new<str>()
+    for iface in file.all_interfaces { let _ = iface_names.insert(iface.name.clone()) }
+    let slots: Vec<LiveStoreReadSlot> = []
+    if m.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, args, return_arms, .. }) {
+        collect_args_live_reads(lower_call_args(args), find_flow_params(file, alert_flow), file, iface_names, mut slots)
+        for arm in return_arms { collect_outcome_live_reads(arm.target, file, m, iface_names, mut slots) }
+    }
+    for st in m.states {
+        for tr in st.transitions {
+            match tr.effect {
+                MachineEffectIr.Push { child_flow, args } => {
+                    collect_args_live_reads(args, find_flow_params(file, child_flow), file, iface_names, mut slots)
+                },
+                MachineEffectIr.Present { child_flow, args, return_arms, .. } => {
+                    collect_args_live_reads(args, find_flow_params(file, child_flow), file, iface_names, mut slots)
+                    for arm in return_arms { collect_outcome_live_reads(arm.target, file, m, iface_names, mut slots) }
+                },
+                MachineEffectIr.Call { store_name, operation_name, args, ok_target, err_arms } => {
+                    if find_interface_member(file, store_name, operation_name) is .Some(mem) {
+                        collect_args_live_reads(args, mem.params, file, iface_names, mut slots)
+                    }
+                    collect_outcome_live_reads(ok_target, file, m, iface_names, mut slots)
+                    for arm in err_arms { collect_outcome_live_reads(arm.target, file, m, iface_names, mut slots) }
+                },
+                MachineEffectIr.Update { store_name, operation_name, args, .. } => {
+                    if find_interface_member(file, store_name, operation_name) is .Some(mem) {
+                        collect_args_live_reads(args, mem.params, file, iface_names, mut slots)
+                    }
+                },
+                MachineEffectIr.Return { value } => {
+                    if value is .Some(v) {
+                        if flow_return_swift_type(m.return_type) is .Some(rt) {
+                            register_live_store_read(v, rt, file, iface_names, mut slots)
+                        }
+                    }
+                },
+                MachineEffectIr.DiscardDraft { return_value, .. } => {
+                    if return_value is .Some(rv) {
+                        if flow_return_swift_type(m.return_type) is .Some(rt) {
+                            register_live_store_read(rv, rt, file, iface_names, mut slots)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    slots
+}
+
+fn render_flow_expr_in_runtime_method(expr: ExprIr, file: FileIr, m: MachineIr, mut out: std.bytes.Bytes) {
+    let iface_names = Set.new<str>()
+    for iface in file.all_interfaces { let _ = iface_names.insert(iface.name.clone()) }
+    let local_names = Set.new<str>()
+    for loc in m.locals { let _ = local_names.insert(loc.name.clone()) }
+    for p in m.params { let _ = local_names.insert(p.name.clone()) }
+    match expr {
+        ExprIr.Ident { name } => {
+            if local_names.contains(name) {
+                out.push_str("self.machine.")
+                out.push_str(swift_ident(name))
+            } else {
+                out.push_str(swift_ident(name))
+            }
+        },
+        ExprIr.Member { segments } => {
+            if segments.len() > 0u64 {
+                let first = segments[0]
+                if iface_names.contains(first) {
+                    out.push_str("self.")
+                    out.push_str(lower_camel(first))
+                } else if local_names.contains(first) {
+                    out.push_str("self.machine.")
+                    out.push_str(swift_ident(first))
+                } else if copy_deck_contains(file.known_copy_decks, first) {
+                    out.push_str(swift_ident(first))
+                    out.push_str(".shared")
+                } else {
+                    out.push_str(swift_ident(first))
+                }
+                let i: u64 = 1u64
+                while i < segments.len() {
+                    out.push_byte(46u8)
+                    out.push_str(swift_ident(segments[i]))
+                    i = i + 1u64
+                }
+            }
+        },
+        ExprIr.Call { callee, args } => {
+            if callee.len() > 0u64 {
+                let first = callee[0]
+                if iface_names.contains(first) {
+                    out.push_str("self.")
+                    out.push_str(lower_camel(first))
+                } else if local_names.contains(first) {
+                    out.push_str("self.machine.")
+                    out.push_str(swift_ident(first))
+                } else if copy_deck_contains(file.known_copy_decks, first) {
+                    out.push_str(swift_ident(first))
+                    out.push_str(".shared")
+                } else {
+                    out.push_str(swift_ident(first))
+                }
+                let ci: u64 = 1u64
+                while ci < callee.len() {
+                    out.push_byte(46u8)
+                    out.push_str(swift_ident(callee[ci]))
+                    ci = ci + 1u64
+                }
+            }
+            out.push_byte(40u8)
+            let ai: u64 = 0u64
+            while ai < args.len() {
+                if ai > 0u64 { out.push_str(", ") }
+                let a = args[ai]
+                if a.label is .Some(lbl) {
+                    out.push_str(lbl)
+                    out.push_str(": ")
+                }
+                render_flow_expr_in_runtime_method(a.expr, file, m, mut out)
+                ai = ai + 1u64
+            }
+            out.push_byte(41u8)
+        },
+        _ => render_swift_expr(expr, file.known_copy_decks, mut out),
+    }
+}
+
+fn payload_var_contains(payload_var: Option<str>, name: str) -> bool {
+    if payload_var is .Some(pv) {
+        for part in std.text.split(pv, ",") {
+            if part.trim() == name { return true }
+        }
+    }
+    false
 }
 
 fn machine_update_sites(m: MachineIr) -> Vec<UpdateSiteSpec> {
@@ -3599,17 +3993,25 @@ fn render_flow_expr_in_runtime_init(expr: ExprIr, file: FileIr, m: MachineIr, mu
     }
 }
 
-fn render_flow_expr_in_machine(expr: ExprIr, file: FileIr, m: MachineIr, payload_var: Option<str>, mut out: std.bytes.Bytes) {
+fn render_flow_expr_in_machine(expr: ExprIr, file: FileIr, m: MachineIr, payload_var: Option<str>, live_reads: [LiveStoreReadSlot], mut out: std.bytes.Bytes) {
+    if !live_reads.is_empty() {
+        let key = canonical_expr_key(expr, file.known_copy_decks)
+        for slot in live_reads {
+            if slot.expr_key == key {
+                out.push_str("live.")
+                out.push_str(slot.slot_name)
+                return
+            }
+        }
+    }
     let local_names = Set.new<str>()
     for loc in m.locals { let _ = local_names.insert(loc.name.clone()) }
     for p in m.params { let _ = local_names.insert(p.name.clone()) }
     match expr {
         ExprIr.Ident { name } => {
-            if payload_var is .Some(pv) {
-                if pv == name {
-                    out.push_str(swift_ident(name))
-                    return
-                }
+            if payload_var_contains(payload_var, name) {
+                out.push_str(swift_ident(name))
+                return
             }
             if local_names.contains(name) {
                 out.push_str("self.")
@@ -3621,7 +4023,7 @@ fn render_flow_expr_in_machine(expr: ExprIr, file: FileIr, m: MachineIr, payload
         ExprIr.Member { segments } => {
             if segments.len() > 0u64 {
                 let first = segments[0]
-                if payload_var is .Some(pv) && pv == first {
+                if payload_var_contains(payload_var, first) {
                     out.push_str(swift_ident(first))
                 } else if local_names.contains(first) {
                     out.push_str("self.")
@@ -3643,7 +4045,7 @@ fn render_flow_expr_in_machine(expr: ExprIr, file: FileIr, m: MachineIr, payload
         ExprIr.Call { callee, args } => {
             if callee.len() > 0u64 {
                 let first = callee[0]
-                if payload_var is .Some(pv) && pv == first {
+                if payload_var_contains(payload_var, first) {
                     out.push_str(swift_ident(first))
                 } else if local_names.contains(first) {
                     out.push_str("self.")
@@ -3670,7 +4072,7 @@ fn render_flow_expr_in_machine(expr: ExprIr, file: FileIr, m: MachineIr, payload
                     out.push_str(lbl)
                     out.push_str(": ")
                 }
-                render_flow_expr_in_machine(a.expr, file, m, payload_var, mut out)
+                render_flow_expr_in_machine(a.expr, file, m, payload_var, live_reads, mut out)
                 ai = ai + 1u64
             }
             out.push_byte(41u8)
@@ -3790,6 +4192,8 @@ fn push_outcome_transition(
     initial: str,
     indent: str,
     bound_name: Option<str>,
+    outcome_prefix: str,
+    live_reads: [LiveStoreReadSlot],
     mut out: std.bytes.Bytes,
 ) {
     match target {
@@ -3801,7 +4205,7 @@ fn push_outcome_transition(
             if value is .Some(v) && flow_return_swift_type(m.return_type).is_some() {
                 out.push_str(indent)
                 out.push_str("returnValue = ")
-                render_flow_expr_in_machine(lower_value_expr(v), file, m, bound_name, mut out)
+                render_flow_expr_in_machine(lower_value_expr(v), file, m, bound_name, live_reads, mut out)
                 out.push_byte(10u8)
             }
             out.push_str(indent)
@@ -3845,6 +4249,29 @@ fn push_outcome_transition(
             out.push_str(swift_ident(target_state))
             out.push_byte(10u8)
         },
+        stebe.core.CallOutcomeTarget.Push { child_flow, args } => {
+            let cparams = find_flow_params(file, child_flow)
+            let lowered_args = lower_call_args(args)
+            out.push_str(indent)
+            out.push_str("navigationPath.append(.")
+            out.push_str(swift_ident(lower_camel(child_flow)))
+            if cparams.len() > 0u64 {
+                out.push_byte(40u8)
+                let ci: u64 = 0u64
+                while ci < cparams.len() {
+                    if ci > 0u64 { out.push_str(", ") }
+                    let cp = cparams[ci]
+                    out.push_str(swift_ident(cp.name))
+                    out.push_str(": ")
+                    if find_explicit_arg(lowered_args, cp.name, ci) is .Some(ex) {
+                        render_flow_expr_in_machine(ex, file, m, bound_name, live_reads, mut out)
+                    }
+                    ci = ci + 1u64
+                }
+                out.push_byte(41u8)
+            }
+            out.push_str(")\n")
+        },
         stebe.core.CallOutcomeTarget.DiscardDraft { draft_name, next_state, return_value } => {
             for loc in m.locals {
                 if loc.name == draft_name {
@@ -3865,7 +4292,7 @@ fn push_outcome_transition(
                 if return_value is .Some(rv) && flow_return_swift_type(m.return_type).is_some() {
                     out.push_str(indent)
                     out.push_str("returnValue = ")
-                    render_flow_expr_in_machine(lower_value_expr(rv), file, m, bound_name, mut out)
+                    render_flow_expr_in_machine(lower_value_expr(rv), file, m, bound_name, live_reads, mut out)
                     out.push_byte(10u8)
                 }
                 out.push_str(indent)
@@ -3889,13 +4316,42 @@ fn push_outcome_transition(
                     out.push_str(swift_ident(cp.name))
                     out.push_str(": ")
                     if find_explicit_arg(lowered_args, cp.name, ci) is .Some(ex) {
-                        render_flow_expr_in_machine(ex, file, m, bound_name, mut out)
+                        render_flow_expr_in_machine(ex, file, m, bound_name, live_reads, mut out)
                     }
                     ci = ci + 1u64
                 }
                 out.push_byte(41u8)
             }
             out.push_byte(10u8)
+        },
+        stebe.core.CallOutcomeTarget.Call { store_name, operation_name, args, .. } => {
+            let cid = "${outcome_prefix}_call"
+            let lowered_args = lower_call_args(args)
+            out.push_str(indent)
+            out.push_str("activeTicket &+= 1\n")
+            out.push_str(indent)
+            out.push_str("isCallInFlight = true\n")
+            out.push_str(indent)
+            out.push_str("pendingChainedEffect = .call(ticket: activeTicket, call: .")
+            out.push_str(swift_ident(cid))
+            if find_interface_member(file, store_name, operation_name) is .Some(mem) {
+                if mem.params.len() > 0u64 {
+                    out.push_byte(40u8)
+                    let ci: u64 = 0u64
+                    while ci < mem.params.len() {
+                        if ci > 0u64 { out.push_str(", ") }
+                        let mp = mem.params[ci]
+                        out.push_str(swift_ident(mp.name))
+                        out.push_str(": ")
+                        if find_explicit_arg(lowered_args, mp.name, ci) is .Some(ex) {
+                            render_flow_expr_in_machine(ex, file, m, bound_name, live_reads, mut out)
+                        }
+                        ci = ci + 1u64
+                    }
+                    out.push_byte(41u8)
+                }
+            }
+            out.push_str(")\n")
         },
     }
 }
@@ -3965,12 +4421,43 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         let has_calls = calls.len() > 0u64
         let has_updates = updates.len() > 0u64
         let has_enter = machine_has_enter(m)
+        let has_after = machine_has_after(m)
         let has_tabs = !m.tabs.is_empty()
+        let live_reads = collect_machine_live_store_reads(file, m)
+        let has_live = !live_reads.is_empty()
 
         // 1. Pure Sendable/Equatable Machine struct
         out.push_str("public struct ")
         out.push_str(swift_ident("${m.name}Machine"))
         out.push_str(": Sendable, Equatable {\n")
+        if has_live {
+            out.push_str("    public struct LiveStoreReads: Sendable, Equatable {\n")
+            for slot in live_reads {
+                out.push_str("        public let ")
+                out.push_str(slot.slot_name)
+                out.push_str(": ")
+                out.push_str(slot.type_name)
+                out.push_byte(10u8)
+            }
+            out.push_str("        public init(")
+            let sli: u64 = 0u64
+            while sli < live_reads.len() {
+                if sli > 0u64 { out.push_str(", ") }
+                out.push_str(live_reads[sli].slot_name)
+                out.push_str(": ")
+                out.push_str(live_reads[sli].type_name)
+                sli = sli + 1u64
+            }
+            out.push_str(") {\n")
+            for slot in live_reads {
+                out.push_str("            self.")
+                out.push_str(slot.slot_name)
+                out.push_str(" = ")
+                out.push_str(slot.slot_name)
+                out.push_byte(10u8)
+            }
+            out.push_str("        }\n    }\n")
+        }
         out.push_str("    public enum Phase: Hashable, Sendable, Equatable {\n")
         if m.states.is_empty() {
             out.push_str("        case idle\n")
@@ -4158,6 +4645,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         }
         out.push_str("    public private(set) var activeTicket: UInt64 = 0\n")
         out.push_str("    public private(set) var isCallInFlight: Bool = false\n")
+        if has_calls {
+            out.push_str("    public private(set) var pendingChainedEffect: Effect? = nil\n")
+        }
         out.push_str("    public var pendingTabSwitch: StebeTabSwitchRequest? = nil\n")
         out.push_str("    private var tabSwitchNonce: UInt64 = 0\n")
         if has_modal {
@@ -4196,7 +4686,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("        self.phase = phase\n    }\n")
 
         if has_modal {
-            out.push_str("    public mutating func dismissModal(epoch: UInt64? = nil, result: ModalReturn? = nil) {\n")
+            if has_live {
+                out.push_str("    public mutating func dismissModal(epoch: UInt64? = nil, result: ModalReturn? = nil, live: LiveStoreReads) {\n")
+            } else {
+                out.push_str("    public mutating func dismissModal(epoch: UInt64? = nil, result: ModalReturn? = nil) {\n")
+            }
             out.push_str("        if let expectedEpoch = epoch, expectedEpoch != modalEpoch { return }\n")
             out.push_str("        let previous = activeModal\n")
             out.push_str("        activeModal = nil\n")
@@ -4216,7 +4710,9 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str("                break\n")
                 } else {
                     out.push_str("                switch _ret {\n")
-                    for arm in md.return_arms {
+                    let arm_i: u64 = 0u64
+                    while arm_i < md.return_arms.len() {
+                        let arm = md.return_arms[arm_i]
                         out.push_str("                case ")
                         match arm.pattern {
                             stebe.core.PresentReturnPattern.Case { name } => {
@@ -4243,7 +4739,8 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                             },
                         }
                         out.push_str(":\n")
-                        push_outcome_transition(arm.target, file, m, initial, "                    ", arm.binding, mut out)
+                        push_outcome_transition(arm.target, file, m, initial, "                    ", arm.binding, "modal_${md.child_flow}_${arm_i}", live_reads, mut out)
+                        arm_i = arm_i + 1u64
                     }
                     out.push_str("                }\n")
                 }
@@ -4253,14 +4750,17 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             let has_opt_swipe = false
             for md in modals {
                 if find_flow_return_type(file, md.child_flow) is .Some(crt) && crt.ends_with("?") {
-                    for arm in md.return_arms {
+                    let arm_i: u64 = 0u64
+                    while arm_i < md.return_arms.len() {
+                        let arm = md.return_arms[arm_i]
                         if arm.pattern is stebe.core.PresentReturnPattern.Case { name: "none" } {
                             has_opt_swipe = true
                             out.push_str("            case .")
                             out.push_str(swift_ident(lower_camel(md.child_flow)))
                             out.push_str(":\n")
-                            push_outcome_transition(arm.target, file, m, initial, "                ", .None, mut out)
+                            push_outcome_transition(arm.target, file, m, initial, "                ", .None, "modal_${md.child_flow}_${arm_i}", live_reads, mut out)
                         }
+                        arm_i = arm_i + 1u64
                     }
                 }
             }
@@ -4272,7 +4772,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         if m.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, args, .. }) {
             let dlocals: Vec<str> = []
             for loc in m.locals { if loc.is_draft { dlocals.push(loc.name.clone()) } }
-            out.push_str("    public mutating func attemptDirtyDismiss() {\n")
+            if has_live {
+                out.push_str("    public mutating func attemptDirtyDismiss(live: LiveStoreReads) {\n")
+            } else {
+                out.push_str("    public mutating func attemptDirtyDismiss() {\n")
+            }
             out.push_str("        guard !didReturn, activeModal == nil")
             if !dlocals.is_empty() {
                 out.push_str(", (")
@@ -4300,7 +4804,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str(swift_ident(cp.name))
                     out.push_str(": ")
                     if find_explicit_arg(lowered_args, cp.name, ci) is .Some(ex) {
-                        render_flow_expr_in_machine(ex, file, m, .None, mut out)
+                        render_flow_expr_in_machine(ex, file, m, .None, live_reads, mut out)
                     }
                     ci = ci + 1u64
                 }
@@ -4310,7 +4814,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         }
 
         // Exhaustive send(_ event: Event) -> Effect? (blocks post-return and in-flight double-submits)
-        out.push_str("    @discardableResult\n    public mutating func send(_ event: Event) -> Effect? {\n")
+        if has_live {
+            out.push_str("    @discardableResult\n    public mutating func send(_ event: Event, live: LiveStoreReads) -> Effect? {\n")
+        } else {
+            out.push_str("    @discardableResult\n    public mutating func send(_ event: Event) -> Effect? {\n")
+        }
         out.push_str("        guard !didReturn else { return nil }\n")
         if m.states.len() > 0u64 {
             out.push_str("        switch phase {\n")
@@ -4330,8 +4838,20 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                         out.push_str(swift_ident(lower_camel(tr.event)))
                         if ev_payload.is_some() {
                             if tr.payload_binding is .Some(pb) {
-                                out.push_str("(let ")
-                                out.push_str(swift_ident(pb))
+                                out.push_byte(40u8)
+                                let pparts = std.text.split(pb, ",")
+                                let ppi: u64 = 0u64
+                                while ppi < pparts.len() {
+                                    if ppi > 0u64 { out.push_str(", ") }
+                                    let one_p = pparts[ppi].trim()
+                                    if one_p == "_" || one_p.is_empty() {
+                                        out.push_str("_")
+                                    } else {
+                                        out.push_str("let ")
+                                        out.push_str(swift_ident(one_p))
+                                    }
+                                    ppi = ppi + 1u64
+                                }
                                 out.push_byte(41u8)
                             } else {
                                 out.push_str("(_)")
@@ -4362,7 +4882,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                         out.push_str(swift_ident(cp.name))
                                         out.push_str(": ")
                                         if find_explicit_arg(args, cp.name, ci) is .Some(ex) {
-                                            render_flow_expr_in_machine(ex, file, m, tr.payload_binding, mut out)
+                                            render_flow_expr_in_machine(ex, file, m, tr.payload_binding, live_reads, mut out)
                                         }
                                         ci = ci + 1u64
                                     }
@@ -4412,7 +4932,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                 out.push_str("                isCallInFlight = false\n")
                                 if value is .Some(v) && self_ret_ty.is_some() {
                                     out.push_str("                returnValue = ")
-                                    render_flow_expr_in_machine(v, file, m, tr.payload_binding, mut out)
+                                    render_flow_expr_in_machine(v, file, m, tr.payload_binding, live_reads, mut out)
                                     out.push_byte(10u8)
                                 }
                                 out.push_str("                didReturn = true\n")
@@ -4432,7 +4952,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                         out.push_str(swift_ident(cp.name))
                                         out.push_str(": ")
                                         if find_explicit_arg(args, cp.name, ci) is .Some(ex) {
-                                            render_flow_expr_in_machine(ex, file, m, tr.payload_binding, mut out)
+                                            render_flow_expr_in_machine(ex, file, m, tr.payload_binding, live_reads, mut out)
                                         }
                                         ci = ci + 1u64
                                     }
@@ -4460,7 +4980,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                             out.push_str(swift_ident(mp.name))
                                             out.push_str(": ")
                                             if find_explicit_arg(args, mp.name, ci) is .Some(ex) {
-                                                render_flow_expr_in_machine(ex, file, m, tr.payload_binding, mut out)
+                                                render_flow_expr_in_machine(ex, file, m, tr.payload_binding, live_reads, mut out)
                                             }
                                             ci = ci + 1u64
                                         }
@@ -4491,7 +5011,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                 } else {
                                     if return_value is .Some(rv) && self_ret_ty.is_some() {
                                         out.push_str("                returnValue = ")
-                                        render_flow_expr_in_machine(rv, file, m, tr.payload_binding, mut out)
+                                        render_flow_expr_in_machine(rv, file, m, tr.payload_binding, live_reads, mut out)
                                         out.push_byte(10u8)
                                     }
                                     out.push_str("                didReturn = true\n")
@@ -4513,7 +5033,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                                             out.push_str(swift_ident(mp.name))
                                             out.push_str(": ")
                                             if find_explicit_arg(args, mp.name, ci) is .Some(ex) {
-                                                render_flow_expr_in_machine(ex, file, m, tr.payload_binding, mut out)
+                                                render_flow_expr_in_machine(ex, file, m, tr.payload_binding, live_reads, mut out)
                                             }
                                             ci = ci + 1u64
                                         }
@@ -4536,8 +5056,35 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         }
         out.push_str("    }\n")
 
+        if has_after {
+            out.push_str("    public mutating func triggerAfter() {\n")
+            out.push_str("        guard !didReturn else { return }\n")
+            out.push_str("        switch phase {\n")
+            for st in m.states {
+                if st.after_target is .Some(atgt) {
+                    out.push_str("        case .")
+                    out.push_str(swift_ident(st.name))
+                    out.push_str(":\n")
+                    out.push_str("            activeTicket &+= 1\n")
+                    out.push_str("            isCallInFlight = false\n")
+                    out.push_str("            phase = .")
+                    out.push_str(swift_ident(atgt))
+                    out.push_byte(10u8)
+                }
+            }
+            out.push_str("        default:\n            break\n        }\n    }\n")
+        }
+
         if has_calls {
-            out.push_str("    @discardableResult\n    public mutating func completeCall(ticket: UInt64, outcome: CallOutcome) -> Bool {\n")
+            out.push_str("    public mutating func takeChainedEffect() -> Effect? {\n")
+            out.push_str("        let eff = pendingChainedEffect\n")
+            out.push_str("        pendingChainedEffect = nil\n")
+            out.push_str("        return eff\n    }\n")
+            if has_live {
+                out.push_str("    @discardableResult\n    public mutating func completeCall(ticket: UInt64, outcome: CallOutcome, live: LiveStoreReads) -> Bool {\n")
+            } else {
+                out.push_str("    @discardableResult\n    public mutating func completeCall(ticket: UInt64, outcome: CallOutcome) -> Bool {\n")
+            }
             out.push_str("        guard !didReturn, ticket == activeTicket else { return false }\n")
             out.push_str("        isCallInFlight = false\n")
             out.push_str("        switch outcome {\n")
@@ -4545,12 +5092,12 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("        case .")
                 out.push_str(swift_ident("${cs.id}_ok"))
                 out.push_str(":\n")
-                push_outcome_transition(cs.ok_target, file, m, initial, "            ", .None, mut out)
+                push_outcome_transition(cs.ok_target, file, m, initial, "            ", .None, "${cs.id}_ok", live_reads, mut out)
                 for arm in cs.err_arms {
                     out.push_str("        case .")
                     out.push_str(swift_ident("${cs.id}_err_${arm.case_name}"))
                     out.push_str(":\n")
-                    push_outcome_transition(arm.target, file, m, initial, "            ", .None, mut out)
+                    push_outcome_transition(arm.target, file, m, initial, "            ", .None, "${cs.id}_err_${arm.case_name}", live_reads, mut out)
                 }
             }
             out.push_str("        }\n        return true\n    }\n")
@@ -4813,14 +5360,30 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("    public func dismissModal(epoch: UInt64? = nil, result: ")
             out.push_str(swift_ident("${m.name}Machine"))
             out.push_str(".ModalReturn? = nil) {\n")
-            out.push_str("        machine.dismissModal(epoch: epoch, result: result)\n")
+            if has_live {
+                out.push_str("        machine.dismissModal(epoch: epoch, result: result, live: snapshotLiveStoreReads())\n")
+            } else {
+                out.push_str("        machine.dismissModal(epoch: epoch, result: result)\n")
+            }
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
+            }
+            if has_calls {
+                out.push_str("        if case let .call(ticket, pendingCall) = machine.takeChainedEffect() {\n")
+                out.push_str("            activeTask?.cancel()\n")
+                out.push_str("            activeTask = Task { @MainActor [weak self] in\n")
+                out.push_str("                guard let self else { return }\n")
+                out.push_str("                await self.executeCall(ticket: ticket, call: pendingCall)\n")
+                out.push_str("            }\n        }\n")
             }
             out.push_str("        notifyReturnIfNeeded()\n    }\n")
             if m.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { .. }) {
                 out.push_str("    public func attemptDirtyDismiss() {\n")
-                out.push_str("        machine.attemptDirtyDismiss()\n")
+                if has_live {
+                    out.push_str("        machine.attemptDirtyDismiss(live: snapshotLiveStoreReads())\n")
+                } else {
+                    out.push_str("        machine.attemptDirtyDismiss()\n")
+                }
                 out.push_str("        syncActiveAlertRuntimes()\n    }\n")
             }
             out.push_str("    public enum ModalRuntime {\n")
@@ -4889,12 +5452,39 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("        }\n    }\n")
         }
 
+        if has_live {
+            out.push_str("    private func snapshotLiveStoreReads() -> ")
+            out.push_str(swift_ident("${m.name}Machine"))
+            out.push_str(".LiveStoreReads {\n        .init(")
+            let sli: u64 = 0u64
+            while sli < live_reads.len() {
+                if sli > 0u64 { out.push_str(", ") }
+                out.push_str(live_reads[sli].slot_name)
+                out.push_str(": ")
+                render_flow_expr_in_runtime_method(live_reads[sli].expr, file, m, mut out)
+                sli = sli + 1u64
+            }
+            out.push_str(")\n    }\n")
+        }
+        if has_after {
+            out.push_str("    public func triggerAfter() {\n")
+            out.push_str("        machine.triggerAfter()\n")
+            if !alert_or_dialog_modals.is_empty() {
+                out.push_str("        syncActiveAlertRuntimes()\n")
+            }
+            out.push_str("        notifyReturnIfNeeded()\n    }\n")
+        }
+
         out.push_str("    public func dispatch(_ event: ")
         out.push_str(swift_ident("${m.name}Machine"))
         out.push_str(".Event) {\n")
         if has_calls || has_updates {
             out.push_str("        let prevTicket = machine.activeTicket\n")
-            out.push_str("        let effect = machine.send(event)\n")
+            if has_live {
+                out.push_str("        let effect = machine.send(event, live: snapshotLiveStoreReads())\n")
+            } else {
+                out.push_str("        let effect = machine.send(event)\n")
+            }
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
             }
@@ -4915,7 +5505,11 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("        }\n")
             }
         } else {
-            out.push_str("        _ = machine.send(event)\n")
+            if has_live {
+                out.push_str("        _ = machine.send(event, live: snapshotLiveStoreReads())\n")
+            } else {
+                out.push_str("        _ = machine.send(event)\n")
+            }
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
             }
@@ -4925,14 +5519,22 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
 
         out.push_str("    public func runOnEnter() async {\n")
         if has_enter && has_calls {
-            out.push_str("        if case let .call(ticket, pendingCall) = machine.send(.enter) {\n")
+            if has_live {
+                out.push_str("        if case let .call(ticket, pendingCall) = machine.send(.enter, live: snapshotLiveStoreReads()) {\n")
+            } else {
+                out.push_str("        if case let .call(ticket, pendingCall) = machine.send(.enter) {\n")
+            }
             out.push_str("            await executeCall(ticket: ticket, call: pendingCall)\n")
             out.push_str("        }\n")
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
             }
         } else if has_enter {
-            out.push_str("        _ = machine.send(.enter)\n")
+            if has_live {
+                out.push_str("        _ = machine.send(.enter, live: snapshotLiveStoreReads())\n")
+            } else {
+                out.push_str("        _ = machine.send(.enter)\n")
+            }
             if !alert_or_dialog_modals.is_empty() {
                 out.push_str("        syncActiveAlertRuntimes()\n")
             }
@@ -4996,6 +5598,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 if has_throws {
                     out.push_str("                machine.completeCall(ticket: ticket, outcome: .")
                     out.push_str(swift_ident("${cs.id}_ok"))
+                    if has_live { out.push_str(", live: snapshotLiveStoreReads()") }
                     out.push_str(")\n")
                     out.push_str("            } catch {\n")
                     out.push_str("                switch error {\n")
@@ -5004,16 +5607,24 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                         out.push_str(swift_ident(arm.case_name))
                         out.push_str(":\n                    machine.completeCall(ticket: ticket, outcome: .")
                         out.push_str(swift_ident("${cs.id}_err_${arm.case_name}"))
+                        if has_live { out.push_str(", live: snapshotLiveStoreReads()") }
                         out.push_str(")\n")
                     }
                     out.push_str("                }\n            }\n")
                 } else {
                     out.push_str("            machine.completeCall(ticket: ticket, outcome: .")
                     out.push_str(swift_ident("${cs.id}_ok"))
+                    if has_live { out.push_str(", live: snapshotLiveStoreReads()") }
                     out.push_str(")\n")
                 }
             }
             out.push_str("        }\n")
+            if !alert_or_dialog_modals.is_empty() {
+                out.push_str("        syncActiveAlertRuntimes()\n")
+            }
+            out.push_str("        if case let .call(nextTicket, nextCall) = machine.takeChainedEffect() {\n")
+            out.push_str("            await executeCall(ticket: nextTicket, call: nextCall)\n")
+            out.push_str("            return\n        }\n")
             out.push_str("        if machine.didReturn {\n")
             out.push_str("            notifyReturnIfNeeded()\n")
             out.push_str("        } else {\n")
@@ -5339,9 +5950,28 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 .Some(stebe.core.DirtyDismissPolicy.Discard) | .None => {},
             }
         }
-        if has_enter {
+        if has_enter || has_after {
             out.push_str("        .task(id: runtime.machine.phase) {\n")
-            out.push_str("            if !runtime.skipOnEnter { await runtime.runOnEnter() }\n        }\n")
+            if has_enter {
+                out.push_str("            if !runtime.skipOnEnter { await runtime.runOnEnter() }\n")
+            }
+            if has_after {
+                out.push_str("            switch runtime.machine.phase {\n")
+                for st in m.states {
+                    if st.after_target.is_some() {
+                        let ms = st.after_ms ?? 1000u64
+                        out.push_str("            case .")
+                        out.push_str(swift_ident(st.name))
+                        out.push_str(":\n")
+                        out.push_str("                try? await Task.sleep(nanoseconds: ")
+                        out.push_u64(ms)
+                        out.push_str(" * 1_000_000)\n")
+                        out.push_str("                if !Task.isCancelled { runtime.triggerAfter() }\n")
+                    }
+                }
+                out.push_str("            default:\n                break\n            }\n")
+            }
+            out.push_str("        }\n")
         }
         out.push_str("        .onChange(of: runtime.machine.pendingTabSwitch) { _, req in\n")
         out.push_str("            guard let req else { return }\n")

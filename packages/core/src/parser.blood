@@ -17,6 +17,7 @@ struct Parser {
     next_view_id: u32
     next_flow_id: u32
     next_state_id: u32
+    in_condition_head: bool
 }
 
 fn Parser.new(file: FileId, source: str, move tokens: Vec<Token>) -> Parser {
@@ -30,6 +31,7 @@ fn Parser.new(file: FileId, source: str, move tokens: Vec<Token>) -> Parser {
         next_view_id: 1u32,
         next_flow_id: 1u32,
         next_state_id: 1u32,
+        in_condition_head: false,
     }
 }
 
@@ -303,7 +305,10 @@ fn Parser.parse_gesture_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diag
     let tok = p.peek()
     if tok.kind == TokenKind.KwIf {
         let it = p.bump()
+        let prev_cond = p.in_condition_head
+        p.in_condition_head = true
         let cond = p.parse_view_value_expr(mut spans, mut sink)
+        p.in_condition_head = prev_cond
         let then_stmts: Vec<GestureStmt> = []
         if p.eat(TokenKind.LBrace) {
             while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
@@ -347,13 +352,35 @@ fn Parser.parse_gesture_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diag
             span: p.span_of(et.start, p.last_end, mut spans),
         }
     }
+    if tok.kind == TokenKind.Ident && token_text(p.source, tok) == "withAnimation" {
+        let wt = p.bump()
+        let anim_exprs: Vec<ViewValueExpr> = []
+        if p.peek().kind == TokenKind.LParen {
+            let wargs = p.parse_call_args(mut spans, mut sink)
+            for wa in wargs { anim_exprs.push(wa.value.clone()) }
+        }
+        let body: Vec<GestureStmt> = []
+        if p.eat(TokenKind.LBrace) {
+            while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
+                if p.eat(TokenKind.Semicolon) { continue }
+                body.push(p.parse_gesture_stmt(mut spans, mut sink))
+                let _ = p.eat(TokenKind.Semicolon)
+            }
+            let _ = p.eat(TokenKind.RBrace)
+        }
+        return GestureStmt.WithAnimation {
+            animation: anim_exprs,
+            body: body,
+            span: p.span_of(wt.start, p.last_end, mut spans),
+        }
+    }
     if tok.kind == TokenKind.Ident && p.peek_raw(1u64).kind == TokenKind.LParen {
         let saved = p.pos
         let at = p.bump()
         let aname = token_text(p.source, at)
         let aargs = p.parse_call_args(mut spans, mut sink)
         let after = p.peek().kind
-        if after != TokenKind.Dot && after != TokenKind.Eq {
+        if after != TokenKind.Dot && after != TokenKind.Eq && after != TokenKind.LBrace {
             return GestureStmt.InvokeAction {
                 name: aname,
                 args: aargs,
@@ -495,9 +522,17 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
     }
     if tok.kind == TokenKind.LParen {
         let _ = p.bump()
+        let prev_cond = p.in_condition_head
+        p.in_condition_head = false
         let inner = p.parse_view_value_expr(mut spans, mut sink)
+        p.in_condition_head = prev_cond
         let _ = p.eat(TokenKind.RParen)
         return inner
+    }
+    if tok.kind == TokenKind.LBrace && !p.in_condition_head {
+        let vc = p.parse_value_closure(mut spans, mut sink)
+        let sp = vc.span
+        return ViewValueExpr.Closure { closure: vc, span: sp }
     }
     if tok.kind == TokenKind.LBracket {
         let lb = p.bump()
@@ -560,7 +595,8 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
         let d = p.bump()
         if p.peek().kind == TokenKind.IntLit {
             let nt = p.bump()
-            let segs: Vec<str> = ["$${token_text(p.source, nt)}"]
+            let num_txt = token_text(p.source, nt)
+            let segs: Vec<str> = ["$$${num_txt}"]
             let end_b = nt.end
             while p.eat(TokenKind.Dot) {
                 let (seg, st) = p.expect_ident_like(mut sink)
@@ -585,15 +621,54 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
     if tok.kind == TokenKind.Dot {
         let d = p.bump()
         let (name, nt) = p.expect_ident_like(mut sink)
-        if p.peek().kind == TokenKind.LParen {
+        let base_dot = if p.peek().kind == TokenKind.LParen {
             let args = p.parse_call_args(mut spans, mut sink)
-            return ViewValueExpr.Call {
+            ViewValueExpr.Call {
                 callee: [".${name}"],
                 args: args,
                 span: p.span_of(d.start, p.last_end, mut spans),
             }
+        } else {
+            ViewValueExpr.DotShorthand { name: name, span: p.span_of(d.start, nt.end, mut spans) }
         }
-        return ViewValueExpr.DotShorthand { name: name, span: p.span_of(d.start, nt.end, mut spans) }
+        while true {
+            let is_opt = p.peek().kind == TokenKind.Question && p.peek_raw(1u64).kind == TokenKind.Dot
+            if is_opt {
+                let _ = p.bump()
+                let _ = p.bump()
+            } else if !p.eat(TokenKind.Dot) {
+                break
+            }
+            let (mname, mt) = p.expect_ident_like(mut sink)
+            let is_call = p.peek().kind == TokenKind.LParen
+            let margs: Vec<ViewCallArg> = if is_call {
+                p.parse_call_args(mut spans, mut sink)
+            } else {
+                []
+            }
+            let vclos: Option<ValueClosure> = .None
+            let gclos: Option<GestureClosure> = .None
+            if !p.in_condition_head && p.peek().kind == TokenKind.LBrace {
+                is_call = true
+                if mname == "onEnded" || mname == "onChanged" || mname == "updating" {
+                    gclos = .Some(p.parse_gesture_closure(mut spans, mut sink))
+                } else {
+                    vclos = .Some(p.parse_value_closure(mut spans, mut sink))
+                }
+            }
+            let pe = if p.last_end > mt.end { p.last_end } else { mt.end }
+            base_dot = ViewValueExpr.PostfixCall {
+                base: [base_dot],
+                method: mname,
+                args: margs,
+                value_closure: vclos,
+                gesture_closure: gclos,
+                optional_chain: is_opt,
+                is_call: is_call,
+                span: p.span_of(d.start, pe, mut spans),
+            }
+        }
+        return base_dot
     }
 
     // Identifier / contextual keyword / member path / call + postfix `.method(...) { ... }` chaining (e.g. DragGesture().updating(...) { ... }, on ? 1.0 : 0.5)
@@ -620,7 +695,7 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
             || last_seg == "reduce" || last_seg == "onEnded" || last_seg == "onChanged" || last_seg == "updating"
         let base_expr = if p.peek().kind == TokenKind.LParen {
             let args = p.parse_call_args(mut spans, mut sink)
-            if p.peek().kind == TokenKind.LBrace && is_closure_method && segs.len() >= 2u64 {
+            if !p.in_condition_head && p.peek().kind == TokenKind.LBrace && is_closure_method && segs.len() >= 2u64 {
                 let prefix_segs: Vec<str> = []
                 let si: u64 = 0u64
                 while si + 1u64 < segs.len() {
@@ -656,7 +731,7 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
                     span: p.span_of(first.start, p.last_end, mut spans),
                 }
             }
-        } else if p.peek().kind == TokenKind.LBrace && is_closure_method && segs.len() >= 2u64 {
+        } else if !p.in_condition_head && p.peek().kind == TokenKind.LBrace && is_closure_method && segs.len() >= 2u64 {
             let prefix_segs: Vec<str> = []
             let si: u64 = 0u64
             while si + 1u64 < segs.len() {
@@ -707,7 +782,7 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
             }
             let vclos: Option<ValueClosure> = .None
             let gclos: Option<GestureClosure> = .None
-            if p.peek().kind == TokenKind.LBrace {
+            if !p.in_condition_head && p.peek().kind == TokenKind.LBrace {
                 is_call = true
                 if mname == "onEnded" || mname == "onChanged" || mname == "updating" {
                     gclos = .Some(p.parse_gesture_closure(mut spans, mut sink))
@@ -859,6 +934,8 @@ fn Parser.parse_call_args(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
     if !p.eat(TokenKind.LParen) {
         return args
     }
+    let prev_cond = p.in_condition_head
+    p.in_condition_head = false
     while p.peek().kind != TokenKind.RParen && p.peek().kind != TokenKind.Eof {
         let start_tok = p.peek()
         let label: Option<str> = .None
@@ -882,6 +959,7 @@ fn Parser.parse_call_args(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
             break
         }
     }
+    p.in_condition_head = prev_cond
     let _ = p.eat(TokenKind.RParen)
     args
 }
@@ -947,6 +1025,8 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
     // SwiftUI `if` / `if let x = expr, cond` / `if let x {` / `if case <pattern> = expr {`
     if tok.kind == TokenKind.KwIf {
         let it = p.bump()
+        let prev_cond = p.in_condition_head
+        p.in_condition_head = true
         let bname: Option<str> = .None
         let cpat: Option<str> = .None
         let cond = if p.eat(TokenKind.KwLet) {
@@ -979,6 +1059,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         while p.eat(TokenKind.Comma) {
             guards.push(p.parse_view_value_expr(mut spans, mut sink))
         }
+        p.in_condition_head = prev_cond
         let then_b = p.parse_view_block(mut spans, mut sink)
         let else_b: Vec<ViewExpr> = []
         if p.eat(TokenKind.KwElse) {
@@ -1003,7 +1084,10 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
     // SwiftUI `switch` (supports `case ...:` and `default:`)
     if tok.kind == TokenKind.KwSwitch {
         let st = p.bump()
+        let prev_cond = p.in_condition_head
+        p.in_condition_head = true
         let subj = p.parse_view_value_expr(mut spans, mut sink)
+        p.in_condition_head = prev_cond
         let cases: Vec<ViewSwitchCase> = []
         if p.eat(TokenKind.LBrace) {
             while p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
@@ -1076,12 +1160,31 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         let item_name = "item"
         let body: Vec<ViewExpr> = []
         if p.eat(TokenKind.LBrace) {
-            // Optional `item in` header
+            // Optional `item in`, `$item in`, or `idx, item in` header
             let saved = p.pos
-            let maybe_item = p.bump()
-            if p.peek().kind == TokenKind.KwIn {
-                item_name = token_text(p.source, maybe_item)
-                let _ = p.bump()
+            let cand_params: Vec<str> = []
+            let matched_in = false
+            while true {
+                let is_dollar = p.eat(TokenKind.Dollar)
+                if p.peek().kind.is_contextual_ident() {
+                    let pt = p.bump()
+                    let pname = token_text(p.source, pt)
+                    if is_dollar {
+                        cand_params.push("$$${pname}")
+                    } else {
+                        cand_params.push(pname)
+                    }
+                    if p.eat(TokenKind.Comma) {
+                        continue
+                    }
+                    if p.eat(TokenKind.KwIn) {
+                        matched_in = true
+                    }
+                }
+                break
+            }
+            if matched_in && !cand_params.is_empty() {
+                item_name = std.text.join(cand_params, ", ")
             } else {
                 p.pos = saved
             }
@@ -1105,7 +1208,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
             let mraw_clos: Option<str> = .None
             let mgest_clos: Option<GestureClosure> = .None
             if p.peek().kind == TokenKind.LBrace {
-                if mname == "onTapGesture" || mname == "onLongPressGesture" || mname == "onSubmit" {
+                if mname == "onTapGesture" || mname == "onLongPressGesture" || mname == "onSubmit" || mname == "refreshable" {
                     mgest_clos = .Some(p.parse_gesture_closure(mut spans, mut sink))
                 } else if mname == "onDelete" || mname == "onMove" {
                     mgest_clos = .Some(p.parse_gesture_closure(mut spans, mut sink))
@@ -1264,7 +1367,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         let mraw_clos: Option<str> = .None
         let mgest_clos: Option<GestureClosure> = .None
         if p.peek().kind == TokenKind.LBrace {
-            if mname == "onTapGesture" || mname == "onLongPressGesture" || mname == "onDelete" || mname == "onMove" || mname == "onSubmit" {
+            if mname == "onTapGesture" || mname == "onLongPressGesture" || mname == "onDelete" || mname == "onMove" || mname == "onSubmit" || mname == "refreshable" {
                 mgest_clos = .Some(p.parse_gesture_closure(mut spans, mut sink))
             } else if mname == "onAppear" || mname == "onDisappear" {
                 let bs = p.peek().start
@@ -2292,6 +2395,10 @@ fn Parser.parse_present_return_arms(mut p: Parser, mut spans: SpanTable, mut sin
 fn effect_to_call_outcome(eff: TransitionEffect, span: SourceSpan, mut sink: DiagnosticSink) -> CallOutcomeTarget {
     match eff {
         TransitionEffect.Become { target_state } => CallOutcomeTarget.Become { target_state: target_state.clone() },
+        TransitionEffect.Push { child_flow, args } => CallOutcomeTarget.Push {
+            child_flow: child_flow.clone(),
+            args: args.clone(),
+        },
         TransitionEffect.Stay => CallOutcomeTarget.Stay,
         TransitionEffect.Return { value } => CallOutcomeTarget.Return { value: value.clone() },
         TransitionEffect.Pop => CallOutcomeTarget.Pop,
@@ -2311,11 +2418,19 @@ fn effect_to_call_outcome(eff: TransitionEffect, span: SourceSpan, mut sink: Dia
             args: args.clone(),
             return_arms: return_arms.clone(),
         },
+        TransitionEffect.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => CallOutcomeTarget.Call {
+            store_name: store_name.clone(),
+            operation_name: operation_name.clone(),
+            args: args.clone(),
+            ok_target: [ok_target.clone()],
+            err_arms: err_arms.clone(),
+            has_wildcard_err: has_wildcard_err,
+        },
         _ => {
             sink.push(
                 DiagnosticCode.ParseError,
                 span,
-                "Unsupported effect inside outcome arm; use `become`, `stay`, `return`, `pop`, `resetToRoot`, `discard`, or `present`.",
+                "Unsupported effect inside outcome arm; use `become`, `stay`, `push`, `call`, `return`, `pop`, `resetToRoot`, `discard`, or `present`.",
             )
             CallOutcomeTarget.Stay
         },

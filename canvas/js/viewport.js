@@ -175,9 +175,11 @@ function frameView({nodes}, path, tree, state) {
     region.bottom = Math.min(Math.max(region.bottom, childBounds.bottom), region.top + 1650)
   }
   const w = stage.clientWidth, h = stage.clientHeight
-  const fitZ = Math.min(.48, (w-2*padding)/(region.right-region.left), (h-60-padding)/(region.bottom-region.top))
-  const z = Math.max(.24, fitZ)
-  move(Math.max(padding, (w-(region.left+region.right)*z)/2), Math.min(64, (h+60-padding-(region.top+region.bottom)*z)/2), z)
+  const fitZ = Math.min(.48, (w-2*padding)/(region.right-region.left), (h-header-padding)/(region.bottom-region.top))
+  const z = Math.max(.22, fitZ)
+  const cx = (w - (region.left + region.right) * z) / 2
+  const cy = header - region.top * z
+  move(cx, cy, z)
 }
 
 export function drawCanvas(model, state, review = null) {

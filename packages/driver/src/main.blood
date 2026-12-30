@@ -458,6 +458,72 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
 
     let swift_dir = std.path.join(out_dir, "swift")
     std.sys.Fs.make_dir_all(swift_dir)?
+    let app_name = "StebeApp"
+    for m in out.program.modules {
+        for app in m.applications { app_name = app.name.clone() }
+    }
+    // Include real Swift domain store / adapter files from the project directory in ONE single swiftc module!
+    let dir_entries = std.sys.Fs.list(dir)?
+    let host_swift_names: Vec<str> = []
+    for e in dir_entries {
+        if e.name.ends_with(".swift") && !e.name.ends_with("Test.swift") && !e.name.ends_with("Tests.swift") {
+            host_swift_names.push(e.name.clone())
+        }
+    }
+    host_swift_names.sort()
+
+    let digest_hex = out.program.semantic_digest.to_hex()
+    let short_digest = if digest_hex.len() >= 12u64 { digest_hex[0..12u64].clone() } else { digest_hex.clone() }
+    let full_h = std.hash.Blake3.derive_key("stebe.build.full.v1")
+    full_h.update(digest_hex)
+    full_h.update(if do_typecheck_only { ":tc1" } else { ":tc0" })
+    full_h.update(if do_app { ":app1" } else { ":app0" })
+    full_h.update(if do_render { ":ren1" } else { ":ren0" })
+    let code_h = std.hash.Blake3.derive_key("stebe.build.code.v1")
+    for f in emitted.files {
+        let stripped = strip_copy_defaults_for_storyboard(f.contents)
+        code_h.update(f.file_name)
+        code_h.update(stripped)
+        full_h.update(f.file_name)
+        full_h.update(f.contents)
+    }
+    code_h.update(emitted.storyboard_host_swift)
+    full_h.update(emitted.storyboard_host_swift)
+    for sname in host_swift_names {
+        let body = std.sys.Fs.read_text(std.path.join(dir, sname))?
+        code_h.update(sname)
+        code_h.update(body)
+        full_h.update(sname)
+        full_h.update(body)
+    }
+    let full_build_key = blake3_hex_prefix(mut full_h, 24u64)
+    let code_only_key = blake3_hex_prefix(mut code_h, 24u64)
+    let build_key_path = std.path.join(out_dir, ".stebe_build_key")
+    let code_key_path = std.path.join(out_dir, ".stebe_code_key")
+    let prev_full_key: Option<str> = try std.sys.Fs.read_text(build_key_path)
+    let prev_code_key: Option<str> = try std.sys.Fs.read_text(code_key_path)
+    let app_bundle_path = std.path.join(out_dir, "${app_name}.app")
+    let cached_artifacts_ready = file_exists_bool(std.path.join(out_dir, "canvas_graph.json"))
+        && (!do_app || file_exists_bool(std.path.join(app_bundle_path, app_name)))
+        && (!do_render || emitted.storyboard_host_swift.is_empty()
+            || (file_exists_bool(std.path.join(std.path.join(out_dir, "renders"), "render_manifest.json"))
+                && file_exists_bool(std.path.join(out_dir, "layout_audit.json"))))
+    if cached_artifacts_ready && prev_full_key == .Some(full_build_key.clone()) {
+        if do_render && !allow_layout_errors && file_exists_bool(std.path.join(out_dir, "layout_audit.json")) {
+            let audit_raw = std.sys.Fs.read_text(std.path.join(out_dir, "layout_audit.json"))?
+            let parsed_audit: Option<LayoutAuditSummaryJson> = try std.json.decode<LayoutAuditSummaryJson>(audit_raw)
+            if parsed_audit is .Some(summary) {
+                if summary.error_count > 0u64 || summary.incomplete_count > 0u64 {
+                    std.sys.Stdio.eprintln("error: optical layout gate failed (${summary.error_count} error(s), ${summary.incomplete_count} incomplete screen(s))")
+                    return 1u8
+                }
+            }
+        }
+        std.sys.write_text(std.path.join(out_dir, "build_digest.txt"), digest_hex)?
+        std.sys.Stdio.write_out("ok: up-to-date (${short_digest})\n")?
+        return 0u8
+    }
+
     let swift_paths: Vec<str> = []
     for f in emitted.files {
         let target_path = std.path.join(out_dir, f.file_name)
@@ -469,15 +535,6 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     if !emitted.storyboard_host_swift.is_empty() {
         std.sys.write_text(std.path.join(out_dir, "StebeStoryboardHost.swift"), emitted.storyboard_host_swift)?
     }
-    // Include real Swift domain store / adapter files from the project directory in ONE single swiftc module!
-    let dir_entries = std.sys.Fs.list(dir)?
-    let host_swift_names: Vec<str> = []
-    for e in dir_entries {
-        if e.name.ends_with(".swift") && !e.name.ends_with("Test.swift") && !e.name.ends_with("Tests.swift") {
-            host_swift_names.push(e.name.clone())
-        }
-    }
-    host_swift_names.sort()
     for sname in host_swift_names {
         let orig = std.path.join(dir, sname)
         let body = std.sys.Fs.read_text(orig)?
@@ -487,11 +544,10 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     std.sys.write_text(std.path.join(out_dir, "copy_catalog.json"), emitted.copy_catalog_json)?
     std.sys.write_text(std.path.join(out_dir, "map.txt"), stebe.core.format_program_map(out.program))?
     std.sys.write_text(std.path.join(out_dir, "app.sig"), stebe.core.format_program_sig(out.program))?
+    std.sys.write_text(std.path.join(out_dir, "build_digest.txt"), digest_hex)?
     let graph = stebe.viewer.derive_application_screen_graph(out.program)
     std.sys.write_text(std.path.join(out_dir, "application_screen_graph.json"), std.json.encode(graph))?
 
-    let digest_hex = out.program.semantic_digest.to_hex()
-    let short_digest = if digest_hex.len() >= 12u64 { digest_hex[0..12u64].clone() } else { digest_hex.clone() }
     let build_id = "b-${short_digest}-${std.sys.Clock.wall().ns / 1000000i64}"
 
     if do_typecheck_only {
@@ -503,14 +559,13 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         }
         let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, "", false)
         std.sys.write_text(std.path.join(out_dir, "canvas_graph.json"), std.json.encode(canvas_graph))?
+        std.sys.write_text(code_key_path, code_only_key)?
+        std.sys.write_text(build_key_path, full_build_key)?
         std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) + ${host_swift_names.len()} host Swift file(s) to ${out_dir} and verified in ONE iOS 27 Simulator swiftc -typecheck (${tc.elapsed_ms}ms)\n")?
         return 0u8
     }
 
-    let app_name = "StebeApp"
-    for m in out.program.modules {
-        for app in m.applications { app_name = app.name.clone() }
-    }
+    let skip_typecheck_copy_only = !do_app && prev_code_key == .Some(code_only_key.clone())
     if do_app {
         let app_path = std.path.join(out_dir, "${app_name}.app")
         let req = stebe.swift.IosSimAppRequest.ios27(
@@ -526,7 +581,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             return 1u8
         }
         std.sys.Stdio.write_out("ok: built ${built.app_path} (${built.elapsed_ms}ms)\n")?
-    } else {
+    } else if !skip_typecheck_copy_only {
         let tc = stebe.swift.typecheck_swift_sources(swift_paths, stebe.swift.TypecheckConfig.ios_simulator(app_name))
         if !tc.succeeded {
             let (mapped_err, _) = remap_swiftc_stderr_to_stebe(tc.stderr, out.program)
@@ -603,6 +658,8 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
 
     let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, render_manifest_json, has_layout_audit)
     std.sys.write_text(std.path.join(out_dir, "canvas_graph.json"), std.json.encode(canvas_graph))?
+    std.sys.write_text(code_key_path, code_only_key)?
+    std.sys.write_text(build_key_path, full_build_key)?
     if (layout_error_count > 0u64 || layout_incomplete_count > 0u64) && !allow_layout_errors {
         let layout_txt_path = std.path.join(out_dir, "layout.txt")
         std.sys.Stdio.eprintln("error: optical layout gate failed (${layout_error_count} error(s), ${layout_incomplete_count} incomplete screen(s)); see ${layout_txt_path} or pass --allow-layout-errors to inspect.")

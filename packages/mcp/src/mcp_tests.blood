@@ -364,16 +364,29 @@ test "load_stebe_sources reads sorted .stebe files from the filesystem" {
     }
 }
 
-test "stebe_screenshot returns an MCP image block with base64 PNG data" {
+test "stebe_screenshot returns an MCP image block with base64 PNG data, prefers preview over failing worlds, and flags stale renders" {
     let server = new_sample_server()
-    let b64 = encode_base64([137u8, 80u8, 78u8, 71u8])
-    server.set_screenshots([("renders/FieldTasksRootFlow.ready.light.png", b64.clone())])
+    let b64_fail = encode_base64([1u8, 2u8, 3u8])
+    let b64_prev = encode_base64([137u8, 80u8, 78u8, 71u8])
+    server.set_screenshots([
+        ("renders/FieldTasksRootFlow.ready.failingPersistence.light.png", b64_fail.clone()),
+        ("renders/FieldTasksRootFlow.ready.preview.light.png", b64_prev.clone()),
+    ])
     let reply = handle_line(mut server, call_request(42u64, "stebe_screenshot", "{\"screen\":\"ready\",\"appearance\":\"light\"}"))
     assert reply.is_some()
     let raw = reply ?? ""
     assert raw.contains("\"type\":\"image\"")
     assert raw.contains("\"mimeType\":\"image/png\"")
-    assert raw.contains(b64)
+    assert raw.contains("preview.light.png")
+    assert raw.contains(b64_prev)
+    assert !raw.contains("\"isError\":true")
+
+    // Stale digest must be flagged loudly so agents never trust outdated screenshots
+    server.set_render_digest("deadbeef0000")
+    let stale_reply = handle_line(mut server, call_request(43u64, "stebe_screenshot", "{\"screen\":\"ready\",\"appearance\":\"light\"}"))
+    let stale_raw = stale_reply ?? ""
+    assert stale_raw.contains("STALE SCREENSHOT")
+    assert stale_raw.contains("\"isError\":true")
 }
 
 /// Benchmark cached incremental `stebe_map` tool calls across repeated agent requests.

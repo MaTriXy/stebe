@@ -123,6 +123,12 @@ fn collect_gesture_stmts(stmts: [GestureStmt], is_direct: bool, mut summary: Vie
                     collect_value_holes(a.value, false, false, mut summary)
                 }
             },
+            GestureStmt.WithAnimation { animation, body, .. } => {
+                for a in animation {
+                    collect_value_holes(a, false, false, mut summary)
+                }
+                collect_gesture_stmts(body, is_direct, mut summary)
+            },
             GestureStmt.If { condition, then_stmts, else_stmts, .. } => {
                 collect_value_holes(condition, false, false, mut summary)
                 collect_gesture_stmts(then_stmts, is_direct, mut summary)

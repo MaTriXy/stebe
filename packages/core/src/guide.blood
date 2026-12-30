@@ -161,6 +161,16 @@ pub fn format_program_map(program: Program) -> str {
             out.push_str("  screenflow ")
             out.push_str(sf.name)
             out.push_byte(10u8)
+            if !sf.tab_decls.is_empty() {
+                out.push_str("    tabs:\n")
+                for tb in sf.tab_decls {
+                    out.push_str("      tab ")
+                    out.push_str(tb.name)
+                    out.push_str(" -> ")
+                    out.push_str(tb.child_flow)
+                    out.push_byte(10u8)
+                }
+            }
             for st in sf.states {
                 out.push_str("    state ")
                 if st.is_initial { out.push_str("[initial] ") }
@@ -382,6 +392,7 @@ priv fn push_outcome_label(target: CallOutcomeTarget, mut out: std.bytes.Bytes) 
     match target {
         CallOutcomeTarget.Stay => out.push_str("stay"),
         CallOutcomeTarget.Become { target_state } => { out.push_str("become "); out.push_str(target_state) },
+        CallOutcomeTarget.Push { child_flow, .. } => { out.push_str("push "); out.push_str(child_flow) },
         CallOutcomeTarget.Return { value } => {
             out.push_str("return")
             if value is .Some(v) { out.push_byte(32u8); push_value_label(v, mut out) }
@@ -404,6 +415,9 @@ priv fn push_outcome_label(target: CallOutcomeTarget, mut out: std.bytes.Bytes) 
         },
         CallOutcomeTarget.Present { child_flow, .. } => {
             out.push_str("present "); out.push_str(child_flow)
+        },
+        CallOutcomeTarget.Call { store_name, operation_name, .. } => {
+            out.push_str("call "); out.push_str(store_name); out.push_byte(46u8); out.push_str(operation_name)
         },
     }
 }
@@ -548,6 +562,13 @@ priv fn impact_transition_matches_symbol(effect: TransitionEffect, symbol: str) 
         TransitionEffect.Call { store_name, operation_name, ok_target, .. } => {
             let ok_match = match ok_target {
                 CallOutcomeTarget.Become { target_state } => impact_ref_matches(target_state, symbol),
+                CallOutcomeTarget.Push { child_flow, .. } => impact_ref_matches(child_flow, symbol),
+                CallOutcomeTarget.Present { child_flow, .. } => impact_ref_matches(child_flow, symbol),
+                CallOutcomeTarget.Call { store_name, operation_name, .. } => {
+                    impact_ref_matches(store_name, symbol)
+                        || impact_ref_matches(operation_name, symbol)
+                        || impact_ref_matches("${store_name}.${operation_name}", symbol)
+                },
                 CallOutcomeTarget.DiscardDraft { draft_name, next_state } => {
                     impact_ref_matches(draft_name, symbol)
                         || (if next_state is .Some(ns) { impact_ref_matches(ns, symbol) } else { false })

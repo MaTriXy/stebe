@@ -324,6 +324,7 @@ pub enum BinaryOp {
 pub enum GestureStmt {
     Emit { event: str, args: Vec<ViewCallArg>, span: SpanId }
     InvokeAction { name: str, args: Vec<ViewCallArg>, span: SpanId }
+    WithAnimation { animation: Vec<ViewValueExpr>, body: Vec<GestureStmt>, span: SpanId }
     If { condition: ViewValueExpr, then_stmts: Vec<GestureStmt>, else_stmts: Vec<GestureStmt>, span: SpanId }
     RawVisual { swift: str, span: SpanId }
 }
@@ -361,6 +362,7 @@ pub enum ViewValueExpr {
     Binary { op: BinaryOp, operands: Vec<ViewValueExpr>, span: SpanId }
     Ternary { parts: Vec<ViewValueExpr>, span: SpanId }
     PostfixCall { base: Vec<ViewValueExpr>, method: str, args: Vec<ViewCallArg>, value_closure: Option<ValueClosure> = .None, gesture_closure: Option<GestureClosure> = .None, optional_chain: bool = false, is_call: bool = true, span: SpanId }
+    Closure { closure: ValueClosure, span: SpanId }
     ArrayLit { elements: Vec<ViewValueExpr>, span: SpanId }
     Hole { hole: TypedHole }
     Unknown { span: SpanId }
@@ -529,6 +531,7 @@ pub enum DirtyDismissPolicy {
 pub enum CallOutcomeTarget {
     Stay
     Become { target_state: str }
+    Push { child_flow: str, args: Vec<ViewCallArg> }
     Return { value: Option<ViewValueExpr> = .None }
     Pop
     ResetToRoot
@@ -539,6 +542,14 @@ pub enum CallOutcomeTarget {
         child_flow: str
         args: Vec<ViewCallArg>
         return_arms: Vec<PresentReturnArm> = []
+    }
+    Call {
+        store_name: str
+        operation_name: str
+        args: Vec<ViewCallArg>
+        ok_target: Vec<CallOutcomeTarget>
+        err_arms: Vec<CallErrArm>
+        has_wildcard_err: bool
     }
 }
 

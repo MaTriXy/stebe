@@ -1385,6 +1385,13 @@ priv fn check_gesture_stmts(
                 check_gesture_stmts(then_stmts, site_label, allow_app_actions, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
                 check_gesture_stmts(else_stmts, site_label, allow_app_actions, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
             },
+            GestureStmt.WithAnimation { animation, body, .. } => {
+                for a in animation {
+                    check_value_refs(a, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+                    check_token_category(a, syms, TokenCategory.Motion, .None, "withAnimation(...)", DiagnosticCode.MissingReducedMotion, spans, mut sink)
+                }
+                check_gesture_stmts(body, site_label, allow_app_actions, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+            },
             GestureStmt.RawVisual { swift, span } => {
                 let sp = spans.get(span)
                 check_pure_swift_drawing_snippet(sp.file, sp.start, swift, site_label, SnippetCheckMode.GestureClosure, binding_names, state_names, mut sink)
@@ -1500,6 +1507,16 @@ fn check_proto_member_field(
     }
 }
 
+priv fn is_forbidden_ambient_root(name: str) -> bool {
+    name == "UserDefaults" || name == "FileManager" || name == "URLSession"
+        || name == "ProcessInfo" || name == "Date" || name == "CFAbsoluteTimeGetCurrent"
+        || name == "DispatchQueue" || name == "Task" || name == "NSUbiquitousKeyValueStore"
+        || name == "NotificationCenter" || name == "UIApplication" || name == "HTTPCookieStorage"
+        || name == "URLCache" || name == "Bundle" || name == "SecItemCopyMatching"
+        || name == "SecItemAdd" || name == "SecItemUpdate" || name == "SecItemDelete"
+        || name == "Calendar" || name == "TimeZone" || name == "Locale"
+}
+
 fn check_value_refs(
     val: ViewValueExpr,
     owner_view_name: str,
@@ -1513,7 +1530,24 @@ fn check_value_refs(
     mut sink: DiagnosticSink,
 ) {
     match val {
+        ViewValueExpr.Ident { name, span } => {
+            if is_forbidden_ambient_root(name) {
+                sink.push(
+                    DiagnosticCode.ViewSideEffectForbidden,
+                    spans.get(span),
+                    "Pure view `${owner_view_name}` cannot read ambient/IO state `${name}`; pass explicit inputs from a `datastore` or `capability`.",
+                )
+            }
+        },
         ViewValueExpr.MemberPath { segments, span } => {
+            if !segments.is_empty() && is_forbidden_ambient_root(segments[0]) {
+                let joined = std.text.join(segments, ".")
+                sink.push(
+                    DiagnosticCode.ViewSideEffectForbidden,
+                    spans.get(span),
+                    "Pure view `${owner_view_name}` cannot read ambient/IO state `${joined}`; pass explicit inputs from a `datastore` or `capability`.",
+                )
+            }
             if segments.len() >= 2u64 {
                 let owner = segments[0]
                 let member = segments[1]
@@ -1540,6 +1574,14 @@ fn check_value_refs(
             }
         },
         ViewValueExpr.Call { callee, args, span } => {
+            if !callee.is_empty() && is_forbidden_ambient_root(callee[0]) {
+                let joined = std.text.join(callee, ".")
+                sink.push(
+                    DiagnosticCode.ViewSideEffectForbidden,
+                    spans.get(span),
+                    "Pure view `${owner_view_name}` cannot call ambient/IO API `${joined}(...)`; lift IO and clock reads into a `datastore` or `capability`.",
+                )
+            }
             if callee.len() == 1u64 {
                 if !is_allowed_pure_view_call(callee[0], owner_emits, owner_actions, syms) {
                     sink.push(
@@ -1577,6 +1619,15 @@ fn check_value_refs(
             }
             for a in args {
                 check_value_refs(a.value, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
+            }
+        },
+        ViewValueExpr.Closure { closure, .. } => {
+            let clos_vars = var_types.clone()
+            for vp in closure.params {
+                clos_vars.insert(vp.clone(), "")
+            }
+            for vb in closure.body {
+                check_value_refs(vb, owner_view_name, owner_emits, owner_actions, syms, clos_vars, binding_names, state_names, spans, mut sink)
             }
         },
         ViewValueExpr.EmitAction { event, args, span } => {
@@ -1711,9 +1762,23 @@ priv fn check_view_expr_node(
                 }
             }
             let inner_vars = var_types.clone()
-            if collection is ViewValueExpr.Ident { name: cname, .. } {
-                if var_types.lookup(cname) is .Some(cty) {
-                    inner_vars.insert(item_name.clone(), unwrap_proto_element_type(cty))
+            let elem_ty = match collection {
+                ViewValueExpr.Ident { name: cname, .. } => {
+                    if var_types.lookup(cname) is .Some(cty) { unwrap_proto_element_type(cty) } else { "" }
+                },
+                ViewValueExpr.BindingPath { segments, .. } => {
+                    if !segments.is_empty() {
+                        if var_types.lookup(segments[0]) is .Some(cty) { unwrap_proto_element_type(cty) } else { "" }
+                    } else { "" }
+                },
+                _ => "",
+            }
+            let raw_item_parts = std.text.split(item_name, ",")
+            for rp in raw_item_parts {
+                let clean = rp.trim()
+                let bare = if clean.starts_with("$") { clean[1..clean.len()].clone() } else { clean.clone() }
+                if !bare.is_empty() {
+                    inner_vars.insert(bare, elem_ty.clone())
                 }
             }
             check_view_expr_list(body, is_drawing, in_dead_branch, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
@@ -2351,9 +2416,15 @@ fn check_value_holes_only(val: ViewValueExpr, spans: SpanTable, mut sink: Diagno
         ViewValueExpr.Ternary { parts, .. } => {
             for pt in parts { check_value_holes_only(pt, spans, mut sink) }
         },
-        ViewValueExpr.PostfixCall { base, args, .. } => {
+        ViewValueExpr.PostfixCall { base, args, value_closure, .. } => {
             for b in base { check_value_holes_only(b, spans, mut sink) }
             for a in args { check_value_holes_only(a.value, spans, mut sink) }
+            if value_closure is .Some(vc) {
+                for vb in vc.body { check_value_holes_only(vb, spans, mut sink) }
+            }
+        },
+        ViewValueExpr.Closure { closure, .. } => {
+            for vb in closure.body { check_value_holes_only(vb, spans, mut sink) }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
             for el in elements { check_value_holes_only(el, spans, mut sink) }
@@ -2519,6 +2590,12 @@ fn flow_expr_references_ident(expr: ViewValueExpr, target: str) -> bool {
             }
             false
         },
+        ViewValueExpr.Closure { closure, .. } => {
+            for vb in closure.body {
+                if flow_expr_references_ident(vb, target) { return true }
+            }
+            false
+        },
         ViewValueExpr.ArrayLit { elements, .. } => {
             for el in elements {
                 if flow_expr_references_ident(el, target) { return true }
@@ -2631,6 +2708,9 @@ fn check_flow_value_expr(
         },
         ViewValueExpr.Binary { operands, .. } => {
             for op in operands { check_flow_value_expr(op, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink) }
+        },
+        ViewValueExpr.Closure { closure, .. } => {
+            for vb in closure.body { check_flow_value_expr(vb, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink) }
         },
         ViewValueExpr.ArrayLit { elements, .. } => {
             for el in elements { check_flow_value_expr(el, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink) }
@@ -2863,6 +2943,22 @@ priv fn check_call_outcome_target(
                 )
             }
         },
+        CallOutcomeTarget.Push { child_flow, args } => {
+            check_symbol_visibility(child_flow, current_module, access, span, mut sink)
+            if flows.lookup(child_flow) is .Some(cf) {
+                check_call_arguments("push", child_flow, cf.params, args, span, mut sink)
+                check_nominal_id_args("push", child_flow, cf.params, args, tr_vars, span, mut sink)
+                for a in args {
+                    check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
+                }
+            } else {
+                sink.push(
+                    DiagnosticCode.UnknownStateTarget,
+                    span,
+                    "Push in `${sf.name}.${st_name}` targets unknown screenflow `${child_flow}`.",
+                )
+            }
+        },
         CallOutcomeTarget.Return { value } => {
             if has_draft && (is_err_arm || !commits_draft) {
                 sink.push(
@@ -2912,6 +3008,63 @@ priv fn check_call_outcome_target(
                     span,
                     "Present in `${sf.name}.${st_name}` targets unknown screenflow `${child_flow}`.",
                 )
+            }
+        },
+        CallOutcomeTarget.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
+            check_symbol_visibility(store_name, current_module, access, span, mut sink)
+            if !sf.needs_interfaces.contains(store_name) {
+                sink.push(
+                    DiagnosticCode.MissingCapabilityProvider,
+                    span,
+                    "`call ${store_name}.${operation_name}` in `${sf.name}` requires `needs { ${store_name} }`.",
+                )
+            }
+            if interfaces.lookup(store_name) is .Some(members) {
+                let found_mem: Option<StoreMemberDecl> = .None
+                for mem in members {
+                    if mem.name == operation_name {
+                        found_mem = .Some(mem.clone())
+                        break
+                    }
+                }
+                if found_mem is .Some(mem) {
+                    check_call_arguments("call", "${store_name}.${operation_name}", mem.params, args, span, mut sink)
+                    check_nominal_id_args("call", "${store_name}.${operation_name}", mem.params, args, tr_vars, span, mut sink)
+                    for a in args {
+                        check_flow_value_expr(a.value, sf, current_module, access, interfaces, flow_vars, proto_fields, spans, mut sink)
+                    }
+                    if has_wildcard_err {
+                        sink.push(
+                            DiagnosticCode.UnhandledFailure,
+                            span,
+                            "Wildcard `Err(_)` is forbidden on `call ${store_name}.${operation_name}`.",
+                        )
+                    }
+                    let nested_commits = false
+                    for mp in mem.params {
+                        if mp.is_commit { nested_commits = true }
+                    }
+                    for ok_t in ok_target {
+                        check_call_outcome_target(
+                            ok_t, false, nested_commits, has_draft, draft_names, state_names, enum_cases,
+                            sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
+                            st_name, "${store_name}.${operation_name}", spans, span, mut sink,
+                        )
+                    }
+                    for arm in err_arms {
+                        check_call_outcome_target(
+                            arm.target, true, false, has_draft, draft_names, state_names, enum_cases,
+                            sf, current_module, access, interfaces, flows, flow_vars, tr_vars, proto_fields,
+                            st_name, "${store_name}.${operation_name}", spans, span, mut sink,
+                        )
+                    }
+                } else {
+                    sink.push(
+                        DiagnosticCode.UnresolvedSymbol,
+                        span,
+                        "Interface `${store_name}` has no operation `${operation_name}`.",
+                    )
+                }
             }
         },
     }
@@ -3233,19 +3386,25 @@ fn check_screenflow_soundness(
                                     "Event `${ev.name}` in `${vname}` carries a payload; bind it explicitly as `${ev.name}(id)` or ignore with `${ev.name}(_)`.",
                                 )
                             } else if tr.payload_binding is .Some(pb) {
-                                if pb != "_" {
+                                let pb_parts = std.text.split(pb, ",")
+                                for raw_pb in pb_parts {
+                                    let one_pb = raw_pb.trim()
+                                    if one_pb.is_empty() || one_pb == "_" { continue }
                                     let used = match tr.effect {
                                         TransitionEffect.Push { args, .. } => {
-                                            for a in args { if flow_expr_references_ident(a.value, pb) { break true } } else { false }
+                                            for a in args { if flow_expr_references_ident(a.value, one_pb) { break true } } else { false }
                                         },
                                         TransitionEffect.Present { args, .. } => {
-                                            for a in args { if flow_expr_references_ident(a.value, pb) { break true } } else { false }
+                                            for a in args { if flow_expr_references_ident(a.value, one_pb) { break true } } else { false }
                                         },
                                         TransitionEffect.Call { args, .. } => {
-                                            for a in args { if flow_expr_references_ident(a.value, pb) { break true } } else { false }
+                                            for a in args { if flow_expr_references_ident(a.value, one_pb) { break true } } else { false }
                                         },
                                         TransitionEffect.Update { args, .. } => {
-                                            for a in args { if flow_expr_references_ident(a.value, pb) { break true } } else { false }
+                                            for a in args { if flow_expr_references_ident(a.value, one_pb) { break true } } else { false }
+                                        },
+                                        TransitionEffect.Return { value } => {
+                                            if value is .Some(v) { flow_expr_references_ident(v, one_pb) } else { false }
                                         },
                                         _ => false,
                                     }
@@ -3253,7 +3412,7 @@ fn check_screenflow_soundness(
                                         sink.push(
                                             DiagnosticCode.UnhandledEvent,
                                             spans.get(tr.span),
-                                            "Bound payload `${pb}` on `${ev.name}(${pb})` in `${sf.name}.${st.name}` is dropped without forwarding; pass `${pb}` or bind `(_)` explicitly.",
+                                            "Bound payload `${one_pb}` on `${ev.name}(${pb})` in `${sf.name}.${st.name}` is dropped without forwarding; pass `${one_pb}` or bind `_` explicitly.",
                                         )
                                     }
                                 }
@@ -3291,7 +3450,21 @@ fn check_screenflow_soundness(
             let tr_vars = flow_vars.clone()
             if tr.payload_binding is .Some(pb) {
                 if event_payload_types.lookup(tr.trigger_event) is .Some(pt) {
-                    tr_vars.insert(pb.clone(), pt.clone())
+                    let pb_parts = std.text.split(pb, ",")
+                    let pt_parts = std.text.split(pt, ",")
+                    if pb_parts.len() > 1u64 && pb_parts.len() == pt_parts.len() {
+                        let pi: u64 = 0u64
+                        while pi < pb_parts.len() {
+                            let one_b = pb_parts[pi].trim()
+                            let one_t = pt_parts[pi].trim()
+                            if !one_b.is_empty() && one_b != "_" {
+                                tr_vars.insert(one_b, one_t)
+                            }
+                            pi = pi + 1u64
+                        }
+                    } else {
+                        tr_vars.insert(pb.clone(), pt.clone())
+                    }
                 }
             }
             match tr.effect {
@@ -3883,6 +4056,11 @@ fn hash_value_expr(val: ViewValueExpr, mut b: DigestBuilder) {
             }
             if gesture_closure is .Some(gc) { hash_gesture_stmts(gc.stmts, mut b) }
         },
+        ViewValueExpr.Closure { closure, .. } => {
+            b.push_u64(18u64)
+            for vp in closure.params { b.push_str(vp) }
+            for vb in closure.body { hash_value_expr(vb, mut b) }
+        },
         ViewValueExpr.ArrayLit { elements, .. } => {
             b.push_u64(15u64)
             b.push_u64(elements.len())
@@ -3911,6 +4089,11 @@ fn hash_gesture_stmts(stmts: [GestureStmt], mut b: DigestBuilder) {
             GestureStmt.InvokeAction { name, args, .. } => { b.push_u64(2u64); b.push_str(name); hash_call_args(args, mut b) },
             GestureStmt.If { condition, then_stmts, else_stmts, .. } => {
                 b.push_u64(3u64); hash_value_expr(condition, mut b); hash_gesture_stmts(then_stmts, mut b); hash_gesture_stmts(else_stmts, mut b)
+            },
+            GestureStmt.WithAnimation { animation, body, .. } => {
+                b.push_u64(5u64)
+                for a in animation { hash_value_expr(a, mut b) }
+                hash_gesture_stmts(body, mut b)
             },
             GestureStmt.RawVisual { swift, .. } => { b.push_u64(4u64); b.push_str(swift) },
         }
@@ -4001,6 +4184,7 @@ fn hash_call_outcome(target: CallOutcomeTarget, mut b: DigestBuilder) {
     match target {
         CallOutcomeTarget.Stay => b.push_u64(1u64),
         CallOutcomeTarget.Become { target_state } => { b.push_u64(2u64); b.push_str(target_state) },
+        CallOutcomeTarget.Push { child_flow, args } => { b.push_u64(9u64); b.push_str(child_flow); hash_call_args(args, mut b) },
         CallOutcomeTarget.Return { value } => {
             b.push_u64(3u64)
             if value is .Some(v) { hash_value_expr(v, mut b) }
@@ -4020,6 +4204,15 @@ fn hash_call_outcome(target: CallOutcomeTarget, mut b: DigestBuilder) {
             b.push_str(child_flow)
             hash_call_args(args, mut b)
             hash_return_arms(return_arms, mut b)
+        },
+        CallOutcomeTarget.Call { store_name, operation_name, args, ok_target, err_arms, has_wildcard_err } => {
+            b.push_u64(10u64)
+            b.push_str(store_name)
+            b.push_str(operation_name)
+            hash_call_args(args, mut b)
+            for ok_t in ok_target { hash_call_outcome(ok_t, mut b) }
+            for arm in err_arms { b.push_str(arm.case_name); hash_call_outcome(arm.target, mut b) }
+            if has_wildcard_err { b.push_u64(1u64) } else { b.push_u64(0u64) }
         },
     }
 }

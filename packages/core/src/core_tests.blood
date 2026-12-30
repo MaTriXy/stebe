@@ -860,8 +860,92 @@ test "seals raw closure escape, onChanged actions, bad tokens, brand contrast pa
     ], "\n")
     let out_tabs_ok = compile_program([SourceFileInput { path: "TabSlice.stebe", source: swiftui_tab_src.clone() }])
     assert !out_tabs_ok.diagnostics.has_errors()
+    let map_txt = format_program_map(out_tabs_ok.program)
+    assert map_txt.contains("tabs:")
+    assert map_txt.contains("tab shortlistTab -> ShortlistFlow")
     let out_tabs_bad = compile_program([SourceFileInput { path: "TabSlice.stebe", source: swiftui_tab_src.replace("select recipesTab;", "select missingTab;") }])
     assert out_tabs_bad.diagnostics.contains_code(DiagnosticCode.UnknownStateTarget)
+}
+
+test "if let pile.first, withAnimation in onEnded, refreshable, combined transitions, sorted(by:), ForEach($items), ambient bans, and multi-arg events" {
+    let good = std.text.join([
+        "module ParitySlice;",
+        "export designsystem PDesign {",
+        "    surface canvas #FFFFFF #000000;",
+        "    color ink #111111 #FFFFFF;",
+        "    space gutter 16;",
+        "    motion snappy spring(0.28, 0.85) reduced fade(0.15);",
+        "}",
+        "export copydeck PCopy {",
+        "    title = \"Pile\";",
+        "    add = \"Add\";",
+        "    empty = \"Done\";",
+        "}",
+        "export struct CardView: View {",
+        "    let pile: [String]",
+        "    @Binding var editable: [String]",
+        "    @State private var dragX: Double = 0.0",
+        "    emits { Refresh; Add(String, String); }",
+        "    var body: some View {",
+        "        VStack(spacing: space.gutter) {",
+        "            if let top = pile.first {",
+        "                Text(top)",
+        "                    .foregroundStyle(color.ink)",
+        "                    .transition(.move(edge: .trailing).combined(with: .opacity))",
+        "                    .gesture(DragGesture().onEnded { v in",
+        "                        withAnimation(motion.snappy) { dragX = 0.0 }",
+        "                    })",
+        "            } else {",
+        "                Text(PCopy.empty).foregroundStyle(color.ink)",
+        "            }",
+        "            ForEach(pile.sorted(by: { $$0 < $$1 }), id: \\.hashValue) { item in",
+        "                Button(PCopy.add, action: emit Add(item, item))",
+        "            }",
+        "            ForEach($$editable, id: \\.hashValue) { $$row in",
+        "                TextField(PCopy.title, text: $$row, purpose: .shortTitle)",
+        "            }",
+        "            ForEach(Array(pile.enumerated()), id: \\.offset) { idx, item in",
+        "                Text(item)",
+        "            }",
+        "        }",
+        "        .refreshable { emit Refresh }",
+        "    }",
+        "}",
+        "export datastore PStore {",
+        "    query currentWeekId: String;",
+        "    command addItem(itemId: String, weekId: String);",
+        "    command reload();",
+        "}",
+        "export screenflow PFlow() needs { PStore } {",
+        "    local editable: [String];",
+        "    initial state ready;",
+        "    at ready {",
+        "        show CardView(pile: [], editable: $$editable) {",
+        "            Refresh -> call PStore.reload() { Ok -> stay; };",
+        "            Add(itemId, weekId) -> call PStore.addItem(itemId: itemId, weekId: weekId) { Ok -> stay; };",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out_good = compile_program([SourceFileInput { path: "ParitySlice.stebe", source: good.clone() }])
+    assert !out_good.diagnostics.has_errors()
+
+    // Dropping one of two event args must still be rejected
+    let out_drop = compile_program([SourceFileInput {
+        path: "ParitySlice.stebe",
+        source: good.replace("call PStore.addItem(itemId: itemId, weekId: weekId)", "call PStore.addItem(itemId: itemId, weekId: PStore.currentWeekId)"),
+    }])
+    assert out_drop.diagnostics.contains_code(DiagnosticCode.UnhandledEvent)
+
+    // Ambient outside-state reads inside .filter or direct View expressions must be rejected
+    let bad_ud = good.replace("pile.sorted(by: { $$0 < $$1 })", "pile.filter { UserDefaults.standard.bool(forKey: $$0) }")
+    let out_ud = compile_program([SourceFileInput { path: "ParitySlice.stebe", source: bad_ud }])
+    assert out_ud.diagnostics.contains_code(DiagnosticCode.ViewSideEffectForbidden)
+
+    let bad_date = good.replace("Text(top)", "Text(Date.now.description)")
+    let out_date = compile_program([SourceFileInput { path: "ParitySlice.stebe", source: bad_date }])
+    assert out_date.diagnostics.contains_code(DiagnosticCode.ViewSideEffectForbidden)
 }
 
 /// Benchmark pure compilation of the canonical FieldTasks module.

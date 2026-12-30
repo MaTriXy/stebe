@@ -60,7 +60,7 @@ fn apply_outcome_to_state(
             let next_draft = if commits_draft { false } else { s.draft_alive }
             CompiledFlowState { phase_idx: s.phase_idx, draft_alive: next_draft, did_return: true, modal_depth: 0u8 }
         },
-        stebe.core.CallOutcomeTarget.Present { .. } => s,
+        stebe.core.CallOutcomeTarget.Present { .. } | stebe.core.CallOutcomeTarget.Push { .. } | stebe.core.CallOutcomeTarget.Call { .. } => s,
         stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => {
             if next_state is .Some(ns) {
                 let next_p = state_idx.lookup(ns) ?? s.phase_idx
@@ -678,4 +678,37 @@ test "ordinary tab screenflow with store actions and offline Dismiss passes ATL 
     let (v_bad, s_bad) = verify_program(c_bad.program)
     assert s_bad.contains_code(stebe.core.DiagnosticCode.DeadlockState)
     for v in move v_bad { v.release() }
+}
+
+test "pushed read-only screenflow uses native iOS back button unless back button is hidden" {
+    let base = std.text.join([
+        "module PushedReadOnly;",
+        "export copydeck C { title = \"List\"; open = \"Open\"; detail = \"Read Only\"; }",
+        "export struct ListView: View {",
+        "    emits { Open; }",
+        "    var body: some View { Button(C.open, action: emit Open) }",
+        "}",
+        "export struct DetailView: View {",
+        "    var body: some View { Text(C.detail) }",
+        "}",
+        "export screenflow DetailFlow() {",
+        "    initial state viewing;",
+        "    at viewing { show DetailView() {} }",
+        "}",
+        "export screenflow ListFlow() {",
+        "    initial state ready;",
+        "    at ready { show ListView() { Open -> push DetailFlow(); } }",
+        "}",
+        "",
+    ], "\n")
+    let c_ok = stebe.core.compile_program([stebe.core.SourceFileInput { path: "PushedReadOnly.stebe", source: base.clone() }])
+    let (v_ok, s_ok) = verify_program(c_ok.program)
+    assert !s_ok.contains_code(stebe.core.DiagnosticCode.DeadlockState)
+    for v in move v_ok { v.release() }
+
+    let hidden = base.replace("Text(C.detail)", "Text(C.detail).navigationBarBackButtonHidden(true)")
+    let c_hid = stebe.core.compile_program([stebe.core.SourceFileInput { path: "PushedReadOnly.stebe", source: hidden }])
+    let (v_hid, s_hid) = verify_program(c_hid.program)
+    assert s_hid.contains_code(stebe.core.DiagnosticCode.DeadlockState)
+    for v in move v_hid { v.release() }
 }
