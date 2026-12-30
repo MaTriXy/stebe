@@ -205,6 +205,7 @@ public struct ScreenRenderJob {
     public let nativeOnly: Bool
     public let expectedTextCount: UInt32
     public let expectedSheetDepth: Int
+    public let expectsModalPresentation: Bool
     public let viewBuilder: @MainActor () -> AnyView
     public let afterMountHook: (@MainActor (UIWindow) -> Void)?
 
@@ -220,6 +221,7 @@ public struct ScreenRenderJob {
         nativeOnly: Bool = false,
         expectedTextCount: UInt32 = 0,
         expectedSheetDepth: Int = 0,
+        expectsModalPresentation: Bool = false,
         viewBuilder: @escaping @MainActor () -> AnyView,
         afterMountHook: (@MainActor (UIWindow) -> Void)? = nil
     ) {
@@ -234,6 +236,7 @@ public struct ScreenRenderJob {
         self.nativeOnly = nativeOnly
         self.expectedTextCount = expectedTextCount
         self.expectedSheetDepth = expectedSheetDepth
+        self.expectsModalPresentation = expectsModalPresentation
         self.viewBuilder = viewBuilder
         self.afterMountHook = afterMountHook
     }

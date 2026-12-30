@@ -177,7 +177,7 @@ fn try_daemon_render(
     app_env: str,
     dev_env: str,
     dt_env: str,
-) -> bool needs { std.sys.Fs, std.sys.Net } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     let text_opt: Option<str> = try std.sys.Fs.read_text(endpoint_path)
     let text = match text_opt {
         .Some(t) => t,
@@ -221,15 +221,30 @@ fn try_daemon_render(
     }
     if sent.is_none() { return false }
 
+    let nonblock_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nonblock_ok { return false }
+
     let rx = std.bytes.Bytes.new()
-    let loops: u64 = 0u64
-    while loops < 64u64 {
-        let n_opt: Option<u64> = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
-        let n = n_opt ?? 0u64
-        if n == 0u64 { break }
+    let deadline_ns = std.sys.Clock.now() + 30000000000u64
+    while std.sys.Clock.now() < deadline_ns {
+        let step: i64 = try {
+            std.sys.Net.recv_upto(fd, mut rx, 4096u64)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => -2i64,
+            std.sys.IoError { .. } => -1i64,
+        }
+        if step == -2i64 {
+            std.sys.Clock.sleep(std.time.millis(10i64))
+            continue
+        }
+        if step <= 0i64 { break }
         let cur = rx.to_str() ?? ""
         if cur.contains("\n") { break }
-        loops = loops + 1u64
     }
     let resp_str = (rx.to_str() ?? "").trim().clone()
     if resp_str.is_empty() { return false }
@@ -424,9 +439,9 @@ pub fn run_catalyst_storyboard(
     let host_hash_inputs = app_inputs.clone()
     host_hash_inputs.push(info_plist.clone())
 
-    let dylib_hash = hash_file_list("storyboard-dylib-v6:${sdk_ver}:", [dylib_src.clone()])?
-    let core_hash = hash_file_list("storyboard-core-v6:${sdk_ver}:", exp_files)?
-    let host_hash = hash_file_list("storyboard-host-v6:${sdk_ver}:${dylib_hash}:${core_hash}:", host_hash_inputs)?
+    let dylib_hash = hash_file_list("storyboard-dylib-v7:${sdk_ver}:", [dylib_src.clone()])?
+    let core_hash = hash_file_list("storyboard-core-v7:${sdk_ver}:", exp_files)?
+    let host_hash = hash_file_list("storyboard-host-v7:${sdk_ver}:${dylib_hash}:${core_hash}:", host_hash_inputs)?
 
     let dylib_path = std.path.join(dylib_cache, "DynamicTypeAndCoreText-${dylib_hash}.dylib")
     let core_dir = std.path.join(core_cache, core_hash)
@@ -567,8 +582,8 @@ pub fn run_catalyst_storyboard(
         return copy_dir_contents(cached_renders, renders_dir)?
     }
 
-    // 5. Try warm resident Catalyst daemon first (avoids ~0.7s Catalyst boot on Tier 0 & incremental edits!)
-    let use_daemon = req.use_daemon && (std.sys.Env.var("STEBE_NO_DAEMON") ?? "0") != "1"
+    // 5. Warm resident Catalyst daemon (opt-in via STEBE_USE_DAEMON=1 while one-shot remains the alert-verified default)
+    let use_daemon = req.use_daemon && (std.sys.Env.var("STEBE_USE_DAEMON") ?? "0") == "1"
     let copy_opt: Option<str> = if has_copy_cat { .Some(copy_cat_path.clone()) } else { .None }
     let token_opt: Option<str> = if has_token_cat { .Some(token_cat_path.clone()) } else { .None }
     let rendered_via_daemon = false

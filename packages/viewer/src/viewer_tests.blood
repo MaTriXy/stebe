@@ -634,19 +634,33 @@ test "diff_changes reports incremental per-screen hash deltas and structural rel
     assert rebuild.changed_screens.is_empty()
 }
 
-test "server serves immutable hashed assets and /api/changes reports per-screen diffs" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, SpatialCanvasServer(ServeConfig { project_dir: "/project", canvas_dir: "/canvas", artifacts_dir: "/artifacts", before_dir: "", app_name: "", before_name: "" }) } {
+test "server verifies hashed immutable assets and /api/changes tracks primary and extra apps" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, SpatialCanvasServer(ServeConfig {
+        project_dir: "/project",
+        canvas_dir: "/canvas",
+        artifacts_dir: "/artifacts",
+        before_dir: "",
+        app_name: "",
+        before_name: "",
+        extra_apps: [ExtraAppConfig { id: "reminders", name: "Reminders", dir: "/reminders" }],
+    }) } {
         std.sys.Fs.make_dir_all("/artifacts/renders")?
+        std.sys.Fs.make_dir_all("/reminders")?
         std.sys.write_text("/artifacts/renders/one.reference.png", "png-bytes")?
-        let hashed = http.call(http.Method.Get, "/artifacts/renders/one.reference.png?h=a075f7c09ccb")
+        let real_hash = sha256_hex_bytes(std.bytes.of_str("png-bytes"))[0..12u64].clone()
+        let hashed = http.call(http.Method.Get, "/artifacts/renders/one.reference.png?h=${real_hash}")
         assert hashed.status == 200u16
         assert (hashed.header("Cache-Control") ?? "") == "public, max-age=31536000, immutable"
+        let bogus = http.call(http.Method.Get, "/artifacts/renders/one.reference.png?h=deadbeef0000")
+        assert bogus.status == 200u16
+        assert (bogus.header("Cache-Control") ?? "") == "no-store"
         let plain = http.call(http.Method.Get, "/artifacts/renders/one.reference.png")
         assert plain.status == 200u16
         assert (plain.header("Cache-Control") ?? "") == "no-store"
 
         let graph_v1 = r#"{"buildId":"b1","renderedFragments":[{"screenSiteId":"A","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h1"},{"screenSiteId":"B","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h2"}]}"#
         std.sys.write_text("/artifacts/canvas_graph.json", graph_v1)?
+        std.sys.write_text("/reminders/canvas_graph.json", graph_v1)?
         let first = http.call(http.Method.Get, "/api/changes?since=0")
         assert first.status == 200u16
         let first_text = response_body_text(first)
@@ -666,6 +680,14 @@ test "server serves immutable hashed assets and /api/changes reports per-screen 
         assert changed_text.contains("\"build_id\":\"b2\"")
         assert changed_text.contains("\"changed_screens\":[\"A\"]")
         assert changed_text.contains("\"full_reload\":false")
+
+        // Extra app (reminders) tracks its own revisions independently!
+        let rem_v1 = response_body_text(http.call(http.Method.Get, "/api/changes?app=reminders&since=0"))
+        assert rem_v1.contains("\"rev\":1")
+        std.sys.write_text("/reminders/canvas_graph.json", graph_v2)?
+        let rem_v2 = response_body_text(http.call(http.Method.Get, "/api/changes?app=reminders&since=1"))
+        assert rem_v2.contains("\"rev\":2")
+        assert rem_v2.contains("\"changed_screens\":[\"A\"]")
 
         let graph_v3 = r#"{"buildId":"b3","renderedFragments":[{"screenSiteId":"A","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h1-next"},{"screenSiteId":"B","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h2"},{"screenSiteId":"C","stateId":"ready","deviceProfileId":"p","appearance":"light","dynamicTypeSize":"default","scenarioId":"preview","contentHash":"h3"}]}"#
         std.sys.write_text("/artifacts/canvas_graph.json", graph_v3)?

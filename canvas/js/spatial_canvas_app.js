@@ -82,12 +82,20 @@ function watch() {
   })
 }
 
-async function syncRevision() {
+function activeAppId() {
+  return app?.value || 'current'
+}
+
+async function syncRevision(loadedBuildId) {
   try {
-    const response = await fetch(`./api/changes?since=${Number.MAX_SAFE_INTEGER}`, { cache: 'no-store' })
+    const id = encodeURIComponent(activeAppId())
+    const response = await fetch(`./api/changes?app=${id}&since=${Number.MAX_SAFE_INTEGER}`, { cache: 'no-store' })
     if (!response.ok) return
     const data = await response.json()
     if (typeof data.rev === 'number') changesRev = data.rev
+    if (loadedBuildId && data.build_id && data.build_id !== loadedBuildId) {
+      await reloadPreservingCamera()
+    }
   } catch {}
 }
 
@@ -118,7 +126,8 @@ async function pollChanges() {
   if (!(catalog?.live || model?.live)) return
   changesBusy = true
   try {
-    const response = await fetch(`./api/changes?since=${changesRev}`, { cache: 'no-store' })
+    const id = encodeURIComponent(activeAppId())
+    const response = await fetch(`./api/changes?app=${id}&since=${changesRev}`, { cache: 'no-store' })
     if (!response.ok) return
     const data = await response.json()
     if (typeof data.rev === 'number') changesRev = data.rev
@@ -189,7 +198,7 @@ async function load(params = new URLSearchParams(location.search), options = {})
       restore(params,model,state,focusInspection)
     }
     draw(options.camera)
-    await syncRevision()
+    await syncRevision(model?.graph?.buildId || '')
     startPolling()
   } catch (error) {
     if (!controller.signal.aborted) fail(error)

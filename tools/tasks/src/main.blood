@@ -112,6 +112,77 @@ fn run_swift_e2e(swift_dir: str, test_file: str, out_bin: str) -> bool needs { s
     run_step(out_bin, [])?
 }
 
+fn copy_flat_dir(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        if e.name.ends_with(".stebe") || e.name.ends_with(".swift") || e.name.ends_with(".proto") || e.name.ends_with(".textproto") {
+            let sp = std.path.join(src, e.name)
+            let dp = std.path.join(dst, e.name)
+            std.sys.Fs.write(dp, std.sys.Fs.read(sp)?)?
+        }
+    }
+}
+
+fn verify_incremental_soundness(
+    stebe_bin: str,
+    inc_src: str,
+    inc_out: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    copy_flat_dir("examples/syncups", inc_src)?
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app"])? { return false }
+
+    // 1. Alert captures must be distinct (catches silent missing-alert regressions).
+    let renders_dir = std.path.join(inc_out, "renders")
+    let a1 = std.sys.Fs.read(std.path.join(renders_dir, "SyncUpsDeleteAlertFlow.confirming__preview__iphone-17-pro__light__default__preview.reference.png"))?
+    let a2 = std.sys.Fs.read(std.path.join(renders_dir, "SyncUpsDeleteMeetingAlertFlow.confirming__preview__iphone-17-pro__light__default__preview.reference.png"))?
+    if a1.is_empty() || a2.is_empty() || a1 == a2 {
+        std.sys.Stdio.eprintln("error: alert captures are empty or identical (missing alert regression)")
+        return false
+    }
+
+    // 2. Edit copy -> --no-render -> build must still re-render the dirty screen (catches stale snapshot after --no-render).
+    let load_png = std.path.join(renders_dir, "SyncUpsRootFlow.loading__preview__iphone-17-pro__light__default__preview.reference.png")
+    let before_load = std.sys.Fs.read(load_png)?
+    let design_path = std.path.join(inc_src, "SyncUpsDesign.stebe")
+    let orig_design = std.sys.Fs.read_text(design_path)?
+    let edited_design = orig_design.replace("loadingLabel = \"Loading sync-ups\";", "loadingLabel = \"Fetching standups\";")
+    std.sys.write_text(design_path, edited_design)?
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app", "--no-render"])? { return false }
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app"])? { return false }
+    let after_load = std.sys.Fs.read(load_png)?
+    if before_load == after_load {
+        std.sys.Stdio.eprintln("error: incremental build skipped rendering after --no-render copy edit")
+        return false
+    }
+
+    // 3. Real swiftc failure + revert must restore clean emitted outputs (never falsely up-to-date over broken outputs).
+    let store_path = std.path.join(inc_src, "SyncUpsStore.swift")
+    let orig_store = std.sys.Fs.read_text(store_path)?
+    let broken_design = edited_design.replace("loadingLabel = \"Fetching standups\";", "loadingLabel = \"BROKEN_MARKER\";")
+    std.sys.write_text(design_path, broken_design)?
+    std.sys.write_text(store_path, "${orig_store}\nlet brokenSwiftCompileError: Int = \"not_an_int\"\n")?
+    let bad_cmd = std.sys.command(stebe_bin)
+    for a in ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app", "--no-render"] {
+        std.sys.arg(mut bad_cmd, a)
+    }
+    let bad_res = std.sys.Process.run_status(bad_cmd)?
+    if bad_res.status is .Code { code: 0 } {
+        std.sys.Stdio.eprintln("error: expected swiftc failure on broken store file")
+        return false
+    }
+    std.sys.write_text(design_path, edited_design)?
+    std.sys.write_text(store_path, orig_store)?
+    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app", "--no-render"])? { return false }
+    let cat_text = std.sys.Fs.read_text(std.path.join(inc_out, "copy_catalog.json"))?
+    if cat_text.contains("BROKEN_MARKER") {
+        std.sys.Stdio.eprintln("error: build after fail+revert left stale broken copy_catalog.json")
+        return false
+    }
+    std.sys.Stdio.write_out("PASS: incremental build soundness (alerts, --no-render, fail+revert) verified\n")?
+    true
+}
+
 fn run_verify() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let blood = blood_bin()?
     if !run_step(blood, ["check", "--all-errors"])? { return 1u8 }
@@ -169,7 +240,13 @@ fn run_verify() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
         return 1u8
     }
 
-    std.sys.Stdio.write_out("ok: all Stebe Blood tests, repo-check, full .app + storyboard builds, and Swift 6 E2E suites passed\n")?
+    let inc_src = std.r#test.TempDir.join(tmp, "inc_syncups_src")?
+    let inc_out = std.r#test.TempDir.join(tmp, "inc_syncups_out")?
+    if !verify_incremental_soundness(stebe_bin, inc_src, inc_out)? {
+        return 1u8
+    }
+
+    std.sys.Stdio.write_out("ok: all Stebe Blood tests, repo-check, full .app + storyboard builds, Swift 6 E2E, and incremental soundness checks passed\n")?
     0u8
 }
 

@@ -953,6 +953,7 @@ test "semantic digest tracks all semantic fields and dirty screen planner comput
         "module DirtyDemo;",
         "export designsystem DDesign {",
         "    color accent #0055CC #66AAFF;",
+        "    color accentAlt #0044AA #88CCFF;",
         "    space gutter 16;",
         "}",
         "export viewstyle AccentTitle {",
@@ -1042,12 +1043,61 @@ test "semantic digest tracks all semantic fields and dirty screen planner comput
     assert p_view.dirty_screen_sites.len() == 1u64
     assert p_view.dirty_screen_sites[0] == "HomeFlow.ready"
 
-    // 5. Editing a guarantee changes semantic_digest
+    // 5. Editing a viewstyle stays incremental and dirties ONLY DetailFlow.viewing
+    let c_vs = compile_program([SourceFileInput {
+        path: "DirtyDemo.stebe",
+        source: base.replace("color: accent;", "color: accentAlt;"),
+    }])
+    assert !c_vs.diagnostics.has_errors()
+    let p_vs = compute_dirty_screens(snap0, c_vs.program)
+    assert p_vs.edit_tier == EditTier.ViewBodyOnly
+    assert !p_vs.all_screens_dirty
+    assert p_vs.dirty_screen_sites.len() == 1u64
+    assert p_vs.dirty_screen_sites[0] == "DetailFlow.viewing"
+
+    // 6. Editing a guarantee (untracked leaf) changes semantic_digest and FAILS CLOSED (all_screens_dirty)
     let c_g = compile_program([SourceFileInput {
         path: "DirtyDemo.stebe",
         source: base.replace("offers HomeView.Open direct;", "offers HomeView.Open menu;"),
     }])
     assert c_g.program.semantic_digest.to_hex() != c0.program.semantic_digest.to_hex()
+    let p_g = compute_dirty_screens(snap0, c_g.program)
+    assert p_g.all_screens_dirty
+
+    // 7. dirtyDismiss + call Err -> present alert inherit host screen dirtiness via shared derive_alert_presenters
+    let alert_src = std.text.join([
+        "module AlertDirty;",
+        "export enum Choice { case keep; case drop; }",
+        "export copydeck AC { flag = \"Flag\"; keep = \"Keep\"; drop = \"Drop\"; err = \"Err\"; save = \"Save\"; }",
+        "export datastore AStore { command save(commit d: Draft<String>) fails { offline }; }",
+        "export struct EditView: View { emits { Save; Cancel; } var body: some View { VStack { Text(AC.flag) Button(AC.save, action: emit Save) Button(AC.drop, action: emit Cancel) } } }",
+        "export struct DiscardV: View { emits { Keep; Drop; } var body: some View { AlertDialog(title: AC.drop) { Button(AC.keep, role: .cancel, action: emit Keep) Button(AC.drop, role: .destructive, action: emit Drop) } } }",
+        "export struct ErrV: View { emits { Ok; } var body: some View { AlertDialog(title: AC.err) { Button(AC.keep, role: .cancel, action: emit Ok) } } }",
+        "export screenflow DiscardAlert() -> Choice { initial state ask; at ask { show DiscardV() { Keep -> return .keep; Drop -> return .drop; } } }",
+        "export screenflow SaveErrAlert() { initial state showErr; at showErr { show ErrV() { Ok -> return; } } }",
+        "export screenflow EditFlow() needs { AStore } {",
+        "    local d: Draft<String>;",
+        "    on dirtyDismiss confirm(DiscardAlert()) { .drop -> discard d, return; .keep -> stay; };",
+        "    initial state editing;",
+        "    at editing {",
+        "        show EditView() {",
+        "            Save -> call AStore.save(d: d) { Ok -> return; Err(.offline) -> present alert SaveErrAlert(); };",
+        "            Cancel -> discard d, return;",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let a0 = compile_program([SourceFileInput { path: "AlertDirty.stebe", source: alert_src.clone() }])
+    assert !a0.diagnostics.has_errors()
+    let asnap0 = compute_decl_digest_snapshot(a0.program)
+    let a1 = compile_program([SourceFileInput { path: "AlertDirty.stebe", source: alert_src.replace("flag = \"Flag\";", "flag = \"Flagged\";") }])
+    let aplan = compute_dirty_screens(asnap0, a1.program)
+    assert aplan.edit_tier == EditTier.DataCatalogOnly
+    assert !aplan.all_screens_dirty
+    assert aplan.dirty_screen_sites.contains("EditFlow.editing")
+    assert aplan.dirty_screen_sites.contains("DiscardAlert.ask")
+    assert aplan.dirty_screen_sites.contains("SaveErrAlert.showErr")
 }
 
 /// Benchmark pure compilation of the canonical FieldTasks module.

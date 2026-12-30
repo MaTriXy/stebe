@@ -6854,8 +6854,17 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     let flow_by_name = Map.new<str, stebe.core.ScreenflowDecl>()
     let pushed_flows = Set.new<str>()
     let tab_host_by_child = Map.new<str, (str, str)>()
+    // Consume single compiler-derived alert presenter graph (shared with dirty planner).
     let alert_presenters = Map.new<str, (str, str)>()
     let dirty_dismiss_alerts = Set.new<str>()
+    for ab in stebe.core.derive_alert_presenters(program) {
+        if ab.from_dirty_dismiss {
+            let _ = dirty_dismiss_alerts.insert(ab.alert_flow.clone())
+        }
+        if !alert_presenters.contains(ab.alert_flow) {
+            alert_presenters.insert(ab.alert_flow.clone(), (ab.presenter_flow.clone(), ab.presenter_state.clone()))
+        }
+    }
     let err_entered = Set.new<str>()
     let normal_entered = Set.new<str>()
     let all_copy_deck_names: Vec<str> = []
@@ -6870,26 +6879,12 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                     tab_host_by_child.insert(tb.child_flow.clone(), (sf.name.clone(), tb.name.clone()))
                 }
             }
-            if sf.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, .. }) {
-                let _ = dirty_dismiss_alerts.insert(alert_flow.clone())
-                let first_st = if !sf.states.is_empty() { sf.states[0].name.clone() } else { "idle" }
-                if !alert_presenters.contains(alert_flow) {
-                    alert_presenters.insert(alert_flow.clone(), (sf.name.clone(), first_st))
-                }
-            }
             for st in sf.states {
                 if st.is_initial { let _ = normal_entered.insert("${sf.name}.${st.name}") }
                 for tr in st.transitions {
                     match tr.effect {
                         stebe.core.TransitionEffect.Push { child_flow, .. } => {
                             let _ = pushed_flows.insert(child_flow.clone())
-                        },
-                        stebe.core.TransitionEffect.Present { style, child_flow, .. } => {
-                            if style == stebe.core.PresentationStyle.Alert || style == stebe.core.PresentationStyle.Dialog {
-                                if !alert_presenters.contains(child_flow) {
-                                    alert_presenters.insert(child_flow.clone(), (sf.name.clone(), st.name.clone()))
-                                }
-                            }
                         },
                         stebe.core.TransitionEffect.Become { target_state } => {
                             let _ = normal_entered.insert("${sf.name}.${target_state}")
@@ -6898,23 +6893,9 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                             if ok_target is stebe.core.CallOutcomeTarget.Become { target_state } {
                                 let _ = normal_entered.insert("${sf.name}.${target_state}")
                             }
-                            if ok_target is stebe.core.CallOutcomeTarget.Present { style, child_flow, .. } {
-                                if style == stebe.core.PresentationStyle.Alert || style == stebe.core.PresentationStyle.Dialog {
-                                    if !alert_presenters.contains(child_flow) {
-                                        alert_presenters.insert(child_flow.clone(), (sf.name.clone(), st.name.clone()))
-                                    }
-                                }
-                            }
                             for arm in err_arms {
                                 if arm.target is stebe.core.CallOutcomeTarget.Become { target_state } {
                                     let _ = err_entered.insert("${sf.name}.${target_state}")
-                                }
-                                if arm.target is stebe.core.CallOutcomeTarget.Present { style, child_flow, .. } {
-                                    if style == stebe.core.PresentationStyle.Alert || style == stebe.core.PresentationStyle.Dialog {
-                                        if !alert_presenters.contains(child_flow) {
-                                            alert_presenters.insert(child_flow.clone(), (sf.name.clone(), st.name.clone()))
-                                        }
-                                    }
                                 }
                             }
                         },
@@ -7098,6 +7079,9 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                 out.push_str(",\n")
                 out.push_str("                    captureReferencePng: true,\n")
                 out.push_str("                    nativeOnly: true,\n")
+                if is_alert_child {
+                    out.push_str("                    expectsModalPresentation: true,\n")
+                }
                 out.push_str("                    viewBuilder: {\n")
                 out.push_str("                        AnyView(\n")
                 if alert_presenters.lookup(sf.name) is .Some(pres_pair) {

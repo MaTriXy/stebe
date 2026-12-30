@@ -152,7 +152,7 @@ priv fn compute_structural_digest(program: Program) -> str {
                 b.push_str(c.ink_light); b.push_str(c.ink_dark); b.push_str(c.label)
             }
         }
-        for vs in m.view_styles { b.push_str(hash_viewstyle_decl(vs)) }
+        for vs in m.view_styles { b.push_str(vs.name) }
         for cd in m.copy_decks {
             b.push_str(cd.name)
             for e in cd.entries {
@@ -473,6 +473,85 @@ priv fn map_changed_keys(prev: Map<str, str>, cur: Map<str, str>) -> Vec<str> {
     changed
 }
 
+/// Compiler-derived alert/dialog presenter relationship (single source of truth for storyboard + dirty planner).
+pub struct AlertPresenterBinding {
+    pub alert_flow: str
+    pub presenter_flow: str
+    pub presenter_state: str
+    pub from_dirty_dismiss: bool
+}
+
+priv fn collect_outcome_alert_presenters(
+    target: CallOutcomeTarget,
+    presenter_flow: str,
+    presenter_state: str,
+    mut out: Vec<AlertPresenterBinding>,
+) {
+    match target {
+        CallOutcomeTarget.Present { style, child_flow, .. } => {
+            if style == PresentationStyle.Alert || style == PresentationStyle.Dialog {
+                out.push(AlertPresenterBinding {
+                    alert_flow: child_flow.clone(),
+                    presenter_flow: presenter_flow.clone(),
+                    presenter_state: presenter_state.clone(),
+                    from_dirty_dismiss: false,
+                })
+            }
+        },
+        CallOutcomeTarget.Call { ok_target, err_arms, .. } => {
+            for ok in ok_target {
+                collect_outcome_alert_presenters(ok, presenter_flow, presenter_state, mut out)
+            }
+            for arm in err_arms {
+                collect_outcome_alert_presenters(arm.target, presenter_flow, presenter_state, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Derive all alert/dialog presenter bindings across direct `present`, `dirtyDismiss`, and `call` outcome arms.
+pub fn derive_alert_presenters(program: Program) -> Vec<AlertPresenterBinding> {
+    let out: Vec<AlertPresenterBinding> = []
+    for m in program.modules {
+        for sf in m.screenflows {
+            if sf.dirty_dismiss is .Some(DirtyDismissPolicy.Confirm { alert_flow, .. }) {
+                let first_st = if !sf.states.is_empty() { sf.states[0].name.clone() } else { "idle" }
+                out.push(AlertPresenterBinding {
+                    alert_flow: alert_flow.clone(),
+                    presenter_flow: sf.name.clone(),
+                    presenter_state: first_st,
+                    from_dirty_dismiss: true,
+                })
+            }
+            for st in sf.states {
+                for tr in st.transitions {
+                    match tr.effect {
+                        TransitionEffect.Present { style, child_flow, .. } => {
+                            if style == PresentationStyle.Alert || style == PresentationStyle.Dialog {
+                                out.push(AlertPresenterBinding {
+                                    alert_flow: child_flow.clone(),
+                                    presenter_flow: sf.name.clone(),
+                                    presenter_state: st.name.clone(),
+                                    from_dirty_dismiss: false,
+                                })
+                            }
+                        },
+                        TransitionEffect.Call { ok_target, err_arms, .. } => {
+                            collect_outcome_alert_presenters(ok_target, sf.name, st.name, mut out)
+                            for arm in err_arms {
+                                collect_outcome_alert_presenters(arm.target, sf.name, st.name, mut out)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Compute the exact sound minimal dirty-screen plan between a persisted previous snapshot and `cur_program`.
 pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> DirtyScreenPlan {
     let cur = compute_decl_digest_snapshot(cur_program)
@@ -499,10 +578,15 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
         && prev.structural_digest == cur.structural_digest
         && prev.screen_sites == cur.screen_sites
         && changed_view_ifaces.is_empty()
-        && changed_styles.is_empty()
         && changed_flow_states.is_empty()
 
-    if !structural_same {
+    // Fail closed if full_semantic_digest changed for any untracked reason (e.g. proto, sampledata, world, guarantee).
+    let any_tracked_leaf_change = !changed_copy.is_empty()
+        || !changed_tokens.is_empty()
+        || !changed_styles.is_empty()
+        || !changed_view_bodies.is_empty()
+
+    if !structural_same || !any_tracked_leaf_change {
         return DirtyScreenPlan {
             edit_tier: EditTier.Structural,
             all_screens_dirty: true,
@@ -514,7 +598,7 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
         }
     }
 
-    let edit_tier = if changed_view_bodies.is_empty() {
+    let edit_tier = if changed_view_bodies.is_empty() && changed_styles.is_empty() {
         EditTier.DataCatalogOnly
     } else {
         EditTier.ViewBodyOnly
@@ -552,6 +636,7 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
     let dirty_token_set = Set.new<str>()
     for tk in changed_tokens { let _ = dirty_token_set.insert(tk.clone()) }
     let dirty_style_set = Set.new<str>()
+    for cs in changed_styles { let _ = dirty_style_set.insert(cs.clone()) }
     for entry in style_tokens.entries() {
         let (sname, toks) = entry
         for tk in toks {
@@ -625,8 +710,6 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
         }
     }
 
-    // Any alert/sheet presented over a dirty host screen also shows that host behind it; mark presented alerts whose host is dirty too.
-    let alert_presenters = Map.new<str, Vec<str>>()
     for m in cur_program.modules {
         for sf in m.screenflows {
             for st in sf.states {
@@ -645,28 +728,30 @@ pub fn compute_dirty_screens(prev: DeclDigestSnapshot, cur_program: Program) -> 
                 if site_dirty && st.rendered_view.is_some() {
                     let _ = dirty_sites_set.insert(site.clone())
                 }
-                for tr in st.transitions {
-                    if tr.effect is TransitionEffect.Present { child_flow, .. } {
-                        let list = alert_presenters.lookup(child_flow) ?? []
-                        list.push(site.clone())
-                        alert_presenters.insert(child_flow.clone(), list)
-                    }
-                }
             }
         }
     }
-    // If a presenter screen is dirty, mark alert flows presented on top of it as dirty too
-    for m in cur_program.modules {
-        for sf in m.screenflows {
-            if alert_presenters.lookup(sf.name) is .Some(presenters) {
-                for ps in presenters {
-                    if dirty_sites_set.contains(ps) {
-                        for st in sf.states {
-                            if st.rendered_view.is_some() {
-                                let _ = dirty_sites_set.insert("${sf.name}.${st.name}")
+
+    // Use the single shared compiler alert-presenter graph (direct present + dirtyDismiss + call Ok/Err arms).
+    // Propagate to a fixpoint so nested alert/host dependencies are always covered.
+    let alert_bindings = derive_alert_presenters(cur_program)
+    let alert_prop = true
+    while alert_prop {
+        alert_prop = false
+        for ab in alert_bindings {
+            let presenter_site = "${ab.presenter_flow}.${ab.presenter_state}"
+            if dirty_sites_set.contains(presenter_site) {
+                for m in cur_program.modules {
+                    for sf in m.screenflows {
+                        if sf.name == ab.alert_flow {
+                            for st in sf.states {
+                                if st.rendered_view.is_some() {
+                                    if dirty_sites_set.insert("${sf.name}.${st.name}") {
+                                        alert_prop = true
+                                    }
+                                }
                             }
                         }
-                        break
                     }
                 }
             }

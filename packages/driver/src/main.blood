@@ -182,15 +182,17 @@ fn sync_emitted_swift_dir(
     out_paths
 }
 
-fn check_cache_dir_for(dir: str) -> str needs { std.sys.Env } {
+fn check_cache_dir_for(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let h = std.hash.Blake3.derive_key("stebe.check.dir.v1")
-    h.update(dir)
-    let key = blake3_hex_prefix(mut h, 16u64)
-    std.path.join(std.path.join(tmp_root, "stebe-check-cache-v1"), key)
+    let resolved: Option<str> = try std.sys.Fs.resolve(dir)
+    let canonical = resolved ?? dir.clone()
+    let h = std.hash.Blake3.derive_key("stebe.check.dir.v2")
+    h.update(canonical)
+    let key = blake3_hex_prefix(mut h, 24u64)
+    std.path.join(std.path.join(tmp_root, "stebe-check-cache-v2"), key)
 }
 
-priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let sources = load_stebe_sources(dir)?
     if sources.is_empty() {
         std.sys.Stdio.eprintln("error: no .stebe files found in ${dir}")
@@ -240,6 +242,10 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
             }
             let check_key = blake3_hex_prefix(mut ck, 24u64)
             let cache_root = check_cache_dir_for(dir)
+            std.sys.Fs.make_dir_all(cache_root)?
+            let lock_path = std.path.join(cache_root, ".lock")
+            let check_lock = std.sys.Fs.lock_path_within(lock_path, std.time.seconds(30i64), std.sys.Fs.Lock.Kind.Exclusive)?
+            defer std.sys.Fs.Lock.release(move check_lock)
             let ok_key_path = std.path.join(cache_root, "last_ok_key")
             let prev_ok: Option<str> = try std.sys.Fs.read_text(ok_key_path)
             if prev_ok != .Some(check_key.clone()) {
@@ -262,8 +268,7 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
                         "iOS 27 Simulator Swift typecheck failed:\n${mapped_err.trim()}",
                     )
                 } else {
-                    std.sys.Fs.make_dir_all(cache_root)?
-                    let _ = stebe.swift.write_if_changed_text(ok_key_path, check_key)?
+                    std.sys.Fs.write_atomic(ok_key_path, std.bytes.of_str(check_key))?
                 }
             }
         }
@@ -512,6 +517,47 @@ fn strip_data_defaults_for_storyboard(swift_src: str) -> str {
     std.text.join(out, "\n")
 }
 
+@derive(std.Json)
+priv struct BuildOutputsState {
+    schema_version: u64
+    emitted_key: str
+    typecheck_code_key: str
+    app_key: str
+    render_key: str
+    render_env_key: str
+    render_host_swift_key: str
+    render_decl_snapshot: Option<stebe.core.DeclDigestSnapshot>
+}
+
+fn empty_build_outputs_state() -> BuildOutputsState {
+    BuildOutputsState {
+        schema_version: 1u64,
+        emitted_key: "",
+        typecheck_code_key: "",
+        app_key: "",
+        render_key: "",
+        render_env_key: "",
+        render_host_swift_key: "",
+        render_decl_snapshot: .None,
+    }
+}
+
+fn load_build_outputs_state(path: str) -> BuildOutputsState needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    if raw_opt is .Some(raw) {
+        let dec: Option<BuildOutputsState> = try std.json.decode<BuildOutputsState>(raw)
+        if dec is .Some(st) && st.schema_version == 1u64 {
+            return st
+        }
+    }
+    empty_build_outputs_state()
+}
+
+fn save_build_outputs_state(path: str, state: BuildOutputsState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = "${std.json.encode(state)}\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))?
+}
+
 priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool, do_render: bool, allow_layout_errors: bool, emit_contact_sheet: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let sources = load_stebe_sources(dir)?
     let out = compile_dir_with_contracts(dir, sources)?
@@ -555,25 +601,34 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
 
     let digest_hex = out.program.semantic_digest.to_hex()
     let short_digest = if digest_hex.len() >= 12u64 { digest_hex[0..12u64].clone() } else { digest_hex.clone() }
-    let full_h = std.hash.Blake3.derive_key("stebe.build.full.v2")
-    full_h.update(digest_hex)
-    full_h.update(if do_typecheck_only { ":tc1" } else { ":tc0" })
-    full_h.update(if effective_app { ":app1" } else { ":app0" })
-    full_h.update(if effective_render { ":ren1" } else { ":ren0" })
-    full_h.update(if emit_contact_sheet { ":cs1" } else { ":cs0" })
-    let code_h = std.hash.Blake3.derive_key("stebe.build.code.v2")
+
+    let dev_env = std.sys.Env.var("STEBE_STORYBOARD_DEVICE") ?? ""
+    let app_env = std.sys.Env.var("STEBE_STORYBOARD_APPEARANCES") ?? ""
+    let dt_env = std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
+    let env_h = std.hash.Blake3.derive_key("stebe.build.renderenv.v1")
+    env_h.update(dev_env)
+    env_h.update("\0")
+    env_h.update(app_env)
+    env_h.update("\0")
+    env_h.update(dt_env)
+    env_h.update(if emit_contact_sheet { "\0cs1" } else { "\0cs0" })
+    let cur_render_env_key = blake3_hex_prefix(mut env_h, 24u64)
+
+    let emit_h = std.hash.Blake3.derive_key("stebe.build.emitted.v1")
+    emit_h.update(digest_hex)
+    let code_h = std.hash.Blake3.derive_key("stebe.build.code.v3")
     let host_h = std.hash.Blake3.derive_key("stebe.build.hostswift.v1")
     for f in emitted.files {
         let stripped = strip_data_defaults_for_storyboard(f.contents)
         code_h.update(f.file_name)
         code_h.update(stripped)
-        full_h.update(f.file_name)
-        full_h.update(f.contents)
+        emit_h.update(f.file_name)
+        emit_h.update(f.contents)
     }
     code_h.update(emitted.storyboard_host_swift)
-    full_h.update(emitted.storyboard_host_swift)
-    full_h.update(emitted.copy_catalog_json)
-    full_h.update(emitted.design_tokens_json)
+    emit_h.update(emitted.storyboard_host_swift)
+    emit_h.update(emitted.copy_catalog_json)
+    emit_h.update(emitted.design_tokens_json)
     let host_swift_bodies: Vec<(str, str)> = []
     for sname in host_swift_names {
         let body = std.sys.Fs.read_text(std.path.join(dir, sname))?
@@ -581,30 +636,38 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         code_h.update(body)
         host_h.update(sname)
         host_h.update(body)
-        full_h.update(sname)
-        full_h.update(body)
+        emit_h.update(sname)
+        emit_h.update(body)
         host_swift_bodies.push((sname.clone(), body))
     }
-    let full_build_key = blake3_hex_prefix(mut full_h, 24u64)
-    let code_only_key = blake3_hex_prefix(mut code_h, 24u64)
-    let host_swift_key = blake3_hex_prefix(mut host_h, 24u64)
-    let build_key_path = std.path.join(out_dir, ".stebe_build_key")
-    let code_key_path = std.path.join(out_dir, ".stebe_code_key")
-    let host_key_path = std.path.join(out_dir, ".stebe_host_swift_key")
-    let snap_path = std.path.join(out_dir, ".stebe_decl_snapshot.json")
-    let prev_full_key: Option<str> = try std.sys.Fs.read_text(build_key_path)
-    let prev_code_key: Option<str> = try std.sys.Fs.read_text(code_key_path)
-    let prev_host_key: Option<str> = try std.sys.Fs.read_text(host_key_path)
+    let cur_emitted_key = blake3_hex_prefix(mut emit_h, 24u64)
+    let cur_code_key = blake3_hex_prefix(mut code_h, 24u64)
+    let cur_host_swift_key = blake3_hex_prefix(mut host_h, 24u64)
+
+    let state_path = std.path.join(out_dir, ".stebe_outputs_state.json")
+    let state = load_build_outputs_state(state_path)
     let app_bundle_path = std.path.join(out_dir, "${app_name}.app")
-    let cached_artifacts_ready = file_exists_bool(std.path.join(out_dir, "canvas_graph.json"))
-        && (!effective_app || file_exists_bool(std.path.join(app_bundle_path, app_name)))
-        && (!effective_render || emitted.storyboard_host_swift.is_empty()
-            || (file_exists_bool(std.path.join(std.path.join(out_dir, "renders"), "render_manifest.json"))
-                && file_exists_bool(std.path.join(out_dir, "layout_audit.json"))
-                && (!emit_contact_sheet || file_exists_bool(std.path.join(out_dir, "layout.png")))))
-    if cached_artifacts_ready && prev_full_key == .Some(full_build_key.clone()) {
-        if effective_render && !allow_layout_errors && file_exists_bool(std.path.join(out_dir, "layout_audit.json")) {
-            let audit_raw = std.sys.Fs.read_text(std.path.join(out_dir, "layout_audit.json"))?
+    let manifest_path = std.path.join(std.path.join(out_dir, "renders"), "render_manifest.json")
+    let audit_path = std.path.join(out_dir, "layout_audit.json")
+
+    let emitted_up_to_date = state.emitted_key == cur_emitted_key
+        && file_exists_bool(std.path.join(out_dir, "canvas_graph.json"))
+        && file_exists_bool(std.path.join(out_dir, "copy_catalog.json"))
+        && file_exists_bool(std.path.join(out_dir, "design_tokens.json"))
+    let app_up_to_date = !effective_app
+        || (state.app_key == cur_emitted_key && file_exists_bool(std.path.join(app_bundle_path, app_name)))
+    let tc_up_to_date = effective_app || state.typecheck_code_key == cur_code_key
+    let render_up_to_date = !effective_render
+        || emitted.storyboard_host_swift.is_empty()
+        || (state.render_key == cur_emitted_key
+            && state.render_env_key == cur_render_env_key
+            && file_exists_bool(manifest_path)
+            && file_exists_bool(audit_path)
+            && (!emit_contact_sheet || file_exists_bool(std.path.join(out_dir, "layout.png"))))
+
+    if emitted_up_to_date && app_up_to_date && tc_up_to_date && render_up_to_date {
+        if effective_render && !allow_layout_errors && file_exists_bool(audit_path) {
+            let audit_raw = std.sys.Fs.read_text(audit_path)?
             let parsed_audit: Option<LayoutAuditSummaryJson> = try std.json.decode<LayoutAuditSummaryJson>(audit_raw)
             if parsed_audit is .Some(summary) {
                 if summary.error_count > 0u64 || summary.incomplete_count > 0u64 {
@@ -617,30 +680,6 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         std.sys.Stdio.write_out("ok: up-to-date (${short_digest})\n")?
         return 0u8
     }
-
-    let prev_snap: Option<stebe.core.DeclDigestSnapshot> = {
-        let raw_opt: Option<str> = try std.sys.Fs.read_text(snap_path)
-        if raw_opt is .Some(raw) {
-            let dec: Option<stebe.core.DeclDigestSnapshot> = try std.json.decode<stebe.core.DeclDigestSnapshot>(raw)
-            dec
-        } else {
-            .None
-        }
-    }
-    let dirty_plan = if prev_snap is .Some(ps) {
-        stebe.core.compute_dirty_screens(ps, out.program)
-    } else {
-        stebe.core.DirtyScreenPlan {
-            edit_tier: stebe.core.EditTier.Structural,
-            all_screens_dirty: true,
-            dirty_screen_sites: [],
-            changed_copy_keys: [],
-            changed_tokens: [],
-            changed_views: [],
-            changed_flow_states: [],
-        }
-    }
-    let cur_snap = stebe.core.compute_decl_digest_snapshot(out.program)
 
     let prod_pairs: Vec<(str, str)> = []
     let sb_pairs: Vec<(str, str)> = []
@@ -666,6 +705,11 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     let graph = stebe.viewer.derive_application_screen_graph(out.program)
     let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "application_screen_graph.json"), std.json.encode(graph))?
 
+    // Record emitted_key on disk immediately after writing emitted outputs so a later failure + revert
+    // NEVER sees stale `emitted_key` and never skips restoring reverted files!
+    state.emitted_key = cur_emitted_key.clone()
+    save_build_outputs_state(state_path, state)?
+
     let build_id = "b-${short_digest}-${std.sys.Clock.wall().ns / 1000000i64}"
     let swift_build_root = std.path.join(out_dir, "swift-build")
 
@@ -680,31 +724,34 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         }
         let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, "", false)
         let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "canvas_graph.json"), std.json.encode(canvas_graph))?
-        let _ = stebe.swift.write_if_changed_text(code_key_path, code_only_key)?
-        let _ = stebe.swift.write_if_changed_text(host_key_path, host_swift_key)?
-        let _ = stebe.swift.write_if_changed_text(build_key_path, full_build_key)?
+        state.typecheck_code_key = cur_code_key.clone()
+        save_build_outputs_state(state_path, state)?
         std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) + ${host_swift_names.len()} host Swift file(s) to ${out_dir} and verified in ONE iOS 27 Simulator swiftc -typecheck (${tc.elapsed_ms}ms)\n")?
         return 0u8
     }
 
-    let skip_typecheck_data_only = !effective_app && prev_code_key == .Some(code_only_key.clone())
     if effective_app {
-        let app_path = std.path.join(out_dir, "${app_name}.app")
-        let req = stebe.swift.IosSimAppRequest.ios27(
-            app_name,
-            "dev.stebe.app.${app_name.lower()}",
-            app_path,
-            swift_paths,
-        )
-        req.incremental_dir = std.path.join(swift_build_root, "app")
-        let built = stebe.swift.build_ios_sim_app(req)
-        if !built.succeeded {
-            let (mapped_err, _) = remap_swiftc_stderr_to_stebe(built.stderr, out.program)
-            std.sys.Stdio.eprintln("error: iOS Simulator .app build failed (${built.elapsed_ms}ms):\n${mapped_err}")
-            return 1u8
+        if !app_up_to_date {
+            let app_path = std.path.join(out_dir, "${app_name}.app")
+            let req = stebe.swift.IosSimAppRequest.ios27(
+                app_name,
+                "dev.stebe.app.${app_name.lower()}",
+                app_path,
+                swift_paths,
+            )
+            req.incremental_dir = std.path.join(swift_build_root, "app")
+            let built = stebe.swift.build_ios_sim_app(req)
+            if !built.succeeded {
+                let (mapped_err, _) = remap_swiftc_stderr_to_stebe(built.stderr, out.program)
+                std.sys.Stdio.eprintln("error: iOS Simulator .app build failed (${built.elapsed_ms}ms):\n${mapped_err}")
+                return 1u8
+            }
+            state.app_key = cur_emitted_key.clone()
+            state.typecheck_code_key = cur_code_key.clone()
+            save_build_outputs_state(state_path, state)?
+            std.sys.Stdio.write_out("ok: built ${built.app_path} (${built.elapsed_ms}ms)\n")?
         }
-        std.sys.Stdio.write_out("ok: built ${built.app_path} (${built.elapsed_ms}ms)\n")?
-    } else if !skip_typecheck_data_only {
+    } else if state.typecheck_code_key != cur_code_key {
         let tc_cfg = stebe.swift.TypecheckConfig.ios_simulator(app_name)
         tc_cfg.incremental_dir = std.path.join(swift_build_root, "tc")
         let tc = stebe.swift.typecheck_swift_sources(swift_paths, tc_cfg)
@@ -713,6 +760,8 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${mapped_err}")
             return 1u8
         }
+        state.typecheck_code_key = cur_code_key.clone()
+        save_build_outputs_state(state_path, state)?
     }
 
     let render_manifest_json = ""
@@ -726,14 +775,29 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             std.sys.Stdio.eprintln("error: could not locate `swift/StebeLayerExporter` (set STEBE_ROOT or pass --no-render); refusing to skip storyboard capture silently.")
             return 1u8
         }
-        let host_swift_changed = prev_host_key != .Some(host_swift_key.clone())
-        let manifest_path = std.path.join(std.path.join(out_dir, "renders"), "render_manifest.json")
+        let dirty_plan = if state.render_decl_snapshot is .Some(ps) {
+            stebe.core.compute_dirty_screens(ps, out.program)
+        } else {
+            stebe.core.DirtyScreenPlan {
+                edit_tier: stebe.core.EditTier.Structural,
+                all_screens_dirty: true,
+                dirty_screen_sites: [],
+                changed_copy_keys: [],
+                changed_tokens: [],
+                changed_views: [],
+                changed_flow_states: [],
+            }
+        }
+        let cur_snap = stebe.core.compute_decl_digest_snapshot(out.program)
+        let host_swift_changed = state.render_host_swift_key != cur_host_swift_key
+        let render_env_changed = state.render_env_key != cur_render_env_key
         let has_prev_manifest = file_exists_bool(manifest_path)
         let skip_render_noop = !host_swift_changed
+            && !render_env_changed
             && has_prev_manifest
             && !dirty_plan.all_screens_dirty
             && dirty_plan.dirty_screen_sites.is_empty()
-        let only_screens: Vec<str> = if host_swift_changed || dirty_plan.all_screens_dirty || !has_prev_manifest {
+        let only_screens: Vec<str> = if host_swift_changed || render_env_changed || dirty_plan.all_screens_dirty || !has_prev_manifest {
             []
         } else {
             dirty_plan.dirty_screen_sites.clone()
@@ -775,7 +839,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             export_dir: std.path.join(out_dir, "renders"),
             output_png_path: if emit_contact_sheet { std.path.join(out_dir, "layout.png") } else { "-" },
             columns: 4u64,
-            report_json_path: std.path.join(out_dir, "layout_audit.json"),
+            report_json_path: audit_path.clone(),
             build_id: build_id.clone(),
             expected_screens_path: "",
             expected_appearances: "light,dark",
@@ -785,7 +849,6 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         }
         let red_res = stebe.swift.run_optical_redline(red_req)
         let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "layout.txt"), red_res.stdout)?
-        let audit_path = std.path.join(out_dir, "layout_audit.json")
         if file_exists_bool(audit_path) {
             has_layout_audit = true
             let audit_raw = std.sys.Fs.read_text(audit_path)?
@@ -795,15 +858,19 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
                 layout_incomplete_count = summary.incomplete_count
             }
         }
+        state.render_key = cur_emitted_key.clone()
+        state.render_env_key = cur_render_env_key.clone()
+        state.render_host_swift_key = cur_host_swift_key.clone()
+        state.render_decl_snapshot = .Some(cur_snap)
         std.sys.Stdio.write_out("ok: captured Mac Catalyst storyboard renders and optical layout audit in ${out_dir}\n")?
+    } else if file_exists_bool(manifest_path) {
+        render_manifest_json = std.sys.Fs.read_text(manifest_path)?
+        has_layout_audit = file_exists_bool(audit_path)
     }
 
     let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, render_manifest_json, has_layout_audit)
     let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "canvas_graph.json"), std.json.encode(canvas_graph))?
-    let _ = stebe.swift.write_if_changed_text(snap_path, std.json.encode(cur_snap))?
-    let _ = stebe.swift.write_if_changed_text(code_key_path, code_only_key)?
-    let _ = stebe.swift.write_if_changed_text(host_key_path, host_swift_key)?
-    let _ = stebe.swift.write_if_changed_text(build_key_path, full_build_key)?
+    save_build_outputs_state(state_path, state)?
     if (layout_error_count > 0u64 || layout_incomplete_count > 0u64) && !allow_layout_errors {
         let layout_txt_path = std.path.join(out_dir, "layout.txt")
         std.sys.Stdio.eprintln("error: optical layout gate failed (${layout_error_count} error(s), ${layout_incomplete_count} incomplete screen(s)); see ${layout_txt_path} or pass --allow-layout-errors to inspect.")

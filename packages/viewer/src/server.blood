@@ -77,6 +77,10 @@ struct ChangesTracker {
     last_full_reload: bool,
 }
 
+struct ChangesTrackerStore {
+    by_app: Map<str, ChangesTracker>,
+}
+
 fn empty_changes_snapshot() -> ChangesSnapshot {
     ChangesSnapshot { build_id: "", fragment_hashes: Map.new<str, str>() }
 }
@@ -90,6 +94,10 @@ fn new_changes_tracker() -> ChangesTracker {
         last_changed_screens: [],
         last_full_reload: false,
     }
+}
+
+fn new_changes_tracker_store() -> ChangesTrackerStore {
+    ChangesTrackerStore { by_app: Map.new<str, ChangesTracker>() }
 }
 
 fn changes_fragment_key(f: ChangesGraphFragment) -> str {
@@ -164,15 +172,55 @@ fn query_param(req: http.Request, name: str) -> Option<str> {
     .None
 }
 
-fn asset_cache_control(req: http.Request) -> str {
-    let hashed = match query_param(req, "h") {
-        .Some(value) => !value.is_empty(),
-        .None => false,
+fn sha256_hex_bytes(data: [u8]) -> str {
+    let raw = std.crypto.sha256(data)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = raw[i]
+        let hi = b >> 4u8
+        let lo = b & 15u8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        i = i + 1u64
     }
-    if hashed { "public, max-age=31536000, immutable" } else { "no-store" }
+    out.to_str() ?? ""
 }
 
-fn changes_graph_path(config: ServeConfig) -> str {
+fn asset_cache_control_for_file(req: http.Request, root_dir: str, sub_path: str) -> str needs { std.sys.Fs } {
+    let hash_param = match query_param(req, "h") {
+        .Some(value) => value.lower(),
+        .None => return "no-store",
+    }
+    if hash_param.len() < 8u64 {
+        return "no-store"
+    }
+    let rel = if sub_path.starts_with("/") { sub_path[1..sub_path.len()].clone() } else { sub_path.clone() }
+    if rel.is_empty() || rel.contains("..") {
+        return "no-store"
+    }
+    let full = std.path.join(root_dir, rel)
+    let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(full)
+    if bytes_opt is .Some(bytes) {
+        let actual = sha256_hex_bytes(bytes)
+        if actual.starts_with(hash_param) {
+            return "public, max-age=31536000, immutable"
+        }
+    }
+    "no-store"
+}
+
+fn changes_graph_path_for_app(config: ServeConfig, app_id: str) -> str {
+    if app_id == "before" && !config.before_dir.is_empty() {
+        return std.path.join(config.before_dir, "canvas_graph.json")
+    }
+    if !app_id.is_empty() && app_id != "current" {
+        for ex in config.extra_apps {
+            if ex.id == app_id && !ex.dir.is_empty() {
+                return std.path.join(ex.dir, "canvas_graph.json")
+            }
+        }
+    }
     let dir = if config.artifacts_dir.is_empty() { config.project_dir.clone() } else { config.artifacts_dir.clone() }
     std.path.join(dir, "canvas_graph.json")
 }
@@ -180,7 +228,7 @@ fn changes_graph_path(config: ServeConfig) -> str {
 fn handle_changes(
     req: http.Request,
     config: ServeConfig,
-    tracker: std.sync.Shared<std.sync.Mutex<ChangesTracker>>,
+    store: std.sync.Shared<std.sync.Mutex<ChangesTrackerStore>>,
 ) -> http.Response needs { std.sys.Fs } {
     let since = match query_param(req, "since") {
         .Some(raw) => try {
@@ -191,7 +239,11 @@ fn handle_changes(
         },
         .None => 0u64,
     }
-    let path = changes_graph_path(config)
+    let app_id = match query_param(req, "app") {
+        .Some(a) => if a.trim().is_empty() { "current" } else { a.trim().clone() },
+        .None => "current",
+    }
+    let path = changes_graph_path_for_app(config, app_id)
     let current_opt: Option<ChangesSnapshot> = try {
         if std.sys.Fs.exists(path)? {
             let raw = std.sys.Fs.read_text(path)?
@@ -203,7 +255,8 @@ fn handle_changes(
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
     }
-    let response = std.sync.Shared.with_mutex<ChangesTracker, ChangesResponse>(tracker, |mut t: ChangesTracker| -> ChangesResponse {
+    let response = std.sync.Shared.with_mutex<ChangesTrackerStore, ChangesResponse>(store, |mut s: ChangesTrackerStore| -> ChangesResponse {
+        let t = s.by_app.lookup(app_id.clone()) ?? new_changes_tracker()
         if !t.initialized {
             t.initialized = true
             t.rev = 1u64
@@ -217,7 +270,9 @@ fn handle_changes(
             }
             t.last_changed_screens = []
             t.last_full_reload = false
-            return ChangesResponse { rev: t.rev, build_id: t.build_id.clone(), changed_screens: [], full_reload: false }
+            let out = ChangesResponse { rev: t.rev, build_id: t.build_id.clone(), changed_screens: [], full_reload: false }
+            s.by_app.insert(app_id.clone(), t)
+            return out
         }
         if current_opt is .Some(cur) {
             let delta = diff_changes(t.snapshot, cur)
@@ -233,7 +288,7 @@ fn handle_changes(
                 t.last_full_reload = delta.full_reload
             }
         }
-        if since >= t.rev {
+        let out = if since >= t.rev {
             ChangesResponse { rev: t.rev, build_id: t.build_id.clone(), changed_screens: [], full_reload: false }
         } else if since + 1u64 == t.rev {
             ChangesResponse {
@@ -250,6 +305,8 @@ fn handle_changes(
                 full_reload: true,
             }
         }
+        s.by_app.insert(app_id.clone(), t)
+        out
     })
     json_ok(200u16, response)
 }
@@ -695,7 +752,7 @@ fn handle_prefixed_asset(req: http.Request, prefix: str, root_dir: str) -> http.
     } else {
         path
     }
-    let cache_control = asset_cache_control(req)
+    let cache_control = asset_cache_control_for_file(req, root_dir, sub)
     http.serve_file(
         std.path.OsPath.from_str(root_dir),
         sub,
@@ -713,7 +770,7 @@ fn handle_static_asset(req: http.Request, canvas_dir: str) -> http.Response need
     } catch {
         std.Malformed { at: _ } => "/",
     }
-    let cache_control = asset_cache_control(req)
+    let cache_control = asset_cache_control_for_file(req, canvas_dir, path)
     http.serve_file(
         std.path.OsPath.from_str(canvas_dir),
         path,
@@ -759,7 +816,7 @@ fn authorize_write(req: http.Request, config: ServeConfig) -> Option<http.Respon
 fn handle_viewer_request_with_tracker(
     mut req: http.Request,
     config: ServeConfig,
-    changes_tracker: std.sync.Shared<std.sync.Mutex<ChangesTracker>>,
+    changes_tracker: std.sync.Shared<std.sync.Mutex<ChangesTrackerStore>>,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     if http.unmatched_response(req) is .Some(answer) {
         return answer
@@ -797,7 +854,7 @@ pub fn handle_viewer_request_with_config(
     mut req: http.Request,
     config: ServeConfig,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    let tracker = std.sync.Shared.new_mutex<ChangesTracker>(new_changes_tracker())
+    let tracker = std.sync.Shared.new_mutex<ChangesTrackerStore>(new_changes_tracker_store())
     let answer = handle_viewer_request_with_tracker(mut req, config, tracker)
     std.sync.Shared.release_mutex(move tracker)
     answer
@@ -821,7 +878,7 @@ pub fn handle_viewer_request(
 
 /// HTTP App layer serving the Stebe spatial canvas, rendered bundles, and live review APIs.
 pub layer SpatialCanvasServer(config: ServeConfig): http.App needs { std.sys.Fs, std.sys.Clock } {
-    let changes_tracker: std.sync.Shared<std.sync.Mutex<ChangesTracker>> = std.sync.Shared.new_mutex<ChangesTracker>(new_changes_tracker())
+    let changes_tracker: std.sync.Shared<std.sync.Mutex<ChangesTrackerStore>> = std.sync.Shared.new_mutex<ChangesTrackerStore>(new_changes_tracker_store())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/api/health", 10u32)?
         b.add(http.Method.Get, "/api/graph", 11u32)?

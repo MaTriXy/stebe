@@ -843,7 +843,8 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
         for (jobIndex, job) in pendingJobs.enumerated() {
             autoreleasepool {
-                let expectsModal = job.screenSiteId.contains(".sheet.")
+                let expectsModal = job.expectsModalPresentation
+                    || job.screenSiteId.contains(".sheet.")
                     || job.screenSiteId.contains(".alert.")
                     || job.afterMountHook != nil
                     || job.settleDelaySeconds >= 0.15
@@ -909,9 +910,13 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
                         applyWindowVariantTraits(job, on: window)
                         settleHierarchyLayout(on: window, duration: 0.018)
                     } else if job.nativeOnly && expectsModal {
-                        let deadline = Date(timeIntervalSinceNow: max(0.15, job.settleDelaySeconds))
+                        let deadline = Date(timeIntervalSinceNow: max(0.60, job.settleDelaySeconds))
                         while !hasActiveModalPresentation(on: window) && Date() < deadline {
                             RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
+                        }
+                        if job.expectsModalPresentation && !hasActiveModalPresentation(on: window) {
+                            fputs("E_CAPTURE_PRESENTATION: \(job.screenSiteId) expected active modal/alert presentation, observed none\n", stderr)
+                            exit(1)
                         }
                         applyWindowVariantTraits(job, on: window)
                         settleHierarchyLayout(on: window, duration: 0.018)
@@ -1211,6 +1216,7 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
             nativeOnly: job.nativeOnly,
             expectedTextCount: job.expectedTextCount,
             expectedSheetDepth: job.expectedSheetDepth,
+            expectsModalPresentation: job.expectsModalPresentation,
             viewBuilder: job.viewBuilder,
             afterMountHook: job.afterMountHook
         )
