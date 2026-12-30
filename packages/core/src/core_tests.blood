@@ -1462,13 +1462,149 @@ test "explicit async model bans resting-state calls, requires serial queue failu
     let r_modal_call = compile_program([SourceFileInput { path: "ModalReturnCallBan.stebe", source: bad_modal_return_call }])
     assert r_modal_call.diagnostics.contains_code(DiagnosticCode.ImplicitAsyncOverlap)
 
+    // P0-1b (dirtyDismiss confirm return arm calling directly): MUST be rejected via shared check_present_return_arms!
+    let bad_dirty_dismiss_call = std.text.join([
+        "module DirtyDismissCallBan;",
+        "export copydeck SC { save = \"Save\"; cancel = \"Cancel\"; }",
+        "export enum ConfirmChoice { case save; case cancel; }",
+        "export datastore SStore { command save(commit draft: Draft<String>) fails { offline }; }",
+        "export struct ConfirmV: View { emits { PickSave; PickCancel; } var body: some View { AlertDialog(title: SC.save) { Button(SC.save, action: emit PickSave); Button(SC.cancel, role: .cancel, action: emit PickCancel) } } }",
+        "export struct EditV: View { emits { Cancel; } var body: some View { Button(SC.cancel, action: emit Cancel) } }",
+        "export screenflow ConfirmAlert() -> ConfirmChoice {",
+        "    initial state prompt;",
+        "    at prompt { show ConfirmV() { PickSave -> return .save; PickCancel -> return .cancel; } }",
+        "}",
+        "export screenflow EditorSheet() needs { SStore } {",
+        "    local draft: Draft<String>;",
+        "    on dirtyDismiss confirm(ConfirmAlert()) {",
+        "        .save -> call SStore.save(draft: draft) { Ok -> return; Err(.offline) -> stay; };",
+        "        .cancel -> stay;",
+        "    };",
+        "    initial state editing;",
+        "    at editing { show EditV() { Cancel -> discard draft, return; } }",
+        "}",
+        "",
+    ], "\n")
+    let r_dd_call = compile_program([SourceFileInput { path: "DirtyDismissCallBan.stebe", source: bad_dirty_dismiss_call }])
+    assert !r_dd_call.diagnostics.contains_code(DiagnosticCode.ParseError)
+    assert r_dd_call.diagnostics.contains_code(DiagnosticCode.ImplicitAsyncOverlap)
+
     // P0-3 (disabled recovery container): `.disabled(hasQueueFailure)` on recovery buttons MUST be rejected!
     let disabled_rec = good_flag_rec.replace(
         "VStack { Button(QC.retry, action: emit RetryQ); Button(QC.drop, action: emit DropQ) }",
         "VStack { Button(QC.retry, action: emit RetryQ); Button(QC.drop, action: emit DropQ) }.disabled(hasQueueFailure)",
     )
     let r_disabled_rec = compile_program([SourceFileInput { path: "DisabledQueueRecovery.stebe", source: disabled_rec }])
+    assert !r_disabled_rec.diagnostics.contains_code(DiagnosticCode.ParseError)
     assert r_disabled_rec.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // P0-3b (reusable child view disabling recovery): MUST follow Action props into child view and reject `.disabled(isBusy)`!
+    let child_disabled_rec = std.text.join([
+        "module ChildDisabledRecovery;",
+        "export copydeck QC { title = \"Queue\"; retry = \"Retry\"; drop = \"Drop\"; bump = \"Bump\"; }",
+        "export datastore QStore {",
+        "    serial ops { command sync() fails { offline }; }",
+        "}",
+        "export struct RecoveryBar: View {",
+        "    let isBusy: Bool",
+        "    let onRetry: Action",
+        "    let onDrop: Action",
+        "    var body: some View {",
+        "        HStack { Button(QC.retry, action: onRetry); Button(QC.drop, action: onDrop) }.disabled(isBusy)",
+        "    }",
+        "}",
+        "export struct QV: View {",
+        "    let hasQueueFailure: Bool",
+        "    let isBusy: Bool",
+        "    emits { RetryQ; DropQ; Bump; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Text(QC.title)",
+        "            Button(QC.bump, action: emit Bump)",
+        "            if hasQueueFailure { RecoveryBar(isBusy: isBusy, onRetry: emit RetryQ, onDrop: emit DropQ) }",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow QF() needs { QStore } {",
+        "    initial state syncing;",
+        "    state done;",
+        "    on enter syncing -> call QStore.ops.sync() { Ok -> become done; Err(.offline) -> become done; };",
+        "    at syncing {",
+        "        show QV(hasQueueFailure: QStore.opsQueue.hasFailure, isBusy: QStore.opsQueue.isRunning) {",
+        "            RetryQ -> retry QStore.ops;",
+        "            DropQ -> discard QStore.ops;",
+        "            Bump -> enqueue QStore.ops.sync();",
+        "        }",
+        "    }",
+        "    at done { show QV(hasQueueFailure: QStore.opsQueue.hasFailure, isBusy: QStore.opsQueue.isRunning) { RetryQ -> retry QStore.ops; DropQ -> discard QStore.ops; Bump -> enqueue QStore.ops.sync(); } }",
+        "}",
+        "",
+    ], "\n")
+    let r_child_disabled = compile_program([SourceFileInput { path: "ChildDisabledRecovery.stebe", source: child_disabled_rec.clone() }])
+    assert !r_child_disabled.diagnostics.contains_code(DiagnosticCode.ParseError)
+    assert r_child_disabled.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // Removing `.disabled(isBusy)` from the reusable child view MUST be accepted!
+    let child_valid_rec = child_disabled_rec.replace(".disabled(isBusy)", "")
+    let r_child_valid = compile_program([SourceFileInput { path: "ChildValidRecovery.stebe", source: child_valid_rec }])
+    assert !r_child_valid.diagnostics.contains_code(DiagnosticCode.ParseError)
+    assert !r_child_valid.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // P0-3c (@ViewBuilder wrapper disabling content): MUST inspect wrapper body and reject!
+    let wrapper_disabled_rec = std.text.join([
+        "module WrapperDisabledRecovery;",
+        "export copydeck QC { title = \"Queue\"; retry = \"Retry\"; drop = \"Drop\"; bump = \"Bump\"; }",
+        "export datastore QStore {",
+        "    serial ops { command sync() fails { offline }; }",
+        "}",
+        "export struct DisabledCard<Content: View>: View {",
+        "    let isBusy: Bool",
+        "    @ViewBuilder let content: () -> Content",
+        "    var body: some View {",
+        "        VStack { content() }.disabled(isBusy)",
+        "    }",
+        "}",
+        "export struct QV: View {",
+        "    let hasQueueFailure: Bool",
+        "    let isBusy: Bool",
+        "    emits { RetryQ; DropQ; Bump; }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Text(QC.title)",
+        "            Button(QC.bump, action: emit Bump)",
+        "            if hasQueueFailure {",
+        "                DisabledCard(isBusy: isBusy) {",
+        "                    Button(QC.retry, action: emit RetryQ)",
+        "                    Button(QC.drop, action: emit DropQ)",
+        "                }",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow QF() needs { QStore } {",
+        "    initial state syncing;",
+        "    state done;",
+        "    on enter syncing -> call QStore.ops.sync() { Ok -> become done; Err(.offline) -> become done; };",
+        "    at syncing {",
+        "        show QV(hasQueueFailure: QStore.opsQueue.hasFailure, isBusy: QStore.opsQueue.isRunning) {",
+        "            RetryQ -> retry QStore.ops;",
+        "            DropQ -> discard QStore.ops;",
+        "            Bump -> enqueue QStore.ops.sync();",
+        "        }",
+        "    }",
+        "    at done { show QV(hasQueueFailure: QStore.opsQueue.hasFailure, isBusy: QStore.opsQueue.isRunning) { RetryQ -> retry QStore.ops; DropQ -> discard QStore.ops; Bump -> enqueue QStore.ops.sync(); } }",
+        "}",
+        "",
+    ], "\n")
+    let r_wrapper_disabled = compile_program([SourceFileInput { path: "WrapperDisabledRecovery.stebe", source: wrapper_disabled_rec.clone() }])
+    assert !r_wrapper_disabled.diagnostics.contains_code(DiagnosticCode.ParseError)
+    assert r_wrapper_disabled.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
+
+    // Removing `.disabled(isBusy)` from the @ViewBuilder wrapper MUST be accepted!
+    let wrapper_valid_rec = wrapper_disabled_rec.replace(".disabled(isBusy)", "")
+    let r_wrapper_valid = compile_program([SourceFileInput { path: "WrapperValidRecovery.stebe", source: wrapper_valid_rec }])
+    assert !r_wrapper_valid.diagnostics.contains_code(DiagnosticCode.ParseError)
+    assert !r_wrapper_valid.diagnostics.contains_code(DiagnosticCode.UnownedQueueFailure)
 
     // Invariant 4 (P1-4): Flow local initialized from a copy key marks that flow's screens dirty on copy edit!
     let loc_copy_before = std.text.join([

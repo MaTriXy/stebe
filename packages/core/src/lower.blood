@@ -800,16 +800,47 @@ priv fn expr_is_queue_failure_flag(val: ViewValueExpr, store_name: str, group_na
     }
 }
 
-priv fn view_nodes_emit_event_when_paused(
+priv fn child_view_paused_true_props(
+    child_view: ViewDecl,
+    args: [ViewCallArg],
+    parent_paused_true: Set<str>,
+    store_name: str,
+    group_name: str,
+) -> Set<str> {
+    let out = Set.new<str>()
+    let idx: u64 = 0u64
+    for a in args {
+        let param_name_opt: Option<str> = match a.label {
+            .Some(lbl) => .Some(lbl.clone()),
+            .None => if idx < child_view.inputs.len() { .Some(child_view.inputs[idx].name.clone()) } else { .None },
+        }
+        if param_name_opt is .Some(pname) {
+            let guaranteed_true = match a.value {
+                ViewValueExpr.BoolLit { value: true, .. } => true,
+                ViewValueExpr.Ident { name, .. } => parent_paused_true.contains(name),
+                _ => expr_is_queue_failure_flag(a.value, store_name, group_name),
+            }
+            if guaranteed_true {
+                let _ = out.insert(pname)
+            }
+        }
+        idx = idx + 1u64
+    }
+    out
+}
+
+priv fn view_nodes_render_slot_when_paused(
     nodes: [ViewExpr],
-    event_name: str,
+    slot_name: str,
     paused_true_props: Set<str>,
     store_name: str,
     group_name: str,
+    views: Map<str, ViewDecl>,
+    visited: Set<str>,
 ) -> bool {
     for node in nodes {
         match node {
-            ViewExpr.Control { args, children, extra_closures, modifiers, .. } => {
+            ViewExpr.Control { name, args, children, extra_closures, modifiers, .. } => {
                 let blocked = for m in modifiers {
                     if modifier_blocks_interaction_when_paused(m) {
                         break true
@@ -818,20 +849,40 @@ priv fn view_nodes_emit_event_when_paused(
                     false
                 }
                 if blocked { continue }
-                for a in args {
-                    if a.value is ViewValueExpr.Ident { name, .. } && name == event_name {
-                        if a.label == .Some("emit") || a.label == .Some("action") { return true }
+                if name == slot_name { return true }
+                if views.lookup(name) is .Some(child_view) {
+                    if !visited.contains(name) {
+                        let next_visited = visited.clone()
+                        let _ = next_visited.insert(name.clone())
+                        let child_paused = child_view_paused_true_props(child_view, args, paused_true_props, store_name, group_name)
+                        if !children.is_empty() && view_nodes_render_slot_when_paused(children, slot_name, paused_true_props, store_name, group_name, views, visited) {
+                            for inp in child_view.inputs {
+                                if inp.is_view_builder {
+                                    if view_nodes_render_slot_when_paused(child_view.body, inp.name, child_paused, store_name, group_name, views, next_visited) {
+                                        return true
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        for ec in extra_closures {
+                            if view_nodes_render_slot_when_paused(ec.children, slot_name, paused_true_props, store_name, group_name, views, visited) {
+                                if view_nodes_render_slot_when_paused(child_view.body, ec.label, child_paused, store_name, group_name, views, next_visited) {
+                                    return true
+                                }
+                            }
+                        }
                     }
-                    if a.value is ViewValueExpr.EmitAction { event: en, .. } && en == event_name {
-                        return true
+                } else {
+                    if view_nodes_render_slot_when_paused(children, slot_name, paused_true_props, store_name, group_name, views, visited) { return true }
+                    for ec in extra_closures {
+                        if view_nodes_render_slot_when_paused(ec.children, slot_name, paused_true_props, store_name, group_name, views, visited) { return true }
                     }
-                }
-                if view_nodes_emit_event_when_paused(children, event_name, paused_true_props, store_name, group_name) { return true }
-                for ec in extra_closures {
-                    if view_nodes_emit_event_when_paused(ec.children, event_name, paused_true_props, store_name, group_name) { return true }
                 }
                 for m in modifiers {
-                    if view_nodes_emit_event_when_paused(m.children, event_name, paused_true_props, store_name, group_name) { return true }
+                    if m.name != "contextMenu" && m.name != "swipeActions" {
+                        if view_nodes_render_slot_when_paused(m.children, slot_name, paused_true_props, store_name, group_name, views, visited) { return true }
+                    }
                 }
             },
             ViewExpr.If { condition, then_branch, else_branch, .. } => {
@@ -841,12 +892,124 @@ priv fn view_nodes_emit_event_when_paused(
                     _ => expr_is_queue_failure_flag(condition, store_name, group_name),
                 }
                 if known_true_when_paused {
-                    if view_nodes_emit_event_when_paused(then_branch, event_name, paused_true_props, store_name, group_name) { return true }
+                    if view_nodes_render_slot_when_paused(then_branch, slot_name, paused_true_props, store_name, group_name, views, visited) { return true }
+                } else {
+                    if view_nodes_render_slot_when_paused(then_branch, slot_name, paused_true_props, store_name, group_name, views, visited)
+                        && view_nodes_render_slot_when_paused(else_branch, slot_name, paused_true_props, store_name, group_name, views, visited)
+                    {
+                        return true
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn view_nodes_emit_event_when_paused(
+    nodes: [ViewExpr],
+    target_name: str,
+    is_action_prop: bool,
+    paused_true_props: Set<str>,
+    store_name: str,
+    group_name: str,
+    views: Map<str, ViewDecl>,
+    visited: Set<str>,
+) -> bool {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { name, args, children, extra_closures, modifiers, .. } => {
+                let blocked = for m in modifiers {
+                    if modifier_blocks_interaction_when_paused(m) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if blocked { continue }
+                if views.lookup(name) is .Some(child_view) {
+                    if !visited.contains(name) {
+                        let next_visited = visited.clone()
+                        let _ = next_visited.insert(name.clone())
+                        let child_paused = child_view_paused_true_props(child_view, args, paused_true_props, store_name, group_name)
+                        let idx: u64 = 0u64
+                        for a in args {
+                            let forwards_target = if !is_action_prop {
+                                a.value is ViewValueExpr.EmitAction { event: en, .. } && en == target_name
+                            } else {
+                                (a.value is ViewValueExpr.Ident { name: en, .. } && en == target_name)
+                                    || (a.value is ViewValueExpr.Call { callee, .. } && callee.len() == 1u64 && callee[0] == target_name)
+                            }
+                            if forwards_target {
+                                let child_param_opt: Option<str> = match a.label {
+                                    .Some(lbl) => .Some(lbl.clone()),
+                                    .None => if idx < child_view.inputs.len() { .Some(child_view.inputs[idx].name.clone()) } else { .None },
+                                }
+                                if child_param_opt is .Some(child_param) {
+                                    if view_nodes_emit_event_when_paused(child_view.body, child_param, true, child_paused, store_name, group_name, views, next_visited) {
+                                        return true
+                                    }
+                                }
+                            }
+                            idx = idx + 1u64
+                        }
+                        if !children.is_empty() && view_nodes_emit_event_when_paused(children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) {
+                            for inp in child_view.inputs {
+                                if inp.is_view_builder {
+                                    if view_nodes_render_slot_when_paused(child_view.body, inp.name, child_paused, store_name, group_name, views, next_visited) {
+                                        return true
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        for ec in extra_closures {
+                            if view_nodes_emit_event_when_paused(ec.children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) {
+                                if view_nodes_render_slot_when_paused(child_view.body, ec.label, child_paused, store_name, group_name, views, next_visited) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for a in args {
+                        if !is_action_prop {
+                            if a.value is ViewValueExpr.Ident { name: en, .. } && en == target_name {
+                                if a.label == .Some("emit") || a.label == .Some("action") { return true }
+                            }
+                            if a.value is ViewValueExpr.EmitAction { event: en, .. } && en == target_name {
+                                return true
+                            }
+                        } else if a.label == .Some("action") || a.label == .Some("emit") {
+                            if a.value is ViewValueExpr.Ident { name: en, .. } && en == target_name { return true }
+                            if a.value is ViewValueExpr.Call { callee, .. } && callee.len() == 1u64 && callee[0] == target_name { return true }
+                        }
+                    }
+                    if view_nodes_emit_event_when_paused(children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) { return true }
+                    for ec in extra_closures {
+                        if view_nodes_emit_event_when_paused(ec.children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) { return true }
+                    }
+                }
+                for m in modifiers {
+                    if m.name != "contextMenu" && m.name != "swipeActions" {
+                        if view_nodes_emit_event_when_paused(m.children, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) { return true }
+                    }
+                }
+            },
+            ViewExpr.If { condition, then_branch, else_branch, .. } => {
+                let known_true_when_paused = match condition {
+                    ViewValueExpr.BoolLit { value: true, .. } => true,
+                    ViewValueExpr.Ident { name, .. } => paused_true_props.contains(name),
+                    _ => expr_is_queue_failure_flag(condition, store_name, group_name),
+                }
+                if known_true_when_paused {
+                    if view_nodes_emit_event_when_paused(then_branch, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited) { return true }
                 } else {
                     // If condition is NOT guaranteed true when paused, the control is only guaranteed reachable
                     // if BOTH branches emit it (i.e. independent of the condition).
-                    if view_nodes_emit_event_when_paused(then_branch, event_name, paused_true_props, store_name, group_name)
-                        && view_nodes_emit_event_when_paused(else_branch, event_name, paused_true_props, store_name, group_name)
+                    if view_nodes_emit_event_when_paused(then_branch, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited)
+                        && view_nodes_emit_event_when_paused(else_branch, target_name, is_action_prop, paused_true_props, store_name, group_name, views, visited)
                     {
                         return true
                     }
@@ -886,7 +1049,9 @@ priv fn state_has_queue_control(
         if matched {
             if st.rendered_view is .Some(vname) {
                 if views.lookup(vname) is .Some(vdecl) {
-                    if !view_nodes_emit_event_when_paused(vdecl.body, tr.trigger_event, paused_true_props, store_name, group_name) {
+                    let visited = Set.new<str>()
+                    let _ = visited.insert(vname.clone())
+                    if !view_nodes_emit_event_when_paused(vdecl.body, tr.trigger_event, false, paused_true_props, store_name, group_name, views, visited) {
                         continue
                     }
                 }
@@ -908,23 +1073,9 @@ priv fn check_serial_queue_ownership(
     //    - No user transitions other than `retry`/`discard` queue recovery controls.
     //    - No `after` timers that could leave the state while the commit is in flight.
     //    - No writable `$...` bindings passed to the rendered view while the commit runs.
-    //    - Modal `present ... { .case -> call ... }` return arms cannot invoke bare `call` directly on a resting state.
     for m in modules {
         for sf in m.screenflows {
             for st in sf.states {
-                for tr in st.transitions {
-                    if tr.effect is TransitionEffect.Present { return_arms, .. } {
-                        for arm in return_arms {
-                            if arm.target is CallOutcomeTarget.Call { store_name, operation_name, .. } {
-                                sink.push(
-                                    DiagnosticCode.ImplicitAsyncOverlap,
-                                    spans.get(arm.span),
-                                    "Modal return arm in `${sf.name}.${st.name}` cannot directly invoke `call ${store_name}.${operation_name}`; transition to an explicit working state (`become saving;` + `on enter saving -> call ...`) or `enqueue` a serial group operation.",
-                                )
-                            }
-                        }
-                    }
-                }
                 if state_commits_draft(st, stores) {
                     if st.after_target.is_some() {
                         sink.push(
@@ -966,6 +1117,12 @@ priv fn check_serial_queue_ownership(
     let discarded = Set.new<str>()
     for m in modules {
         for sf in m.screenflows {
+            if sf.dirty_dismiss is .Some(DirtyDismissPolicy.Confirm { return_arms, span: dspan, .. }) {
+                let dsp = spans.get(dspan)
+                for arm in return_arms {
+                    collect_queue_ops_from_outcome(arm.target, dsp, mut enqueued, mut retried, mut discarded)
+                }
+            }
             for st in sf.states {
                 for tr in st.transitions {
                     let sp = spans.get(tr.span)
@@ -3260,6 +3417,15 @@ priv fn check_present_return_arms(
     span: SourceSpan,
     mut sink: DiagnosticSink,
 ) {
+    for arm in return_arms {
+        if arm.target is CallOutcomeTarget.Call { store_name, operation_name, .. } {
+            sink.push(
+                DiagnosticCode.ImplicitAsyncOverlap,
+                spans.get(arm.span),
+                "Presentation return arm for `${child_sf.name}` in `${sf.name}.${st_name}` cannot directly invoke `call ${store_name}.${operation_name}`; transition to an explicit working state (`become saving;` + `on enter saving -> call ...`) or `enqueue` a serial group operation.",
+            )
+        }
+    }
     if is_void_return_type(child_sf.return_type) {
         if !return_arms.is_empty() {
             sink.push(
