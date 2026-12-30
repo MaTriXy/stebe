@@ -3,9 +3,8 @@
 /// 1. Zero stringly-typed IR discriminator fields (`kind/type/status/role/op: str`) outside decode/.
 /// 2. Zero raw `"E_*"` / `"W_*"` diagnostic literals outside packages/core/src/diagnostic.blood.
 /// 3. Zero prefix-guessed providers (`Preview*`/`Mock*`), `run_${` magic parameters, or fail-open stubs.
-/// 4. Strict Blood + Apple Swift toolchain purity: zero `.py`/`.ts`/`.mjs`/`.cjs`/`.rb`/`.pl` files,
-///    zero `.js` outside browser-only `canvas/`, zero python/node/jq/perl/ruby invocations, and
-///    shell wrappers strictly capped to <= 40 lines with zero embedded script heredocs.
+/// 4. Strict Blood + Apple Swift toolchain purity: zero `.sh`/`.py`/`.ts`/`.mjs`/`.cjs`/`.rb`/`.pl` files,
+///    zero `.js` outside browser-only `canvas/`, and zero python/node/jq/perl/ruby invocations.
 /// 5. Zero drift between generated docs (docs/ERROR_CODES.md, skills/stebe/SKILL.md) and stebe.core.
 namespace stebe.repo_check
 
@@ -131,32 +130,9 @@ fn check_blood_file(path: str, content: str, mut violations: Vec<RepoViolation>)
     }
 }
 
-fn check_shell_script(path: str, content: str, mut violations: Vec<RepoViolation>) {
-    let lines = content.lines()
-    let ln: u64 = 0u64
-    for raw in lines {
-        ln = ln + 1u64
-        let trimmed = raw.trim()
-        if trimmed.starts_with("#") { continue }
-        if contains_forbidden_shell_tool(raw) is .Some(tool) {
-            violations.push(RepoViolation {
-                path: path.clone(),
-                line: ln,
-                detail: "Shell script invokes forbidden non-Blood tool `${tool}`; move logic into Blood.",
-            })
-        }
-    }
-    if ln > 40u64 {
-        violations.push(RepoViolation {
-            path: path.clone(),
-            line: 1u64,
-            detail: "Shell wrapper has ${ln} lines (limit is 40); keep tests and tooling in Blood, not bash.",
-        })
-    }
-}
-
 fn is_forbidden_script_ext(name: str) -> bool {
-    name.ends_with(".py") || name.ends_with(".mjs") || name.ends_with(".cjs")
+    name.ends_with(".sh") || name.ends_with(".bash") || name.ends_with(".zsh")
+        || name.ends_with(".py") || name.ends_with(".mjs") || name.ends_with(".cjs")
         || name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".rb")
         || name.ends_with(".pl")
 }
@@ -189,9 +165,6 @@ fn scan_repo_tree(dir: str, mut violations: Vec<RepoViolation>) needs { std.sys.
         if e.name.ends_with(".blood") {
             let text = std.sys.Fs.read_text(full)?
             check_blood_file(full, text, mut violations)
-        } else if e.name.ends_with(".sh") {
-            let text = std.sys.Fs.read_text(full)?
-            check_shell_script(full, text, mut violations)
         } else if full == "devenv.nix" {
             let text = std.sys.Fs.read_text(full)?
             if contains_forbidden_shell_tool(text) is .Some(tool) {

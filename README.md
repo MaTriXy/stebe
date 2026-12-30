@@ -43,14 +43,14 @@ Stebe views use near-identical SwiftUI syntax (`struct X: View`, `Shape`, `Canva
 
 ## Quick start
 
-Requires macOS on Apple Silicon (`arm64`), Xcode with the iPhoneOS 27 SDK, and [Blood 0.0.26](https://github.com/anomalyco/blood) (pinned automatically via `devenv.nix` and `./scripts/blood.sh`).
+Requires macOS on Apple Silicon (`arm64`), Xcode with the iPhoneOS 27 SDK, and [Blood 0.0.26](https://github.com/anomalyco/blood) (pinned automatically via `devenv.nix`).
 
 ```bash
 # Run the full compiler, iOS 27 typecheck, mutation, lift, MCP, and end-to-end verification suite
-./scripts/verify.sh
+blood run stebe.tasks.main -- verify
 
 # Build the stebe CLI
-./scripts/blood.sh build --release stebe.driver.main -o dist/stebe
+blood build --release stebe.driver.main -o dist/stebe
 
 # Core CLI commands
 stebe fmt examples/syncups
