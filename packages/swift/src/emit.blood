@@ -8407,6 +8407,13 @@ priv fn emit_program_files(program: stebe.core.Program) -> EmitResult {
         }
     }
 
+    // Module renderers separate declarations with blank lines. At the file
+    // boundary keep a single newline, including for checked-in Swift sources.
+    for file in mut files {
+        if file.contents.ends_with("\n\n") || !file.contents.ends_with("\n") {
+            file.contents = "${file.contents.trim()}\n"
+        }
+    }
     EmitResult {
         files: files,
         copy_catalog_json: copy_catalog_json,
