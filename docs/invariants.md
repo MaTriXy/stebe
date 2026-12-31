@@ -12,6 +12,7 @@ Enforce rules with Blood types, `blood lint`, `verify.breaks`, and Blood-native 
 | Concern | Canonical Owner |
 |---|---|
 | Engineering principles | [PRINCIPLES.md](../PRINCIPLES.md) |
+| What the compiler accepts and rejects for controls | [Control rules](control-rules.md) |
 | Naming lexicon, Modem discoverability, code style | `docs/style.md` |
 | Defaults, trust boundaries, deliberate omissions | `docs/defaults.md` |
 | Language surface, primitives, examples | `stebe guide` (generated from `packages/core/src/guide.blood`) |
@@ -56,6 +57,41 @@ Enforce rules with Blood types, `blood lint`, `verify.breaks`, and Blood-native 
 
 8. **No artificial line-count caps on compiler source.**
    Split or merge Blood compiler files by concept and ownership boundary, never to satisfy an arbitrary line limit.
+
+## Changing the language
+
+<!-- Written by AI on 2027.01.01 by model gpt-6.3-astra. -->
+
+**What must survive the edit?** Start with a mistake in a real app. Hold the
+product requirement fixed and change the layout. Both designs should compile.
+Now break the behaviour without changing the words or the appearance. If the
+compiler has enough information, it should point to the mistake. Otherwise say
+what it cannot know. See the [control rules](control-rules.md) for worked cases.
+
+**Who can answer that question?** Prefer a type that rules out the mistake.
+For example, [Swift emission](../packages/swift/src/emit.blood) takes a
+[checked programme](../packages/rules/src/check.blood).
+When the answer depends on the whole flow, derive it once and let other tools
+inspect the result. If the same defect keeps coming back in review, stop adding
+exceptions and change the representation or move the decision to its owner.
+
+**Which spelling should agents write?** Keep one canonical form. When two
+spellings mean the same thing, compare automatic formatting with refusing the
+alternative. When the choice changes which record gets written, require enough
+information to decide. Never guess from a label.
+
+**How do we know it helped?** For a syntax or diagnostic change, give fresh
+agents the same unseen edit with and without the change. To judge Stebe itself,
+use native SwiftUI as the comparison. Hold the model, brief, Swift store,
+starting data and time budget fixed. Try the resulting apps against the same
+user task. Compare completion, repairs, regressions and time to a working edit.
+Keep failures in the comparison. A quicker edit that loses a draft fails.
+
+Measure feedback separately. For a shared view edit, time the first preview
+and the point when affected callers, checks and previews reflect that edit.
+Report which checks ran. Compare with a clean build for correctness. Faster
+agent edits and complete feedback across every affected screen are targets
+until measured on the app in question.
 
 ## PR Review Checklist
 

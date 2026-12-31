@@ -36,3 +36,17 @@
 - tests must test a human path not an invented one. prefer no tests over useless tests. can we prove that the tool works by using it to rebuild real applications in Stebe?
 
 Adapted from [@jjpcodes’ engineering principles](https://github.com/joshp123/jjpstack/blob/30922d44d2de0f7fe392c5f2d2d114a36e296afb/skills/engineering/SKILL.md), [Stebe posts](docs/stebe-posts.md) and dictation. Edited for length and transcription errors.
+
+## how we decide what belongs in Stebe
+
+<!-- Written by AI on 2027.01.01 by model gpt-6.3-astra. -->
+
+1. **Leave the design open.** A list can become a grid. Tapping a task must still open that task, even after a reorder. A rule that forces everyone to draw the same screen needs a better formulation.
+2. **Make mistakes impossible to express where we can.** Give Swift generation a checked programme. If it can take a raw tree and a separate list of errors, somebody can pass an empty list.
+3. **Give each fact one owner.** If the compiler knows what a button does, the storyboard can ask it. A second implementation can agree with the first right up to the edit we need it to catch.
+4. **Declare intent once. Infer the consequences.** The author decides whether people must be able to create a task on an empty list. The compiler works out which buttons, branches and handlers fulfil that promise.
+5. **Make the verdict predictable.** Show a change that works, the smallest change that breaks it and the reason Stebe gives. Say where the check stops.
+6. **Measure how agents work.** Give agents the same unfamiliar app change in Stebe and SwiftUI. Count the repairs they need and the regressions they leave behind. Keep syntax that earns its place.
+7. **Time the whole edit.** Start when the file changes. Stop when you can trust the answer about every affected screen. A fast preview of yesterday’s behaviour is a bug.
+
+See the [executable control rules](docs/control-rules.md) and [engineering decisions](docs/invariants.md#changing-the-language). These rules draw on Blood’s [engineering practice](https://github.com/anomalyco/blood/blob/79bd1e01f130a05aec844272b41aa97284749060/AGENTS.md) and [ownership rules](https://github.com/anomalyco/blood/blob/79bd1e01f130a05aec844272b41aa97284749060/docs/features/ownership-spec.md).

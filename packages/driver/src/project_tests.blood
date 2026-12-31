@@ -40,5 +40,38 @@ test "Field Tasks must offer creation before its first item exists" {
         assert broken.result is .Err(_)
         assert broken.diagnostics.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
         assert broken.diagnostics.error_count() == 1
+
+        // Keep the toolbar conditional. Give the empty list its own way to start.
+        for file in mut inputs {
+            file.source = file.source.replace(
+                "ForEach(tasks,",
+                "if tasks.isEmpty { ${button} }\n            ForEach(tasks,",
+            )
+        }
+        let redesigned = check_directory(dir, inputs, host)?
+        assert redesigned.result is .Ok(_)
+    }
+}
+
+test "Field Tasks must pass the tapped row's ID through a local binding" {
+    provide { std.sys.Host } {
+        let dir = "examples/field_tasks"
+        let inputs = stebe.mcp.load_stebe_sources(dir)?
+        let host = load_host_sources(dir)?
+        for file in mut inputs {
+            file.source = file.source.replace(
+                "Button(emit: OpenTask(task.id))",
+                "let chosen = task.id;\n                Button(emit: OpenTask(chosen))",
+            )
+        }
+        let alias = check_directory(dir, inputs, host)?
+        assert alias.result is .Ok(_)
+        for file in mut inputs {
+            file.source = file.source.replace("let chosen = task.id;", "let chosen = tasks[0].id;")
+        }
+        let broken = check_directory(dir, inputs, host)?
+        assert broken.result is .Err(_)
+        assert broken.diagnostics.contains_code(stebe.core.DiagnosticCode.NominalIdMismatch)
+        assert broken.diagnostics.error_count() == 1
     }
 }
