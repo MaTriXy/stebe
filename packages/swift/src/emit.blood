@@ -1,4 +1,4 @@
-/// Forward emitter: lowers immutable Program HIR + linear VerifiedScreenflows -> SwiftUIAppIR -> Swift 6.
+/// Forward emitter: lowers a checked programme -> SwiftUIAppIR -> Swift 6.
 namespace stebe.swift
 
 pub struct EmittedSwiftFile {
@@ -161,29 +161,20 @@ fn lower_call_args(args: [stebe.core.ViewCallArg]) -> Vec<ArgIr> {
     out
 }
 
-fn lower_emit_action_expr(emit_val: stebe.core.ViewValueExpr) -> ExprIr {
-    match emit_val {
-        stebe.core.ViewValueExpr.Ident { name, .. } => ExprIr.Call {
-            callee: ["onEmit"],
-            args: [ArgIr { label: .None, expr: ExprIr.Dot { name: lower_camel(name) } }],
-        },
-        stebe.core.ViewValueExpr.DotShorthand { name, .. } => ExprIr.Call {
-            callee: ["onEmit"],
-            args: [ArgIr { label: .None, expr: ExprIr.Dot { name: lower_camel(name) } }],
-        },
-        stebe.core.ViewValueExpr.Call { callee, args, .. } => {
-            let ev_name = if !callee.is_empty() { lower_camel(callee[0].clone()) } else { "unknown" }
-            let ev_args: Vec<ArgIr> = []
-            for a in args {
-                ev_args.push(ArgIr { label: a.label.clone(), expr: lower_value_expr(a.value) })
-            }
-            ExprIr.Call {
-                callee: ["onEmit"],
-                args: [ArgIr { label: .None, expr: ExprIr.Call { callee: [".${ev_name}"], args: ev_args } }],
-            }
-        },
-        _ => ExprIr.Hole { kind: stebe.core.TypedHoleKind.Effect, payload: "invalid_emit" },
+/// The verifier, semantic diff and generator consume the same resolved action.
+priv fn lower_control_action(view: stebe.core.ViewDecl, node: stebe.core.NodeId, mut holes: u64) -> ExprIr {
+    for control in view.resolved_controls {
+        if control.node != node { continue }
+        let event = lower_camel(control.event)
+        let payload = if control.args.is_empty() {
+            ExprIr.Dot { name: event }
+        } else {
+            ExprIr.Call { callee: [".${event}"], args: lower_call_args(control.args) }
+        }
+        return ExprIr.Call { callee: ["onEmit"], args: [ArgIr { label: .None, expr: payload }] }
     }
+    holes += 1
+    ExprIr.Hole { kind: stebe.core.TypedHoleKind.Effect, payload: "unresolved control" }
 }
 
 priv struct SourceLocTable {
@@ -204,15 +195,15 @@ fn resolve_span_loc(locs: Option<SourceLocTable>, span_id: stebe.core.SpanId) ->
     .None
 }
 
-fn lower_view_nodes(view_name: str, nodes: [stebe.core.ViewExpr], locs: Option<SourceLocTable>, mut hole_count: u64) -> Vec<NodeIr> {
+fn lower_view_nodes(owner: stebe.core.ViewDecl, nodes: [stebe.core.ViewExpr], locs: Option<SourceLocTable>, mut hole_count: u64) -> Vec<NodeIr> {
     let out: Vec<NodeIr> = []
     for node in nodes {
-        out.push(lower_view_node(view_name, node, locs, mut hole_count))
+        out.push(lower_view_node(owner, node, locs, mut hole_count))
     }
     out
 }
 
-fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<SourceLocTable>, mut hole_count: u64) -> NodeIr {
+fn lower_view_node(owner: stebe.core.ViewDecl, node: stebe.core.ViewExpr, locs: Option<SourceLocTable>, mut hole_count: u64) -> NodeIr {
     match node {
         stebe.core.ViewExpr.Hole { hole, .. } => {
             hole_count = hole_count + 1u64
@@ -226,8 +217,8 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                 case_pattern: case_pattern.clone(),
                 condition: lower_value_expr(condition),
                 guards: out_guards,
-                then_nodes: lower_view_nodes(view_name, then_branch, locs, mut hole_count),
-                else_nodes: lower_view_nodes(view_name, else_branch, locs, mut hole_count),
+                then_nodes: lower_view_nodes(owner, then_branch, locs, mut hole_count),
+                else_nodes: lower_view_nodes(owner, else_branch, locs, mut hole_count),
             }
         },
         stebe.core.ViewExpr.LetBinding { name, value, .. } => {
@@ -239,7 +230,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
         stebe.core.ViewExpr.Switch { subject, cases, .. } => {
             let out_cases: Vec<(str, Vec<NodeIr>)> = []
             for c in cases {
-                out_cases.push((c.pattern.clone(), lower_view_nodes(view_name, c.body, locs, mut hole_count)))
+                out_cases.push((c.pattern.clone(), lower_view_nodes(owner, c.body, locs, mut hole_count)))
             }
             NodeIr.Switch { subject: lower_value_expr(subject), cases: out_cases }
         },
@@ -257,14 +248,14 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                     has_parens: m.has_parens,
                     raw_closure: m.raw_closure.clone(),
                     gesture_closure: m.gesture_closure.clone(),
-                    children: lower_view_nodes(view_name, m.children, locs, mut hole_count),
+                    children: lower_view_nodes(owner, m.children, locs, mut hole_count),
                 })
             }
             NodeIr.ForEach {
                 collection: lower_value_expr(collection),
                 id_keypath: kp,
                 item_name: item_name.clone(),
-                body: lower_view_nodes(view_name, body, locs, mut hole_count),
+                body: lower_view_nodes(owner, body, locs, mut hole_count),
                 modifiers: out_mods,
             }
         },
@@ -275,7 +266,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
             for a in args {
                 if a.label is .Some(lbl) {
                     if lbl == "emit" {
-                        emit_expr = .Some(lower_emit_action_expr(a.value))
+                        emit_expr = .Some(lower_control_action(owner, id, mut hole_count))
                         continue
                     }
                     if lbl == "purpose" {
@@ -291,14 +282,8 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
             }
             if emit_expr is .Some(ex) {
                 out_args.push(ArgIr { label: .Some("action"), expr: ex })
-            } else if emits_event is .Some(ev) {
-                out_args.push(ArgIr {
-                    label: .Some("action"),
-                    expr: ExprIr.Call {
-                        callee: ["onEmit"],
-                        args: [ArgIr { label: .None, expr: ExprIr.Dot { name: lower_camel(ev) } }],
-                    },
-                })
+            } else if emits_event.is_some() {
+                out_args.push(ArgIr { label: .Some("action"), expr: lower_control_action(owner, id, mut hole_count) })
             }
             let out_mods: Vec<ModifierIr> = []
             if purpose_expr is .Some(pex) {
@@ -322,17 +307,17 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                     has_parens: m.has_parens,
                     raw_closure: m.raw_closure.clone(),
                     gesture_closure: m.gesture_closure.clone(),
-                    children: lower_view_nodes(view_name, m.children, locs, mut hole_count),
+                    children: lower_view_nodes(owner, m.children, locs, mut hole_count),
                 })
             }
             let out_extra_closures: Vec<NamedNodeClosureIr> = []
             for ec in extra_closures {
                 out_extra_closures.push(NamedNodeClosureIr {
                     label: ec.label.clone(),
-                    children: lower_view_nodes(view_name, ec.children, locs, mut hole_count),
+                    children: lower_view_nodes(owner, ec.children, locs, mut hole_count),
                 })
             }
-            let sem_id = "${view_name}.${name}#${id.raw}"
+            let sem_id = "${owner.name}.${name}#${id.raw}"
             NodeIr.Call {
                 semantic_id: .Some(sem_id),
                 source_loc: resolve_span_loc(locs, span),
@@ -342,7 +327,7 @@ fn lower_view_node(view_name: str, node: stebe.core.ViewExpr, locs: Option<Sourc
                 closure_params: closure_params.clone(),
                 raw_closure_body: raw_closure_body.clone(),
                 raw_action_body: raw_action_body.clone(),
-                children: lower_view_nodes(view_name, children, locs, mut hole_count),
+                children: lower_view_nodes(owner, children, locs, mut hole_count),
                 extra_closures: out_extra_closures,
                 modifiers: out_mods,
             }
@@ -651,7 +636,7 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
         }
         let emits: Vec<EmittedEventIr> = []
         for ev in v.emits { emits.push(extract_emitted_event_ir(ev)) }
-        let body = lower_view_nodes(v.name, v.body, locs, mut hole_count)
+        let body = lower_view_nodes(v, v.body, locs, mut hole_count)
         views.push(ViewStructIr {
             name: v.name.clone(),
             type_params: v.type_params.clone(),
@@ -5519,7 +5504,24 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str(swift_ident(initial))
         out.push_byte(10u8)
         if has_push {
-            out.push_str("    public var navigationPath: [Route] = []\n")
+            out.push_str(r#"    public struct Destination: Hashable, Sendable {
+        public let route: Route
+        fileprivate let generation: UInt64
+    }
+    private var nextGeneration: UInt64 = 0
+    public private(set) var destinations: [Destination] = []
+    public var navigationPath: [Route] {
+        get { destinations.map(\.route) }
+        set {
+            let shared = zip(destinations, newValue).prefix { $0.0.route == $0.1 }.count
+            destinations.removeLast(destinations.count - shared)
+            for route in newValue.dropFirst(shared) {
+                nextGeneration &+= 1
+                destinations.append(Destination(route: route, generation: nextGeneration))
+            }
+        }
+    }
+"#)
         }
         if has_tabs {
             out.push_str("    public var selectedTab: TabId = .")
@@ -6218,7 +6220,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             out.push_str("    }\n")
             out.push_str("    public func makeChildRuntime(for route: ")
             out.push_str(swift_ident("${m.name}Machine"))
-            out.push_str(".Route) -> ChildRuntime {\n        switch route {\n")
+            out.push_str(".Route) -> ChildRuntime {\n        let destination = machine.destinations.last { $0.route == route }\n        switch route {\n")
             for pf in pushes {
                 let cparams = find_flow_params(file, pf)
                 let child_needs: Vec<str> = []
@@ -6260,7 +6262,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     out.push_str(lower_camel(iface))
                 }
                 if !cfirst { out.push_str(", ") }
-                out.push_str("onReturn: { [weak self] in self?.popRoute() }))\n")
+                out.push_str("onReturn: { [weak self] in guard let self, let destination, self.machine.destinations.last == destination else { return }; self.popRoute() }))\n")
             }
             out.push_str("        }\n    }\n")
         }
@@ -6344,14 +6346,7 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
             }
             if has_enter {
                 out.push_str("        if machine.phase != prevPhase && !skipOnEnter && !machine.didReturn {\n")
-                out.push_str("            activeTask?.cancel()\n")
-                out.push_str("            activeTaskId &+= 1\n")
-                out.push_str("            let myTaskId = activeTaskId\n")
-                out.push_str("            activeTask = Task { @MainActor [weak self] in\n")
-                out.push_str("                guard let self else { return }\n")
-                out.push_str("                defer { if self.activeTaskId == myTaskId { self.activeTask = nil } }\n")
-                out.push_str("                await self.runOnEnter()\n")
-                out.push_str("            }\n        }\n")
+                out.push_str("            scheduleEntry()\n            return\n        }\n")
             }
             out.push_str("        notifyReturnIfNeeded()\n    }\n")
             if m.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { .. }) {
@@ -6494,30 +6489,47 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
         }
         if has_enter {
             out.push_str("        if machine.phase != prevPhase && !skipOnEnter && !machine.didReturn {\n")
-            out.push_str("            activeTask?.cancel()\n")
-            out.push_str("            activeTaskId &+= 1\n")
-            out.push_str("            let myTaskId = activeTaskId\n")
-            out.push_str("            activeTask = Task { @MainActor [weak self] in\n")
-            out.push_str("                guard let self else { return }\n")
-            out.push_str("                defer { if self.activeTaskId == myTaskId { self.activeTask = nil } }\n")
-            out.push_str("                await self.runOnEnter()\n")
-            out.push_str("            }\n            return\n        }\n")
+            out.push_str("            scheduleEntry()\n            return\n        }\n")
         }
         out.push_str("        if machine.activeTicket != prevTicket {\n")
         out.push_str("            activeTask?.cancel()\n")
         out.push_str("            activeTask = nil\n        }\n")
         out.push_str("    }\n")
 
-        out.push_str("    public func runOnEnter() async {\n")
         if has_enter {
-            out.push_str("        guard !skipOnEnter, !machine.didReturn, lastEnteredTicket != machine.activeTicket else { return }\n")
-            out.push_str("        lastEnteredTicket = machine.activeTicket\n")
-            let enter_lhs = if has_calls || has_async_actions { "let enterEffect = " } else { "_ = " }
+            out.push_str("    private func prepareEntry() -> ")
+            out.push_str(swift_ident("${m.name}Machine"))
+            out.push_str(".Effect? {\n")
             if has_live {
-                out.push_str("        ${enter_lhs}machine.send(.enter, live: snapshotLiveStoreReads())\n")
+                out.push_str("        let effect = machine.send(.enter, live: snapshotLiveStoreReads())\n")
             } else {
-                out.push_str("        ${enter_lhs}machine.send(.enter)\n")
+                out.push_str("        let effect = machine.send(.enter)\n")
             }
+            out.push_str(r#"        lastEnteredTicket = machine.activeTicket
+        return effect
+    }
+
+    // Capture the submitted values synchronously, before any binding can change them.
+    private func scheduleEntry() {
+        activeTask?.cancel()
+        activeTaskId &+= 1
+        let myTaskId = activeTaskId
+        let effect = prepareEntry()
+        activeTask = Task { @MainActor [weak self] in
+            guard let self, self.activeTaskId == myTaskId else { return }
+            defer { if self.activeTaskId == myTaskId { self.activeTask = nil } }
+            await self.finishEntry(effect)
+        }
+    }
+
+    public func runOnEnter() async {
+        guard !skipOnEnter, !machine.didReturn, lastEnteredTicket != machine.activeTicket else { return }
+        await finishEntry(prepareEntry())
+    }
+"#)
+            out.push_str("    private func finishEntry(_ enterEffect: ")
+            out.push_str(swift_ident("${m.name}Machine"))
+            out.push_str(".Effect?) async {\n")
             if has_calls {
                 out.push_str("        if case let .call(ticket, pendingCall) = enterEffect {\n")
                 out.push_str("            lastEnteredTicket = ticket\n")
@@ -6533,6 +6545,8 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("        syncActiveAlertRuntimes()\n")
             }
             out.push_str("        notifyReturnIfNeeded()\n")
+        } else {
+            out.push_str("    public func runOnEnter() async {\n")
         }
         out.push_str("    }\n")
 
@@ -7049,8 +7063,15 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("        .onAppear {\n")
                 out.push_str("            if navEntryDepth < 0 { navEntryDepth = activeNav.path.count }\n")
                 out.push_str("        }\n")
-                out.push_str("        .onChange(of: runtime.machine.navigationPath) { _, nextRoutes in\n")
+                out.push_str("        .onChange(of: runtime.machine.destinations) { previousRoutes, nextRoutes in\n")
                 out.push_str("            if navEntryDepth < 0 { navEntryDepth = activeNav.path.count }\n")
+                out.push_str(r#"            let shared = zip(previousRoutes, nextRoutes).prefix { $0.0 == $0.1 }.count
+            if shared < syncedRouteCount && nextRoutes.count > shared {
+                let drop = min(syncedRouteCount - shared, activeNav.path.count)
+                if drop > 0 { activeNav.path.removeLast(drop) }
+                syncedRouteCount = shared
+            }
+"#)
                 out.push_str("            if nextRoutes.count > syncedRouteCount {\n")
                 out.push_str("                for route in nextRoutes[syncedRouteCount...] {\n")
                 out.push_str("                    activeNav.path.append(route)\n")
@@ -7168,9 +7189,9 @@ fn render_nav_destination_modifier(
     out.push_str(indent)
     out.push_str(".navigationDestination(for: ")
     out.push_str(swift_ident("${m.name}Machine"))
-    out.push_str(".Route.self) { route in\n")
+    out.push_str(".Destination.self) { destination in\n")
     out.push_str(indent)
-    out.push_str("    switch route {\n")
+    out.push_str("    switch destination.route {\n")
     for pf in pushes {
         let cparams = find_flow_params(file, pf)
         out.push_str(indent)
@@ -7193,7 +7214,7 @@ fn render_nav_destination_modifier(
         out.push_str(":\n")
         out.push_str(indent)
         out.push_str("        ")
-        render_child_host_call(file, pf, pass_args, .Some("activeNav"), .Some("{ if syncedRouteCount > 0 { syncedRouteCount -= 1 }; runtime.popRoute(); if !activeNav.path.isEmpty { activeNav.path.removeLast() } }"), .None, mut out)
+        render_child_host_call(file, pf, pass_args, .Some("activeNav"), .Some("{ guard runtime.machine.destinations.last == destination, activeNav.path.count == navEntryDepth + syncedRouteCount else { return }; runtime.popRoute() }"), .None, mut out)
         out.push_byte(10u8)
     }
     out.push_str(indent)
@@ -8154,12 +8175,12 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
     out.to_str() ?? ""
 }
 
-/// Emit verified Program to real executable Swift 6 files, consuming linear VerifiedScreenflow proofs.
-pub fn emit_verified_program(
-    program: stebe.core.Program,
-    move verified: Vec<stebe.verify.VerifiedScreenflow>,
-) -> EmitResult {
-    for vf in move verified { vf.release() }
+/// Only stebe.rules can construct the checked input. No separate programme or caller verdict.
+pub fn emit_verified_program(checked: stebe.rules.CheckedProgram) -> EmitResult {
+    emit_program_files(checked.program())
+}
+
+priv fn emit_program_files(program: stebe.core.Program) -> EmitResult {
     let all_sigs = collect_program_view_signatures(program)
     let all_ifaces = collect_program_interfaces(program)
     let all_flow_params = collect_program_flow_params(program)

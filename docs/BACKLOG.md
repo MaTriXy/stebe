@@ -33,9 +33,7 @@ Evaluate native PNG, mechanically generated HTML/SVG, and hybrid representations
 
 ## 4. Incremental Content-Addressed Builds
 
-Add makefile-style incremental compilation and rendering (skipping unchanged `.stebe` modules, Swift units, and rendered storyboard frames based on input hashes).
-
-This is parked intentionally until core compiler soundness and `FlowIR` invariants are locked down so cache staleness cannot mask compiler bugs during early development.
+Keep improving warm build latency towards a subsecond edit, including the app and updated preview. Check clean and incremental behaviour after changes to code, data and toolchains. The verification task covers a copy edit, its reversal and several cache invalidation failures.
 
 ## 5. Domain-Store Persistence and Sync (Out of Scope)
 

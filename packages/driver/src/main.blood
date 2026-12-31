@@ -1,27 +1,6 @@
 /// Single-registry CLI driver for Stebe (`check`, `build`, `lift`, `fmt`, `map`, `sig`, `impact`, `catalog`, `guide`, `gen-docs`).
 namespace stebe.driver
 
-fn load_stebe_sources(dir: str) -> Vec<stebe.core.SourceFileInput> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let files: Vec<stebe.core.SourceFileInput> = []
-    if !std.sys.Fs.exists(dir)? {
-        return files
-    }
-    let entries = std.sys.Fs.list(dir)?
-    let names: Vec<str> = []
-    for e in entries {
-        if e.name.ends_with(".stebe") {
-            names.push(e.name.clone())
-        }
-    }
-    names.sort()
-    for name in names {
-        let full = std.path.join(dir, name)
-        let text = std.sys.Fs.read_text(full)?
-        files.push(stebe.core.SourceFileInput { path: full, source: text })
-    }
-    files
-}
-
 fn parent_dir_of(path: str) -> str {
     if (try path.rfind("/")) is .Ok(si) {
         if si == 0u64 { return "/" }
@@ -79,11 +58,8 @@ fn load_proto_contracts(dir: str, program: stebe.core.Program) -> Vec<stebe.core
     for m in program.modules {
         for sample in m.sample_data {
             let sample_full = std.path.join(dir, sample.file_path)
-            let sample_src = if std.sys.Fs.exists(sample_full)? {
-                std.sys.Fs.read_text(sample_full)?
-            } else {
-                ""
-            }
+            if !std.sys.Fs.exists(sample_full)? { continue }
+            let sample_src = std.sys.Fs.read_text(sample_full)?
             contracts.push(stebe.core.ProtoContractInput {
                 proto_path: "",
                 proto_source: "",
@@ -106,57 +82,66 @@ fn load_copy_lock_specs(dir: str) -> Vec<stebe.core.CopyLockSpec> needs { std.sy
     out
 }
 
-fn check_dir_swift_boundary(dir: str, program: stebe.core.Program, mut sink: stebe.core.DiagnosticSink) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    if !std.sys.Fs.exists(dir)? { return }
-    let entries = std.sys.Fs.list(dir)?
-    let names: Vec<str> = []
-    for e in entries {
-        if e.name.ends_with(".swift") && !e.name.ends_with("Test.swift") && !e.name.ends_with("Tests.swift") {
-            names.push(e.name.clone())
+/// The same host snapshot is checked, cached and handed to swiftc.
+fn load_host_sources(dir: str) -> Vec<stebe.rules.HostSource> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<stebe.rules.HostSource> = []
+    for folder in [dir.clone(), std.path.join(dir, "Adapters")] {
+        if !std.sys.Fs.exists(folder)? { continue }
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(folder)? {
+            if e.name.ends_with(".swift") && !e.name.ends_with("Test.swift") && !e.name.ends_with("Tests.swift") {
+                names.push(e.name.clone())
+            }
+        }
+        names.sort()
+        for name in names {
+            let path = std.path.join(folder, name)
+            files.push(stebe.rules.HostSource {
+                name: name.clone(), path: path.clone(), source: std.sys.Fs.read_text(path)?,
+                adapter: folder != dir || name.ends_with("Adapters.swift") || name.ends_with("Adapter.swift"),
+            })
         }
     }
-    names.sort()
-    let declared_swift_types = Set.new<str>()
-    let fid: u32 = 9000u32
-    for name in names {
-        let full = std.path.join(dir, name)
-        let text = std.sys.Fs.read_text(full)?
-        let is_adapter = name.contains("Adapter")
-        stebe.core.check_swift_boundary_file(stebe.core.FileId { raw: fid }, full, text, is_adapter, mut sink)
-        stebe.core.collect_swift_declared_types(text, mut declared_swift_types)
-        fid = fid + 1u32
-    }
-    let adapters_dir = std.path.join(dir, "Adapters")
-    if std.sys.Fs.exists(adapters_dir)? {
-        let aentries = std.sys.Fs.list(adapters_dir)?
-        let anames: Vec<str> = []
-        for e in aentries {
-            if e.name.ends_with(".swift") { anames.push(e.name.clone()) }
-        }
-        anames.sort()
-        for name in anames {
-            let full = std.path.join(adapters_dir, name)
-            let text = std.sys.Fs.read_text(full)?
-            stebe.core.check_swift_boundary_file(stebe.core.FileId { raw: fid }, full, text, true, mut sink)
-            stebe.core.collect_swift_declared_types(text, mut declared_swift_types)
-            fid = fid + 1u32
-        }
-    }
-    stebe.core.check_appworld_providers(program, declared_swift_types, mut sink)
+    files
 }
 
-fn compile_dir_with_contracts(dir: str, sources: [stebe.core.SourceFileInput]) -> stebe.core.CompileOutput needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let initial = stebe.core.compile_program(sources)
-    let contracts = load_proto_contracts(dir, initial.program)?
-    let out = if contracts.is_empty() {
-        initial
-    } else {
-        stebe.core.compile_program_with_contracts(sources, contracts)
+fn check_directory(dir: str, sources: [stebe.core.SourceFileInput], host: [stebe.rules.HostSource]) -> stebe.rules.ProjectCheck needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let imports = stebe.core.compile_program(sources)
+    let contracts = load_proto_contracts(dir, imports.program)?
+    stebe.rules.check_project(sources, contracts, load_copy_lock_specs(dir)?, host)
+}
+
+/// Serve newline-delimited JSON-RPC 2.0 MCP requests for `dir` on stdio.
+fn serve_mcp(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let server = stebe.mcp.StdioServer.new()
+    server.set_project_dir(dir)
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    loop {
+        let next = reader.next_line()?
+        if next is .None {
+            break
+        }
+        let line = next ?? ""
+        let sources = stebe.mcp.load_stebe_sources(dir)?
+        server.set_sources(sources)
+        if stebe.mcp.is_check_request(line) {
+            let host = load_host_sources(dir)?
+            server.set_project_check(check_directory(dir, sources, host)?)
+        }
+        let comments_path = std.path.join(std.path.join(dir, ".stebe-review"), "comments.jsonl")
+        let comments_raw: Option<str> = try std.sys.Fs.read_text(comments_path)
+        server.set_comments_jsonl(comments_raw ?? "")
+        if line.contains("stebe_screenshot") {
+            server.set_screenshots(stebe.mcp.load_project_screenshots(dir))
+            let digest_path = std.path.join(std.path.join(dir, ".stebe-build"), "build_digest.txt")
+            let digest_raw: Option<str> = try std.sys.Fs.read_text(digest_path)
+            server.set_render_digest(digest_raw ?? "")
+        }
+        if stebe.mcp.handle_line(mut server, line) is .Some(reply) {
+            std.sys.Stdio.write_out("${reply}\n")?
+        }
     }
-    let locks = load_copy_lock_specs(dir)?
-    stebe.core.check_copy_locks(out.program, locks, mut out.diagnostics)
-    check_dir_swift_boundary(dir, out.program, mut out.diagnostics)?
-    out
+    0u8
 }
 
 fn sync_emitted_swift_dir(
@@ -193,53 +178,38 @@ fn check_cache_dir_for(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let sources = load_stebe_sources(dir)?
+    let sources = stebe.mcp.load_stebe_sources(dir)?
     if sources.is_empty() {
         std.sys.Stdio.eprintln("error: no .stebe files found in ${dir}")
         return 1u8
     }
-    let out = compile_dir_with_contracts(dir, sources)?
-    let (verified, vsink) = stebe.verify.verify_program(out.program)
-    let rules_sink = stebe.rules.check_craft_rules(out.program, stebe.rules.CraftPolicyConfig.default())
+    let host = load_host_sources(dir)?
+    let out = check_directory(dir, sources, host)?
+    report_check(out, host, sources.len(), dir, as_json, skip_swift)?
+}
 
-    let all = out.diagnostics
-    for d in vsink.items { all.items.push(d.clone()) }
-    for d in rules_sink.items { all.items.push(d.clone()) }
-
-    let proof_reports: Vec<stebe.verify.ScreenflowProofReport> = []
-    for vf in verified {
-        proof_reports.push(vf.report_snapshot())
-    }
-
-    let swift_err: Option<str> = .None
-    if !all.has_errors() && !skip_swift {
-        let emitted = stebe.swift.emit_verified_program(out.program, move verified)
+priv fn report_check(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSource], file_count: u64, dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let program = out.program()
+    let all = out.diagnostics.clone()
+    let swift_checked = false
+    if !skip_swift && out.result is .Ok(checked) {
+        let emitted = stebe.swift.emit_verified_program(checked)
         if emitted.blocked_by_holes == 0u64 {
-            let dir_entries = std.sys.Fs.list(dir)?
-            let host_swift_names: Vec<str> = []
-            for e in dir_entries {
-                if e.name.ends_with(".swift") && !e.name.ends_with("Test.swift") && !e.name.ends_with("Tests.swift") {
-                    host_swift_names.push(e.name.clone())
-                }
-            }
-            host_swift_names.sort()
-
+            swift_checked = true
             let ck = std.hash.Blake3.derive_key("stebe.check.swift.v1")
-            ck.update(out.program.semantic_digest.to_hex())
+            ck.update(program.semantic_digest.to_hex())
             let staged_pairs: Vec<(str, str)> = []
             for f in emitted.files {
                 ck.update(f.file_name)
                 ck.update(f.contents)
                 staged_pairs.push((f.file_name.clone(), f.contents.clone()))
             }
-            let host_paths: Vec<str> = []
-            for sname in host_swift_names {
-                let sp = std.path.join(dir, sname)
-                let body = std.sys.Fs.read_text(sp)?
-                ck.update(sname)
-                ck.update(body)
-                host_paths.push(sp)
+            for file in host {
+                ck.update(file.name)
+                ck.update(file.source)
+                staged_pairs.push((file.name.clone(), file.source.clone()))
             }
+            ck.update(compute_xcode_toolchain_key())
             let check_key = blake3_hex_prefix(mut ck, 24u64)
             let cache_root = check_cache_dir_for(dir)
             std.sys.Fs.make_dir_all(cache_root)?
@@ -252,7 +222,6 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
                 let swift_cache_dir = std.path.join(cache_root, "swift")
                 let tc_inc_dir = std.path.join(cache_root, "tc")
                 let swift_paths = sync_emitted_swift_dir(swift_cache_dir, staged_pairs)?
-                for hp in host_paths { swift_paths.push(hp.clone()) }
                 let cfg = stebe.swift.TypecheckConfig.ios_simulator("StebeCheck")
                 cfg.incremental_dir = tc_inc_dir
                 let tc = stebe.swift.typecheck_swift_sources(swift_paths, cfg)
@@ -260,8 +229,8 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
                     if std.sys.Fs.exists(ok_key_path)? {
                         std.sys.Fs.remove(ok_key_path)?
                     }
-                    let (mapped_err, err_span) = remap_swiftc_stderr_to_stebe(tc.stderr, out.program)
-                    swift_err = .Some(mapped_err.clone())
+                    let (mapped_err, err_span) = remap_swiftc_stderr_to_stebe(tc.stderr, program)
+                    swift_checked = false
                     all.push(
                         stebe.core.DiagnosticCode.SwiftBoundaryViolation,
                         err_span,
@@ -272,20 +241,18 @@ priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.s
                 }
             }
         }
-    } else {
-        for vf in move verified { vf.release() }
     }
 
     if as_json {
-        let js = format_check_json_with_proofs(all, out.program.file_paths, out.program.line_indices, out.program.semantic_digest.to_hex(), proof_reports)
+        let js = format_check_json_with_proofs(all, program.file_paths, program.line_indices, program.semantic_digest.to_hex(), out.proofs, swift_checked)
         std.sys.Stdio.write_out(js)?
     } else if all.items.is_empty() {
-        std.sys.Stdio.write_out("ok: ${sources.len()} module(s) checked, 0 errors, 0 warnings (${out.program.semantic_digest.to_hex()})\n")?
+        let scope = if swift_checked { "including Swift" } else { "Swift typecheck skipped" }
+        std.sys.Stdio.write_out("ok: ${file_count} module(s) checked, ${scope}, 0 errors, 0 warnings (${program.semantic_digest.to_hex()})\n")?
     } else {
-        let txt = stebe.core.format_diagnostics_text(all, out.program.file_paths, out.program.line_indices)
+        let txt = stebe.core.format_diagnostics_text(all, program.file_paths, program.line_indices)
         std.sys.Stdio.write_out(txt)?
     }
-    let _ = swift_err
     if all.has_errors() { 1u8 } else { 0u8 }
 }
 
@@ -402,11 +369,14 @@ fn format_check_json_with_proofs(
     indices: [stebe.core.LineIndex],
     digest_hex: str,
     proofs: [stebe.verify.ScreenflowProofReport],
+    swift_checked: bool,
 ) -> str {
     let base = stebe.core.format_diagnostics_json(sink, file_paths, indices).trim()
     let prefix = if base.ends_with("}") { base[0..base.len() - 1u64].clone() } else { base }
     let out = std.bytes.Bytes.new()
     out.push_str(prefix)
+    out.push_str(",\"project_inputs_checked\":true,\"swift_typechecked\":")
+    out.push_str(if swift_checked { "true" } else { "false" })
     out.push_str(",\"semantic_digest\":\"")
     out.push_str(digest_hex)
     out.push_str("\",\"proofs\":[")
@@ -424,6 +394,8 @@ fn format_check_json_with_proofs(
         out.push_str(verdict_label(p.atl_recovery))
         out.push_str("\",\"modal_safety\":\"")
         out.push_str(verdict_label(p.modal_safety))
+        out.push_str("\",\"async_queue_safety\":\"")
+        out.push_str(verdict_label(p.async_queue_safety))
         out.push_str("\"}")
         i = i + 1u64
     }
@@ -890,22 +862,20 @@ priv fn run_parallel_app_and_prewarmed_storyboard(
 }
 
 priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool, do_render: bool, allow_layout_errors: bool, emit_contact_sheet: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let sources = load_stebe_sources(dir)?
-    let out = compile_dir_with_contracts(dir, sources)?
-    let (verified, vsink) = stebe.verify.verify_program(out.program)
-    let rules_sink = stebe.rules.check_craft_rules(out.program, stebe.rules.CraftPolicyConfig.default())
+    let sources = stebe.mcp.load_stebe_sources(dir)?
+    let host = load_host_sources(dir)?
+    let out = check_directory(dir, sources, host)?
+    build_project(out, host, dir, out_dir, do_typecheck_only, do_app, do_render, allow_layout_errors, emit_contact_sheet)?
+}
 
-    let all = out.diagnostics
-    for d in vsink.items { all.items.push(d.clone()) }
-    for d in rules_sink.items { all.items.push(d.clone()) }
-    if all.has_errors() {
-        for vf in move verified { vf.release() }
-        let txt = stebe.core.format_diagnostics_text(all, out.program.file_paths, out.program.line_indices)
+priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSource], dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool, do_render: bool, allow_layout_errors: bool, emit_contact_sheet: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let program = out.program()
+    let .Ok(checked) = out.result else {
+        let txt = stebe.core.format_diagnostics_text(out.diagnostics, program.file_paths, program.line_indices)
         std.sys.Stdio.write_out(txt)?
         return 1u8
     }
-
-    let emitted = stebe.swift.emit_verified_program(out.program, move verified)
+    let emitted = stebe.swift.emit_verified_program(checked)
     if emitted.blocked_by_holes > 0u64 {
         std.sys.Stdio.eprintln("error: ${emitted.blocked_by_holes} unresolved typed hole(s) block `stebe build`")
         return 1u8
@@ -914,22 +884,13 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     std.sys.Fs.make_dir_all(out_dir)?
     let swift_dir = std.path.join(out_dir, "swift")
     let app_name = "StebeApp"
-    for m in out.program.modules {
+    for m in program.modules {
         for app in m.applications { app_name = app.name.clone() }
     }
-    let dir_entries = std.sys.Fs.list(dir)?
-    let host_swift_names: Vec<str> = []
-    for e in dir_entries {
-        if e.name.ends_with(".swift") && !e.name.ends_with("Test.swift") && !e.name.ends_with("Tests.swift") {
-            host_swift_names.push(e.name.clone())
-        }
-    }
-    host_swift_names.sort()
-
     let effective_render = do_render && !do_typecheck_only
     let effective_app = do_app && !do_typecheck_only
 
-    let digest_hex = out.program.semantic_digest.to_hex()
+    let digest_hex = program.semantic_digest.to_hex()
     let short_digest = if digest_hex.len() >= 12u64 { digest_hex[0..12u64].clone() } else { digest_hex.clone() }
 
     let exporter_dir = locate_repo_tool("swift/StebeLayerExporter")
@@ -963,13 +924,14 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     }
     code_h.update(emitted.storyboard_host_swift)
     let host_swift_bodies: Vec<(str, str)> = []
-    for sname in host_swift_names {
-        let body = std.sys.Fs.read_text(std.path.join(dir, sname))?
+    for file in host {
+        let sname = file.name
+        let body = file.source
         code_h.update(sname)
         code_h.update(body)
         host_h.update(sname)
         host_h.update(body)
-        host_swift_bodies.push((sname.clone(), body))
+        host_swift_bodies.push((sname.clone(), body.clone()))
     }
     let data_h = std.hash.Blake3.derive_key("stebe.build.data.v1")
     data_h.update(emitted.copy_catalog_json)
@@ -993,7 +955,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     let renders_dir_check = std.path.join(out_dir, "renders")
     let manifest_path = std.path.join(renders_dir_check, "render_manifest.json")
     let audit_path = std.path.join(out_dir, "layout_audit.json")
-    let cur_snap = stebe.core.compute_decl_digest_snapshot(out.program)
+    let cur_snap = stebe.core.compute_decl_digest_snapshot(program)
 
     let emitted_up_to_date = state.emitted_key == cur_emitted_key
         && file_exists_bool(std.path.join(out_dir, "canvas_graph.json"))
@@ -1016,7 +978,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         .None
     }
     let cached_audit_valid = if cached_audit_summary is .Some(s) { s.total_screens > 0u64 } else { false }
-    let expected_tuples = expected_storyboard_tuples(out.program, cur_snap.screen_sites, app_env)
+    let expected_tuples = expected_storyboard_tuples(program, cur_snap.screen_sites, app_env)
     let manifest_valid = if effective_render && !emitted.storyboard_host_swift.is_empty() {
         validate_render_manifest(manifest_path, renders_dir_check, expected_tuples)
     } else {
@@ -1060,10 +1022,10 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
     }
     let _ = stebe.swift.write_if_changed_text(copy_cat_out, emitted.copy_catalog_json)?
     let _ = stebe.swift.write_if_changed_text(token_cat_out, emitted.design_tokens_json)?
-    let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "map.txt"), stebe.core.format_program_map(out.program))?
-    let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "app.sig"), stebe.core.format_program_sig(out.program))?
+    let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "map.txt"), stebe.core.format_program_map(program))?
+    let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "app.sig"), stebe.core.format_program_sig(program))?
     let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "build_digest.txt"), digest_hex)?
-    let graph = stebe.viewer.derive_application_screen_graph(out.program)
+    let graph = stebe.viewer.derive_application_screen_graph(program)
     let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "application_screen_graph.json"), std.json.encode(graph))?
 
     // Record emitted_key on disk immediately after writing emitted outputs so a later failure + revert
@@ -1079,15 +1041,15 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         tc_cfg.incremental_dir = std.path.join(swift_build_root, "tc")
         let tc = stebe.swift.typecheck_swift_sources(swift_paths, tc_cfg)
         if !tc.succeeded {
-            let (mapped_err, _) = remap_swiftc_stderr_to_stebe(tc.stderr, out.program)
+            let (mapped_err, _) = remap_swiftc_stderr_to_stebe(tc.stderr, program)
             std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${mapped_err}")
             return 1u8
         }
-        let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, "", false)
+        let canvas_graph = stebe.viewer.build_canvas_bundle_graph(program, build_id, "", false)
         let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "canvas_graph.json"), std.json.encode(canvas_graph))?
         state.typecheck_code_key = cur_code_key.clone()
         save_build_outputs_state(state_path, state)?
-        std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) + ${host_swift_names.len()} host Swift file(s) to ${out_dir} and verified in ONE iOS 27 Simulator swiftc -typecheck (${tc.elapsed_ms}ms)\n")?
+        std.sys.Stdio.write_out("ok: emitted ${emitted.files.len()} Swift file(s) + ${host.len()} host Swift file(s) to ${out_dir} and verified in ONE iOS 27 Simulator swiftc -typecheck (${tc.elapsed_ms}ms)\n")?
         return 0u8
     }
 
@@ -1117,7 +1079,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             return 1u8
         }
         let dirty_plan = if state.render_decl_snapshot is .Some(ps) {
-            stebe.core.compute_dirty_screens(ps, out.program)
+            stebe.core.compute_dirty_screens(ps, program)
         } else {
             stebe.core.DirtyScreenPlan {
                 edit_tier: stebe.core.EditTier.Structural,
@@ -1155,7 +1117,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         let prep_app = match stebe.swift.prepare_ios_sim_app_compile(app_req) {
             .Ok(p) => p,
             .Err(fail_res) => {
-                let (mapped_err, _) = remap_swiftc_stderr_to_stebe(fail_res.stderr, out.program)
+                let (mapped_err, _) = remap_swiftc_stderr_to_stebe(fail_res.stderr, program)
                 std.sys.Stdio.eprintln("error: iOS Simulator .app build failed (${fail_res.elapsed_ms}ms):\n${mapped_err}")
                 return 1u8
             },
@@ -1171,7 +1133,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             .Some(p) => p,
             .None => return 1u8,
         }
-        let (built_opt, captured) = run_parallel_app_and_prewarmed_storyboard(prep_app, sb_plan, out.program)?
+        let (built_opt, captured) = run_parallel_app_and_prewarmed_storyboard(prep_app, sb_plan, program)?
         if built_opt is .Some(built) {
             state.app_code_key = cur_code_key.clone()
             state.app_data_key = cur_data_key.clone()
@@ -1199,7 +1161,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         } else if need_app_compile {
             let built = stebe.swift.build_ios_sim_app(app_req)
             if !built.succeeded {
-                let (mapped_err, _) = remap_swiftc_stderr_to_stebe(built.stderr, out.program)
+                let (mapped_err, _) = remap_swiftc_stderr_to_stebe(built.stderr, program)
                 std.sys.Stdio.eprintln("error: iOS Simulator .app build failed (${built.elapsed_ms}ms):\n${mapped_err}")
                 return 1u8
             }
@@ -1213,7 +1175,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
             tc_cfg.incremental_dir = std.path.join(swift_build_root, "tc")
             let tc = stebe.swift.typecheck_swift_sources(swift_paths, tc_cfg)
             if !tc.succeeded {
-                let (mapped_err, _) = remap_swiftc_stderr_to_stebe(tc.stderr, out.program)
+                let (mapped_err, _) = remap_swiftc_stderr_to_stebe(tc.stderr, program)
                 std.sys.Stdio.eprintln("error: iOS Simulator swiftc -typecheck failed (${tc.elapsed_ms}ms):\n${mapped_err}")
                 return 1u8
             }
@@ -1307,7 +1269,7 @@ priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool,
         has_layout_audit = file_exists_bool(audit_path)
     }
 
-    let canvas_graph = stebe.viewer.build_canvas_bundle_graph(out.program, build_id, render_manifest_json, has_layout_audit)
+    let canvas_graph = stebe.viewer.build_canvas_bundle_graph(program, build_id, render_manifest_json, has_layout_audit)
     let _ = stebe.swift.write_if_changed_text(std.path.join(out_dir, "canvas_graph.json"), std.json.encode(canvas_graph))?
     save_build_outputs_state(state_path, state)?
     if (layout_error_count > 0u64 || layout_incomplete_count > 0u64) && !allow_layout_errors {
@@ -1388,7 +1350,7 @@ fn run_lift(swift_input: str, out_path: str, syntax_bin: str) -> u8 needs { std.
 }
 
 fn run_fmt(dir: str, check_only: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let sources = load_stebe_sources(dir)?
+    let sources = stebe.mcp.load_stebe_sources(dir)?
     let dirty: u64 = 0u64
     for s in sources {
         let formatted = stebe.core.format_source(s.source)
@@ -1444,7 +1406,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
         }
         if verb == "mcp" {
             let dir = if args.len() > 1u64 { args[1] } else { "." }
-            return stebe.mcp.serve_dir(dir)?
+            return serve_mcp(dir)?
         }
         if verb == "serve" {
             let project_dir = "."
@@ -1563,8 +1525,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
                 std.sys.Stdio.eprintln("usage: stebe compare <before-dir> <after-dir>")
                 return 2u8
             }
-            let before_out = stebe.core.compile_program(load_stebe_sources(args[1])?)
-            let after_out = stebe.core.compile_program(load_stebe_sources(args[2])?)
+            let before_out = stebe.core.compile_program(stebe.mcp.load_stebe_sources(args[1])?)
+            let after_out = stebe.core.compile_program(stebe.mcp.load_stebe_sources(args[2])?)
             let diff = stebe.viewer.compare_programs(before_out.program, after_out.program)
             std.sys.Stdio.write_out("${std.json.encode(diff)}\n")?
             return 0u8
@@ -1638,7 +1600,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
         }
         if verb == "map" || verb == "sig" || verb == "catalog" || verb == "impact" {
             let dir = if args.len() > 1u64 { args[1] } else { "." }
-            let sources = load_stebe_sources(dir)?
+            let sources = stebe.mcp.load_stebe_sources(dir)?
             let out = stebe.core.compile_program(sources)
             if verb == "map" {
                 std.sys.Stdio.write_out(stebe.core.format_program_map(out.program))?

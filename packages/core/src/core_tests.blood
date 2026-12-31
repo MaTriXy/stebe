@@ -97,6 +97,14 @@ fn sample_valid_source() -> str {
     ], "\n")
 }
 
+test "one name in two source files cannot silently replace a copy deck" {
+    let output = compile_program([
+        SourceFileInput { path: "First.stebe", source: "module First; export copydeck Captions { save = \"Save\"; }" },
+        SourceFileInput { path: "Second.stebe", source: "module Second; export copydeck Captions { cancel = \"Cancel\"; }" },
+    ])
+    assert output.diagnostics.contains_code(DiagnosticCode.DuplicateSymbol)
+}
+
 test "lossless CST reconstructs exact input bytes" {
     let src = sample_valid_source()
     let out = compile_program([SourceFileInput { path: "FieldTasks.stebe", source: src.clone() }])

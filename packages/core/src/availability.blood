@@ -1,0 +1,1425 @@
+/// Shared resolved-control representation and finite availability conditions for Stebe.
+/// One owner for control identity, access path, enabled condition, row context, role, and label key.
+namespace stebe.core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ControlRole {
+    Ordinary
+    Confirmation
+    Cancellation
+    Destructive
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AvailabilityAccess {
+    Direct
+    Menu
+    Swipe
+    Gesture
+    Hidden
+}
+
+pub struct ControlRow {
+    pub collection: str
+    pub item_name: str
+    pub id_keypath: Option<str>
+    pub depth: u64
+}
+
+pub struct EnumDomainHint {
+    pub subject: str
+    pub cases: Vec<str>
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub enum AvailabilityAtom {
+    BoolVar { name: str }
+    CollectionEmpty { name: str }
+    CollectionNonEmpty { name: str }
+    OptionalSome { name: str }
+    OptionalNone { name: str }
+    EnumCase { name: str, case_name: str }
+    Unsupported { text: str }
+}
+
+pub enum AvailabilityCondition {
+    True
+    False
+    Atom { atom: AvailabilityAtom }
+    Not { inner: AvailabilityCondition }
+    And { items: Vec<AvailabilityCondition> }
+    Or { items: Vec<AvailabilityCondition> }
+}
+
+/// Named action inputs are resolved into their callers before flow verification.
+pub struct ActionForward {
+    pub slot: str
+    pub arguments: Vec<ViewCallArg>
+}
+
+pub struct ResolvedControl {
+    pub forwarding: Option<ActionForward> = .None
+    pub is_parameter: bool = false
+    pub aliases: Map<str, str> = Map.new<str, str>()
+    pub event: str
+    pub node: NodeId
+    pub control_name: str
+    pub view_name: str
+    pub span: SpanId
+    pub args: Vec<ViewCallArg>
+    pub label_key: Option<str>
+    pub role: ControlRole
+    pub access: AvailabilityAccess
+    pub path: AvailabilityCondition
+    pub enabled: AvailabilityCondition
+    pub row: Option<ControlRow>
+    pub rows: Vec<ControlRow>
+    pub enum_domains: Vec<EnumDomainHint>
+}
+
+pub fn availability_true() -> AvailabilityCondition {
+    AvailabilityCondition.True
+}
+
+pub fn availability_false() -> AvailabilityCondition {
+    AvailabilityCondition.False
+}
+
+pub fn availability_atom(atom: AvailabilityAtom) -> AvailabilityCondition {
+    AvailabilityCondition.Atom { atom: atom.clone() }
+}
+
+pub fn availability_and(items: Vec<AvailabilityCondition>) -> AvailabilityCondition {
+    let kept: Vec<AvailabilityCondition> = []
+    for item in items {
+        match item {
+            AvailabilityCondition.True => {},
+            AvailabilityCondition.False => { return AvailabilityCondition.False },
+            AvailabilityCondition.And { items: inner } => {
+                for sub in inner {
+                    kept.push(sub.clone())
+                }
+            },
+            _ => { kept.push(item.clone()) },
+        }
+    }
+    if kept.is_empty() { return AvailabilityCondition.True }
+    if kept.len() == 1u64 { return kept[0].clone() }
+    AvailabilityCondition.And { items: kept }
+}
+
+pub fn availability_or(items: Vec<AvailabilityCondition>) -> AvailabilityCondition {
+    let kept: Vec<AvailabilityCondition> = []
+    for item in items {
+        match item {
+            AvailabilityCondition.False => {},
+            AvailabilityCondition.True => { return AvailabilityCondition.True },
+            AvailabilityCondition.Or { items: inner } => {
+                for sub in inner {
+                    kept.push(sub.clone())
+                }
+            },
+            _ => { kept.push(item.clone()) },
+        }
+    }
+    if kept.is_empty() { return AvailabilityCondition.False }
+    if kept.len() == 1u64 { return kept[0].clone() }
+    AvailabilityCondition.Or { items: kept }
+}
+
+pub fn availability_not(inner: AvailabilityCondition) -> AvailabilityCondition {
+    match inner {
+        AvailabilityCondition.True => AvailabilityCondition.False,
+        AvailabilityCondition.False => AvailabilityCondition.True,
+        AvailabilityCondition.Not { inner: x } => x.clone(),
+        AvailabilityCondition.And { items } => {
+            let negs: Vec<AvailabilityCondition> = []
+            for item in items {
+                negs.push(availability_not(item))
+            }
+            availability_or(negs)
+        },
+        AvailabilityCondition.Or { items } => {
+            let negs: Vec<AvailabilityCondition> = []
+            for item in items {
+                negs.push(availability_not(item))
+            }
+            availability_and(negs)
+        },
+        _ => AvailabilityCondition.Not { inner: inner.clone() },
+    }
+}
+
+pub fn availability_condition_and(left: AvailabilityCondition, right: AvailabilityCondition) -> AvailabilityCondition {
+    availability_and([left.clone(), right.clone()])
+}
+
+pub fn availability_condition_or(left: AvailabilityCondition, right: AvailabilityCondition) -> AvailabilityCondition {
+    availability_or([left.clone(), right.clone()])
+}
+
+fn avail_member_key(segments: Vec<str>, aliases: Map<str, str>) -> str {
+    if segments.is_empty() { return "" }
+    let first = segments[0].clone()
+    let base = aliases.lookup(first.clone()) ?? first
+    let parts: Vec<str> = [base]
+    let i: u64 = 1u64
+    while i < segments.len() {
+        parts.push(segments[i].clone())
+        i = i + 1u64
+    }
+    std.text.join(parts, ".")
+}
+
+fn avail_args_key(args: Vec<ViewCallArg>, aliases: Map<str, str>) -> str {
+    let parts: Vec<str> = []
+    for a in args {
+        let aval = availability_expr_key(a.value, aliases)
+        match a.label {
+            .Some(lbl) => parts.push("${lbl}:${aval}"),
+            .None => parts.push(aval),
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+pub fn availability_expr_key(val: ViewValueExpr, aliases: Map<str, str>) -> str {
+    match val {
+        ViewValueExpr.Ident { name, .. } => aliases.lookup(name.clone()) ?? name.clone(),
+        ViewValueExpr.MemberPath { segments, .. } => avail_member_key(segments, aliases),
+        ViewValueExpr.DotShorthand { name, .. } => ".${name}",
+        ViewValueExpr.BindingPath { segments, .. } => {
+            let parts: Vec<str> = ["$"]
+            for seg in segments { parts.push(seg.clone()) }
+            std.text.join(parts, ".")
+        },
+        ViewValueExpr.StringLit { value, .. } => "\"${value}\"",
+        ViewValueExpr.IntLit { value, .. } => "${value}",
+        ViewValueExpr.FloatLit { raw, .. } => raw.clone(),
+        ViewValueExpr.HexColor { raw, .. } => raw.clone(),
+        ViewValueExpr.BoolLit { value, .. } => if value { "true" } else { "false" },
+        ViewValueExpr.NilLit { .. } => "nil",
+        ViewValueExpr.KeyPath { segments, .. } => {
+            let parts: Vec<str> = ["\\"]
+            for seg in segments { parts.push(seg.clone()) }
+            std.text.join(parts, ".")
+        },
+        ViewValueExpr.Call { callee, args, .. } => {
+            let base = std.text.join(callee, ".")
+            let argk = avail_args_key(args, aliases)
+            "${base}(${argk})"
+        },
+        ViewValueExpr.EmitAction { event, args, .. } => {
+            let argk = avail_args_key(args, aliases)
+            "emit ${event}(${argk})"
+        },
+        ViewValueExpr.Unary { op, operands, .. } => {
+            let op_text = match op {
+                UnaryOp.Not => "!",
+                UnaryOp.Neg => "-",
+            }
+            if operands.is_empty() { return op_text }
+            "${op_text}${availability_expr_key(operands[0].clone(), aliases)}"
+        },
+        ViewValueExpr.Binary { op, operands, .. } => {
+            let op_text = match op {
+                BinaryOp.Eq => "==",
+                BinaryOp.NotEq => "!=",
+                BinaryOp.Lt => "<",
+                BinaryOp.LtEq => "<=",
+                BinaryOp.Gt => ">",
+                BinaryOp.GtEq => ">=",
+                BinaryOp.And => "&&",
+                BinaryOp.Or => "||",
+                BinaryOp.NilCoalesce => "??",
+                BinaryOp.ClosedRange => "...",
+                BinaryOp.HalfOpenRange => "..<",
+                BinaryOp.Add => "+",
+                BinaryOp.Sub => "-",
+                BinaryOp.Mul => "*",
+                BinaryOp.Div => "/",
+                BinaryOp.Mod => "%",
+            }
+            if operands.len() != 2u64 { return op_text }
+            "(${availability_expr_key(operands[0].clone(), aliases)} ${op_text} ${availability_expr_key(operands[1].clone(), aliases)})"
+        },
+        ViewValueExpr.Ternary { parts, .. } => {
+            if parts.len() != 3u64 { return "?()" }
+            "(${availability_expr_key(parts[0].clone(), aliases)} ? ${availability_expr_key(parts[1].clone(), aliases)} : ${availability_expr_key(parts[2].clone(), aliases)})"
+        },
+        ViewValueExpr.PostfixCall { base, method, args, value_closure, .. } => {
+            let basetext = if base.is_empty() { "" } else { availability_expr_key(base[0].clone(), aliases) }
+            let argk = avail_args_key(args, aliases)
+            let clos = match value_closure {
+                .Some(vc) => {
+                    let parts: Vec<str> = []
+                    for b in vc.body { parts.push(availability_expr_key(b, aliases)) }
+                    std.text.join(parts, ";")
+                },
+                .None => "",
+            }
+            "${basetext}.${method}(${argk}){${clos}}"
+        },
+        ViewValueExpr.Closure { closure, .. } => {
+            let parts: Vec<str> = []
+            for b in closure.body { parts.push(availability_expr_key(b, aliases)) }
+            "{${std.text.join(parts, ";")}}"
+        },
+        ViewValueExpr.ArrayLit { elements, .. } => {
+            let parts: Vec<str> = []
+            for el in elements { parts.push(availability_expr_key(el, aliases)) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        ViewValueExpr.Hole { .. } => "?hole",
+        ViewValueExpr.Unknown { .. } => "?unknown",
+    }
+}
+
+fn avail_dot_case_name(val: ViewValueExpr) -> Option<str> {
+    match val {
+        ViewValueExpr.DotShorthand { name, .. } => .Some(name.clone()),
+        ViewValueExpr.Call { callee, args, .. } => {
+            if args.is_empty() && callee.len() == 1u64 && callee[0].starts_with(".") {
+                .Some(callee[0][1u64..callee[0].len()].clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn avail_is_last_segment(segments: Vec<str>, want: str) -> bool {
+    if segments.is_empty() { return false }
+    segments[segments.len() - 1u64] == want
+}
+
+fn avail_collection_base(val: ViewValueExpr, aliases: Map<str, str>) -> Option<str> {
+    match val {
+        ViewValueExpr.MemberPath { segments, .. } => {
+            let last = if segments.is_empty() { "" } else { segments[segments.len() - 1u64] }
+            if last == "count" && segments.len() >= 2u64 {
+                let prefix: Vec<str> = []
+                let i: u64 = 0u64
+                while i + 1u64 < segments.len() {
+                    prefix.push(segments[i].clone())
+                    i = i + 1u64
+                }
+                return .Some(avail_member_key(prefix, aliases))
+            }
+            .None
+        },
+        ViewValueExpr.PostfixCall { base, method, args, .. } => {
+            if method == "count" && args.is_empty() && !base.is_empty() {
+                .Some(availability_expr_key(base[0].clone(), aliases))
+            } else {
+                .None
+            }
+        },
+        ViewValueExpr.Call { callee, args, .. } => {
+            if args.is_empty() && callee.len() >= 2u64 && callee[callee.len() - 1u64] == "count" {
+                let prefix: Vec<str> = []
+                let i: u64 = 0u64
+                while i + 1u64 < callee.len() {
+                    prefix.push(callee[i].clone())
+                    i = i + 1u64
+                }
+                .Some(avail_member_key(prefix, aliases))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn avail_is_collection_empty(val: ViewValueExpr, aliases: Map<str, str>) -> Option<str> {
+    match val {
+        ViewValueExpr.MemberPath { segments, .. } => {
+            if avail_is_last_segment(segments, "isEmpty") && segments.len() >= 2u64 {
+                let prefix: Vec<str> = []
+                let i: u64 = 0u64
+                while i + 1u64 < segments.len() {
+                    prefix.push(segments[i].clone())
+                    i = i + 1u64
+                }
+                .Some(avail_member_key(prefix, aliases))
+            } else {
+                .None
+            }
+        },
+        ViewValueExpr.PostfixCall { base, method, args, .. } => {
+            if method == "isEmpty" && args.is_empty() && !base.is_empty() {
+                .Some(availability_expr_key(base[0].clone(), aliases))
+            } else {
+                .None
+            }
+        },
+        ViewValueExpr.Call { callee, args, .. } => {
+            if args.is_empty() && callee.len() >= 2u64 && callee[callee.len() - 1u64] == "isEmpty" {
+                let prefix: Vec<str> = []
+                let i: u64 = 0u64
+                while i + 1u64 < callee.len() {
+                    prefix.push(callee[i].clone())
+                    i = i + 1u64
+                }
+                .Some(avail_member_key(prefix, aliases))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn avail_int_value(val: ViewValueExpr) -> Option<i64> {
+    match val {
+        ViewValueExpr.IntLit { value, .. } => .Some(value),
+        _ => .None,
+    }
+}
+
+fn avail_count_condition(base: str, op: BinaryOp, n: i64) -> AvailabilityCondition {
+    if n == 0i64 {
+        if op == BinaryOp.Eq || op == BinaryOp.LtEq { return availability_atom(AvailabilityAtom.CollectionEmpty { name: base.clone() }) }
+        if op == BinaryOp.NotEq || op == BinaryOp.Gt { return availability_atom(AvailabilityAtom.CollectionNonEmpty { name: base.clone() }) }
+        if op == BinaryOp.Lt { return AvailabilityCondition.False }
+        if op == BinaryOp.GtEq { return AvailabilityCondition.True }
+    }
+    if n == 1i64 {
+        if op == BinaryOp.Lt { return availability_atom(AvailabilityAtom.CollectionEmpty { name: base.clone() }) }
+        if op == BinaryOp.GtEq { return availability_atom(AvailabilityAtom.CollectionNonEmpty { name: base.clone() }) }
+    }
+    // A non-empty collection may have one element or many. Do not equate the two.
+    availability_atom(AvailabilityAtom.Unsupported { text: "${base}.count ${op} ${n}" })
+}
+
+fn avail_binary_condition(
+    val: ViewValueExpr,
+    op: BinaryOp,
+    lhs: ViewValueExpr,
+    rhs: ViewValueExpr,
+    aliases: Map<str, str>,
+    let_conditions: Map<str, AvailabilityCondition>,
+) -> AvailabilityCondition {
+    if op == BinaryOp.And {
+        return availability_condition_and(
+            availability_expr_condition(lhs, aliases, let_conditions),
+            availability_expr_condition(rhs, aliases, let_conditions),
+        )
+    }
+    if op == BinaryOp.Or {
+        return availability_condition_or(
+            availability_expr_condition(lhs, aliases, let_conditions),
+            availability_expr_condition(rhs, aliases, let_conditions),
+        )
+    }
+    if op == BinaryOp.Eq || op == BinaryOp.NotEq {
+        let negate = op == BinaryOp.NotEq
+        // Optional nil comparisons
+        if lhs is ViewValueExpr.NilLit { return avail_nil_condition(rhs, negate, aliases) }
+        if rhs is ViewValueExpr.NilLit { return avail_nil_condition(lhs, negate, aliases) }
+        // Enum case comparisons: status == .loading
+        if avail_dot_case_name(lhs) is .Some(case_name) {
+            let subj = availability_expr_key(rhs, aliases)
+            let atom = availability_atom(AvailabilityAtom.EnumCase { name: subj, case_name: case_name })
+            return if negate { availability_not(atom) } else { atom }
+        }
+        if avail_dot_case_name(rhs) is .Some(case_name) {
+            let subj = availability_expr_key(lhs, aliases)
+            let atom = availability_atom(AvailabilityAtom.EnumCase { name: subj, case_name: case_name })
+            return if negate { availability_not(atom) } else { atom }
+        }
+        // Boolean literal comparisons
+        if lhs is ViewValueExpr.BoolLit { value: true, .. } {
+            let c = availability_expr_condition(rhs, aliases, let_conditions)
+            return if negate { availability_not(c) } else { c }
+        }
+        if lhs is ViewValueExpr.BoolLit { value: false, .. } {
+            let c = availability_expr_condition(rhs, aliases, let_conditions)
+            return if negate { c } else { availability_not(c) }
+        }
+        if rhs is ViewValueExpr.BoolLit { value: true, .. } {
+            let c = availability_expr_condition(lhs, aliases, let_conditions)
+            return if negate { availability_not(c) } else { c }
+        }
+        if rhs is ViewValueExpr.BoolLit { value: false, .. } {
+            let c = availability_expr_condition(lhs, aliases, let_conditions)
+            return if negate { c } else { availability_not(c) }
+        }
+        // Collection count comparisons
+        if avail_collection_base(lhs, aliases) is .Some(base) && avail_int_value(rhs) is .Some(n) {
+            return avail_count_condition(base, op, n)
+        }
+        if avail_collection_base(rhs, aliases) is .Some(base) && avail_int_value(lhs) is .Some(n) {
+            let flipped = match op {
+                BinaryOp.Eq => BinaryOp.Eq,
+                BinaryOp.NotEq => BinaryOp.NotEq,
+                BinaryOp.Lt => BinaryOp.Gt,
+                BinaryOp.LtEq => BinaryOp.GtEq,
+                BinaryOp.Gt => BinaryOp.Lt,
+                BinaryOp.GtEq => BinaryOp.LtEq,
+                _ => op,
+            }
+            return avail_count_condition(base, flipped, n)
+        }
+        return availability_atom(AvailabilityAtom.Unsupported { text: availability_expr_key(val, aliases) })
+    }
+    if op == BinaryOp.Lt || op == BinaryOp.LtEq || op == BinaryOp.Gt || op == BinaryOp.GtEq {
+        if avail_collection_base(lhs, aliases) is .Some(base) && avail_int_value(rhs) is .Some(n) {
+            return avail_count_condition(base, op, n)
+        }
+        if avail_collection_base(rhs, aliases) is .Some(base) && avail_int_value(lhs) is .Some(n) {
+            let flipped = match op {
+                BinaryOp.Lt => BinaryOp.Gt,
+                BinaryOp.LtEq => BinaryOp.GtEq,
+                BinaryOp.Gt => BinaryOp.Lt,
+                BinaryOp.GtEq => BinaryOp.LtEq,
+                _ => op,
+            }
+            return avail_count_condition(base, flipped, n)
+        }
+    }
+    availability_atom(AvailabilityAtom.Unsupported { text: availability_expr_key(val, aliases) })
+}
+
+fn avail_nil_condition(other: ViewValueExpr, negate: bool, aliases: Map<str, str>) -> AvailabilityCondition {
+    let key = availability_expr_key(other, aliases)
+    let atom = if negate {
+        availability_atom(AvailabilityAtom.OptionalSome { name: key })
+    } else {
+        availability_atom(AvailabilityAtom.OptionalNone { name: key })
+    }
+    atom
+}
+
+pub fn availability_expr_condition(
+    val: ViewValueExpr,
+    aliases: Map<str, str>,
+    let_conditions: Map<str, AvailabilityCondition>,
+) -> AvailabilityCondition {
+    match val {
+        ViewValueExpr.BoolLit { value: true, .. } => AvailabilityCondition.True,
+        ViewValueExpr.BoolLit { value: false, .. } => AvailabilityCondition.False,
+        ViewValueExpr.Ident { name, .. } => {
+            if let_conditions.lookup(name.clone()) is .Some(c) {
+                return c.clone()
+            }
+            let key = aliases.lookup(name.clone()) ?? name.clone()
+            if let_conditions.lookup(key.clone()) is .Some(c) {
+                return c.clone()
+            }
+            availability_atom(AvailabilityAtom.BoolVar { name: key })
+        },
+        ViewValueExpr.MemberPath { segments, .. } => {
+            if avail_is_last_segment(segments, "isEmpty") && segments.len() >= 2u64 {
+                let prefix: Vec<str> = []
+                let i: u64 = 0u64
+                while i + 1u64 < segments.len() {
+                    prefix.push(segments[i].clone())
+                    i = i + 1u64
+                }
+                return availability_atom(AvailabilityAtom.CollectionEmpty { name: avail_member_key(prefix, aliases) })
+            }
+            let key = avail_member_key(segments, aliases)
+            availability_atom(AvailabilityAtom.BoolVar { name: key })
+        },
+        ViewValueExpr.Unary { op, operands, .. } => {
+            if op == UnaryOp.Not && operands.len() == 1u64 {
+                return availability_not(availability_expr_condition(operands[0].clone(), aliases, let_conditions))
+            }
+            availability_atom(AvailabilityAtom.Unsupported { text: availability_expr_key(val, aliases) })
+        },
+        ViewValueExpr.Binary { op, operands, .. } => {
+            if operands.len() == 2u64 {
+                return avail_binary_condition(val, op, operands[0].clone(), operands[1].clone(), aliases, let_conditions)
+            }
+            availability_atom(AvailabilityAtom.Unsupported { text: availability_expr_key(val, aliases) })
+        },
+        ViewValueExpr.PostfixCall { base, method, args, .. } => {
+            if method == "isEmpty" && args.is_empty() && !base.is_empty() {
+                let key = availability_expr_key(base[0].clone(), aliases)
+                return availability_atom(AvailabilityAtom.CollectionEmpty { name: key })
+            }
+            availability_atom(AvailabilityAtom.Unsupported { text: availability_expr_key(val, aliases) })
+        },
+        ViewValueExpr.Call { callee, args, .. } => {
+            if args.is_empty() && callee.len() >= 2u64 && callee[callee.len() - 1u64] == "isEmpty" {
+                let prefix: Vec<str> = []
+                let i: u64 = 0u64
+                while i + 1u64 < callee.len() {
+                    prefix.push(callee[i].clone())
+                    i = i + 1u64
+                }
+                return availability_atom(AvailabilityAtom.CollectionEmpty { name: avail_member_key(prefix, aliases) })
+            }
+            availability_atom(AvailabilityAtom.Unsupported { text: availability_expr_key(val, aliases) })
+        },
+        ViewValueExpr.Ternary { parts, .. } => {
+            if parts.len() == 3u64 {
+                let ccond = availability_expr_condition(parts[0].clone(), aliases, let_conditions)
+                let thenc = availability_expr_condition(parts[1].clone(), aliases, let_conditions)
+                let elsec = availability_expr_condition(parts[2].clone(), aliases, let_conditions)
+                return availability_or([
+                    availability_condition_and(ccond, thenc),
+                    availability_condition_and(availability_not(ccond), elsec),
+                ])
+            }
+            availability_atom(AvailabilityAtom.Unsupported { text: availability_expr_key(val, aliases) })
+        },
+        _ => availability_atom(AvailabilityAtom.Unsupported { text: availability_expr_key(val, aliases) }),
+    }
+}
+
+fn avail_pattern_case_name(pattern: str) -> str {
+    let p = pattern.trim()
+    if p.starts_with("let ") {
+        p = p[4u64..p.len()].trim()
+    }
+    if p.starts_with(".") {
+        p = p[1u64..p.len()].trim()
+    }
+    let parts = p.split(" where ")
+    p = parts[0].trim()
+    let paren_parts = p.split("(")
+    p = paren_parts[0].trim()
+    if p.starts_with("let ") {
+        p = p[4u64..p.len()].trim()
+    }
+    p.clone()
+}
+
+fn avail_case_pattern_condition(
+    pattern: str,
+    subject_val: ViewValueExpr,
+    aliases: Map<str, str>,
+    let_conditions: Map<str, AvailabilityCondition>,
+) -> AvailabilityCondition {
+    let p = pattern.trim()
+    if p == "_" { return availability_true() }
+    if p == "true" { return availability_expr_condition(subject_val, aliases, let_conditions) }
+    if p == "false" { return availability_not(availability_expr_condition(subject_val, aliases, let_conditions)) }
+    let name = avail_pattern_case_name(p)
+    let key = availability_expr_key(subject_val, aliases)
+    if name == "some" {
+        return availability_atom(AvailabilityAtom.OptionalSome { name: key })
+    }
+    if name == "none" {
+        return availability_atom(AvailabilityAtom.OptionalNone { name: key })
+    }
+    if name.is_empty() {
+        return availability_atom(AvailabilityAtom.Unsupported { text: "case `${p}`" })
+    }
+    let lowered = name
+    if lowered == "some" { return availability_atom(AvailabilityAtom.OptionalSome { name: key }) }
+    if lowered == "none" { return availability_atom(AvailabilityAtom.OptionalNone { name: key }) }
+    if name == "true" { return availability_expr_condition(subject_val, aliases, let_conditions) }
+    if name == "false" { return availability_not(availability_expr_condition(subject_val, aliases, let_conditions)) }
+    availability_atom(AvailabilityAtom.EnumCase { name: key, case_name: name })
+}
+
+fn avail_switch_case_condition(
+    subject_key: str,
+    pattern: str,
+    aliases: Map<str, str>,
+    let_conditions: Map<str, AvailabilityCondition>,
+) -> AvailabilityCondition {
+    let p = pattern.trim()
+    if p == "default" { return availability_false() }
+    if p == "_" { return availability_true() }
+    if p.contains(" where ") {
+        return availability_atom(AvailabilityAtom.Unsupported { text: "switch pattern `${p}`" })
+    }
+    let raw_parts = p.split(",")
+    let conds: Vec<AvailabilityCondition> = []
+    for raw in raw_parts {
+        let part = raw.trim()
+        if part.is_empty() { continue }
+        if part.starts_with("let ") && !part.contains(".") && !part.contains("(") {
+            conds.push(availability_true())
+            continue
+        }
+        if part == "_" {
+            conds.push(availability_true())
+            continue
+        }
+        if part == "true" {
+            conds.push(availability_atom(AvailabilityAtom.BoolVar { name: subject_key.clone() }))
+            continue
+        }
+        if part == "false" {
+            conds.push(availability_not(availability_atom(AvailabilityAtom.BoolVar { name: subject_key.clone() })))
+            continue
+        }
+        let name = avail_pattern_case_name(part)
+        if name == "some" {
+            conds.push(availability_atom(AvailabilityAtom.OptionalSome { name: subject_key.clone() }))
+        } else if name == "none" {
+            conds.push(availability_atom(AvailabilityAtom.OptionalNone { name: subject_key.clone() }))
+        } else if name.is_empty() {
+            conds.push(availability_atom(AvailabilityAtom.Unsupported { text: "switch pattern `${part}`" }))
+        } else {
+            conds.push(availability_atom(AvailabilityAtom.EnumCase { name: subject_key.clone(), case_name: name }))
+        }
+    }
+    availability_or(conds)
+}
+
+fn avail_if_then_condition(
+    binding_name: Option<str>,
+    case_pattern: Option<str>,
+    condition: ViewValueExpr,
+    guards: Vec<ViewValueExpr>,
+    aliases: Map<str, str>,
+    let_conditions: Map<str, AvailabilityCondition>,
+) -> AvailabilityCondition {
+    let base = match binding_name {
+        .Some(_) => {
+            let key = availability_expr_key(condition, aliases)
+            availability_atom(AvailabilityAtom.OptionalSome { name: key })
+        },
+        .None => match case_pattern {
+            .Some(pat) => avail_case_pattern_condition(pat, condition, aliases, let_conditions),
+            .None => availability_expr_condition(condition, aliases, let_conditions),
+        },
+    }
+    let all: Vec<AvailabilityCondition> = [base]
+    for g in guards {
+        all.push(availability_expr_condition(g, aliases, let_conditions))
+    }
+    availability_and(all)
+}
+
+fn avail_copy_key_of_expr(val: ViewValueExpr) -> Option<str> {
+    match val {
+        ViewValueExpr.MemberPath { segments, .. } => {
+            if segments.len() >= 2u64 {
+                .Some(std.text.join(segments, "."))
+            } else {
+                .None
+            }
+        },
+        ViewValueExpr.Call { callee, .. } => {
+            if callee.len() >= 2u64 {
+                .Some(std.text.join(callee, "."))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn avail_label_key_from_args(args: Vec<ViewCallArg>) -> Option<str> {
+    let first_unlabeled_seen = false
+    for a in args {
+        if a.label.is_none() {
+            if !first_unlabeled_seen {
+                first_unlabeled_seen = true
+                if avail_copy_key_of_expr(a.value) is .Some(k) {
+                    return .Some(k)
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn avail_label_key_from_nodes(nodes: [ViewExpr]) -> Option<str> {
+    for node in nodes {
+        match node {
+            ViewExpr.Control { name, args, children, extra_closures, modifiers, .. } => {
+                if name == "Text" || name == "Label" {
+                    if avail_label_key_from_args(args) is .Some(k) {
+                        return .Some(k)
+                    }
+                }
+                if avail_label_key_from_nodes(children) is .Some(k) { return .Some(k) }
+                for ec in extra_closures {
+                    if avail_label_key_from_nodes(ec.children) is .Some(k) { return .Some(k) }
+                }
+                for m in modifiers {
+                    if avail_label_key_from_nodes(m.children) is .Some(k) { return .Some(k) }
+                }
+            },
+            ViewExpr.If { then_branch, else_branch, .. } => {
+                if avail_label_key_from_nodes(then_branch) is .Some(k) { return .Some(k) }
+                if avail_label_key_from_nodes(else_branch) is .Some(k) { return .Some(k) }
+            },
+            ViewExpr.Switch { cases, .. } => {
+                for c in cases {
+                    if avail_label_key_from_nodes(c.body) is .Some(k) { return .Some(k) }
+                }
+            },
+            ViewExpr.ForEach { body, modifiers, .. } => {
+                if avail_label_key_from_nodes(body) is .Some(k) { return .Some(k) }
+                for m in modifiers {
+                    if avail_label_key_from_nodes(m.children) is .Some(k) { return .Some(k) }
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+fn avail_extract_label_key(
+    args: Vec<ViewCallArg>,
+    children: Vec<ViewExpr>,
+    extra_closures: Vec<NamedViewClosure>,
+    modifiers: Vec<ViewModifierCall>,
+) -> Option<str> {
+    if avail_label_key_from_args(args) is .Some(k) { return .Some(k) }
+    if avail_label_key_from_nodes(children) is .Some(k) { return .Some(k) }
+    for ec in extra_closures {
+        if avail_label_key_from_nodes(ec.children) is .Some(k) { return .Some(k) }
+    }
+    for m in modifiers {
+        if avail_label_key_from_nodes(m.children) is .Some(k) { return .Some(k) }
+    }
+    .None
+}
+
+fn avail_arg_dot_name(args: Vec<ViewCallArg>, label_name: str) -> Option<str> {
+    for a in args {
+        if a.label == .Some(label_name.clone()) {
+            match a.value {
+                ViewValueExpr.DotShorthand { name, .. } => return .Some(name.clone()),
+                ViewValueExpr.Call { callee, args: cargs, .. } => {
+                    if cargs.is_empty() && callee.len() == 1u64 && callee[0].starts_with(".") {
+                        return .Some(callee[0][1u64..callee[0].len()].clone())
+                    }
+                },
+                ViewValueExpr.Ident { name, .. } => return .Some(name.clone()),
+                _ => {},
+            }
+        }
+    }
+    .None
+}
+
+fn avail_explicit_role(args: Vec<ViewCallArg>) -> Option<ControlRole> {
+    if avail_arg_dot_name(args, "role") is .Some(rn) {
+        if rn == "destructive" { return .Some(ControlRole.Destructive) }
+        if rn == "cancel" || rn == "cancellation" { return .Some(ControlRole.Cancellation) }
+        if rn == "confirm" || rn == "confirmation" { return .Some(ControlRole.Confirmation) }
+    }
+    .None
+}
+
+fn avail_toolbar_role(args: Vec<ViewCallArg>) -> Option<ControlRole> {
+    if avail_arg_dot_name(args, "placement") is .Some(pn) {
+        if pn == "confirmationAction" || pn == "confirmation" { return .Some(ControlRole.Confirmation) }
+        if pn == "cancellationAction" || pn == "cancellation" { return .Some(ControlRole.Cancellation) }
+        if pn == "destructiveAction" || pn == "destructive" { return .Some(ControlRole.Destructive) }
+    }
+    .None
+}
+
+fn avail_float_is_zero_or_negative(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return true }
+    if trimmed.starts_with("-") { return true }
+    let any_nonzero = false
+    for ch in trimmed.chars() {
+        if ch >= '1' && ch <= '9' { any_nonzero = true }
+    }
+    !any_nonzero
+}
+
+fn avail_opacity_condition(
+    val: ViewValueExpr,
+    aliases: Map<str, str>,
+    let_conditions: Map<str, AvailabilityCondition>,
+) -> AvailabilityCondition {
+    match val {
+        ViewValueExpr.IntLit { value, .. } => {
+            if value <= 0i64 { availability_false() } else { availability_true() }
+        },
+        ViewValueExpr.FloatLit { raw, .. } => {
+            if avail_float_is_zero_or_negative(raw) { availability_false() } else { availability_true() }
+        },
+        ViewValueExpr.Ternary { parts, .. } => {
+            if parts.len() == 3u64 {
+                let ccond = availability_expr_condition(parts[0].clone(), aliases, let_conditions)
+                let tvis = avail_opacity_condition(parts[1].clone(), aliases, let_conditions)
+                let evis = avail_opacity_condition(parts[2].clone(), aliases, let_conditions)
+                return availability_or([
+                    availability_condition_and(ccond, tvis),
+                    availability_condition_and(availability_not(ccond), evis),
+                ])
+            }
+            availability_atom(AvailabilityAtom.Unsupported { text: "opacity(${availability_expr_key(val, aliases)}) > 0" })
+        },
+        _ => {
+            let key = availability_expr_key(val, aliases)
+            availability_atom(AvailabilityAtom.Unsupported { text: "opacity(${key}) > 0" })
+        },
+    }
+}
+
+
+struct ControlWalkContext {
+    actions: Set<str>
+    path: AvailabilityCondition
+    enabled: AvailabilityCondition
+    access: AvailabilityAccess
+    role: ControlRole
+    view_name: str
+    rows: Vec<ControlRow>
+    aliases: Map<str, str>
+    let_conditions: Map<str, AvailabilityCondition>
+    param_cases: Map<str, Vec<str>>
+}
+
+fn avail_last_row(rows: Vec<ControlRow>) -> Option<ControlRow> {
+    if rows.is_empty() { return .None }
+    .Some(rows[rows.len() - 1u64].clone())
+}
+
+fn avail_ctx_with_path(ctx: ControlWalkContext, path: AvailabilityCondition) -> ControlWalkContext {
+    ControlWalkContext {
+        path: path.clone(),
+        enabled: ctx.enabled.clone(),
+        access: ctx.access,
+        role: ctx.role,
+        actions: ctx.actions.clone(),
+        view_name: ctx.view_name.clone(),
+        rows: ctx.rows.clone(),
+        aliases: ctx.aliases.clone(),
+        let_conditions: ctx.let_conditions.clone(),
+        param_cases: ctx.param_cases.clone(),
+    }
+}
+
+fn avail_ctx_with(ctx: ControlWalkContext, path: AvailabilityCondition, enabled: AvailabilityCondition, access: AvailabilityAccess, role: ControlRole, rows: Vec<ControlRow>) -> ControlWalkContext {
+    ControlWalkContext {
+        path: path.clone(),
+        enabled: enabled.clone(),
+        access: access,
+        role: role,
+        actions: ctx.actions.clone(),
+        view_name: ctx.view_name.clone(),
+        rows: rows.clone(),
+        aliases: ctx.aliases.clone(),
+        let_conditions: ctx.let_conditions.clone(),
+        param_cases: ctx.param_cases.clone(),
+    }
+}
+
+fn avail_walk_gesture_stmts(
+    stmts: [GestureStmt],
+    path: AvailabilityCondition,
+    enabled: AvailabilityCondition,
+    access: AvailabilityAccess,
+    role: ControlRole,
+    node_id: NodeId,
+    control_name: str,
+    view_name: str,
+    label_key: Option<str>,
+    row: Option<ControlRow>,
+    rows: Vec<ControlRow>,
+    aliases: Map<str, str>,
+    let_conditions: Map<str, AvailabilityCondition>,
+    mut out: Vec<ResolvedControl>,
+) {
+    for st in stmts {
+        match st {
+            GestureStmt.Emit { event, args, span } | GestureStmt.InvokeAction { name: event, args, span } => {
+                out.push(ResolvedControl {
+                    event: event.clone(),
+                    is_parameter: st is GestureStmt.InvokeAction { .. },
+                    aliases: aliases.clone(),
+                    node: node_id,
+                    control_name: control_name.clone(),
+                    view_name: view_name.clone(),
+                    span: span,
+                    args: args.clone(),
+                    label_key: label_key.clone(),
+                    role: role,
+                    access: access,
+                    path: path.clone(),
+                    enabled: enabled.clone(),
+                    row: row.clone(),
+                    rows: rows.clone(),
+                    enum_domains: [],
+                })
+            },
+            GestureStmt.WithAnimation { animation: _, body, .. } => {
+                avail_walk_gesture_stmts(body, path, enabled, access, role, node_id, control_name, view_name, label_key, row, rows, aliases, let_conditions, mut out)
+            },
+            GestureStmt.If { condition, then_stmts, else_stmts, .. } => {
+                let ccond = availability_expr_condition(condition, aliases, let_conditions)
+                avail_walk_gesture_stmts(then_stmts, availability_condition_and(path, ccond), enabled, access, role, node_id, control_name, view_name, label_key, row, rows, aliases, let_conditions, mut out)
+                avail_walk_gesture_stmts(else_stmts, availability_condition_and(path, availability_not(ccond)), enabled, access, role, node_id, control_name, view_name, label_key, row, rows, aliases, let_conditions, mut out)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn avail_walk_modifiers(
+    modifiers: [ViewModifierCall],
+    base: ControlWalkContext,
+    self_enabled: AvailabilityCondition,
+    self_role: ControlRole,
+    node_id: NodeId,
+    control_name: str,
+    label_key: Option<str>,
+    row: Option<ControlRow>,
+    rows: Vec<ControlRow>,
+    mut out: Vec<ResolvedControl>,
+    mut domains: Vec<EnumDomainHint>,
+) {
+    for m in modifiers {
+        let mod_access = if m.name == "contextMenu" || m.name == "swipeActions" {
+            match base.access {
+                AvailabilityAccess.Hidden => AvailabilityAccess.Hidden,
+                _ => if m.name == "contextMenu" { AvailabilityAccess.Menu } else { AvailabilityAccess.Swipe },
+            }
+        } else {
+            base.access
+        }
+        let mod_ctx = avail_ctx_with(base, base.path, self_enabled, mod_access, base.role, base.rows)
+        if !m.children.is_empty() {
+            avail_walk_view_nodes(m.children, mod_ctx, mut out, mut domains)
+        }
+        if m.gesture_closure is .Some(gc) {
+            let gest_access = if m.name == "onTapGesture" || base.access == AvailabilityAccess.Hidden {
+                base.access
+            } else {
+                AvailabilityAccess.Gesture
+            }
+            avail_walk_gesture_stmts(
+                gc.stmts,
+                base.path,
+                self_enabled,
+                gest_access,
+                self_role,
+                node_id,
+                control_name,
+                base.view_name,
+                label_key,
+                row,
+                rows,
+                base.aliases,
+                base.let_conditions,
+                mut out,
+            )
+        }
+    }
+}
+
+fn avail_walk_view_nodes(
+    nodes: [ViewExpr],
+    ctx: ControlWalkContext,
+    mut out: Vec<ResolvedControl>,
+    mut domains: Vec<EnumDomainHint>,
+) {
+    let active = ctx.clone()
+    for node in nodes {
+        match node {
+            ViewExpr.LetBinding { name, value, .. } => {
+                let vkey = availability_expr_key(value, active.aliases)
+                let new_aliases = active.aliases.clone()
+                let _ = new_aliases.insert(name.clone(), vkey)
+                let cond = availability_expr_condition(value, active.aliases, active.let_conditions)
+                let new_lets = active.let_conditions.clone()
+                let _ = new_lets.insert(name.clone(), cond)
+                active = ControlWalkContext {
+                    path: active.path.clone(),
+                    enabled: active.enabled.clone(),
+                    access: active.access,
+                    role: active.role,
+                    actions: active.actions.clone(),
+                    view_name: active.view_name.clone(),
+                    rows: active.rows.clone(),
+                    aliases: new_aliases,
+                    let_conditions: new_lets,
+                    param_cases: active.param_cases.clone(),
+                }
+            },
+            ViewExpr.Control { id, name, args, emits_event, children, extra_closures, modifiers, span, .. } => {
+                let self_enabled = active.enabled.clone()
+                let self_hidden = false
+                for m in modifiers {
+                    if m.name == "disabled" {
+                        if m.args.is_empty() {
+                            self_enabled = availability_false()
+                        } else {
+                            let dcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                            self_enabled = availability_and([self_enabled.clone(), availability_not(dcond)])
+                        }
+                    } else if m.name == "allowsHitTesting" {
+                        if !m.args.is_empty() {
+                            let hcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                            self_enabled = availability_and([self_enabled.clone(), hcond])
+                        }
+                    } else if m.name == "hidden" {
+                        if m.args.is_empty() {
+                            self_hidden = true
+                        } else {
+                            let hcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                            self_enabled = availability_and([self_enabled.clone(), hcond])
+                        }
+                    } else if m.name == "opacity" {
+                        if m.args.is_empty() {
+                            self_hidden = true
+                        } else {
+                            let vis = avail_opacity_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                            match vis {
+                                AvailabilityCondition.False => { self_hidden = true },
+                                AvailabilityCondition.True => {},
+                                _ => { self_enabled = availability_and([self_enabled.clone(), vis]) },
+                            }
+                        }
+                    }
+                }
+                if self_hidden {
+                    self_enabled = availability_false()
+                }
+                let node_access = if self_hidden {
+                    AvailabilityAccess.Hidden
+                } else {
+                    active.access
+                }
+                let toolbar_role: Option<ControlRole> = if name == "ToolbarItem" {
+                    avail_toolbar_role(args)
+                } else {
+                    Option<ControlRole>.None
+                }
+                let child_role = toolbar_role ?? active.role
+                let self_role = avail_explicit_role(args) ?? active.role
+                let label_key = avail_extract_label_key(args, children, extra_closures, modifiers)
+                let row = avail_last_row(active.rows)
+                if emits_event is .Some(ev) {
+                    let payload: Vec<ViewCallArg> = []
+                    for arg in args {
+                        if arg.label == .Some("emit") && arg.value is ViewValueExpr.Call { args: values, .. } {
+                            payload = values.clone()
+                        }
+                    }
+                    out.push(ResolvedControl {
+                        event: ev.clone(),
+                        aliases: active.aliases.clone(),
+                        node: id,
+                        control_name: name.clone(),
+                        view_name: active.view_name.clone(),
+                        span: span,
+                        args: move payload,
+                        label_key: label_key.clone(),
+                        role: self_role,
+                        access: node_access,
+                        path: active.path.clone(),
+                        enabled: self_enabled.clone(),
+                        row: row.clone(),
+                        rows: active.rows.clone(),
+                        enum_domains: [],
+                    })
+                }
+                for arg in args {
+                    let .Some(slot) = arg.label else { continue }
+                    if slot == "emit" { continue }
+                    let parameter = false
+                    let event = ""
+                    let payload: Vec<ViewCallArg> = []
+                    match arg.value {
+                        .EmitAction { event: target, args: values, .. } => {
+                            event = target.clone()
+                            payload = values.clone()
+                        },
+                        .Ident { name: target, .. } => {
+                            if !active.actions.contains(target) { continue }
+                            parameter = true
+                            event = target.clone()
+                        },
+                        .Call { callee, args: values, .. } => {
+                            if callee.len() != 1 || !active.actions.contains(callee[0]) { continue }
+                            parameter = true
+                            event = callee[0].clone()
+                            payload = values.clone()
+                        },
+                        _ => continue,
+                    }
+                    out.push(ResolvedControl {
+                        event: move event, is_parameter: parameter, aliases: active.aliases.clone(),
+                        forwarding: .Some(ActionForward { slot: slot.clone(), arguments: args.clone() }),
+                        node: id, control_name: name.clone(), view_name: active.view_name.clone(),
+                        span: arg.span, args: move payload, label_key: label_key.clone(),
+                        role: self_role, access: node_access, path: active.path.clone(),
+                        enabled: self_enabled.clone(), row: row.clone(), rows: active.rows.clone(),
+                        enum_domains: [],
+                    })
+                }
+                let child_ctx = avail_ctx_with(active, active.path, self_enabled, node_access, child_role, active.rows)
+                if !children.is_empty() {
+                    avail_walk_view_nodes(children, child_ctx, mut out, mut domains)
+                }
+                for ec in extra_closures {
+                    if !ec.children.is_empty() {
+                        avail_walk_view_nodes(ec.children, child_ctx, mut out, mut domains)
+                    }
+                }
+                avail_walk_modifiers(modifiers, child_ctx, self_enabled, self_role, id, name, label_key, row, active.rows, mut out, mut domains)
+            },
+            ViewExpr.If { binding_name, case_pattern, condition, guards, then_branch, else_branch, .. } => {
+                let then_cond = avail_if_then_condition(binding_name, case_pattern, condition, guards, active.aliases, active.let_conditions)
+                let then_ctx = avail_ctx_with_path(active, availability_condition_and(active.path, then_cond))
+                let else_ctx = avail_ctx_with_path(active, availability_condition_and(active.path, availability_not(then_cond)))
+                avail_walk_view_nodes(then_branch, then_ctx, mut out, mut domains)
+                avail_walk_view_nodes(else_branch, else_ctx, mut out, mut domains)
+            },
+            ViewExpr.Switch { subject, cases, .. } => {
+                let subject_key = availability_expr_key(subject, active.aliases)
+                let explicit_conditions: Vec<AvailabilityCondition> = []
+                let explicit_case_names: Vec<str> = []
+                for c in cases {
+                    let pat = c.pattern.trim()
+                    if pat != "default" {
+                        let cond = avail_switch_case_condition(subject_key, c.pattern, active.aliases, active.let_conditions)
+                        explicit_conditions.push(cond)
+                        let raw_parts = pat.split(",")
+                        for raw in raw_parts {
+                            let part = raw.trim()
+                            if part.is_empty() || part == "_" { continue }
+                            let pname = avail_pattern_case_name(part)
+                            if !pname.is_empty() && pname != "some" && pname != "none" && !explicit_case_names.contains(pname.clone()) {
+                                explicit_case_names.push(pname)
+                            }
+                        }
+                    }
+                }
+                let default_cond = availability_not(availability_or(explicit_conditions))
+                let has_default = for c in cases { if c.pattern.trim() == "default" { break true } } else { false }
+                let full_domain: Vec<str> = []
+                let domain_known = false
+                let subject_first = avail_subject_first_ident(subject, active.aliases)
+                if subject_first is .Some(first_ident) {
+                    if active.param_cases.lookup(first_ident.clone()) is .Some(cases_list) {
+                        full_domain = cases_list.clone()
+                        domain_known = true
+                    }
+                }
+                // An incomplete switch cannot itself define the universe being proved.
+                let hint_cases = full_domain.clone()
+                if !hint_cases.is_empty() {
+                    let duplicate = for h in domains { if h.subject == subject_key { break true } } else { false }
+                    if !duplicate {
+                        domains.push(EnumDomainHint { subject: subject_key.clone(), cases: hint_cases })
+                    }
+                }
+                let missing_cond = if !has_default && domain_known {
+                    let missing: Vec<str> = []
+                    for c in full_domain {
+                        if !explicit_case_names.contains(c.clone()) {
+                            missing.push(c.clone())
+                        }
+                    }
+                    if missing.is_empty() {
+                        availability_true()
+                    } else {
+                        availability_atom(AvailabilityAtom.Unsupported { text: "non-exhaustive switch on `${subject_key}` (missing ${std.text.join(missing, ", ")})" })
+                    }
+                } else {
+                    availability_true()
+                }
+                for c in cases {
+                    let pat = c.pattern.trim()
+                    let case_cond = if pat == "default" {
+                        default_cond.clone()
+                    } else {
+                        avail_switch_case_condition(subject_key, c.pattern, active.aliases, active.let_conditions)
+                    }
+                    let branch_path = availability_and([
+                        active.path.clone(),
+                        case_cond,
+                        missing_cond.clone(),
+                    ])
+                    let case_ctx = avail_ctx_with_path(active, branch_path)
+                    avail_walk_view_nodes(c.body, case_ctx, mut out, mut domains)
+                }
+            },
+            ViewExpr.ForEach { id, collection, id_keypath, item_name, body, modifiers, .. } => {
+                let collection_key = availability_expr_key(collection, active.aliases)
+                let coll_cond = match collection {
+                    ViewValueExpr.ArrayLit { elements, .. } => {
+                        if elements.is_empty() { availability_false() } else { availability_true() }
+                    },
+                    _ => availability_atom(AvailabilityAtom.CollectionNonEmpty { name: collection_key.clone() }),
+                }
+                let self_enabled = active.enabled.clone()
+                let self_hidden = false
+                for m in modifiers {
+                    if m.name == "disabled" {
+                        if m.args.is_empty() {
+                            self_enabled = availability_false()
+                        } else {
+                            let dcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                            self_enabled = availability_and([self_enabled.clone(), availability_not(dcond)])
+                        }
+                    } else if m.name == "hidden" {
+                        if m.args.is_empty() { self_hidden = true }
+                    } else if m.name == "opacity" && !m.args.is_empty() {
+                        let vis = avail_opacity_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                        match vis {
+                            AvailabilityCondition.False => { self_hidden = true },
+                            AvailabilityCondition.True => {},
+                            _ => { self_enabled = availability_and([self_enabled.clone(), vis]) },
+                        }
+                    }
+                }
+                if self_hidden { self_enabled = availability_false() }
+                let node_access = if self_hidden { AvailabilityAccess.Hidden } else { active.access }
+                let idk: Option<str> = match id_keypath {
+                    .Some(ViewValueExpr.KeyPath { segments, .. }) => .Some(std.text.join(segments, ".")),
+                    .Some(kp) => .Some(availability_expr_key(kp, active.aliases)),
+                    .None => .None,
+                }
+                let new_row = ControlRow {
+                    collection: collection_key.clone(),
+                    item_name: item_name.clone(),
+                    id_keypath: idk,
+                    depth: active.rows.len() + 1u64,
+                }
+                let new_rows = active.rows.clone()
+                new_rows.push(new_row)
+                let body_path = availability_condition_and(active.path, coll_cond)
+                let body_ctx = avail_ctx_with(active, body_path, self_enabled, node_access, active.role, new_rows)
+                avail_walk_view_nodes(body, body_ctx, mut out, mut domains)
+                avail_walk_modifiers(modifiers, body_ctx, self_enabled, active.role, id, "ForEach", .None, avail_last_row(body_ctx.rows), body_ctx.rows, mut out, mut domains)
+            },
+            ViewExpr.Hole { .. } => {},
+        }
+    }
+}
+
+fn avail_subject_first_ident(subject: ViewValueExpr, aliases: Map<str, str>) -> Option<str> {
+    match subject {
+        ViewValueExpr.Ident { name, .. } => .Some(aliases.lookup(name.clone()) ?? name.clone()),
+        ViewValueExpr.MemberPath { segments, .. } => {
+            if segments.is_empty() { return .None }
+            .Some(aliases.lookup(segments[0].clone()) ?? segments[0].clone())
+        },
+        _ => .None,
+    }
+}
+
+pub fn resolve_controls(view: ViewDecl) -> Vec<ResolvedControl> {
+    resolve_controls_with_enum_domains(view, Map.new<str, Vec<str>>())
+}
+
+pub fn resolve_controls_with_enum_domains(view: ViewDecl, enum_domains: Map<str, Vec<str>>) -> Vec<ResolvedControl> {
+    let param_cases = Map.new<str, Vec<str>>()
+    let actions = Set.new<str>()
+    for inp in view.inputs {
+        if is_action_type(inp.type_name) { let _ = actions.insert(inp.name.clone()) }
+        if enum_domains.lookup(inp.type_name.clone()) is .Some(cases) {
+            let _ = param_cases.insert(inp.name.clone(), cases.clone())
+        }
+    }
+    let out: Vec<ResolvedControl> = []
+    let domains: Vec<EnumDomainHint> = []
+    let ctx = ControlWalkContext {
+        actions: move actions,
+        path: AvailabilityCondition.True,
+        enabled: AvailabilityCondition.True,
+        access: AvailabilityAccess.Direct,
+        role: ControlRole.Ordinary,
+        view_name: view.name.clone(),
+        rows: [],
+        aliases: Map.new<str, str>(),
+        let_conditions: Map.new<str, AvailabilityCondition>(),
+        param_cases: param_cases,
+    }
+    avail_walk_view_nodes(view.body, ctx, mut out, mut domains)
+    let i: u64 = 0u64
+    while i < out.len() {
+        out[i].enum_domains = domains.clone()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn availability_atom_key(atom: AvailabilityAtom) -> str {
+    match atom {
+        AvailabilityAtom.BoolVar { name } => "b:${name}",
+        AvailabilityAtom.CollectionEmpty { name } => "c:${name}=empty",
+        AvailabilityAtom.CollectionNonEmpty { name } => "c:${name}=nonempty",
+        AvailabilityAtom.OptionalSome { name } => "o:${name}=some",
+        AvailabilityAtom.OptionalNone { name } => "o:${name}=none",
+        AvailabilityAtom.EnumCase { name, case_name } => "e:${name}=${case_name}",
+        AvailabilityAtom.Unsupported { text } => "u:${text}",
+    }
+}
+
+pub fn availability_condition_key(c: AvailabilityCondition) -> str {
+    match c {
+        AvailabilityCondition.True => "T",
+        AvailabilityCondition.False => "F",
+        AvailabilityCondition.Atom { atom } => availability_atom_key(atom),
+        AvailabilityCondition.Not { inner } => "!(${availability_condition_key(inner)})",
+        AvailabilityCondition.And { items } => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(availability_condition_key(item)) }
+            parts.sort()
+            "(${std.text.join(parts, "&")})"
+        },
+        AvailabilityCondition.Or { items } => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(availability_condition_key(item)) }
+            parts.sort()
+            "(${std.text.join(parts, "|")})"
+        },
+    }
+}
+
+pub fn control_subject(control: ResolvedControl) -> str {
+    avail_args_key(control.args, control.aliases)
+}
+
+fn avail_access_text(access: AvailabilityAccess) -> str {
+    match access {
+        AvailabilityAccess.Direct => "direct",
+        AvailabilityAccess.Menu => "menu",
+        AvailabilityAccess.Swipe => "swipe",
+        AvailabilityAccess.Gesture => "gesture",
+        AvailabilityAccess.Hidden => "hidden",
+    }
+}
+
+fn avail_row_text(row: Option<ControlRow>) -> str {
+    match row {
+        .None => "-",
+        .Some(r) => {
+            let idk = r.id_keypath ?? "-"
+            "${r.collection}|${r.item_name}|${idk}|${r.depth}"
+        },
+    }
+}
+
+pub fn control_condition_signature(control: ResolvedControl) -> str {
+    let rows: Vec<str> = []
+    for row in control.rows { rows.push(avail_row_text(.Some(row.clone()))) }
+    "${avail_access_text(control.access)} when ${availability_condition_key(control.path)}, enabled ${availability_condition_key(control.enabled)}, rows [${std.text.join(rows, ", ")}]"
+}
+
+pub fn availability_domains_from_controls(controls: Vec<ResolvedControl>) -> Map<str, Vec<str>> {
+    let domains = Map.new<str, Vec<str>>()
+    for c in controls {
+        for h in c.enum_domains {
+            if domains.lookup(h.subject.clone()) is .Some(existing) {
+                let merged = existing.clone()
+                for v in h.cases {
+                    if !merged.contains(v.clone()) {
+                        merged.push(v.clone())
+                    }
+                }
+                let _ = domains.remove(h.subject.clone())
+                domains.insert(h.subject.clone(), merged)
+            } else {
+                domains.insert(h.subject.clone(), h.cases.clone())
+            }
+        }
+    }
+    domains
+}

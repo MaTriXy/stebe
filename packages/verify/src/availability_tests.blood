@@ -1,0 +1,308 @@
+/// Focused conditional-availability Offers guarantee tests.
+namespace stebe.verify
+
+fn offer_result(src: str) -> (bool, str) {
+    let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "OfferAvail.stebe", source: src.clone() }])
+    let (_, sink) = verify_program(compiled.program)
+    let found = false
+    let message = ""
+    for d in sink.items {
+        if d.code == stebe.core.DiagnosticCode.GuaranteeViolated {
+            found = true
+            message = d.message.clone()
+        }
+    }
+    (found, message)
+}
+
+fn offer_source(body_lines: Vec<str>) -> str {
+    let lines: Vec<str> = [
+        "module OfferAvail;",
+        "export copydeck C { add = \"Add\"; edit = \"Edit\"; }",
+        "export datastore Store {",
+        "    query tasks: [FieldTask];",
+        "    query task: FieldTask?;",
+        "    query status: Status;",
+        "}",
+        "export enum Status { case ready; case busy; }",
+        "export struct ListView: View {",
+        "    let tasks: [FieldTask]",
+        "    emits { Create; }",
+        "    var body: some View {",
+    ]
+    for line in body_lines { lines.push(line.clone()) }
+    lines.push("    }")
+    lines.push("}")
+    lines.push("export struct TaskView: View {")
+    lines.push("    let task: FieldTask?")
+    lines.push("    emits { Edit; }")
+    lines.push("    var body: some View {")
+    lines.push("        if let current = task {")
+    lines.push("            Button(C.edit, emit: Edit)")
+    lines.push("        } else {")
+    lines.push("            Button(C.edit, emit: Edit)")
+    lines.push("        }")
+    lines.push("    }")
+    lines.push("}")
+    lines.push("export struct StatusView: View {")
+    lines.push("    let status: Status")
+    lines.push("    emits { Act; }")
+    lines.push("    var body: some View {")
+    lines.push("        switch status {")
+    lines.push("        case .ready:")
+    lines.push("            Button(C.add, emit: Act)")
+    lines.push("        case .busy:")
+    lines.push("            Button(C.add, emit: Act)")
+    lines.push("        }")
+    lines.push("    }")
+    lines.push("}")
+    lines.push("export screenflow RootFlow() needs { Store } {")
+    lines.push("    initial state ready;")
+    lines.push("    at ready {")
+    lines.push("        show ListView(tasks: Store.tasks) {")
+    lines.push("            Create -> return;")
+    lines.push("        }")
+    lines.push("    }")
+    lines.push("}")
+    lines.push("export guarantee Contracts { at RootFlow.ready offers ListView.Create direct; }")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+test "offers fails when the only creation control requires a non-empty collection" {
+    let src = offer_source([
+        "        List {",
+        "            if !tasks.isEmpty {",
+        "                Button(C.add, emit: Create)",
+        "            }",
+        "        }",
+    ])
+    let (found, msg) = offer_result(src)
+    assert found
+    assert msg.contains("empty")
+}
+
+test "offers passes with separate empty and populated creation layouts" {
+    let src = offer_source([
+        "        if tasks.isEmpty {",
+        "            Button(C.add, emit: Create)",
+        "        } else {",
+        "            List {",
+        "                ForEach(tasks, id: \\.id) { task in",
+        "                    Button(C.add, emit: Create)",
+        "                }",
+        "            }",
+        "        }",
+    ])
+    let (found, _) = offer_result(src)
+    assert !found
+}
+
+test "offers rejects a control only inside a keyed row" {
+    let src = offer_source([
+        "        List {",
+        "            ForEach(tasks, id: \\.id) { task in",
+        "                Button(C.add, emit: Create)",
+        "            }",
+        "        }",
+    ])
+    let (found, msg) = offer_result(src)
+    assert found
+    assert msg.contains("empty")
+}
+
+test "offers rejects statically disabled, dynamically disabled, hidden and indirect controls" {
+    let static_disabled = offer_source([
+        "        Button(C.add, emit: Create).disabled(true)",
+    ])
+    let (found_static, msg_static) = offer_result(static_disabled)
+    assert found_static
+    assert msg_static.contains("disabled") || msg_static.contains("unavailable")
+
+    let hidden = offer_source([
+        "        Button(C.add, emit: Create).hidden()",
+    ])
+    let (found_hidden, _) = offer_result(hidden)
+    assert found_hidden
+
+    let indirect = offer_source([
+        "        Text(C.add).contextMenu { Button(C.add, emit: Create) }",
+    ])
+    let (found_indirect, _) = offer_result(indirect)
+    assert found_indirect
+
+    // Dynamic disabled: a second otherwise-equivalent control under an opposite branch can cover it.
+    let dyn_fail_src = std.text.join([
+        "module DynFail;",
+        "export copydeck C { add = \"Add\"; }",
+        "export struct V: View {",
+        "    let enabled: Bool",
+        "    emits { Create; }",
+        "    var body: some View { Button(C.add, emit: Create).disabled(!enabled) }",
+        "}",
+        "export screenflow RootFlow() {",
+        "    initial state ready;",
+        "    at ready { show V(enabled: true) { Create -> return; } }",
+        "}",
+        "export guarantee Contracts { at RootFlow.ready offers V.Create direct; }",
+        "",
+    ], "\n")
+    let (found_dyn, msg_dyn) = offer_result(dyn_fail_src)
+    assert found_dyn
+    assert msg_dyn.contains("enabled")
+}
+
+test "offers rejects unsupported and vacuous conditions and reports the gap" {
+    let unsupported = offer_source([
+        "        if tasks.contains(\"x\") {",
+        "            Button(C.add, emit: Create)",
+        "        }",
+    ])
+    let (found_unsup, msg_unsup) = offer_result(unsupported)
+    assert found_unsup
+    assert msg_unsup.contains("unsupported Swift condition")
+
+    let vacuous = offer_source([
+        "        if false {",
+        "            Button(C.add, emit: Create)",
+        "        }",
+    ])
+    let (found_vac, msg_vac) = offer_result(vacuous)
+    assert found_vac
+    assert msg_vac.contains("impossible") || msg_vac.contains("vacuous")
+
+    let contradiction = std.text.join([
+        "module Contradiction;",
+        "export copydeck C { add = \"Add\"; }",
+        "export struct V: View {",
+        "    let enabled: Bool",
+        "    emits { Create; }",
+        "    var body: some View { if enabled && !enabled { Button(C.add, emit: Create) } }",
+        "}",
+        "export screenflow RootFlow() {",
+        "    initial state ready;",
+        "    at ready { show V(enabled: true) { Create -> return; } }",
+        "}",
+        "export guarantee Contracts { at RootFlow.ready offers V.Create direct; }",
+        "",
+    ], "\n")
+    let (found_contra, _) = offer_result(contradiction)
+    assert found_contra
+}
+
+test "offers handles optional values, enum cases and alternative branches" {
+    // Optional: if-let with else alternative passes; only-if-let fails when absent.
+    let opt_only_src = std.text.join([
+        "module OptOnly;",
+        "export copydeck C { edit = \"Edit\"; }",
+        "export datastore Store { query task: FieldTask?; }",
+        "export struct V: View {",
+        "    let task: FieldTask?",
+        "    emits { Edit; }",
+        "    var body: some View { if let current = task { Button(C.edit, emit: Edit) } }",
+        "}",
+        "export screenflow RootFlow() needs { Store } {",
+        "    initial state ready;",
+        "    at ready { show V(task: Store.task) { Edit -> return; } }",
+        "}",
+        "export guarantee Contracts { at RootFlow.ready offers V.Edit direct; }",
+        "",
+    ], "\n")
+    let (found_opt, msg_opt) = offer_result(opt_only_src)
+    assert found_opt
+    assert msg_opt.contains("absent")
+
+    let opt_pass_src = std.text.join([
+        "module OptPass;",
+        "export copydeck C { edit = \"Edit\"; }",
+        "export datastore Store { query task: FieldTask?; }",
+        "export struct V: View {",
+        "    let task: FieldTask?",
+        "    emits { Edit; }",
+        "    var body: some View { if let current = task { Button(C.edit, emit: Edit) } else { Button(C.edit, emit: Edit) } }",
+        "}",
+        "export screenflow RootFlow() needs { Store } {",
+        "    initial state ready;",
+        "    at ready { show V(task: Store.task) { Edit -> return; } }",
+        "}",
+        "export guarantee Contracts { at RootFlow.ready offers V.Edit direct; }",
+        "",
+    ], "\n")
+    let (found_opt_pass, _) = offer_result(opt_pass_src)
+    assert !found_opt_pass
+
+    // Enum: exhaustive switch with a control in every case passes; missing a case fails.
+    let enum_pass_src = std.text.join([
+        "module EnumPass;",
+        "export copydeck C { act = \"Act\"; }",
+        "export enum Status { case ready; case busy; }",
+        "export struct V: View {",
+        "    let status: Status",
+        "    emits { Act; }",
+        "    var body: some View {",
+        "        switch status {",
+        "        case .ready: Button(C.act, emit: Act)",
+        "        case .busy: Button(C.act, emit: Act)",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow RootFlow() {",
+        "    initial state ready;",
+        "    at ready { show V(status: .ready) { Act -> return; } }",
+        "}",
+        "export guarantee Contracts { at RootFlow.ready offers V.Act direct; }",
+        "",
+    ], "\n")
+    let (found_enum_pass, msg_enum_pass) = offer_result(enum_pass_src)
+    assert !found_enum_pass
+
+    let enum_missing_src = std.text.join([
+        "module EnumMissing;",
+        "export copydeck C { act = \"Act\"; }",
+        "export enum Status { case ready; case busy; }",
+        "export struct V: View {",
+        "    let status: Status",
+        "    emits { Act; }",
+        "    var body: some View {",
+        "        switch status {",
+        "        case .ready: Button(C.act, emit: Act)",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow RootFlow() {",
+        "    initial state ready;",
+        "    at ready { show V(status: .ready) { Act -> return; } }",
+        "}",
+        "export guarantee Contracts { at RootFlow.ready offers V.Act direct; }",
+        "",
+    ], "\n")
+    let (found_enum_missing, msg_enum_missing) = offer_result(enum_missing_src)
+    assert found_enum_missing
+    assert msg_enum_missing.contains("busy") || msg_enum_missing.contains("switch") || msg_enum_missing.contains("unavailable")
+}
+
+test "offers accepts complementary enabled-state alternatives across branches" {
+    let src = std.text.join([
+        "module EnabledAlt;",
+        "export copydeck C { add = \"Add\"; }",
+        "export struct V: View {",
+        "    let ready: Bool",
+        "    emits { Create; }",
+        "    var body: some View {",
+        "        if ready {",
+        "            Button(C.add, emit: Create).disabled(!ready)",
+        "        } else {",
+        "            Button(C.add, emit: Create).disabled(ready)",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow RootFlow() {",
+        "    initial state ready;",
+        "    at ready { show V(ready: true) { Create -> return; } }",
+        "}",
+        "export guarantee Contracts { at RootFlow.ready offers V.Create direct; }",
+        "",
+    ], "\n")
+    let (found, _) = offer_result(src)
+    assert !found
+}

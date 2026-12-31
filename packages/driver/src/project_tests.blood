@@ -1,0 +1,44 @@
+/// Exercise the reference apps with their actual contracts. Only mutate in-memory inputs.
+namespace stebe.driver
+
+test "SyncUps rejects a reversed toolbar even though both events still have buttons" {
+    provide { std.sys.Host } {
+        let dir = "examples/syncups"
+        let inputs = stebe.mcp.load_stebe_sources(dir)?
+        let host = load_host_sources(dir)?
+        let baseline = check_directory(dir, inputs, host)?
+        assert baseline.result is .Ok(_)
+        for file in mut inputs {
+            if file.path.ends_with("/SyncUpsViews.stebe") {
+                file.source = file.source
+                    .replace("cancelAction, emit: CancelEdit)", "cancelAction, emit: SaveSyncUp)")
+                    .replace("saveAction, emit: SaveSyncUp)", "saveAction, emit: CancelEdit)")
+            }
+        }
+        let broken = check_directory(dir, inputs, host)?
+        assert broken.result is .Err(_)
+        assert broken.diagnostics.contains_code(stebe.core.DiagnosticCode.ControlRoleMismatch)
+        let diff = stebe.viewer.compare_programs(baseline.program(), broken.program())
+        assert diff.changed_controls.len() == 2
+        assert diff.changed_transitions.is_empty()
+        assert diff.changed_copy_keys.is_empty()
+    }
+}
+
+test "Field Tasks must offer creation before its first item exists" {
+    provide { std.sys.Host } {
+        let dir = "examples/field_tasks"
+        let inputs = stebe.mcp.load_stebe_sources(dir)?
+        let host = load_host_sources(dir)?
+        let baseline = check_directory(dir, inputs, host)?
+        assert baseline.result is .Ok(_)
+        let button = "Button(FieldTaskCopy.newTaskAction, emit: CreateTask)"
+        for file in mut inputs {
+            file.source = file.source.replace(button, "if !tasks.isEmpty { ${button} }")
+        }
+        let broken = check_directory(dir, inputs, host)?
+        assert broken.result is .Err(_)
+        assert broken.diagnostics.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
+        assert broken.diagnostics.error_count() == 1
+    }
+}

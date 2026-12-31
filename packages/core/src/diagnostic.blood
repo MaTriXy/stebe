@@ -65,6 +65,7 @@ pub enum DiagnosticCode {
     NavigationCycle
     DraftNotDischarged
     GuaranteeViolated
+    ControlRoleMismatch
     ImplicitAsyncOverlap
     UnownedQueueFailure
     InvalidSerialGroupRef
@@ -150,6 +151,7 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.NavigationCycle,
         DiagnosticCode.DraftNotDischarged,
         DiagnosticCode.GuaranteeViolated,
+        DiagnosticCode.ControlRoleMismatch,
         DiagnosticCode.ImplicitAsyncOverlap,
         DiagnosticCode.UnownedQueueFailure,
         DiagnosticCode.InvalidSerialGroupRef,
@@ -418,6 +420,11 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             code: code, id: "E_DRAFT_NOT_DISCHARGED", severity: Severity.Error,
             summary: "Exit path drops an owned `Draft<T>` without committing or explicit user `discard`.",
             default_fix: "Commit the draft or confirm discard on cancel/back/reset paths.",
+        },
+        DiagnosticCode.ControlRoleMismatch => DiagnosticMeta {
+            code: code, id: "E_CONTROL_ROLE_MISMATCH", severity: Severity.Error,
+            summary: "A confirmation discards a draft or a cancellation commits it.",
+            default_fix: "Check the control’s semantic role and the event handler in the enclosing flow.",
         },
         DiagnosticCode.GuaranteeViolated => DiagnosticMeta {
             code: code, id: "E_GUARANTEE_VIOLATED", severity: Severity.Error,

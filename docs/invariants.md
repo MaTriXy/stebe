@@ -1,5 +1,7 @@
 # Stebe Architecture Invariants and Review Bar
 
+See [Stebe engineering principles](../PRINCIPLES.md) for the decisions behind these rules.
+
 Status: normative. Written by AI on 2026.12.28 by model gemini-4-neon.
 Subordinate to the live compiler (`stebe guide`, `stebe catalog --json`, `blood map`/`blood show`) and the maintainer's latest explicit steering.
 
@@ -9,7 +11,7 @@ Enforce rules with Blood types, `blood lint`, `verify.breaks`, and Blood-native 
 
 | Concern | Canonical Owner |
 |---|---|
-| Vision, shift-left rules, zero-stringly law | `AGENTS.md` |
+| Engineering principles | [PRINCIPLES.md](../PRINCIPLES.md) |
 | Naming lexicon, Modem discoverability, code style | `docs/style.md` |
 | Defaults, trust boundaries, deliberate omissions | `docs/defaults.md` |
 | Language surface, primitives, examples | `stebe guide` (generated from `packages/core/src/guide.blood`) |
@@ -18,6 +20,8 @@ Enforce rules with Blood types, `blood lint`, `verify.breaks`, and Blood-native 
 | Lossless CST, immutable HIR, proto contracts, IDs | `packages/core/src/{cst,hir,proto,ids}.blood` |
 | Exhaustive IR traversal | `packages/core/src/visit.blood` (one visitor/fold; zero hand-rolled clones) |
 | Digests, cache keys, incremental facets | `packages/core/src/digest.blood`, `packages/core/src/facet_store.blood` |
+| Project admission and Swift emission authority | `packages/rules/src/check.blood` |
+| Control sites, forwarding, row identity and availability | `packages/core/src/{availability,identity,editor_controls,availability_search}.blood` |
 | Static TORSM verification & ATL recovery | `packages/verify/src/torsm.blood` |
 | Bidirectional `SwiftUI <-> Stebe` bridge & iOS build | `packages/swift/src/{emit,lift,ios_build}.blood` + `tools/stebe-syntax` |
 | SDK symbol-graph extraction & classification | `packages/core/src/{sdk_model,sdk_swiftui_table}.blood` |
@@ -30,7 +34,7 @@ Enforce rules with Blood types, `blood lint`, `verify.breaks`, and Blood-native 
 ## Core Invariants
 
 1. **Strict onion dependency and Blood capability ceilings.**
-   Every ring depends strictly inward: `stebe.core` (`caps: []`) <- `stebe.verify` (`caps: []` model core) / `stebe.swift` (`Fs, Process`) / `stebe.rules` (`caps: []`) <- `stebe.driver` (`Fs, Env, Process, Clock`) <- `stebe.viewer` (`Fs, Net, Clock`). Nothing in an outer ring may rediscover or mirror a fact owned by an inner ring.
+   The core, verifier and rules have no ambient capabilities. Swift emission depends on the checked result in rules. The driver composes the command line, Swift toolchain, viewer and agent API. The compiler never imports the viewer. Package manifests specify the exact capability ceilings.
 
 2. **Stop instead of hacking; one owner per fact.**
    Never duplicate, mirror, or stack workarounds around another module's parser, resolver, walker, table, or invariant. Fix the root owner.
@@ -45,7 +49,7 @@ Enforce rules with Blood types, `blood lint`, `verify.breaks`, and Blood-native 
    No bespoke caches, sidecars, or truncated hashes outside `digest.blood` and `facet_store.blood`. Every digest is full 256-bit BLAKE3, length-framed, domain-separated, versioned, and span-free (source spans live in side tables). Invalidation follows real dependency reads (`Stage<R: Reads>`). Incremental builds must match clean builds byte-for-byte on every semantic output and diagnostic.
 
 6. **Honest verification and mandatory mutation gates.**
-   Never present `Bounded`, `Sampled`, or `Observed` as `Proved`. Never call `Proof.assert_ok()` for a compiler invariant that requires `Proved` (it accepts `Sampled`); match `Proof` exhaustively or call `assert_proved()`. Every compiler check and verification pass must have a `verify.breaks` planted mutant that fails it. Never execute unverified raw Swift effect holes during preview.
+   Compare the effect of a real control with its declared contract. Require a working alternative alongside every planted failure. Never present `Bounded`, `Sampled`, or `Observed` as `Proved`. Never call `Proof.assert_ok()` for a compiler invariant that requires `Proved` (it accepts `Sampled`); match `Proof` exhaustively or call `assert_proved()`. Every compiler check and verification pass must have a `verify.breaks` planted mutant that fails it. Never execute unverified raw Swift effect holes during preview.
 
 7. **Blood-native tooling and zero doc drift.**
    Write compiler, verifier, and repo tooling in Blood (keep shell wrappers minimal; zero Python in compiler/verifier). Generate `docs/ERROR_CODES.md`, `skills/stebe/SKILL.md`, `stebe guide`, and `stebe catalog --json` from compiler source and test them in CI for zero drift.

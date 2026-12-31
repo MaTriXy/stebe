@@ -1,0 +1,46 @@
+name: Stebe compiler
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compiler-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Blood from the pinned release
+        env:
+          VERSION: 0.0.26
+          SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+        run: |
+          grep -Fxq "    toolchain: \"$VERSION\"" workspace.blood
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz" -o blood.tar.gz
+          echo "$SHA256  blood.tar.gz" | sha256sum --check
+          mkdir toolchain
+          tar -xzf blood.tar.gz -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Check tracked and untracked sources for private paths
+        run: blood-dev kaizen --private-leaks-only
+      - name: Build and exercise the candidate compiler
+        run: blood run stebe.tasks.main -- portable
+      - name: Reject new Blood lint findings, including advice
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: blood-dev ci ratchet-diff --base "$BASE" --ratchet lint --scope packages --scope tools --include-advice

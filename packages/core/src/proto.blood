@@ -1396,7 +1396,8 @@ pub fn parse_and_validate_proto_contracts(
     while k < inputs.len() {
         let input = inputs[k]
         let file = FileId { raw: k.to_u32() }
-        if !input.sample_source.is_empty() && !input.message_name.is_empty() {
+        // Empty textproto is a valid all-default record. Schema-only entries have no message.
+        if !input.message_name.is_empty() {
             let summary = validate_textproto_sample(merged, input.message_name, input.sample_source, mut sink, file)
             let _ = summary
             let tokens = proto_tokenize(input.sample_source)

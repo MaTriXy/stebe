@@ -1,0 +1,748 @@
+/// Compact, typed, test-only conformance models derived from real compiled Stebe HIR.
+/// Each model checks one stage-4 interaction (editing, nested dismissal, effects) and
+/// includes a fail-first `verify.breaks` mutant pinned to the intended failure.
+namespace stebe.verify
+
+priv fn cf_find_flow(program: stebe.core.Program, name: str) -> Option<stebe.core.ScreenflowDecl> {
+    for m in program.modules {
+        for sf in m.screenflows {
+            if sf.name == name { return .Some(sf.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn cf_find_state(sf: stebe.core.ScreenflowDecl, name: str) -> Option<stebe.core.FlowStateDecl> {
+    for st in sf.states {
+        if st.name == name { return .Some(st.clone()) }
+    }
+    .None
+}
+
+priv fn cf_find_transition(st: stebe.core.FlowStateDecl, event: str) -> Option<stebe.core.FlowTransitionDecl> {
+    for tr in st.transitions {
+        if tr.trigger_event == event { return .Some(tr.clone()) }
+    }
+    .None
+}
+
+priv fn cf_commit_param(program: stebe.core.Program, store_name: str, operation_name: str) -> bool {
+    for m in program.modules {
+        for ds in m.data_stores {
+            if ds.name == store_name {
+                for mem in ds.members {
+                    if mem.name == operation_name {
+                        for p in mem.params {
+                            if p.is_commit { return true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Editing + effects model: commit write on Ok, none on Err, enqueue recovery.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum EditPhase { Editing, Saving, SaveFailed, Returned }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum EditAction { Save, Cancel, Retry, SaveOk, SaveErr, Audit }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct EditState {
+    phase: EditPhase
+    draft_alive: bool
+    write_on_error: bool
+    missing_commit_write: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct EditModel {
+    cancel_discards: bool
+    ok_returns: bool
+    err_recovers: bool
+    commit_param: bool
+    err_enqueues: bool
+    has_audit_enqueue: bool
+}
+
+priv fn cf_edit_source() -> str {
+    std.text.join([
+        "module ConformanceEdit;",
+        "export copydeck C { save = \"Save\"; cancel = \"Cancel\"; retry = \"Retry\"; audit = \"Audit\"; }",
+        "export failure SaveFailure { case offline; }",
+        "export datastore ItemStore {",
+        "    command save(commit draft: Draft<String>) fails SaveFailure;",
+        "    serial audit { command audit(); }",
+        "}",
+        "export struct EditView: View { emits { Save; Cancel; } var body: some View { VStack { Button(C.save, emit: Save) Button(C.cancel, emit: Cancel) } } }",
+        "export struct ErrView: View { emits { Retry; Cancel; Audit; } var body: some View { VStack { Button(C.retry, emit: Retry) Button(C.cancel, emit: Cancel) Button(C.audit, emit: Audit) } } }",
+        "export struct SavingView: View { var body: some View { Text(C.save) } }",
+        "export screenflow EditorFlow() needs { ItemStore } {",
+        "    local draft: Draft<String>;",
+        "    on dirtyDismiss block;",
+        "    initial state editing;",
+        "    state saving;",
+        "    state saveFailed;",
+        "    at editing {",
+        "        show EditView() {",
+        "            Save -> become saving;",
+        "            Cancel -> discard draft, return;",
+        "        }",
+        "    }",
+        "    at saving { show SavingView() {} }",
+        "    on enter saving -> call ItemStore.save(draft: draft) {",
+        "        Ok -> return;",
+        "        Err(.offline) -> become saveFailed;",
+        "    };",
+        "    at saveFailed {",
+        "        show ErrView() {",
+        "            Retry -> become saving;",
+        "            Cancel -> discard draft, return;",
+        "            Audit -> enqueue ItemStore.audit.audit();",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+}
+
+priv fn cf_edit_model(program: stebe.core.Program) -> EditModel {
+    let cancel_discards = false
+    let ok_returns = false
+    let err_recovers = false
+    let commit_param = false
+    let err_enqueues = false
+    let has_audit_enqueue = false
+    if cf_find_flow(program, "EditorFlow") is .Some(sf) {
+        if cf_find_state(sf, "editing") is .Some(st) {
+            if cf_find_transition(st, "Cancel") is .Some(tr) {
+                cancel_discards = tr.effect is stebe.core.TransitionEffect.DiscardDraft { .. }
+            }
+        }
+        if cf_find_state(sf, "saving") is .Some(st) {
+            for tr in st.transitions {
+                match tr.effect {
+                    stebe.core.TransitionEffect.Call { store_name, operation_name, ok_target, err_arms, .. } => {
+                        ok_returns = ok_target is stebe.core.CallOutcomeTarget.Return { .. }
+                        commit_param = cf_commit_param(program, store_name, operation_name)
+                        for arm in err_arms {
+                            match arm.target {
+                                stebe.core.CallOutcomeTarget.Become { target_state } => {
+                                    if target_state == "saveFailed" { err_recovers = true }
+                                },
+                                stebe.core.CallOutcomeTarget.Enqueue { .. } => {
+                                    err_enqueues = true
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if cf_find_state(sf, "saveFailed") is .Some(st) {
+            if cf_find_transition(st, "Audit") is .Some(tr) {
+                has_audit_enqueue = tr.effect is stebe.core.TransitionEffect.Enqueue { .. }
+            }
+        }
+    }
+    EditModel {
+        cancel_discards: cancel_discards,
+        ok_returns: ok_returns,
+        err_recovers: err_recovers,
+        commit_param: commit_param,
+        err_enqueues: err_enqueues,
+        has_audit_enqueue: has_audit_enqueue,
+    }
+}
+
+impl verify.Model<EditState, EditAction> for EditModel {
+    fn init(m: EditModel, mut out: Vec<EditState>) {
+        let _ = m
+        out.push(EditState {
+            phase: EditPhase.Editing,
+            draft_alive: true,
+            write_on_error: false,
+            missing_commit_write: false,
+        })
+    }
+
+    fn actions(m: EditModel, s: EditState, mut out: Vec<EditAction>) {
+        let _ = m
+        match s.phase {
+            EditPhase.Editing => { out.push(EditAction.Save); out.push(EditAction.Cancel) },
+            EditPhase.Saving => { out.push(EditAction.SaveOk); out.push(EditAction.SaveErr) },
+            EditPhase.SaveFailed => {
+                out.push(EditAction.Retry)
+                out.push(EditAction.Cancel)
+                out.push(EditAction.Audit)
+            },
+            EditPhase.Returned => {},
+        }
+    }
+
+    fn step(m: EditModel, s: EditState, a: EditAction) -> Option<EditState> {
+        match a {
+            EditAction.Save => if s.phase == EditPhase.Editing {
+                .Some(EditState { phase: EditPhase.Saving, ..s })
+            } else { .None },
+            EditAction.Cancel => if s.phase == EditPhase.Editing || s.phase == EditPhase.SaveFailed {
+                let alive = if m.cancel_discards { false } else { s.draft_alive }
+                .Some(EditState { phase: EditPhase.Returned, draft_alive: alive, ..s })
+            } else { .None },
+            EditAction.Retry => if s.phase == EditPhase.SaveFailed {
+                .Some(EditState { phase: EditPhase.Saving, ..s })
+            } else { .None },
+            EditAction.SaveOk => if s.phase == EditPhase.Saving {
+                let draft_alive = if m.commit_param { false } else { s.draft_alive }
+                let phase = if m.ok_returns { EditPhase.Returned } else { EditPhase.SaveFailed }
+                let missing = !m.commit_param
+                .Some(EditState {
+                    phase: phase,
+                    draft_alive: draft_alive,
+                    missing_commit_write: s.missing_commit_write || missing,
+                    ..s
+                })
+            } else { .None },
+            EditAction.SaveErr => if s.phase == EditPhase.Saving {
+                let phase = if m.err_recovers { EditPhase.SaveFailed } else { EditPhase.Returned }
+                .Some(EditState {
+                    phase: phase,
+                    write_on_error: s.write_on_error || m.err_enqueues,
+                    ..s
+                })
+            } else { .None },
+            EditAction.Audit => if s.phase == EditPhase.SaveFailed && m.has_audit_enqueue {
+                .Some(s)
+            } else { .None },
+        }
+    }
+
+    fn check(m: EditModel, s: EditState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.write_on_error {
+            broken.push(verify.FailureId.invariant("effects", verify.FailureKind.Custom("write_on_failed_call")))
+        }
+        if s.missing_commit_write {
+            broken.push(verify.FailureId.invariant("effects", verify.FailureKind.Custom("missing_commit_write")))
+        }
+        if s.phase == EditPhase.Returned && s.draft_alive {
+            broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("leaked_draft_on_return")))
+        }
+    }
+}
+
+impl verify.Named<EditAction> for EditModel {
+    fn action_name(m: EditModel, a: EditAction) -> str {
+        let _ = m
+        match a {
+            EditAction.Save => "save",
+            EditAction.Cancel => "cancel",
+            EditAction.Retry => "retry",
+            EditAction.SaveOk => "save_ok",
+            EditAction.SaveErr => "save_err",
+            EditAction.Audit => "audit",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nested dismissal model: root -> editor -> dirty-dismiss alert; root delete alert.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum NestedStage { RootList, EditorEditing, EditorSaving, EditorSaveFailed, EditorDiscardAlert, RootDeleteAlert }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum NestedAction {
+    OpenEditor
+    Save
+    Cancel
+    Retry
+    SaveOk
+    SaveErr
+    DirtyDismiss
+    DiscardConfirm
+    KeepConfirm
+    AskDelete
+    DeleteConfirm
+    DeleteCancel
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReturnCase { Discard, KeepEditing, Confirm, Cancel, Other }
+
+@derive(Copy, Eq, Show)
+priv enum ArmKind { Stay, DiscardDraft, Pop, Enqueue, Other }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct NestedState {
+    stage: NestedStage
+    draft_alive: bool
+    dismissal_broken: bool
+    cancel_wrote: bool
+    missing_confirm_write: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct NestedModel {
+    discard_flow_discard_case: ReturnCase
+    discard_flow_keep_case: ReturnCase
+    delete_flow_confirm_case: ReturnCase
+    delete_flow_cancel_case: ReturnCase
+    dirty_discard_arm: ArmKind
+    dirty_keep_arm: ArmKind
+    delete_confirm_arm: ArmKind
+    delete_cancel_arm: ArmKind
+    save_commits: bool
+}
+
+priv fn cf_nested_source() -> str {
+    std.text.join([
+        "module ConformanceNested;",
+        "export copydeck C { open = \"Open\"; save = \"Save\"; cancel = \"Cancel\"; retry = \"Retry\"; discard = \"Discard\"; keep = \"Keep editing\"; delete = \"Delete\"; confirm = \"Delete?\"; back = \"Back\"; }",
+        "export failure SaveFailure { case offline; }",
+        "export datastore ItemStore {",
+        "    command save(commit draft: Draft<String>) fails SaveFailure;",
+        "    serial catalog { command delete(); }",
+        "}",
+        "export enum DiscardDecision { case discard; case keepEditing; }",
+        "export enum DeleteDecision { case confirm; case cancel; }",
+        "export struct AlertDiscardView: View { emits { DiscardChanges; KeepEditing; } var body: some View { AlertDialog(title: C.discard, message: C.keep) { Button(C.discard, role: .destructive, emit: DiscardChanges) Button(C.keep, role: .cancel, emit: KeepEditing) } } }",
+        "export struct AlertDeleteView: View { emits { ConfirmDelete; CancelDelete; } var body: some View { AlertDialog(title: C.confirm, message: C.delete) { Button(C.delete, role: .destructive, emit: ConfirmDelete) Button(C.cancel, role: .cancel, emit: CancelDelete) } } }",
+        "export struct ListView: View { emits { Open; AskDelete; } var body: some View { VStack { Button(C.open, emit: Open) Button(C.delete, emit: AskDelete) } } }",
+        "export struct EditView: View { emits { Save; Cancel; } var body: some View { VStack { Button(C.save, emit: Save) Button(C.cancel, emit: Cancel) } } }",
+        "export struct ErrView: View { emits { Retry; Cancel; } var body: some View { VStack { Button(C.retry, emit: Retry) Button(C.cancel, emit: Cancel) } } }",
+        "export struct ProgressView: View { var body: some View { Text(C.save) } }",
+        "export screenflow DiscardAlertFlow() -> DiscardDecision {",
+        "    initial state asking;",
+        "    at asking { show AlertDiscardView() {",
+        "        DiscardChanges -> return .discard;",
+        "        KeepEditing -> return .keepEditing;",
+        "    } }",
+        "}",
+        "export screenflow DeleteAlertFlow() -> DeleteDecision {",
+        "    initial state asking;",
+        "    at asking { show AlertDeleteView() {",
+        "        ConfirmDelete -> return .confirm;",
+        "        CancelDelete -> return .cancel;",
+        "    } }",
+        "}",
+        "export screenflow EditorFlow() needs { ItemStore } {",
+        "    local draft: Draft<String>;",
+        "    on dirtyDismiss confirm(DiscardAlertFlow()) {",
+        "        .discard -> discard draft, return;",
+        "        .keepEditing -> stay;",
+        "    };",
+        "    initial state editing;",
+        "    state saving;",
+        "    state saveFailed;",
+        "    on enter saving -> call ItemStore.save(draft: draft) {",
+        "        Ok -> return;",
+        "        Err(.offline) -> become saveFailed;",
+        "    };",
+        "    at editing { show EditView() {",
+        "        Save -> become saving;",
+        "        Cancel -> discard draft, return;",
+        "    } }",
+        "    at saving { show ProgressView() {} }",
+        "    at saveFailed { show ErrView() {",
+        "        Retry -> become saving;",
+        "        Cancel -> discard draft, return;",
+        "    } }",
+        "}",
+        "export screenflow RootFlow() needs { ItemStore } {",
+        "    initial state list;",
+        "    at list { show ListView() {",
+        "        Open -> present sheet EditorFlow();",
+        "        AskDelete -> present alert DeleteAlertFlow() {",
+        "            .confirm -> enqueue ItemStore.catalog.delete();",
+        "            .cancel -> stay;",
+        "        };",
+        "    } }",
+        "}",
+        "",
+    ], "\n")
+}
+
+priv fn cf_case_of_value(value: Option<stebe.core.ViewValueExpr>) -> ReturnCase {
+    match value {
+        .None => ReturnCase.Other,
+        .Some(v) => match v {
+            stebe.core.ViewValueExpr.DotShorthand { name, .. } => {
+                if name == "discard" { ReturnCase.Discard }
+                else if name == "keepEditing" { ReturnCase.KeepEditing }
+                else if name == "confirm" { ReturnCase.Confirm }
+                else if name == "cancel" { ReturnCase.Cancel }
+                else { ReturnCase.Other }
+            },
+            _ => ReturnCase.Other,
+        },
+    }
+}
+
+priv fn cf_return_case(sf: stebe.core.ScreenflowDecl, event: str) -> ReturnCase {
+    if cf_find_state(sf, "asking") is .Some(st) {
+        if cf_find_transition(st, event) is .Some(tr) {
+            match tr.effect {
+                stebe.core.TransitionEffect.Return { value } => return cf_case_of_value(value),
+                stebe.core.TransitionEffect.DiscardDraft { return_value, .. } => return cf_case_of_value(return_value),
+                _ => {},
+            }
+        }
+    }
+    ReturnCase.Other
+}
+
+priv fn cf_arm_kind(target: stebe.core.CallOutcomeTarget) -> ArmKind {
+    match target {
+        stebe.core.CallOutcomeTarget.Stay => ArmKind.Stay,
+        stebe.core.CallOutcomeTarget.DiscardDraft { .. } => ArmKind.DiscardDraft,
+        stebe.core.CallOutcomeTarget.Pop => ArmKind.Pop,
+        stebe.core.CallOutcomeTarget.Return { .. } => ArmKind.Pop,
+        stebe.core.CallOutcomeTarget.Enqueue { .. } => ArmKind.Enqueue,
+        _ => ArmKind.Other,
+    }
+}
+
+priv fn cf_arm_for_pattern(arms: [stebe.core.PresentReturnArm], case_name: str) -> ArmKind {
+    for arm in arms {
+        match arm.pattern {
+            stebe.core.PresentReturnPattern.Case { name } => {
+                if name == case_name { return cf_arm_kind(arm.target) }
+            },
+            _ => {},
+        }
+    }
+    ArmKind.Other
+}
+
+priv fn cf_dirty_arm(sf: stebe.core.ScreenflowDecl, case_name: str) -> ArmKind {
+    match sf.dirty_dismiss {
+        .Some(stebe.core.DirtyDismissPolicy.Confirm { return_arms, .. }) => cf_arm_for_pattern(return_arms, case_name),
+        _ => ArmKind.Other,
+    }
+}
+
+priv fn cf_present_arm(
+    sf: stebe.core.ScreenflowDecl,
+    state_name: str,
+    event: str,
+    child_flow: str,
+    case_name: str,
+) -> ArmKind {
+    if cf_find_state(sf, state_name) is .Some(st) {
+        if cf_find_transition(st, event) is .Some(tr) {
+            match tr.effect {
+                stebe.core.TransitionEffect.Present { child_flow: child, return_arms, .. } => {
+                    if child == child_flow { return cf_arm_for_pattern(return_arms, case_name) }
+                },
+                _ => {},
+            }
+        }
+    }
+    ArmKind.Other
+}
+
+priv fn cf_nested_model(program: stebe.core.Program) -> NestedModel {
+    let discard_flow_discard_case = ReturnCase.Other
+    let discard_flow_keep_case = ReturnCase.Other
+    let delete_flow_confirm_case = ReturnCase.Other
+    let delete_flow_cancel_case = ReturnCase.Other
+    let dirty_discard_arm = ArmKind.Other
+    let dirty_keep_arm = ArmKind.Other
+    let delete_confirm_arm = ArmKind.Other
+    let delete_cancel_arm = ArmKind.Other
+    let save_commits = false
+
+    if cf_find_flow(program, "DiscardAlertFlow") is .Some(sf) {
+        discard_flow_discard_case = cf_return_case(sf, "DiscardChanges")
+        discard_flow_keep_case = cf_return_case(sf, "KeepEditing")
+    }
+    if cf_find_flow(program, "DeleteAlertFlow") is .Some(sf) {
+        delete_flow_confirm_case = cf_return_case(sf, "ConfirmDelete")
+        delete_flow_cancel_case = cf_return_case(sf, "CancelDelete")
+    }
+    if cf_find_flow(program, "EditorFlow") is .Some(sf) {
+        dirty_discard_arm = cf_dirty_arm(sf, "discard")
+        dirty_keep_arm = cf_dirty_arm(sf, "keepEditing")
+        if cf_find_state(sf, "saving") is .Some(st) {
+            for tr in st.transitions {
+                match tr.effect {
+                    stebe.core.TransitionEffect.Call { store_name, operation_name, .. } => {
+                        save_commits = cf_commit_param(program, store_name, operation_name)
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    if cf_find_flow(program, "RootFlow") is .Some(sf) {
+        delete_confirm_arm = cf_present_arm(sf, "list", "AskDelete", "DeleteAlertFlow", "confirm")
+        delete_cancel_arm = cf_present_arm(sf, "list", "AskDelete", "DeleteAlertFlow", "cancel")
+    }
+    NestedModel {
+        discard_flow_discard_case: discard_flow_discard_case,
+        discard_flow_keep_case: discard_flow_keep_case,
+        delete_flow_confirm_case: delete_flow_confirm_case,
+        delete_flow_cancel_case: delete_flow_cancel_case,
+        dirty_discard_arm: dirty_discard_arm,
+        dirty_keep_arm: dirty_keep_arm,
+        delete_confirm_arm: delete_confirm_arm,
+        delete_cancel_arm: delete_cancel_arm,
+        save_commits: save_commits,
+    }
+}
+
+priv fn cf_nested_arm(m: NestedModel, case: ReturnCase, dirty: bool) -> ArmKind {
+    if dirty {
+        if case == ReturnCase.Discard { m.dirty_discard_arm } else if case == ReturnCase.KeepEditing { m.dirty_keep_arm } else { ArmKind.Other }
+    } else {
+        if case == ReturnCase.Confirm { m.delete_confirm_arm } else if case == ReturnCase.Cancel { m.delete_cancel_arm } else { ArmKind.Other }
+    }
+}
+
+impl verify.Model<NestedState, NestedAction> for NestedModel {
+    fn init(m: NestedModel, mut out: Vec<NestedState>) {
+        let _ = m
+        out.push(NestedState {
+            stage: NestedStage.RootList,
+            draft_alive: false,
+            dismissal_broken: false,
+            cancel_wrote: false,
+            missing_confirm_write: false,
+        })
+    }
+
+    fn actions(m: NestedModel, s: NestedState, mut out: Vec<NestedAction>) {
+        let _ = m
+        match s.stage {
+            NestedStage.RootList => {
+                out.push(NestedAction.OpenEditor)
+                out.push(NestedAction.AskDelete)
+            },
+            NestedStage.EditorEditing => {
+                out.push(NestedAction.Save)
+                out.push(NestedAction.Cancel)
+                out.push(NestedAction.DirtyDismiss)
+            },
+            NestedStage.EditorSaving => {
+                out.push(NestedAction.SaveOk)
+                out.push(NestedAction.SaveErr)
+            },
+            NestedStage.EditorSaveFailed => {
+                out.push(NestedAction.Retry)
+                out.push(NestedAction.Cancel)
+            },
+            NestedStage.EditorDiscardAlert => {
+                out.push(NestedAction.DiscardConfirm)
+                out.push(NestedAction.KeepConfirm)
+            },
+            NestedStage.RootDeleteAlert => {
+                out.push(NestedAction.DeleteConfirm)
+                out.push(NestedAction.DeleteCancel)
+            },
+        }
+    }
+
+    fn step(m: NestedModel, s: NestedState, a: NestedAction) -> Option<NestedState> {
+        match a {
+            NestedAction.OpenEditor => if s.stage == NestedStage.RootList {
+                .Some(NestedState { stage: NestedStage.EditorEditing, draft_alive: true, ..s })
+            } else { .None },
+            NestedAction.Save => if s.stage == NestedStage.EditorEditing {
+                .Some(NestedState { stage: NestedStage.EditorSaving, ..s })
+            } else { .None },
+            NestedAction.Cancel => if s.stage == NestedStage.EditorEditing || s.stage == NestedStage.EditorSaveFailed {
+                .Some(NestedState { stage: NestedStage.RootList, draft_alive: false, ..s })
+            } else { .None },
+            NestedAction.Retry => if s.stage == NestedStage.EditorSaveFailed {
+                .Some(NestedState { stage: NestedStage.EditorSaving, ..s })
+            } else { .None },
+            NestedAction.SaveOk => if s.stage == NestedStage.EditorSaving {
+                let alive = if m.save_commits { false } else { s.draft_alive }
+                .Some(NestedState { stage: NestedStage.RootList, draft_alive: alive, ..s })
+            } else { .None },
+            NestedAction.SaveErr => if s.stage == NestedStage.EditorSaving {
+                .Some(NestedState { stage: NestedStage.EditorSaveFailed, ..s })
+            } else { .None },
+            NestedAction.DirtyDismiss => if s.stage == NestedStage.EditorEditing {
+                .Some(NestedState { stage: NestedStage.EditorDiscardAlert, ..s })
+            } else { .None },
+            NestedAction.DiscardConfirm => if s.stage == NestedStage.EditorDiscardAlert {
+                let arm = cf_nested_arm(m, m.discard_flow_discard_case, true)
+                let ok = m.discard_flow_discard_case == ReturnCase.Discard && arm == ArmKind.DiscardDraft
+                let alive = if ok { false } else { s.draft_alive }
+                let broken = !ok || (m.discard_flow_discard_case != ReturnCase.Discard)
+                .Some(NestedState {
+                    stage: NestedStage.RootList,
+                    draft_alive: alive,
+                    dismissal_broken: s.dismissal_broken || broken,
+                    ..s
+                })
+            } else { .None },
+            NestedAction.KeepConfirm => if s.stage == NestedStage.EditorDiscardAlert {
+                let case = m.discard_flow_keep_case
+                let arm = cf_nested_arm(m, case, true)
+                let ok = case == ReturnCase.KeepEditing && arm == ArmKind.Stay
+                let stage = if !ok { NestedStage.RootList } else { NestedStage.EditorEditing }
+                let alive = if !ok && arm == ArmKind.DiscardDraft { false } else { s.draft_alive }
+                .Some(NestedState {
+                    stage: stage,
+                    draft_alive: alive,
+                    dismissal_broken: s.dismissal_broken || !ok,
+                    ..s
+                })
+            } else { .None },
+            NestedAction.AskDelete => if s.stage == NestedStage.RootList {
+                .Some(NestedState { stage: NestedStage.RootDeleteAlert, ..s })
+            } else { .None },
+            NestedAction.DeleteConfirm => if s.stage == NestedStage.RootDeleteAlert {
+                let case = m.delete_flow_confirm_case
+                let arm = cf_nested_arm(m, case, false)
+                let wrote = arm == ArmKind.Enqueue
+                let missing = !(case == ReturnCase.Confirm && wrote)
+                .Some(NestedState {
+                    stage: NestedStage.RootList,
+                    missing_confirm_write: s.missing_confirm_write || missing,
+                    ..s
+                })
+            } else { .None },
+            NestedAction.DeleteCancel => if s.stage == NestedStage.RootDeleteAlert {
+                let case = m.delete_flow_cancel_case
+                let arm = cf_nested_arm(m, case, false)
+                let still_alert = arm == ArmKind.Stay
+                let wrote = arm == ArmKind.Enqueue
+                .Some(NestedState {
+                    stage: if still_alert { NestedStage.RootDeleteAlert } else { NestedStage.RootList },
+                    cancel_wrote: s.cancel_wrote || wrote,
+                    ..s
+                })
+            } else { .None },
+        }
+    }
+
+    fn check(m: NestedModel, s: NestedState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.dismissal_broken {
+            broken.push(verify.FailureId.invariant("dismissal", verify.FailureKind.Custom("nested_dismissal_violated")))
+        }
+        if s.cancel_wrote {
+            broken.push(verify.FailureId.invariant("effects", verify.FailureKind.Custom("write_on_cancel")))
+        }
+        if s.missing_confirm_write {
+            broken.push(verify.FailureId.invariant("effects", verify.FailureKind.Custom("missing_confirm_write")))
+        }
+        if s.stage == NestedStage.RootList && s.draft_alive {
+            broken.push(verify.FailureId.invariant("draft", verify.FailureKind.Custom("leaked_draft_on_return")))
+        }
+    }
+}
+
+impl verify.Named<NestedAction> for NestedModel {
+    fn action_name(m: NestedModel, a: NestedAction) -> str {
+        let _ = m
+        match a {
+            NestedAction.OpenEditor => "open_editor",
+            NestedAction.Save => "save",
+            NestedAction.Cancel => "cancel",
+            NestedAction.Retry => "retry",
+            NestedAction.SaveOk => "save_ok",
+            NestedAction.SaveErr => "save_err",
+            NestedAction.DirtyDismiss => "dirty_dismiss",
+            NestedAction.DiscardConfirm => "discard_confirm",
+            NestedAction.KeepConfirm => "keep_confirm",
+            NestedAction.AskDelete => "ask_delete",
+            NestedAction.DeleteConfirm => "delete_confirm",
+            NestedAction.DeleteCancel => "delete_cancel",
+        }
+    }
+}
+
+priv fn cf_compile(src: str) -> stebe.core.CompileOutput {
+    stebe.core.compile_program([stebe.core.SourceFileInput {
+        path: "Conformance.stebe",
+        source: src.clone(),
+    }])
+}
+
+test "conformance: real compiled editor flow proves draft and effect safety; real source mutants pinned" {
+    let compiled = cf_compile(cf_edit_source())
+    assert !compiled.diagnostics.has_errors()
+    let model = cf_edit_model(compiled.program)
+    let sp = verify.spec<EditModel, EditState, EditAction>(model)
+    sp.try_explore(.{}).verdict.assert_proved()
+
+    let bad_cancel = cf_compile(cf_edit_source().replace("Cancel -> discard draft, return;", "Cancel -> return;"))
+    assert bad_cancel.diagnostics.contains_code(stebe.core.DiagnosticCode.DraftNotDischarged)
+    let sp_cancel = verify.spec<EditModel, EditState, EditAction>(cf_edit_model(bad_cancel.program))
+    verify.breaks("cancel_without_discard", sp_cancel.try_explore(.{}).verdict, .{
+        op: .Some("draft"),
+        kind: .Some(verify.FailureKind.Custom("leaked_draft_on_return")),
+    }).assert_caught()
+
+    let bad_commit = cf_compile(cf_edit_source().replace(
+        "command save(commit draft: Draft<String>) fails SaveFailure;",
+        "command save(draft: Draft<String>) fails SaveFailure;",
+    ))
+    let sp_commit = verify.spec<EditModel, EditState, EditAction>(cf_edit_model(bad_commit.program))
+    verify.breaks("missing_commit_param", sp_commit.try_explore(.{}).verdict, .{
+        op: .Some("effects"),
+        kind: .Some(verify.FailureKind.Custom("missing_commit_write")),
+    }).assert_caught()
+
+    let bad_err_write = cf_compile(cf_edit_source().replace(
+        "Err(.offline) -> become saveFailed;",
+        "Err(.offline) -> enqueue ItemStore.audit.audit();",
+    ))
+    let sp_err = verify.spec<EditModel, EditState, EditAction>(cf_edit_model(bad_err_write.program))
+    verify.breaks("enqueue_on_error", sp_err.try_explore(.{}).verdict, .{
+        op: .Some("effects"),
+        kind: .Some(verify.FailureKind.Custom("write_on_failed_call")),
+    }).assert_caught()
+}
+
+test "conformance: real compiled nested presentation and dirty dismissal prove; source mutants pinned" {
+    let compiled = cf_compile(cf_nested_source())
+    assert !compiled.diagnostics.has_errors()
+    let model = cf_nested_model(compiled.program)
+    let sp = verify.spec<NestedModel, NestedState, NestedAction>(model)
+    sp.try_explore(.{}).verdict.assert_proved()
+
+    let bad_keep = cf_compile(cf_nested_source().replace(
+        "KeepEditing -> return .keepEditing;",
+        "KeepEditing -> return .discard;",
+    ))
+    let sp_keep = verify.spec<NestedModel, NestedState, NestedAction>(cf_nested_model(bad_keep.program))
+    verify.breaks("keep_editing_returns_discard", sp_keep.try_explore(.{}).verdict, .{
+        op: .Some("dismissal"),
+        kind: .Some(verify.FailureKind.Custom("nested_dismissal_violated")),
+    }).assert_caught()
+
+    let bad_parent_pop = cf_compile(cf_nested_source().replace(
+        ".keepEditing -> stay;",
+        ".keepEditing -> pop;",
+    ))
+    let sp_pop = verify.spec<NestedModel, NestedState, NestedAction>(cf_nested_model(bad_parent_pop.program))
+    verify.breaks("keep_editing_dismisses_parent", sp_pop.try_explore(.{}).verdict, .{
+        op: .Some("dismissal"),
+        kind: .Some(verify.FailureKind.Custom("nested_dismissal_violated")),
+    }).assert_caught()
+
+    let bad_cancel_write = cf_compile(cf_nested_source().replace(
+        ".cancel -> stay;",
+        ".cancel -> enqueue ItemStore.catalog.delete();",
+    ))
+    let sp_cancel = verify.spec<NestedModel, NestedState, NestedAction>(cf_nested_model(bad_cancel_write.program))
+    verify.breaks("delete_cancel_enqueues", sp_cancel.try_explore(.{}).verdict, .{
+        op: .Some("effects"),
+        kind: .Some(verify.FailureKind.Custom("write_on_cancel")),
+    }).assert_caught()
+}

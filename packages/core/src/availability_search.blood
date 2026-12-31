@@ -1,0 +1,128 @@
+/// Search for one conflicting assignment. Prune decided branches and never materialise
+/// a Cartesian product of conditions. Exhausting the budget cannot establish a guarantee.
+namespace stebe.core
+
+priv struct Fact {
+    atom: AvailabilityAtom
+    value: bool
+}
+
+priv enum Evaluation {
+    Known { value: bool }
+    Split { atom: AvailabilityAtom }
+}
+
+priv fn evaluate_atom(atom: AvailabilityAtom, facts: [Fact]) -> Evaluation {
+    for fact in facts {
+        if fact.atom == atom { return .Known { value: fact.value } }
+        match (fact.atom, atom) {
+            (.CollectionEmpty { name: a }, .CollectionNonEmpty { name: b })
+            | (.CollectionNonEmpty { name: a }, .CollectionEmpty { name: b })
+            | (.OptionalSome { name: a }, .OptionalNone { name: b })
+            | (.OptionalNone { name: a }, .OptionalSome { name: b }) => {
+                if a == b { return .Known { value: !fact.value } }
+            },
+            (.EnumCase { name: a, .. }, .EnumCase { name: b, .. }) => {
+                if a == b && fact.value { return .Known { value: false } }
+            },
+            _ => {},
+        }
+    }
+    .Split { atom: atom.clone() }
+}
+
+priv fn evaluate_branches(items: [AvailabilityCondition], all: bool, facts: [Fact]) -> Evaluation {
+    let result = Evaluation.Known { value: all }
+    for item in items {
+        match evaluate_condition(item, facts) {
+            .Known { value } => { if value != all { return .Known { value: value } } },
+            .Split { atom } => result = Evaluation.Split { atom: move atom },
+        }
+    }
+    result
+}
+
+priv fn evaluate_condition(c: AvailabilityCondition, facts: [Fact]) -> Evaluation {
+    match c {
+        .True => .Known { value: true },
+        .False => .Known { value: false },
+        .Atom { atom } => evaluate_atom(atom, facts),
+        .And { items } => evaluate_branches(items, true, facts),
+        .Or { items } => evaluate_branches(items, false, facts),
+        .Not { inner } => match evaluate_condition(inner, facts) {
+            .Known { value } => .Known { value: !value },
+            .Split { atom } => .Split { atom: move atom },
+        },
+    }
+}
+
+priv fn describe_fact(f: Fact) -> str {
+    match f.atom {
+        .BoolVar { name } => "`${name}` is ${f.value}",
+        .CollectionEmpty { name } => if f.value { "`${name}` is empty" } else { "`${name}` is non-empty" },
+        .CollectionNonEmpty { name } => if f.value { "`${name}` is non-empty" } else { "`${name}` is empty" },
+        .OptionalSome { name } => if f.value { "`${name}` is present" } else { "`${name}` is absent" },
+        .OptionalNone { name } => if f.value { "`${name}` is absent" } else { "`${name}` is present" },
+        .EnumCase { name, case_name } => if f.value { "`${name}` is `${case_name}`" } else { "`${name}` is not `${case_name}`" },
+        .Unsupported { text } => "unsupported Swift condition `${text}` could be ${f.value}",
+    }
+}
+
+priv enum Search {
+    Exhausted
+    Witness { detail: str }
+    Unknown
+}
+
+priv fn seek(c: AvailabilityCondition, target: bool, domains: Map<str, Vec<str>>, mut facts: Vec<Fact>, mut budget: u64) -> Search {
+    if budget == 0 || facts.len() >= 128 { return .Unknown }
+    budget -= 1
+    match evaluate_condition(c, facts) {
+        .Known { value } => {
+            if value != target { return .Exhausted }
+            let parts: Vec<str> = []
+            for f in facts { parts.push(describe_fact(f)) }
+            return .Witness { detail: if facts.is_empty() { "unconditionally" } else { std.text.join(parts, ", ") } }
+        },
+        .Split { atom } => {
+            if atom is .EnumCase { name, .. } && domains.get_view(name) is .Some(cases) && !cases.is_empty() {
+                for variant in cases {
+                    facts.push(Fact { atom: .EnumCase { name: name.clone(), case_name: variant.clone() }, value: true })
+                    let result = seek(c, target, domains, mut facts, mut budget)
+                    let _ = facts.pop() catch { std.NotFound { .. } => return .Unknown }
+                    if !(result is .Exhausted) { return result }
+                }
+            } else {
+                for value in [false, true] {
+                    facts.push(Fact { atom: atom.clone(), value: value })
+                    let result = seek(c, target, domains, mut facts, mut budget)
+                    let _ = facts.pop() catch { std.NotFound { .. } => return .Unknown }
+                    if !(result is .Exhausted) { return result }
+                }
+            }
+        },
+    }
+    .Exhausted
+}
+
+priv fn search_condition(c: AvailabilityCondition, target: bool, domains: Map<str, Vec<str>>) -> Search {
+    let facts: Vec<Fact> = []
+    let budget: u64 = 4096
+    seek(c, target, domains, mut facts, mut budget)
+}
+
+pub fn availability_condition_tautology(c: AvailabilityCondition, domains: Map<str, Vec<str>>) -> bool {
+    search_condition(c, false, domains) is .Exhausted
+}
+
+pub fn availability_condition_unsatisfiable(c: AvailabilityCondition, domains: Map<str, Vec<str>>) -> bool {
+    search_condition(c, true, domains) is .Exhausted
+}
+
+pub fn availability_counterexample(c: AvailabilityCondition, domains: Map<str, Vec<str>>) -> Option<str> {
+    match search_condition(c, false, domains) {
+        .Exhausted => .None,
+        .Unknown => .Some("coverage is unknown (limit of 4096 search nodes or 128 nested decisions)"),
+        .Witness { detail } => .Some(move detail),
+    }
+}

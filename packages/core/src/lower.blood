@@ -56,6 +56,19 @@ priv fn compile_program_internal(
         }
     }
 
+    let domains = Map.new<str, Vec<str>>()
+    for m in modules {
+        for en in m.enums { domains.insert(en.name.clone(), en.cases.clone()) }
+    }
+    for m in mut modules {
+        for v in mut m.views {
+            let controls = resolve_controls_with_enum_domains(v, domains)
+            v.resolved_controls = move controls
+        }
+    }
+
+    bind_child_actions(mut modules, spans, mut sink)
+
     // 1. Module uniqueness & acyclic import graph
     check_module_graph(modules, mut sink)
 
@@ -206,7 +219,6 @@ priv struct SymbolTables {
 
 /// Check that every `appworld` provider name resolves to a real Swift type in the project.
 pub fn check_appworld_providers(program: Program, swift_types: Set<str>, mut sink: DiagnosticSink) {
-    if swift_types.is_empty() { return }
     for m in program.modules {
         for app in m.applications {
             for w in app.worlds {
@@ -379,6 +391,12 @@ pub fn action_payload_type(ty: str) -> Option<str> {
     .None
 }
 
+priv fn register_symbol(mut declared: Set<str>, name: str, span: SourceSpan, mut sink: DiagnosticSink) {
+    if !declared.insert(name.clone()) {
+        sink.push(DiagnosticCode.DuplicateSymbol, span, "Duplicate declaration `${name}` in the generated Swift module.")
+    }
+}
+
 fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTable, mut sink: DiagnosticSink) -> Vec<ResolvedWorld> {
     let resolved_worlds_out: Vec<ResolvedWorld> = []
     let failures = Map.new<str, FailureDecl>()
@@ -409,9 +427,12 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
 
     check_palettes(modules, schemas, spans, mut sink)
 
+    // All generated declarations share one Swift module. Never let a later file
+    // silently replace the declaration that a control or flow resolved against.
+    let declared = Set.new<str>()
     for m in modules {
-        let local_syms = Set.new<str>()
         for cd in m.copy_decks {
+            register_symbol(mut declared, cd.name, spans.get(cd.span), mut sink)
             let keys = Set.new<str>()
             for ce in cd.entries {
                 if !keys.insert(ce.key.clone()) {
@@ -432,6 +453,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             access.insert(cd.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: cd.is_exported })
         }
         for ds in m.design_systems {
+            register_symbol(mut declared, ds.name, spans.get(ds.span), mut sink)
             let names = Set.new<str>()
             for te in ds.entries {
                 let _ = names.insert(te.name.clone())
@@ -444,20 +466,17 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             access.insert(ds.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: ds.is_exported })
         }
         for vs in m.view_styles {
+            register_symbol(mut declared, vs.name, spans.get(vs.span), mut sink)
             let _ = view_styles.insert(vs.name.clone())
             access.insert(vs.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: vs.is_exported })
         }
         for f in m.failures {
-            if !local_syms.insert(f.name.clone()) {
-                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(f.span), "Duplicate failure `${f.name}` in module `${m.name}`.")
-            }
+            register_symbol(mut declared, f.name, spans.get(f.span), mut sink)
             failures.insert(f.name.clone(), f.clone())
             access.insert(f.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: f.is_exported })
         }
         for en in m.enums {
-            if !local_syms.insert(en.name.clone()) {
-                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(en.span), "Duplicate enum `${en.name}` in module `${m.name}`.")
-            }
+            register_symbol(mut declared, en.name, spans.get(en.span), mut sink)
             if en.cases.is_empty() {
                 sink.push(DiagnosticCode.ParseError, spans.get(en.span), "`enum ${en.name}` must declare at least one case.")
             }
@@ -465,31 +484,23 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
             access.insert(en.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: en.is_exported })
         }
         for v in m.views {
-            if !local_syms.insert(v.name.clone()) {
-                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(v.span), "Duplicate view `${v.name}` in module `${m.name}`.")
-            }
+            register_symbol(mut declared, v.name, spans.get(v.span), mut sink)
             views.insert(v.name.clone(), v.clone())
             access.insert(v.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: v.is_exported })
         }
         for ds in m.data_stores {
-            if !local_syms.insert(ds.name.clone()) {
-                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(ds.span), "Duplicate datastore `${ds.name}` in module `${m.name}`.")
-            }
+            register_symbol(mut declared, ds.name, spans.get(ds.span), mut sink)
             stores.insert(ds.name.clone(), ds.clone())
             interfaces.insert(ds.name.clone(), ds.members.clone())
             access.insert(ds.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: ds.is_exported })
         }
         for cap in m.capabilities {
-            if !local_syms.insert(cap.name.clone()) {
-                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(cap.span), "Duplicate capability `${cap.name}` in module `${m.name}`.")
-            }
+            register_symbol(mut declared, cap.name, spans.get(cap.span), mut sink)
             interfaces.insert(cap.name.clone(), cap.members.clone())
             access.insert(cap.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: cap.is_exported })
         }
         for sf in m.screenflows {
-            if !local_syms.insert(sf.name.clone()) {
-                sink.push(DiagnosticCode.DuplicateSymbol, spans.get(sf.span), "Duplicate screenflow `${sf.name}` in module `${m.name}`.")
-            }
+            register_symbol(mut declared, sf.name, spans.get(sf.span), mut sink)
             flows.insert(sf.name.clone(), sf.clone())
             access.insert(sf.name.clone(), SymbolAccess { owner_module: m.name.clone(), is_exported: sf.is_exported })
         }
@@ -569,9 +580,11 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
         }
         for v in m.views {
             check_view_purity(v, syms, spans, mut sink)
+            check_view_operand_identities(v, spans, mut sink)
         }
         for sf in m.screenflows {
             check_screenflow_soundness(sf, m.name, access, views, interfaces, failures, enum_cases, flows, proto_fields, spans, mut sink)
+            check_flow_operand_identities(sf, views, flows, interfaces, spans, mut sink)
         }
         for app in m.applications {
             let rws = check_application_soundness(app, flows, stores, spans, mut sink)
@@ -582,6 +595,7 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
         }
     }
     check_alert_flow_views(modules, views, spans, mut sink)
+    check_editor_controls(modules, stores, views, spans, mut sink)
     check_serial_queue_ownership(modules, stores, views, spans, mut sink)
     resolved_worlds_out
 }

@@ -1,0 +1,101 @@
+/// The sole admission point to Swift generation. A report alone grants no authority.
+namespace stebe.rules
+
+pub struct CheckedProgram {
+    priv input: stebe.core.Program
+}
+
+pub fn CheckedProgram.program(checked: CheckedProgram) -> view stebe.core.Program from { checked } {
+    checked.input
+}
+
+pub struct ProjectCheck {
+    pub result: Result<CheckedProgram, stebe.core.Program>
+    pub diagnostics: stebe.core.DiagnosticSink
+    pub proofs: Vec<stebe.verify.ScreenflowProofReport>
+}
+
+/// A failed check still has a syntax tree for diagnostics and editor queries.
+pub fn ProjectCheck.program(check: ProjectCheck) -> view stebe.core.Program from { check } {
+    match check.result {
+        .Ok(checked) => checked.input,
+        .Err(partial) => partial,
+    }
+}
+
+pub struct HostSource {
+    pub path: str
+    pub name: str
+    pub source: str
+    pub adapter: bool
+}
+
+/// Also used by in-memory editor queries that cannot certify a complete project.
+pub fn analyse_program(program: stebe.core.Program, mut sink: stebe.core.DiagnosticSink) -> Vec<stebe.verify.ScreenflowProofReport> {
+    let (reports, verification) = stebe.verify.verify_program(program)
+    let craft = check_craft_rules(program, CraftPolicyConfig.default())
+    for d in verification.items { sink.items.push(d.clone()) }
+    for d in craft.items { sink.items.push(d.clone()) }
+    reports
+}
+
+/// Compile the inputs here. Accepting a caller-assembled Program plus diagnostics would
+/// allow an unchecked tree, or diagnostics belonging to a different source snapshot.
+pub fn check_project(
+    files: [stebe.core.SourceFileInput],
+    contracts: [stebe.core.ProtoContractInput],
+    locks: [stebe.core.CopyLockSpec],
+    host: [HostSource],
+) -> ProjectCheck {
+    let compiled = stebe.core.compile_program_with_contracts(files, contracts)
+    let program = compiled.program
+    let sink = compiled.diagnostics
+    if files.is_empty() {
+        sink.push(stebe.core.DiagnosticCode.MissingModuleHeader, stebe.core.SourceSpan {
+            file: stebe.core.FileId { raw: 0u32 }, start: 0u32, end: 0u32,
+        }, "No Stebe modules supplied.")
+    }
+    for m in program.modules {
+        for path in m.proto_imports {
+            let found = for c in contracts {
+                if c.proto_path == path || c.proto_path.ends_with("/${path}") { break true }
+            } else { false }
+            if !found {
+                sink.push(stebe.core.DiagnosticCode.InvalidProtoContract, stebe.core.SourceSpan {
+                    file: m.file, start: 0u32, end: 0u32,
+                }, "Missing imported schema `${path}`.")
+            }
+        }
+        for sample in m.sample_data {
+            let found = for c in contracts {
+                if c.sample_name == sample.name && c.message_name == sample.proto_message && !c.sample_path.is_empty() { break true }
+            } else { false }
+            if !found {
+                sink.push(stebe.core.DiagnosticCode.InvalidProtoContract, program.spans.get(sample.span), "Missing sample `${sample.file_path}`.")
+            }
+        }
+    }
+    stebe.core.check_copy_locks(program, locks, mut sink)
+    let declared = Set.new<str>()
+    let names = Set.new<str>()
+    for file in host {
+        let fid = stebe.core.FileId { raw: program.file_paths.len().to_u32() }
+        program.file_paths.push(file.path.clone())
+        program.line_indices.push(stebe.core.LineIndex.from_source(file.source))
+        if !names.insert(file.name.clone()) {
+            sink.push(stebe.core.DiagnosticCode.SwiftBoundaryViolation, stebe.core.SourceSpan {
+                file: fid, start: 0u32, end: 0u32,
+            }, "Duplicate Swift source filename `${file.name}`.")
+        }
+        stebe.core.check_swift_boundary_file(fid, file.path, file.source, file.adapter, mut sink)
+        stebe.core.collect_swift_declared_types(file.source, mut declared)
+    }
+    stebe.core.check_appworld_providers(program, declared, mut sink)
+    let reports = analyse_program(program, mut sink)
+    let result: Result<CheckedProgram, stebe.core.Program> = if sink.has_errors() {
+        .Err(move program)
+    } else {
+        .Ok(CheckedProgram { input: move program })
+    }
+    ProjectCheck { result: move result, diagnostics: move sink, proofs: move reports }
+}

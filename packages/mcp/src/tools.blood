@@ -50,6 +50,7 @@ pub struct ScreenflowProofReport {
     pub flow_name: str
     pub reachability: ProofVerdictReport
     pub atl_recovery: ProofVerdictReport
+    pub async_queue_safety: ProofVerdictReport
     pub modal_safety: ProofVerdictReport
     pub reachable_state_count: u64
 }
@@ -60,6 +61,8 @@ pub struct CheckReport {
     pub ok: bool
     pub errors: u64
     pub warnings: u64
+    pub swift_typechecked: bool
+    pub project_inputs_checked: bool
     pub semantic_digest: str
     pub diagnostics: Vec<DiagnosticReport>
     pub proofs: Vec<ScreenflowProofReport>
@@ -130,6 +133,7 @@ pub fn screenflow_proof_report(report: stebe.verify.ScreenflowProofReport) -> Sc
         flow_name: report.flow_name.clone(),
         reachability: proof_verdict_report(report.reachability),
         atl_recovery: proof_verdict_report(report.atl_recovery),
+        async_queue_safety: proof_verdict_report(report.async_queue_safety),
         modal_safety: proof_verdict_report(report.modal_safety),
         reachable_state_count: report.reachable_state_count,
     }
@@ -169,6 +173,8 @@ pub fn check_report(program: stebe.core.Program, sink: stebe.core.DiagnosticSink
         ok: !sink.has_errors(),
         errors: sink.error_count(),
         warnings: sink.warning_count(),
+        swift_typechecked: false,
+        project_inputs_checked: false,
         semantic_digest: program.semantic_digest.to_hex(),
         diagnostics: diagnostics,
         proofs: proofs,

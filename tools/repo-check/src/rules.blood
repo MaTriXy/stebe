@@ -1,0 +1,485 @@
+/// Typed repository invariant rule registry and pure mechanical checks.
+/// Every rule has one owner here; filesystem walking and CLI output live in main.blood.
+namespace stebe.repo_check
+
+@derive(Copy, Eq)
+pub enum RuleId {
+    MissingMutation
+    StringlyDiscriminator
+    RawDiagnosticLiteral
+    ForbiddenStub
+    NonBloodTool
+    NonBloodScript
+    StrayJavaScript
+    DevenvNonBloodTool
+    MissingGeneratedDoc
+    DriftedGeneratedDoc
+}
+
+/// One row in the repo-check guarantee catalog, generated from the same definitions the checker uses.
+pub struct RuleSpec {
+    pub id: RuleId
+    pub slug: str
+    pub guarantee: str
+    pub limit: str
+}
+
+pub struct RepoViolation {
+    pub path: str
+    pub line: u64
+    pub rule: RuleId
+    pub detail: str
+}
+
+struct BannedMarker {
+    marker: str
+    summary: str
+}
+
+pub fn rule_all_ids() -> Vec<RuleId> {
+    [
+        RuleId.MissingMutation,
+        RuleId.StringlyDiscriminator,
+        RuleId.RawDiagnosticLiteral,
+        RuleId.ForbiddenStub,
+        RuleId.NonBloodTool,
+        RuleId.NonBloodScript,
+        RuleId.StrayJavaScript,
+        RuleId.DevenvNonBloodTool,
+        RuleId.MissingGeneratedDoc,
+        RuleId.DriftedGeneratedDoc,
+    ]
+}
+
+pub fn rule_spec(id: RuleId) -> RuleSpec {
+    match id {
+        RuleId.MissingMutation => RuleSpec {
+            id: id,
+            slug: "missing-mutation",
+            guarantee: "Each file defining a verification model exercises a deliberately broken case.",
+            limit: "Checks for calls to verify.spec and verify.breaks in the same file. The tests must still assert the expected failure.",
+        },
+        RuleId.StringlyDiscriminator => RuleSpec {
+            id: id,
+            slug: "stringly-discriminator",
+            guarantee: "No `kind`/`type`/`status`/`role`/`op` declaration typed `str` outside `decode/`.",
+            limit: "Declaration-shape scan of Blood source lines; does not type-check or follow strings from other sources.",
+        },
+        RuleId.RawDiagnosticLiteral => RuleSpec {
+            id: id,
+            slug: "raw-diagnostic-literal",
+            guarantee: "No raw `E_*` or `W_*` string literal outside `packages/core/src/diagnostic.blood`.",
+            limit: "String-literal scan outside tests and `tools/repo-check/`; does not detect codes assembled from other data.",
+        },
+        RuleId.ForbiddenStub => RuleSpec {
+            id: id,
+            slug: "forbidden-stub",
+            guarantee: "No banned stub, fail-open fallback, prefix-guessed provider, or stringly heuristic marker outside tests.",
+            limit: "Exact code-marker table plus `starts_with(\"Preview\"/\"Mock\")`; new constructs need an explicit marker.",
+        },
+        RuleId.NonBloodTool => RuleSpec {
+            id: id,
+            slug: "non-blood-tool",
+            guarantee: "No Blood source invokes a prohibited non-Blood interpreter or command.",
+            limit: "Literal command scan outside tests; does not resolve environment wrappers or dynamically built commands.",
+        },
+        RuleId.NonBloodScript => RuleSpec {
+            id: id,
+            slug: "non-blood-script",
+            guarantee: "No `.sh`, `.bash`, `.zsh`, `.py`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.rb`, or `.pl` files in the repository.",
+            limit: "Filename scan excluding hidden directories, `target`, `dist`, and `node_modules`.",
+        },
+        RuleId.StrayJavaScript => RuleSpec {
+            id: id,
+            slug: "stray-javascript",
+            guarantee: "No `.js` file outside browser-only `canvas/`.",
+            limit: "Filename scan; does not inspect code inside `canvas/` JavaScript.",
+        },
+        RuleId.DevenvNonBloodTool => RuleSpec {
+            id: id,
+            slug: "devenv-non-blood-tool",
+            guarantee: "`devenv.nix` does not reference forbidden non-Blood tools.",
+            limit: "Text scan of `devenv.nix` only; does not evaluate Nix expressions.",
+        },
+        RuleId.MissingGeneratedDoc => RuleSpec {
+            id: id,
+            slug: "missing-generated-doc",
+            guarantee: "Generated documentation owned by compiler sources exists.",
+            limit: "Covers `docs/ERROR_CODES.md` and `skills/stebe/SKILL.md` only.",
+        },
+        RuleId.DriftedGeneratedDoc => RuleSpec {
+            id: id,
+            slug: "drifted-generated-doc",
+            guarantee: "Generated documentation matches its compiler owner byte-for-byte.",
+            limit: "Covers `docs/ERROR_CODES.md` and `skills/stebe/SKILL.md` only.",
+        },
+    }
+}
+
+pub fn rule_id_text(id: RuleId) -> str {
+    let spec = rule_spec(id)
+    spec.slug
+}
+
+/// Generate the active guarantee and limit table from the same RuleSpec definitions used by the checker.
+pub fn rule_catalog_markdown() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Stebe repo-check guarantees\n\n")
+    out.push_str("<!-- GENERATED from `tools/repo-check/src/rules.blood`. Do not edit by hand. -->\n\n")
+    let ids = rule_all_ids()
+    out.push_str("Total active rules: **")
+    out.push_u64(ids.len())
+    out.push_str("**.\n\n")
+    out.push_str("| Rule | Guarantee | Limit |\n")
+    out.push_str("|---|---|---|\n")
+    for id in ids {
+        let spec = rule_spec(id)
+        out.push_str("| `")
+        out.push_str(spec.slug)
+        out.push_str("` | ")
+        out.push_str(spec.guarantee)
+        out.push_str(" | ")
+        out.push_str(spec.limit)
+        out.push_str(" |\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Remove a trailing `//` comment while preserving `//` inside string literals.
+priv fn strip_line_comment(raw: str, hide_strings: bool = false) -> str {
+    let out = std.bytes.Bytes.new()
+    let len = raw.len()
+    let i: u64 = 0u64
+    let in_string = false
+    let escape = false
+    while i < len {
+        let b = raw.byte(i)
+        if in_string {
+            if !hide_strings { out.push_byte(b) }
+            if escape {
+                escape = false
+            } else if b == 92u8 {
+                escape = true
+            } else if b == 34u8 {
+                in_string = false
+            }
+        } else if b == 34u8 {
+            in_string = true
+            out.push_byte(b)
+        } else if b == 47u8 && i + 1u64 < len && raw.byte(i + 1u64) == 47u8 {
+            break
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Extract single-line string literal contents (without quotes) from comment-free code.
+priv fn string_literals(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = code.len()
+    let i: u64 = 0u64
+    while i < len {
+        if code.byte(i) == 34u8 {
+            let start = i + 1u64
+            i = i + 1u64
+            let escape = false
+            let closed = false
+            while i < len {
+                let b = code.byte(i)
+                if escape {
+                    escape = false
+                    i = i + 1u64
+                } else if b == 92u8 {
+                    escape = true
+                    i = i + 1u64
+                } else if b == 34u8 {
+                    closed = true
+                    i = i + 1u64
+                    break
+                } else {
+                    i = i + 1u64
+                }
+            }
+            if closed {
+                out.push(code[start..(i - 1u64)].clone())
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn is_discriminator_name(name: str) -> bool {
+    name == "kind" || name == "type" || name == "status" || name == "role" || name == "op"
+}
+
+priv fn is_str_type(rest: str) -> bool {
+    rest == "str" || rest.starts_with("str ") || rest.starts_with("str,") || rest.starts_with("str=")
+}
+
+/// Mechanically inspect one declaration line for `name: str` with a forbidden discriminator name.
+priv fn discriminator_field(code: str) -> Option<str> {
+    let decl = code.trim()
+    if decl.is_empty() {
+        return .None
+    }
+    if decl.starts_with("pub ") {
+        decl = decl[4u64..].trim()
+    } else if decl.starts_with("priv ") {
+        decl = decl[5u64..].trim()
+    }
+    if decl.starts_with("let ") {
+        decl = decl[4u64..].trim()
+    }
+    if decl.ends_with(",") {
+        decl = decl[0u64..(decl.len() - 1u64)].trim()
+    }
+    if (try decl.find(":")) is .Ok(colon) {
+        let name = decl[0u64..colon].trim()
+        let rest = decl[(colon + 1u64)..decl.len()].trim()
+        if is_discriminator_name(name) && is_str_type(rest) {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn raw_diagnostic_literal(code: str) -> Option<str> {
+    for literal in string_literals(code) {
+        if literal.starts_with("E_") || literal.starts_with("W_") {
+            return .Some(literal.clone())
+        }
+    }
+    .None
+}
+
+priv fn forbidden_blood_tools() -> Vec<str> {
+    ["python3", "python", "nodejs", "node", "nix-ephemeral", "perl", "ruby", "jq"]
+}
+
+priv fn forbidden_blood_tool(code: str) -> Option<str> {
+    for literal in string_literals(code) {
+        if literal.contains("nix-ephemeral") {
+            return .Some("nix-ephemeral")
+        }
+        for tool in forbidden_blood_tools() {
+            if literal == tool || literal.contains("${tool} ") || literal.starts_with("${tool}/") {
+                return .Some(tool.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn banned_markers() -> Vec<BannedMarker> {
+    [
+        BannedMarker { marker: "run_$${", summary: "hidden generated parameter name" },
+        BannedMarker { marker: "STEBE_HOST_PROVIDERS", summary: "hidden host provider bypass" },
+        BannedMarker { marker: "completeRequest(ticket: ticket, succeeded: true)", summary: "fail-open request completion" },
+        BannedMarker { marker: "infer_prop_type", summary: "stringly property type inference" },
+        BannedMarker { marker: "Path(rect)", summary: "synthetic rectangle path stub" },
+        BannedMarker { marker: "trigger_event == \"Discard\"", summary: "stringly event dispatch" },
+        BannedMarker { marker: "Binding.constant(", summary: "constant binding stub" },
+        BannedMarker { marker: "find_query_interface", summary: "stringly query interface lookup" },
+        BannedMarker { marker: "zero-stub", summary: "zero stub marker" },
+        BannedMarker { marker: "ok_target: str", summary: "stringly target field" },
+        BannedMarker { marker: "alert_modals, \"sheet\"", summary: "stringly modal kind" },
+        BannedMarker { marker: "dialog_modals, \"sheet\"", summary: "stringly modal kind" },
+        BannedMarker { marker: "rewrite_gesture_emits", summary: "stringly gesture rewrite" },
+        BannedMarker { marker: "ReturnOutcome", summary: "legacy return outcome wrapper" },
+    ]
+}
+
+priv fn provider_prefix_guess(code: str) -> Option<str> {
+    if !code.contains("starts_with(") {
+        return .None
+    }
+    for literal in string_literals(code) {
+        if literal.starts_with("Preview") || literal.starts_with("Mock") {
+            return .Some(literal.clone())
+        }
+    }
+    .None
+}
+
+priv fn forbidden_stub(code: str) -> Option<str> {
+    if provider_prefix_guess(code) is .Some(literal) {
+        return .Some("starts_with(\"${literal}\")")
+    }
+    for banned in banned_markers() {
+        if code.contains(banned.marker) {
+            return .Some(banned.marker.clone())
+        }
+    }
+    .None
+}
+
+pub fn check_blood_source(path: str, content: str) -> Vec<RepoViolation> {
+    let violations: Vec<RepoViolation> = []
+    let is_diagnostic_owner = path.ends_with("packages/core/src/diagnostic.blood")
+    let is_decoder = path.contains("/decode/")
+    let is_test = path.ends_with("_tests.blood")
+    let is_repo_check = path.contains("tools/repo-check/")
+    let first_model: Option<u64> = .None
+    let has_mutation = false
+    let ln: u64 = 1u64
+
+    for raw in content.lines() {
+        let code = strip_line_comment(raw).trim()
+        if !code.is_empty() {
+            if code.contains("verify") {
+                let expressions = strip_line_comment(raw, true).replace(" ", "").replace("\t", "")
+                if expressions.contains("verify.spec<") || expressions.contains("verify.spec(") {
+                    if first_model.is_none() { first_model = .Some(ln) }
+                }
+                if expressions.contains("verify.breaks(") { has_mutation = true }
+            }
+            if !is_decoder && !is_test {
+                if discriminator_field(code) is .Some(field) {
+                    violations.push(RepoViolation {
+                        path: path.clone(),
+                        line: ln,
+                        rule: RuleId.StringlyDiscriminator,
+                        detail: "Stringly discriminator field `${field}: str` forbidden; use a closed enum.",
+                    })
+                }
+            }
+            if !is_diagnostic_owner && !is_test && !is_repo_check {
+                if raw_diagnostic_literal(code) is .Some(literal) {
+                    violations.push(RepoViolation {
+                        path: path.clone(),
+                        line: ln,
+                        rule: RuleId.RawDiagnosticLiteral,
+                        detail: "Raw diagnostic string literal `${literal}` outside diagnostic.blood; use DiagnosticCode enum.",
+                    })
+                }
+            }
+            if !is_test && !is_repo_check {
+                if forbidden_stub(code) is .Some(marker) {
+                    violations.push(RepoViolation {
+                        path: path.clone(),
+                        line: ln,
+                        rule: RuleId.ForbiddenStub,
+                        detail: "Forbidden stub, fail-open fallback, or stringly heuristic `${marker}` detected by repo-check.",
+                    })
+                }
+                if forbidden_blood_tool(code) is .Some(tool) {
+                    violations.push(RepoViolation {
+                        path: path.clone(),
+                        line: ln,
+                        rule: RuleId.NonBloodTool,
+                        detail: "Non-Blood tool invocation `${tool}` is forbidden; implement natively in Blood.",
+                    })
+                }
+            }
+        }
+        ln = ln + 1u64
+    }
+    if first_model is .Some(line) && !has_mutation {
+        violations.push(RepoViolation {
+            path: path.clone(), line: line, rule: RuleId.MissingMutation,
+            detail: "Exercise the model with a planted fault and pin the expected failure in verify.breaks.",
+        })
+    }
+    violations
+}
+
+priv fn is_forbidden_script_ext(name: str) -> bool {
+    name.ends_with(".sh") || name.ends_with(".bash") || name.ends_with(".zsh")
+        || name.ends_with(".py") || name.ends_with(".mjs") || name.ends_with(".cjs")
+        || name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".rb")
+        || name.ends_with(".pl")
+}
+
+pub fn file_policy_violation(full: str, name: str) -> Option<RepoViolation> {
+    let is_browser_canvas = full == "canvas" || full.starts_with("canvas/")
+    if is_forbidden_script_ext(name) {
+        return .Some(RepoViolation {
+            path: full.clone(),
+            line: 1u64,
+            rule: RuleId.NonBloodScript,
+            detail: "Non-Blood script file `${full}` is forbidden; implement in Blood.",
+        })
+    }
+    if name.ends_with(".js") && !is_browser_canvas {
+        return .Some(RepoViolation {
+            path: full.clone(),
+            line: 1u64,
+            rule: RuleId.StrayJavaScript,
+            detail: "JavaScript file `${full}` outside browser-only `canvas/` is forbidden.",
+        })
+    }
+    .None
+}
+
+priv fn forbidden_shell_tool(text: str) -> Option<str> {
+    let banned = [
+        "python3",
+        "python ",
+        "nix-ephemeral",
+        "nodejs",
+        "node ",
+        "node\t",
+        "perl ",
+        "ruby ",
+        "pkgs.jq",
+        " jq ",
+        "| jq",
+        "<<'PY'",
+        "<<\"PY\"",
+        "<<'JS'",
+        "<<\"JS\"",
+        "<<'NODE'",
+        "<<'STEBE'",
+        "<<'PROTO'",
+    ]
+    for needle in banned {
+        if text.contains(needle) {
+            return .Some(needle.clone())
+        }
+    }
+    .None
+}
+
+pub fn devenv_violation(path: str, content: str) -> Option<RepoViolation> {
+    if forbidden_shell_tool(content) is .Some(tool) {
+        return .Some(RepoViolation {
+            path: path.clone(),
+            line: 1u64,
+            rule: RuleId.DevenvNonBloodTool,
+            detail: "`devenv.nix` includes forbidden non-Blood tool `${tool}`.",
+        })
+    }
+    .None
+}
+
+pub fn doc_drift_violation(
+    path: str,
+    actual: Option<str>,
+    expected: str,
+    owner: str,
+    regen_command: str,
+) -> Option<RepoViolation> {
+    match actual {
+        .None => .Some(RepoViolation {
+            path: path.clone(),
+            line: 1u64,
+            rule: RuleId.MissingGeneratedDoc,
+            detail: "${path} is missing; run `${regen_command}`.",
+        }),
+        .Some(text) => if text == expected {
+            .None
+        } else {
+            .Some(RepoViolation {
+                path: path.clone(),
+                line: 1u64,
+                rule: RuleId.DriftedGeneratedDoc,
+                detail: "${path} drifted from ${owner}; run `${regen_command}`.",
+            })
+        },
+    }
+}

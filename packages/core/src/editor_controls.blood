@@ -1,0 +1,71 @@
+/// Check the declared control role against what happens before the next user decision.
+/// Role comes from the native toolbar placement or button role, never the translated label.
+namespace stebe.core
+
+priv fn check_editor_controls(
+    modules: [ModuleHir], stores: Map<str, DataStoreDecl>, views: Map<str, ViewDecl>,
+    spans: SpanTable, mut sink: DiagnosticSink,
+) {
+    for m in modules {
+        for flow in m.screenflows {
+            if !(for slot in flow.locals { if slot.is_draft { break true } } else { false }) { continue }
+            for state in flow.states {
+                let .Some(name) = state.rendered_view else { continue }
+                let .Some(v) = views.get_view(name) else { continue }
+                for control in v.resolved_controls {
+                    if control.is_parameter { continue }
+                    if control.role != ControlRole.Confirmation && control.role != ControlRole.Cancellation { continue }
+                    for tr in state.transitions {
+                        if !tr.is_user_controlled || tr.trigger_event != control.event { continue }
+                        let seen = Set.new<StateId>()
+                        if editor_role_conflict(flow, tr.effect, control.role, stores, mut seen) is .Some(reason) {
+                            sink.push(DiagnosticCode.ControlRoleMismatch, spans.get(control.span),
+                                "${v.name}.${control.event} in ${flow.name}.${state.name}: ${reason}.")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn editor_role_conflict(
+    flow: ScreenflowDecl, effect: TransitionEffect, role: ControlRole,
+    stores: Map<str, DataStoreDecl>, mut seen: Set<StateId>,
+) -> Option<str> {
+    match effect {
+        TransitionEffect.DiscardDraft { draft_name, .. } => {
+            if role == ControlRole.Confirmation {
+                return .Some("confirmation discards `${draft_name}`")
+            }
+        },
+        TransitionEffect.Call { store_name, operation_name, ok_target, err_arms, .. } => {
+            if role == ControlRole.Cancellation {
+                if op_commits_draft(stores, store_name, operation_name) {
+                    return .Some("cancellation commits through `${store_name}.${operation_name}`")
+                }
+                if outcome_commits_draft(ok_target, stores) {
+                    return .Some("cancellation leads to a draft commit on success")
+                }
+                for arm in err_arms {
+                    if outcome_commits_draft(arm.target, stores) {
+                        return .Some("cancellation leads to a draft commit on failure")
+                    }
+                }
+            }
+        },
+        TransitionEffect.Become { target_state } => {
+            for next in flow.states {
+                if next.name != target_state || !seen.insert(next.id) { continue }
+                for on_enter in next.transitions {
+                    if on_enter.is_user_controlled { continue }
+                    if editor_role_conflict(flow, on_enter.effect, role, stores, mut seen) is .Some(reason) {
+                        return .Some("entering `${next.name}`, ${reason}")
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    .None
+}

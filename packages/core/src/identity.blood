@@ -1,0 +1,214 @@
+/// Origin checks consume the same control sites as availability, Swift emission and review.
+namespace stebe.core
+
+priv fn argument_for(params: [ParamSpec], args: [ViewCallArg], index: u64) -> Option<ViewCallArg> {
+    for arg in args {
+        if arg.label is .Some(label) && label == params[index].name { return .Some(arg.clone()) }
+    }
+    if index < args.len() && args[index].label.is_none() { return .Some(args[index].clone()) }
+    .None
+}
+
+priv fn bound_condition(condition: AvailabilityCondition, inputs: Map<str, str>) -> AvailabilityCondition {
+    match condition {
+        .True | .False => condition.clone(),
+        .Not { inner } => availability_not(bound_condition(inner, inputs)),
+        .And { items } | .Or { items } => {
+            let parts: Vec<AvailabilityCondition> = []
+            for item in items { parts.push(bound_condition(item, inputs)) }
+            if condition is .And { .. } { availability_and(parts) } else { availability_or(parts) }
+        },
+        .Atom { atom } => {
+            match atom {
+                .BoolVar { name } => availability_atom(.BoolVar { name: inputs.lookup(name) ?? name.clone() }),
+                .CollectionEmpty { name } => availability_atom(.CollectionEmpty { name: inputs.lookup(name) ?? name.clone() }),
+                .CollectionNonEmpty { name } => availability_atom(.CollectionNonEmpty { name: inputs.lookup(name) ?? name.clone() }),
+                .OptionalSome { name } => availability_atom(.OptionalSome { name: inputs.lookup(name) ?? name.clone() }),
+                .OptionalNone { name } => availability_atom(.OptionalNone { name: inputs.lookup(name) ?? name.clone() }),
+                .EnumCase { name, case_name } => availability_atom(.EnumCase { name: inputs.lookup(name) ?? name.clone(), case_name: case_name.clone() }),
+                .Unsupported { .. } => condition.clone(),
+            }
+        },
+    }
+}
+
+/// A child may invoke an action at several sites. Substitute its input bindings at
+/// the call site while retaining the path, role and availability of each actual control.
+priv fn bind_site(parent: ResolvedControl, child: ResolvedControl, inputs: Map<str, str>) -> ResolvedControl {
+    let site = parent.clone()
+    site.forwarding = .None
+    site.control_name = child.control_name.clone()
+    if child.label_key.is_some() { site.label_key = child.label_key.clone() }
+    if site.role == ControlRole.Ordinary { site.role = child.role }
+    if site.access == AvailabilityAccess.Direct { site.access = child.access }
+    site.path = availability_condition_and(parent.path, bound_condition(child.path, inputs))
+    site.enabled = availability_condition_and(parent.enabled, bound_condition(child.enabled, inputs))
+    for row in child.rows {
+        let local = row.clone()
+        local.collection = inputs.lookup(row.collection) ?? row.collection.clone()
+        local.depth = site.rows.len() + 1
+        site.rows.push(move local)
+    }
+    site.row = avail_last_row(site.rows)
+    if parent.args.is_empty() {
+        site.args = child.args.clone()
+        site.aliases = inputs.clone()
+        for row in child.rows { site.aliases.insert(row.item_name.clone(), row.item_name.clone()) }
+        for key in child.aliases.keys_view() {
+            if child.aliases.lookup(key) is .Some(value) {
+                let segments = value.split(".")
+                site.aliases.insert(key.clone(), avail_member_key(segments, inputs))
+            }
+        }
+    }
+    for hint in child.enum_domains {
+        site.enum_domains.push(EnumDomainHint {
+            subject: inputs.lookup(hint.subject) ?? hint.subject.clone(), cases: hint.cases.clone(),
+        })
+    }
+    site
+}
+
+priv fn expand_action(
+    site: ResolvedControl, views: Map<str, ViewDecl>, mut visiting: Set<str>,
+    mut resolved: Vec<ResolvedControl>, spans: SpanTable, mut sink: DiagnosticSink,
+) {
+    if site.forwarding is .Some(link) && views.get_view(site.control_name) is .Some(child) {
+        if !visiting.insert(child.name.clone()) {
+            sink.push(DiagnosticCode.UnwiredViewEvent, spans.get(site.span),
+                "Cyclic action forwarding through `${child.name}.${link.slot}`.")
+            return
+        }
+        let inputs = Map.new<str, str>()
+        for i in 0..child.inputs.len() {
+            if argument_for(child.inputs, link.arguments, i) is .Some(arg) {
+                inputs.insert(child.inputs[i].name.clone(), availability_expr_key(arg.value, site.aliases))
+            }
+        }
+        for nested in child.resolved_controls {
+            if !nested.is_parameter || nested.event != link.slot { continue }
+            let leaves: Vec<ResolvedControl> = []
+            expand_action(nested, views, mut visiting, mut leaves, spans, mut sink)
+            for leaf in leaves { resolved.push(bind_site(site, leaf, inputs)) }
+        }
+        let _ = visiting.remove(child.name)
+    } else {
+        resolved.push(site.clone())
+    }
+}
+
+priv fn bind_child_actions(mut modules: Vec<ModuleHir>, spans: SpanTable, mut sink: DiagnosticSink) {
+    let views = Map.new<str, ViewDecl>()
+    for m in modules {
+        for v in m.views {
+            views.insert(v.name.clone(), v.clone())
+        }
+    }
+    for m in mut modules {
+        for view in mut m.views {
+            let resolved: Vec<ResolvedControl> = []
+            let visiting = Set.new<str>()
+            let original = std.mem.replace(mut view.resolved_controls, [])
+            for site in original {
+                expand_action(site, views, mut visiting, mut resolved, spans, mut sink)
+            }
+            view.resolved_controls = move resolved
+        }
+    }
+}
+
+priv fn check_view_operand_identities(view: ViewDecl, spans: SpanTable, mut sink: DiagnosticSink) {
+    for event in view.emits {
+        let .Some(collection) = event.from_collection else { continue }
+        for site in view.resolved_controls {
+            if site.event != event.name || site.is_parameter { continue }
+            let row: Option<ControlRow> = for r in site.rows {
+                if r.collection == collection { break Option<ControlRow>.Some(r.clone()) }
+            } else { Option<ControlRow>.None }
+            let .Some(selected) = row else {
+                sink.push(DiagnosticCode.NominalIdMismatch, spans.get(site.span),
+                    "Event `${event.name}` is declared `from ${collection}` but this control is outside that collection.")
+                continue
+            }
+            let .Some(payload) = event.payload_type else { continue }
+            let types = payload.split(",")
+            let key = selected.id_keypath ?? "id"
+            for i in 0..types.len() {
+                if extract_nominal_id_tag(types[i].trim()).is_none() { continue }
+                let expected = "${selected.item_name}.${key}"
+                if i < site.args.len() {
+                    let actual = availability_expr_key(site.args[i].value, site.aliases)
+                    if actual == expected { continue }
+                }
+                sink.push(DiagnosticCode.NominalIdMismatch, spans.get(site.span),
+                    "Event `${event.name}` is declared `from ${collection}` but argument ${i + 1} is not the selected row key `${expected}`.")
+            }
+        }
+    }
+}
+
+/// An event bound to a row must supply the identity of that row to the receiving
+/// operation. Several same-typed slots establish inclusion, not their business roles.
+priv fn check_selected_argument(
+    event: EmittedEventDecl, tr: FlowTransitionDecl, target: str,
+    params: [ParamSpec], args: [ViewCallArg], spans: SpanTable, mut sink: DiagnosticSink,
+) {
+    let .Some(raw) = event.payload_type else { return }
+    let .Some(names) = tr.payload_binding else { return }
+    let bindings = names.split(",")
+    let types = raw.split(",")
+    for pos in 0..types.len() {
+        let ty = types[pos].trim()
+        if extract_nominal_id_tag(ty).is_none() || pos >= bindings.len() { continue }
+        let found_slot = false
+        let carries_selection = false
+        for i in 0..params.len() {
+            if params[i].type_name.trim() != ty { continue }
+            found_slot = true
+            if argument_for(params, args, i) is .Some(arg) {
+                if arg.value is .Ident { name, .. } && name == bindings[pos].trim() {
+                    carries_selection = true
+                }
+            }
+        }
+        if found_slot && !carries_selection {
+            sink.push(DiagnosticCode.NominalIdMismatch, spans.get(tr.span),
+                "Event `${event.name}` requires the selected row item at payload position ${pos + 1} to reach `${target}`.")
+        }
+    }
+}
+
+priv fn check_flow_operand_identities(
+    flow: ScreenflowDecl, views: Map<str, ViewDecl>, flows: Map<str, ScreenflowDecl>,
+    interfaces: Map<str, Vec<StoreMemberDecl>>, spans: SpanTable, mut sink: DiagnosticSink,
+) {
+    for st in flow.states {
+        let .Some(vn) = st.rendered_view else { continue }
+        let .Some(view) = views.get_view(vn) else { continue }
+        for tr in st.transitions {
+            for event in view.emits {
+                if event.from_collection.is_none() || event.name != tr.trigger_event { continue }
+                match tr.effect {
+                    .Push { child_flow, args } | .Present { child_flow, args, .. } => {
+                        if flows.get_view(child_flow) is .Some(target) {
+                            check_selected_argument(event, tr, child_flow, target.params, args, spans, mut sink)
+                        }
+                    },
+                    .Call { store_name, operation_name, args, .. }
+                    | .Enqueue { store_name, operation_name, args, .. }
+                    | .RunQuery { store_name, query_name: operation_name, args }
+                    | .Update { store_name, operation_name, args, .. } => {
+                        if interfaces.get_view(store_name) is .Some(members) {
+                            for member in members {
+                                if member.name == operation_name {
+                                    check_selected_argument(event, tr, "${store_name}.${operation_name}", member.params, args, spans, mut sink)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+}

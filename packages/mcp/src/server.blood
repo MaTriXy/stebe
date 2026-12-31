@@ -12,6 +12,27 @@ pub enum RpcMethod {
     NotificationsInitialized
 }
 
+pub fn load_stebe_sources(dir: str) -> Vec<stebe.core.SourceFileInput> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<stebe.core.SourceFileInput> = []
+    if !std.sys.Fs.exists(dir)? {
+        return files
+    }
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".stebe") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let full = std.path.join(dir, name)
+        let text = std.sys.Fs.read_text(full)?
+        files.push(stebe.core.SourceFileInput { path: full, source: text })
+    }
+    files
+}
+
 @derive(Copy, Eq, std.Show, std.Json)
 pub enum ToolName {
     @std.Json(rename: "stebe_check")
@@ -172,6 +193,7 @@ pub struct StdioServer {
     priv render_digest: str,
     priv store: stebe.core.FacetStore,
     pub last_stats: stebe.core.IncrementalStats,
+    priv project_report: Option<str>,
     priv last_check_digest: Option<stebe.core.ContentDigest>,
     priv last_check_json: Option<str>,
     priv last_witness_digest: Option<stebe.core.ContentDigest>,
@@ -193,6 +215,7 @@ pub fn StdioServer.new() -> StdioServer {
             cache_hits: 0u64,
             cache_misses: 0u64,
         },
+        project_report: .None,
         last_check_digest: .None,
         last_check_json: .None,
         last_witness_digest: .None,
@@ -215,6 +238,7 @@ pub fn StdioServer.set_render_digest(mut server: StdioServer, digest: str) {
 
 /// Replace the source snapshot; the next tool call incrementally reuses unchanged facets.
 pub fn StdioServer.set_sources(mut server: StdioServer, files: Vec<stebe.core.SourceFileInput>) {
+    server.project_report = .None
     server.sources = files.clone()
 }
 
@@ -429,7 +453,23 @@ fn tools_list() -> Vec<ToolDescriptor> {
     ]
 }
 
+/// The stdio driver resolves schema, lock and host files from the same snapshot as the CLI.
+pub fn is_check_request(line: str) -> bool {
+    let request: Result<ToolCallRequest, std.json.Bad> = try std.json.decode<ToolCallRequest>(line)
+    if request is .Ok(r) { return r.params.name == ToolName.StebeCheck }
+    false
+}
+
+pub fn StdioServer.set_project_check(mut server: StdioServer, check: stebe.rules.ProjectCheck) {
+    let proofs: Vec<ScreenflowProofReport> = []
+    for report in check.proofs { proofs.push(screenflow_proof_report(report)) }
+    let result = check_report(check.program(), check.diagnostics, move proofs)
+    result.project_inputs_checked = true
+    server.project_report = .Some(std.json.encode(result))
+}
+
 fn StdioServer.call_check(mut server: StdioServer) -> ToolCallResult {
+    if server.project_report is .Some(report) { return text_result(report, false) }
     let out = server.compile_current()
     let digest = out.program.semantic_digest
     if server.last_check_digest is .Some(prev) {
@@ -439,20 +479,10 @@ fn StdioServer.call_check(mut server: StdioServer) -> ToolCallResult {
             }
         }
     }
-    let (verified, verify_sink) = stebe.verify.verify_program(out.program)
-    let proofs: Vec<ScreenflowProofReport> = []
-    for flow_token in move verified {
-        let report = stebe.verify.VerifiedScreenflow.into_report(move flow_token)
-        proofs.push(screenflow_proof_report(report))
-    }
-    let rules_sink = stebe.rules.check_craft_rules(out.program, stebe.rules.CraftPolicyConfig.default())
     let all = out.diagnostics
-    for d in verify_sink.items {
-        all.items.push(d.clone())
-    }
-    for d in rules_sink.items {
-        all.items.push(d.clone())
-    }
+    let reports = stebe.rules.analyse_program(out.program, mut all)
+    let proofs: Vec<ScreenflowProofReport> = []
+    for report in reports { proofs.push(screenflow_proof_report(report)) }
     let report = check_report(out.program, all, move proofs)
     let json_text = std.json.encode(report)
     server.last_check_digest = .Some(digest)
@@ -542,7 +572,7 @@ fn collect_pngs_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
     }
 }
 
-fn load_project_screenshots(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+pub fn load_project_screenshots(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     let candidates: Vec<str> = [
         std.path.join(std.path.join(dir, ".stebe-build"), "renders"),
         std.path.join(dir, "renders"),
@@ -758,53 +788,4 @@ pub fn handle_line(mut server: StdioServer, line: str) -> Option<str> {
         },
         RpcMethod.NotificationsInitialized => .None,
     }
-}
-
-fn load_stebe_sources(dir: str) -> Vec<stebe.core.SourceFileInput> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let files: Vec<stebe.core.SourceFileInput> = []
-    if !std.sys.Fs.exists(dir)? {
-        return files
-    }
-    let entries = std.sys.Fs.list(dir)?
-    let names: Vec<str> = []
-    for e in entries {
-        if e.name.ends_with(".stebe") {
-            names.push(e.name.clone())
-        }
-    }
-    names.sort()
-    for name in names {
-        let full = std.path.join(dir, name)
-        let text = std.sys.Fs.read_text(full)?
-        files.push(stebe.core.SourceFileInput { path: full, source: text })
-    }
-    files
-}
-
-/// Serve newline-delimited JSON-RPC 2.0 MCP requests for `dir` on stdio.
-pub fn serve_dir(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
-    let server = StdioServer.new()
-    server.set_project_dir(dir)
-    let reader = std.io.StdinLineReader.new(std.io.Options.default())
-    loop {
-        let next = reader.next_line()?
-        if next is .None {
-            break
-        }
-        let line = next ?? ""
-        server.set_sources(load_stebe_sources(dir)?)
-        let comments_path = std.path.join(std.path.join(dir, ".stebe-review"), "comments.jsonl")
-        let comments_raw: Option<str> = try std.sys.Fs.read_text(comments_path)
-        server.set_comments_jsonl(comments_raw ?? "")
-        if line.contains("stebe_screenshot") {
-            server.set_screenshots(load_project_screenshots(dir))
-            let digest_path = std.path.join(std.path.join(dir, ".stebe-build"), "build_digest.txt")
-            let digest_raw: Option<str> = try std.sys.Fs.read_text(digest_path)
-            server.set_render_digest(digest_raw ?? "")
-        }
-        if handle_line(mut server, line) is .Some(reply) {
-            std.sys.Stdio.write_out("${reply}\n")?
-        }
-    }
-    0u8
 }

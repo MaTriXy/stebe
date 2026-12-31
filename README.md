@@ -6,11 +6,13 @@ Stebe compiles `.stebe` UI modules and `.proto` data contracts directly into nat
 
 macOS on Apple Silicon (`arm64`) · Xcode (iPhoneOS 27 SDK) · [Anomaly Blood 0.0.26](https://github.com/anomalyco/blood) (pinned in repo-local `devenv.nix`) · MIT licence
 
+Read the [Stebe engineering principles](PRINCIPLES.md) before changing the compiler. Stebe is experimental. The application target is the iOS Simulator. Preview images come from Mac Catalyst.
+
 ## Architecture
 
 Stebe is structured as an onion with a strict one-way dependency:
 
-1. **Core language and compiler (`packages/core`, `packages/verify`, `packages/rules`, `packages/swift`)** — Pure Blood (`caps: []`) parser, canonical formatter, `.proto` / `.textproto` schema and fixture validator, Apple iPhoneOS 27 SDK purity model, Swift boundary verifier, state-machine verifier, and SwiftUI code emitter + bidirectional `stebe lift`.
+1. **Core language and compiler (`packages/core`, `packages/verify`, `packages/rules`, `packages/swift`)** — Blood parser, canonical formatter, `.proto` / `.textproto` schema and fixture validator, Apple iPhoneOS 27 SDK purity model, Swift boundary verifier, state-machine verifier, and SwiftUI code emitter + bidirectional `stebe lift`.
 2. **Driver and agent tooling (`packages/driver`, `packages/mcp`)** — Unified CLI (`fmt`, `check`, `build`, `lift`, `map`, `sig`, `impact`, `guide`, `catalog`, `serve`, `mcp`) and native stdio JSON-RPC 2.0 MCP server sharing one compiler-derived `FacetStore`.
 3. **Spatial visualisation product (`packages/viewer`, `canvas/`)** — Single-command `stebe build` produces the signed Swift 6 `.app` bundle, Mac Catalyst storyboard screenshots, optical redline audit, and compiler-derived `canvas_graph.json`; `stebe serve` serves the live spatial canvas (defaulting to loopback `127.0.0.1`, with `--host`, `--write-token-file`, and `--read-only` for remote viewing), span-based copy editing with lock enforcement, and spatial review comments.
 
@@ -23,7 +25,7 @@ Stebe is structured as an onion with a strict one-way dependency:
 | Undischarged editing drafts and dropped editor fields | `Draft<T>` is affine (`E_DRAFT_NOT_DISCHARGED`), and every `@Binding` on a view must be bound in `var body` (`E_UNWIRED_BINDING`) |
 | Modal traps, deadlocks, unreachable states, and dead controls | Structural screenflow verifier checks reachability (`E_UNREACHABLE_STATE`), modal cancellation (`E_MODAL_TRAP`), deadlock freedom (`E_DEADLOCK_STATE`), and rejects controls under `if false` or constant `.disabled(true)` (`E_DEAD_CONTROL`) |
 | Double-firing `List` row taps | Multiple unstyled `Button`s inside a `List`/`Form` row fail at compile time (`E_AMBIGUOUS_LIST_ROW_BUTTONS`) |
-| Dead buttons and unwired view events | Every event in `emits { ... }` must be emitted by a reachable enabled control and handled by every hosting state (`E_UNWIRED_EVENT`) |
+| Dead buttons and unwired view events | Declared events need a source and a handler. Explicit `offers` contracts additionally check availability across supported conditions (`E_UNWIRED_EVENT`) |
 | UI, ambient OS state, or preview doubles leaking into production | Pure Blood Swift boundary verifier rejects `SwiftUI`/`UIKit` and ambient `Date.now`/`UUID()`/`FileManager.default` in stores (`E_SWIFT_BOUNDARY`, `E_AMBIENT_SIDE_EFFECT`, `E_EMPTY_ADAPTER_BODY`), and `appworld live` cannot reuse preview/test providers (`E_LIVE_PROVIDER_CONFLICT`) |
 | Design drift, broken contrast, and raw literals | Category-typed design tokens, WCAG 4.5:1 Light/Dark contrast across all surfaces, explicit-rank typography hierarchy, Reduce Motion fallbacks, exhaustive `.proto` enum palettes, and copy decks fail before Swift compiles (`E_RAW_COLOR`, `E_RAW_SPACING`, `E_RAW_FONT`, `E_RAW_COPY`, `E_CONTRAST_WCAG`, `E_TYPE_HIERARCHY`, `E_INCOMPLETE_PALETTE`, `E_METADATA_CRAMMING`) |
 | Broken sample fixtures and invalid field bounds | Pure Blood `.proto` / `.textproto` validator enforces required fields, min/max lengths (propagated to Swift bindings via `.stebeMaxLength`), and nominal ID references (`E_PROTO_CONTRACT`, `E_DANGLING_SAMPLE_REF`) |
@@ -46,7 +48,7 @@ Stebe views use near-identical SwiftUI syntax (`struct X: View`, `Shape`, `Canva
 Requires macOS on Apple Silicon (`arm64`), Xcode with the iPhoneOS 27 SDK, and [Blood 0.0.26](https://github.com/anomalyco/blood) (pinned automatically via `devenv.nix`).
 
 ```bash
-# Run the full compiler, iOS 27 typecheck, mutation, lift, MCP, and end-to-end verification suite
+# Run the Mac verification suite
 blood run stebe.tasks.main -- verify
 
 # Build the stebe CLI
@@ -63,6 +65,20 @@ stebe impact examples/syncups SyncUpCopy
 stebe lift SomeSwiftUIView.swift --out SomeSwiftUIView.stebe
 stebe mcp examples/syncups
 ```
+
+## Verification
+
+Run the [Blood tasks](tools/tasks/src/main.blood) from the repository root with the pinned Blood toolchain.
+
+| Command | Scope |
+|---|---|
+| `blood run stebe.tasks.main -- portable` | Check and lint, run tests excluding the Xcode tag, check repository rules and documentation, build a candidate compiler and run it on all four examples without swiftc. |
+| `blood run stebe.tasks.main -- verify` | Run the complete Mac build, including Swift typechecking, signed Simulator apps, Catalyst rendering, layout checks, generated Swift executions and clean versus incremental comparisons. |
+| `blood run stebe.tasks.main -- native <booted-simulator-udid>` | Install isolated test copies, tap through Save and Cancel in SyncUps, relaunch to check persistence, and create the first task in an empty Field Tasks list. Requires an iPhone Simulator with iOS 27 and Xcode. |
+| `blood run stebe.repo_check.main -- --catalog` | Print the rules the repository checker enforces and their limits. |
+| `stebe guide verification` | Explain what each result establishes. |
+
+CI runs the portable checks, Blood's private-path scan and, for proposed merges, its lint regression check. The Apple checks run on a Mac. Run both before a release. A check with `--no-swift` or via MCP reports `swift_typechecked: false`.
 
 ## Documentation
 

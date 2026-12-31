@@ -1,5 +1,90 @@
 import Foundation
 
+@MainActor
+private final class GatedReminderPersistence: ReminderPersistence {
+    private var catalog: RemindersCatalog
+    private var nextSaveGated: Bool = false
+    private var gateContinuation: CheckedContinuation<Void, Never>? = nil
+
+    init(catalog: RemindersCatalog) { self.catalog = catalog }
+
+    func loadCatalog() -> RemindersCatalog { catalog }
+
+    func armNextSaveGate() { nextSaveGated = true }
+
+    func saveCatalog(catalog: RemindersCatalog) async throws(ReminderPersistenceSaveCatalogFailure) {
+        if nextSaveGated {
+            nextSaveGated = false
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                gateContinuation = continuation
+            }
+        }
+        self.catalog = catalog
+    }
+
+    func waitForSaveGate() async {
+        var spins = 0
+        while gateContinuation == nil && spins < 10_000 {
+            await Task.yield()
+            spins += 1
+        }
+        if gateContinuation == nil {
+            RemindersEndToEndRunner.fail("Timed out waiting for gated save to begin")
+        }
+    }
+
+    func releaseSaveGate() {
+        let continuation = gateContinuation
+        gateContinuation = nil
+        continuation?.resume()
+    }
+}
+
+@MainActor
+private final class GatedSearchDelivery {
+    private var calls: Int = 0
+    private var gateContinuation: CheckedContinuation<Void, Never>? = nil
+    private(set) var firstResumed: Bool = false
+
+    func pauseFirstCall() async {
+        calls += 1
+        if calls == 1 {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                gateContinuation = continuation
+            }
+            firstResumed = true
+        }
+    }
+
+    func waitForFirstPause() async {
+        var spins = 0
+        while gateContinuation == nil && spins < 10_000 {
+            await Task.yield()
+            spins += 1
+        }
+        if gateContinuation == nil {
+            RemindersEndToEndRunner.fail("Timed out waiting for first search hook to pause")
+        }
+    }
+
+    func releaseFirstCall() {
+        let continuation = gateContinuation
+        gateContinuation = nil
+        continuation?.resume()
+    }
+
+    func waitForFirstResume() async {
+        var spins = 0
+        while !firstResumed && spins < 10_000 {
+            await Task.yield()
+            spins += 1
+        }
+        if !firstResumed {
+            RemindersEndToEndRunner.fail("Timed out waiting for first search hook to resume")
+        }
+    }
+}
+
 /// Root-driven end-to-end test compiled in ONE swiftc invocation alongside ALL emitted
 /// Apple Reminders SwiftUI/Machine/Runtime/ProtoModels/SampleData files and RemindersStore.swift.
 /// Proves explicit `saving`/`deleting` states (zero hidden busy flag), strict FIFO `catalogQueue`
@@ -377,6 +462,320 @@ struct RemindersEndToEndRunner {
         await concurrentStore.searchResults.waitUntilSettled()
         expect(concurrentStore.searchResults.failure == .offline, "Expected failing search to record .offline failure")
         expect(concurrentStore.searchResults.value.isEmpty, "Failed search MUST NOT leave stale results from an earlier query")
+
+        // 8. Late edits after Save must not alter the frozen submission snapshot.
+        let lateComposerPersist = GatedReminderPersistence(catalog: StebeSampleData.defaultReminders)
+        let lateComposerStore = LiveRemindersStore(clock: clock, persistence: lateComposerPersist)
+        let lateComposerRoot = RemindersRootFlowRuntime(remindersStore: lateComposerStore, reminderClock: clock)
+        await lateComposerRoot.runOnEnter()
+        lateComposerRoot.dispatch(.createReminder)
+        guard let lateComposerModal = lateComposerRoot.machine.activeModal,
+              case .reminderComposerFlow(let lateComposer) = lateComposerRoot.makeModalRuntime(for: lateComposerModal) else {
+            fail("Expected composer modal for late-edit submit snapshot test")
+        }
+        lateComposer.machine.draft.value.title = "Submitted Reminder"
+        lateComposer.machine.draft.value.listId = homeId
+        lateComposer.dispatch(.saveReminder)
+        lateComposer.machine.draft.value.title = "Late Binding Edit"
+        await lateComposer.waitForIdle()
+        let lateCreated = lateComposerStore.reminders(listId: homeId)
+        expect(lateCreated.contains { $0.title == "Submitted Reminder" },
+               "CRITICAL: late edit after Save replaced submitted reminder title")
+        expect(!lateCreated.contains { $0.title == "Late Binding Edit" },
+               "CRITICAL: late edit after Save was included in submitted write")
+        expect(lateComposerRoot.machine.activeModal == nil, "Expected composer modal to close after save")
+
+        // Mid-flight binding writes are also outside the captured submission.
+        let lateFlightPersist = GatedReminderPersistence(catalog: StebeSampleData.defaultReminders)
+        let lateFlightStore = LiveRemindersStore(clock: clock, persistence: lateFlightPersist)
+        let lateFlightRoot = RemindersRootFlowRuntime(remindersStore: lateFlightStore, reminderClock: clock)
+        await lateFlightRoot.runOnEnter()
+        lateFlightRoot.dispatch(.createReminder)
+        guard let lateFlightModal = lateFlightRoot.machine.activeModal,
+              case .reminderComposerFlow(let lateFlightComposer) = lateFlightRoot.makeModalRuntime(for: lateFlightModal) else {
+            fail("Expected composer modal for mid-flight late-edit test")
+        }
+        lateFlightComposer.machine.draft.value.title = "Submitted In Flight"
+        lateFlightComposer.machine.draft.value.listId = homeId
+        lateFlightPersist.armNextSaveGate()
+        lateFlightComposer.dispatch(.saveReminder)
+        await lateFlightPersist.waitForSaveGate()
+        lateFlightComposer.machine.draft.value.title = "Mid-flight Edit"
+        lateFlightPersist.releaseSaveGate()
+        await lateFlightComposer.waitForIdle()
+        let lateFlightCreated = lateFlightStore.reminders(listId: homeId)
+        expect(lateFlightCreated.contains { $0.title == "Submitted In Flight" },
+               "CRITICAL: mid-flight edit changed submitted reminder write")
+        expect(!lateFlightCreated.contains { $0.title == "Mid-flight Edit" },
+               "CRITICAL: mid-flight edit leaked into persisted reminder")
+
+        // Inspector submit snapshot.
+        let lateInspectorPersist = GatedReminderPersistence(catalog: StebeSampleData.defaultReminders)
+        let lateInspectorStore = LiveRemindersStore(clock: clock, persistence: lateInspectorPersist)
+        let lateInspectorRoot = RemindersRootFlowRuntime(remindersStore: lateInspectorStore, reminderClock: clock)
+        await lateInspectorRoot.runOnEnter()
+        lateInspectorRoot.dispatch(.openList(homeId))
+        guard let lateInspectorRoute = lateInspectorRoot.machine.navigationPath.last,
+              case .reminderListDetailFlow(let lateInspectorDetail) = lateInspectorRoot.makeChildRuntime(for: lateInspectorRoute) else {
+            fail("Expected home detail for late-edit inspector test")
+        }
+        lateInspectorDetail.dispatch(.openInspector(plantsId))
+        guard let lateInspectorModal = lateInspectorDetail.machine.activeModal,
+              case .reminderInspectorFlow(let lateInspector) = lateInspectorDetail.makeModalRuntime(for: lateInspectorModal) else {
+            fail("Expected inspector modal for late-edit test")
+        }
+        lateInspector.machine.draft.value.title = "Submitted Inspector"
+        lateInspector.dispatch(.saveChanges)
+        lateInspector.machine.draft.value.title = "Late Inspector Edit"
+        await lateInspector.waitForIdle()
+        expect(lateInspectorStore.reminder(id: plantsId).title == "Submitted Inspector",
+               "CRITICAL: late edit after Save changed inspector persisted title to \(lateInspectorStore.reminder(id: plantsId).title)")
+
+        // Add-list submit snapshot.
+        let lateListPersist = GatedReminderPersistence(catalog: StebeSampleData.defaultReminders)
+        let lateListStore = LiveRemindersStore(clock: clock, persistence: lateListPersist)
+        let lateListRoot = RemindersRootFlowRuntime(remindersStore: lateListStore, reminderClock: clock)
+        await lateListRoot.runOnEnter()
+        lateListRoot.dispatch(.addList)
+        guard let lateListModal = lateListRoot.machine.activeModal,
+              case .reminderAddListFlow(let lateListFlow) = lateListRoot.makeModalRuntime(for: lateListModal) else {
+            fail("Expected add-list modal for late-edit test")
+        }
+        lateListFlow.machine.listDraft.value.name = "Submitted List"
+        lateListFlow.dispatch(.saveList)
+        lateListFlow.machine.listDraft.value.name = "Late List Edit"
+        await lateListFlow.waitForIdle()
+        expect(lateListStore.lists.contains { $0.name == "Submitted List" },
+               "CRITICAL: late edit after Save replaced submitted list name")
+        expect(!lateListStore.lists.contains { $0.name == "Late List Edit" },
+               "CRITICAL: late edit after Save leaked into persisted list")
+
+        // 9. Stale replies after re-entry / different selected item:
+        // 9a. Old inspector save reply for item A must not dismiss or alter inspector B.
+        let staleInspectorPersist = GatedReminderPersistence(catalog: StebeSampleData.defaultReminders)
+        let staleInspectorStore = LiveRemindersStore(clock: clock, persistence: staleInspectorPersist)
+        let staleInspectorRoot = RemindersRootFlowRuntime(remindersStore: staleInspectorStore, reminderClock: clock)
+        await staleInspectorRoot.runOnEnter()
+        staleInspectorRoot.dispatch(.openList(homeId))
+        guard let staleInspectorRoute = staleInspectorRoot.machine.navigationPath.last,
+              case .reminderListDetailFlow(let staleInspectorDetail) = staleInspectorRoot.makeChildRuntime(for: staleInspectorRoute) else {
+            fail("Expected home detail for stale inspector reply test")
+        }
+        let dentistId = Id<ReminderItem>(rawValue: "item-book-dentist")
+        staleInspectorDetail.dispatch(.openInspector(plantsId))
+        guard let staleInspectorModalA = staleInspectorDetail.machine.activeModal,
+              case .reminderInspectorFlow(let staleInspectorA) = staleInspectorDetail.makeModalRuntime(for: staleInspectorModalA) else {
+            fail("Expected inspector A for stale reply test")
+        }
+        staleInspectorA.machine.draft.value.title = "Water Submitted"
+        staleInspectorPersist.armNextSaveGate()
+        staleInspectorA.dispatch(.saveChanges)
+        await staleInspectorPersist.waitForSaveGate()
+        staleInspectorDetail.dispatch(.openInspector(dentistId))
+        guard let staleInspectorModalB = staleInspectorDetail.machine.activeModal,
+              case .reminderInspectorFlow(let staleInspectorB) = staleInspectorDetail.makeModalRuntime(for: staleInspectorModalB) else {
+            fail("Expected inspector B while inspector A save is outstanding")
+        }
+        staleInspectorB.machine.draft.value.title = "Dentist Edited Draft"
+        staleInspectorPersist.releaseSaveGate()
+        await staleInspectorA.waitForIdle()
+        expect(staleInspectorDetail.machine.activeModal == .reminderInspectorFlow(reminderId: dentistId),
+               "CRITICAL: stale inspector reply for plants dismissed the inspector for dentist")
+        expect(staleInspectorB.machine.phase == .inspecting && !staleInspectorB.machine.didReturn,
+               "Stale inspector A reply must not change inspector B state")
+        expect(staleInspectorB.machine.draft.value.title == "Dentist Edited Draft",
+               "Stale inspector A reply must not change inspector B draft")
+        expect(staleInspectorStore.reminder(id: plantsId).title == "Water Submitted",
+               "Expected inspector A save to persist its own item only")
+        expect(staleInspectorStore.reminder(id: dentistId).title == "Book dentist appointment",
+               "CRITICAL: stale inspector reply for plants altered dentist")
+        expect(staleInspectorRoot.machine.navigationPath.count == 1,
+               "Stale inspector reply must not pop list detail route")
+
+        // 9b. Old composer save reply after parent switches to a different modal must not dismiss the newer modal.
+        let staleComposerPersist = GatedReminderPersistence(catalog: StebeSampleData.defaultReminders)
+        let staleComposerStore = LiveRemindersStore(clock: clock, persistence: staleComposerPersist)
+        let staleComposerRoot = RemindersRootFlowRuntime(remindersStore: staleComposerStore, reminderClock: clock)
+        await staleComposerRoot.runOnEnter()
+        staleComposerRoot.dispatch(.openList(homeId))
+        guard let staleComposerRoute = staleComposerRoot.machine.navigationPath.last,
+              case .reminderListDetailFlow(let staleComposerDetail) = staleComposerRoot.makeChildRuntime(for: staleComposerRoute) else {
+            fail("Expected home detail for stale composer reply test")
+        }
+        staleComposerDetail.dispatch(.createReminder)
+        guard let staleComposerModal = staleComposerDetail.machine.activeModal,
+              case .reminderComposerFlow(let staleComposerA) = staleComposerDetail.makeModalRuntime(for: staleComposerModal) else {
+            fail("Expected composer A for stale composer reply test")
+        }
+        staleComposerA.machine.draft.value.title = "First Composer"
+        staleComposerA.machine.draft.value.listId = homeId
+        staleComposerPersist.armNextSaveGate()
+        staleComposerA.dispatch(.saveReminder)
+        await staleComposerPersist.waitForSaveGate()
+        staleComposerDetail.dispatch(.openInspector(dentistId))
+        guard let staleComposerInspectorModal = staleComposerDetail.machine.activeModal,
+              case .reminderInspectorFlow(let staleComposerInspectorB) = staleComposerDetail.makeModalRuntime(for: staleComposerInspectorModal) else {
+            fail("Expected inspector B while composer A save is outstanding")
+        }
+        staleComposerPersist.releaseSaveGate()
+        await staleComposerA.waitForIdle()
+        expect(staleComposerDetail.machine.activeModal == .reminderInspectorFlow(reminderId: dentistId),
+               "CRITICAL: stale composer save reply dismissed newer inspector modal")
+        expect(staleComposerInspectorB.machine.phase == .inspecting && !staleComposerInspectorB.machine.didReturn,
+               "Stale composer A reply must not change inspector B state")
+        expect(staleComposerInspectorB.machine.draft.value.title == "Book dentist appointment",
+               "Stale composer A reply must not change inspector B draft")
+        expect(staleComposerStore.reminders(listId: homeId).contains { $0.title == "First Composer" },
+               "Expected composer A save to create its own item")
+
+        // 9c. Re-entering the same search query: stale earlier failure must not overwrite newer success.
+        let searchPersist = InMemoryReminderPersistence(catalog: StebeSampleData.defaultReminders)
+        let searchStore = LiveRemindersStore(clock: clock, persistence: searchPersist)
+        let searchRoot = RemindersRootFlowRuntime(remindersStore: searchStore, reminderClock: clock)
+        await searchRoot.runOnEnter()
+        let searchGate = GatedSearchDelivery()
+        searchStore.searchDelayHook = { _ in await searchGate.pauseFirstCall() }
+        searchRoot.machine.searchQuery = "plants"
+        searchRoot.dispatch(.searchReminders)
+        await searchGate.waitForFirstPause()
+        searchRoot.dispatch(.searchReminders)
+        await searchStore.searchResults.waitUntilSettled()
+        expect(searchStore.searchResults.value.contains { $0.id == plantsId },
+               "Expected latest search query to return water plants")
+        expect(!searchStore.searchResults.hasFailure, "Expected latest search query success")
+        searchStore.isOffline = true
+        searchGate.releaseFirstCall()
+        await searchGate.waitForFirstResume()
+        for _ in 0..<5 { await Task.yield() }
+        expect(searchStore.searchResults.value.contains { $0.id == plantsId },
+               "CRITICAL: stale earlier same-query failure cleared newer search results")
+        expect(!searchStore.searchResults.hasFailure,
+               "CRITICAL: stale earlier same-query failure overwrote newer success")
+        expect(!searchStore.searchResults.isLoading, "Expected search slot idle after stale reply")
+
+        // 10. Nested dismissal: alerts dismiss only their own layer; stale old alert runtimes are inert.
+        // 10a. Composer inside list detail with discard confirmation alert.
+        let nestedComposerStore = InMemoryRemindersStore(catalog: StebeSampleData.defaultReminders)
+        let nestedComposerRoot = RemindersRootFlowRuntime(remindersStore: nestedComposerStore, reminderClock: clock)
+        await nestedComposerRoot.runOnEnter()
+        nestedComposerRoot.dispatch(.openList(homeId))
+        guard let nestedComposerRoute = nestedComposerRoot.machine.navigationPath.last,
+              case .reminderListDetailFlow(let nestedComposerDetail) = nestedComposerRoot.makeChildRuntime(for: nestedComposerRoute) else {
+            fail("Expected home detail for nested composer dismissal test")
+        }
+        nestedComposerDetail.dispatch(.createReminder)
+        guard let nestedComposerSheetModal = nestedComposerDetail.machine.activeModal,
+              case .reminderComposerFlow(let nestedComposer) = nestedComposerDetail.makeModalRuntime(for: nestedComposerSheetModal) else {
+            fail("Expected composer sheet inside list detail")
+        }
+        nestedComposer.machine.draft.value.title = "Half-typed reminder"
+        nestedComposer.attemptDirtyDismiss()
+        guard let nestedDiscardModal1 = nestedComposer.machine.activeModal,
+              case .reminderDiscardChangesAlertFlow(let nestedDiscardAlert1) = nestedComposer.makeModalRuntime(for: nestedDiscardModal1) else {
+            fail("Expected first discard alert inside composer")
+        }
+        nestedDiscardAlert1.dispatch(.keepEditing)
+        expect(nestedComposer.machine.activeModal == nil && !nestedComposer.machine.didReturn,
+               "KeepEditing must dismiss only the discard alert")
+        expect(nestedComposer.machine.draft.value.title == "Half-typed reminder",
+               "KeepEditing must preserve composer draft")
+        guard case .reminderComposerFlow(let presentedComposerListId) = nestedComposerDetail.machine.activeModal else {
+            fail("KeepEditing must leave composer sheet presented")
+        }
+        expect(presentedComposerListId == homeId, "Expected composer sheet to remain presented for home list")
+        expect(nestedComposerRoot.machine.navigationPath.count == 1,
+               "KeepEditing must leave list detail route active")
+        nestedComposer.attemptDirtyDismiss()
+        guard let nestedDiscardModal2 = nestedComposer.machine.activeModal,
+              case .reminderDiscardChangesAlertFlow(let nestedDiscardAlert2) = nestedComposer.makeModalRuntime(for: nestedDiscardModal2) else {
+            fail("Expected second discard alert inside composer")
+        }
+        // Stale event from the returned first alert runtime must not close the re-entered alert.
+        nestedDiscardAlert1.dispatch(.confirmDiscard)
+        expect(!nestedComposer.machine.didReturn && nestedComposer.machine.activeModal != nil,
+               "CRITICAL: stale old discard alert runtime closed re-entered alert")
+        nestedDiscardAlert2.dispatch(.confirmDiscard)
+        expect(nestedComposer.machine.didReturn, "Expected confirmDiscard to return composer flow")
+        expect(nestedComposerDetail.machine.activeModal == nil,
+               "Expected confirmDiscard to dismiss only composer sheet")
+        expect(nestedComposerDetail.machine.phase == .listDetail && !nestedComposerDetail.machine.didReturn,
+               "Expected list detail to remain active after composer discard")
+        expect(nestedComposerRoot.machine.navigationPath.count == 1,
+               "CRITICAL: composer discard popped the list detail route")
+
+        // System dismissal of the inner discard alert also leaves the outer composer open.
+        nestedComposerDetail.dispatch(.createReminder)
+        guard let nestedComposerSheetModal2 = nestedComposerDetail.machine.activeModal,
+              case .reminderComposerFlow(let nestedComposer2) = nestedComposerDetail.makeModalRuntime(for: nestedComposerSheetModal2) else {
+            fail("Expected second composer sheet for nested system dismissal test")
+        }
+        nestedComposer2.machine.draft.value.title = "Another draft"
+        nestedComposer2.attemptDirtyDismiss()
+        nestedComposer2.handleAlertSystemDismiss_ReminderDiscardChangesAlertFlow()
+        expect(nestedComposer2.machine.activeModal == nil && !nestedComposer2.machine.didReturn,
+               "System alert dismissal must not close dirty composer")
+        expect(nestedComposer2.machine.draft.value.title == "Another draft",
+               "System alert dismissal must preserve draft")
+        guard case .reminderComposerFlow(let presentedComposerListId2) = nestedComposerDetail.machine.activeModal else {
+            fail("System alert dismissal must leave composer sheet presented")
+        }
+        expect(presentedComposerListId2 == homeId, "Expected composer sheet to remain presented for home list")
+        nestedComposer2.dispatch(.cancelComposer)
+        expect(nestedComposerDetail.machine.activeModal == nil,
+               "CancelComposer closes its own sheet")
+
+        // 10b. Inspector inside list detail with delete confirmation alert.
+        let nestedInspectorStore = InMemoryRemindersStore(catalog: StebeSampleData.defaultReminders)
+        let nestedInspectorRoot = RemindersRootFlowRuntime(remindersStore: nestedInspectorStore, reminderClock: clock)
+        await nestedInspectorRoot.runOnEnter()
+        nestedInspectorRoot.dispatch(.openList(homeId))
+        guard let nestedInspectorRoute = nestedInspectorRoot.machine.navigationPath.last,
+              case .reminderListDetailFlow(let nestedInspectorDetail) = nestedInspectorRoot.makeChildRuntime(for: nestedInspectorRoute) else {
+            fail("Expected home detail for nested inspector dismissal test")
+        }
+        nestedInspectorDetail.dispatch(.openInspector(plantsId))
+        guard let nestedInspectorSheetModal = nestedInspectorDetail.machine.activeModal,
+              case .reminderInspectorFlow(let nestedInspector) = nestedInspectorDetail.makeModalRuntime(for: nestedInspectorSheetModal) else {
+            fail("Expected inspector sheet inside list detail")
+        }
+        nestedInspector.machine.draft.value.title = "Edited Draft"
+        nestedInspector.dispatch(.requestDelete)
+        guard let nestedDeleteModal1 = nestedInspector.machine.activeModal,
+              case .reminderDeleteConfirmFlow(let nestedDeleteAlert1) = nestedInspector.makeModalRuntime(for: nestedDeleteModal1) else {
+            fail("Expected first delete confirm alert inside inspector")
+        }
+        nestedDeleteAlert1.dispatch(.cancelDelete)
+        expect(nestedInspector.machine.activeModal == nil && nestedInspector.machine.phase == .inspecting,
+               "CancelDelete must dismiss only delete alert and keep inspector inspecting")
+        expect(nestedInspector.machine.draft.value.title == "Edited Draft",
+               "CancelDelete must preserve inspector draft")
+        expect(nestedInspectorDetail.machine.activeModal == .reminderInspectorFlow(reminderId: plantsId),
+               "CancelDelete must leave inspector sheet presented")
+        expect(nestedInspectorRoot.machine.navigationPath.count == 1,
+               "CancelDelete must leave list detail route active")
+        expect(nestedInspectorStore.reminder(id: plantsId).title == "Water the plants",
+               "CancelDelete must not change store")
+        nestedInspector.dispatch(.requestDelete)
+        guard let nestedDeleteModal2 = nestedInspector.machine.activeModal,
+              case .reminderDeleteConfirmFlow(let nestedDeleteAlert2) = nestedInspector.makeModalRuntime(for: nestedDeleteModal2) else {
+            fail("Expected second delete confirm alert inside inspector")
+        }
+        nestedDeleteAlert1.dispatch(.confirmDelete)
+        expect(nestedInspector.machine.phase == .inspecting && nestedInspector.machine.activeModal != nil,
+               "CRITICAL: stale old delete alert runtime affected re-entered alert")
+        nestedDeleteAlert2.dispatch(.confirmDelete)
+        await nestedInspector.waitForIdle()
+        expect(nestedInspector.machine.didReturn, "Expected confirmed delete to return inspector flow")
+        expect(nestedInspectorDetail.machine.activeModal == nil,
+               "Expected confirmed delete to dismiss only inspector sheet")
+        expect(nestedInspectorDetail.machine.phase == .listDetail && !nestedInspectorDetail.machine.didReturn,
+               "Confirmed delete must leave list detail active")
+        expect(nestedInspectorRoot.machine.navigationPath.count == 1,
+               "CRITICAL: confirmed delete popped the list detail route")
+        expect(nestedInspectorStore.reminders(listId: homeId).allSatisfy { $0.id != plantsId },
+               "Expected deleted item removed from store")
+        expect(nestedInspectorStore.reminder(id: dentistId).title == "Book dentist appointment",
+               "Deleting one item must not alter the other item")
 
         print("PASS: Apple Reminders root-driven end-to-end + serial FIFO queue + query superseding verified")
     }

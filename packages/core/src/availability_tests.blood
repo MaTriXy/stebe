@@ -1,0 +1,162 @@
+/// Focused availability condition and resolved-control tests.
+namespace stebe.core
+
+test "availability conditions prove finite branch coverage and reject impossible preconditions" {
+    let domains = Map.new<str, Vec<str>>()
+    let alias = Map.new<str, str>()
+    let lets = Map.new<str, AvailabilityCondition>()
+
+    let tasks_empty = availability_expr_condition(
+        ViewValueExpr.MemberPath { segments: ["tasks", "isEmpty"], span: SpanId { raw: 0u32 } },
+        alias, lets,
+    )
+    let tasks_nonempty = availability_not(tasks_empty)
+    let covered = availability_or([
+        availability_condition_and(tasks_empty, availability_true()),
+        availability_condition_and(tasks_nonempty, availability_true()),
+    ])
+    assert availability_condition_tautology(covered, domains)
+
+    let empty_only = availability_condition_and(tasks_empty, availability_true())
+    assert !availability_condition_tautology(empty_only, domains)
+    let witness = availability_counterexample(empty_only, domains)
+    assert witness is .Some(text) && text.contains("tasks")
+
+    let false_branch = availability_condition_and(availability_false(), availability_true())
+    assert availability_condition_unsatisfiable(false_branch, domains)
+    assert !availability_condition_tautology(false_branch, domains)
+
+    // enum cases: one branch is not exhaustive; all cases with domain prove coverage
+    let status_a = availability_atom(AvailabilityAtom.EnumCase { name: "status", case_name: "a" })
+    let status_b = availability_atom(AvailabilityAtom.EnumCase { name: "status", case_name: "b" })
+    assert !availability_condition_tautology(status_a, domains)
+    let edomains = Map.new<str, Vec<str>>()
+    edomains.insert("status", ["a", "b"])
+    assert !availability_condition_tautology(status_a, edomains)
+    let switch_cover = availability_or([status_a.clone(), status_b.clone()])
+    assert availability_condition_tautology(switch_cover, edomains)
+    assert !availability_condition_tautology(availability_or([status_a]), edomains)
+
+    // unsupported condition alone cannot prove a guarantee; both branches do
+    let unsup = availability_atom(AvailabilityAtom.Unsupported { text: "model.canEdit()" })
+    assert !availability_condition_tautology(unsup, domains)
+    let either = availability_or([unsup.clone(), availability_not(unsup)])
+    assert availability_condition_tautology(either, domains)
+}
+
+test "availability count comparisons normalize to collection empty and non-empty" {
+    let domains = Map.new<str, Vec<str>>()
+    let alias = Map.new<str, str>()
+    let lets = Map.new<str, AvailabilityCondition>()
+    let count_ne = availability_expr_condition(
+        ViewValueExpr.Binary {
+            op: BinaryOp.NotEq,
+            operands: [
+                ViewValueExpr.MemberPath { segments: ["tasks", "count"], span: SpanId { raw: 0u32 } },
+                ViewValueExpr.IntLit { value: 0i64, raw: "0", span: SpanId { raw: 0u32 } },
+            ],
+            span: SpanId { raw: 0u32 },
+        },
+        alias, lets,
+    )
+    let empty = availability_expr_condition(
+        ViewValueExpr.MemberPath { segments: ["tasks", "isEmpty"], span: SpanId { raw: 0u32 } },
+        alias, lets,
+    )
+    assert availability_condition_tautology(availability_or([count_ne.clone(), empty.clone()]), domains)
+    let zero = availability_expr_condition(
+        ViewValueExpr.Binary {
+            op: BinaryOp.Eq,
+            operands: [
+                ViewValueExpr.MemberPath { segments: ["tasks", "count"], span: SpanId { raw: 0u32 } },
+                ViewValueExpr.IntLit { value: 0i64, raw: "0", span: SpanId { raw: 0u32 } },
+            ],
+            span: SpanId { raw: 0u32 },
+        },
+        alias, lets,
+    )
+    assert availability_condition_tautology(availability_or([count_ne, zero]), domains)
+}
+
+test "resolve_controls records shared roles, labels, rows, paths and canonical signatures" {
+    let src = std.text.join([
+        "module ResolveCheck;",
+        "export copydeck C { save = \"Save\"; cancel = \"Cancel\"; edit = \"Edit\"; }",
+        "export struct RowView: View {",
+        "    let tasks: [FieldTask]",
+        "    let enabled: Bool",
+        "    emits { Save; Cancel; Edit; }",
+        "    var body: some View {",
+        "        ForEach(tasks, id: \\.id) { task in",
+        "            Button(C.edit, emit: Edit)",
+        "        }",
+        "        Button(C.save, emit: Save).disabled(!enabled)",
+        "        .toolbar {",
+        "            ToolbarItem(placement: .cancellationAction) {",
+        "                Button(C.cancel, emit: Cancel)",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let c1 = compile_program([SourceFileInput { path: "ResolveCheck.stebe", source: src.clone() }])
+    let vdecl = c1.program.modules[0].views[0].clone()
+    let controls = vdecl.resolved_controls
+    assert controls.len() == 3u64
+    let saw_edit = false
+    let saw_save = false
+    let saw_cancel = false
+    for c in controls.clone() {
+        if c.event == "Edit" {
+            saw_edit = true
+            assert c.role == ControlRole.Ordinary
+            assert c.access == AvailabilityAccess.Direct
+            assert c.row is .Some(r) && r.collection == "tasks"
+            assert c.label_key is .Some("C.edit")
+        }
+        if c.event == "Save" {
+            saw_save = true
+            assert c.label_key is .Some("C.save")
+            assert !availability_condition_tautology(c.enabled, Map.new<str, Vec<str>>())
+        }
+        if c.event == "Cancel" {
+            saw_cancel = true
+            assert c.role == ControlRole.Cancellation
+            assert c.label_key is .Some("C.cancel")
+        }
+    }
+    assert saw_edit
+    assert saw_save
+    assert saw_cancel
+
+    // Signatures must be canonical and span-free across whitespace-only source changes.
+    let spaced = std.text.join([
+        "module ResolveCheck;",
+        "export copydeck C { save = \"Save\"; cancel = \"Cancel\"; edit = \"Edit\"; }",
+        "export struct RowView: View {",
+        "    let tasks: [FieldTask]",
+        "    let enabled: Bool",
+        "    emits { Save; Cancel; Edit; }",
+        "    var body: some View {",
+        "        ForEach(tasks, id: \\.id) { task in",
+        "            Button(C.edit, emit: Edit)",
+        "        }",
+        "        Button(C.save, emit: Save)",
+        "            .disabled(!enabled)",
+        "        .toolbar {",
+        "            ToolbarItem(placement: .cancellationAction) {",
+        "                Button(C.cancel, emit: Cancel)",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let c2 = compile_program([SourceFileInput { path: "ResolveCheck.stebe", source: spaced }])
+    let controls2 = c2.program.modules[0].views[0].resolved_controls
+    assert controls.len() == controls2.len()
+    for i in 0..controls.len() {
+        assert control_condition_signature(controls[i].clone()) == control_condition_signature(controls2[i].clone())
+    }
+}

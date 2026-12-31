@@ -1,0 +1,186 @@
+/// Stage 2-3 semantic comparison tests: control roles, subjects, conditions,
+/// contracts, and reorder-insensitive positives.
+namespace stebe.viewer
+
+fn semantic_review_source() -> str {
+    std.text.join([
+        "module ReviewSemantics;",
+        "export copydeck RCopy {",
+        "    saveAction = \"Save\";",
+        "    cancelAction = \"Cancel\";",
+        "    deleteAction = \"Delete\";",
+        "    confirmTitle = \"Delete?\";",
+        "}",
+        "export struct EditorView: View {",
+        "    let isLocked: Bool",
+        "    emits {",
+        "        Save;",
+        "        Cancel;",
+        "        DeleteTask(String);",
+        "    }",
+        "    var body: some View {",
+        "        VStack {",
+        "            Button(RCopy.saveAction, emit: Save)",
+        "            Button(RCopy.cancelAction, emit: Cancel)",
+        "            Button(RCopy.deleteAction, emit: DeleteTask(\"task-a\"))",
+        "                .disabled(isLocked)",
+        "        }",
+        "    }",
+        "}",
+        "export struct ConfirmView: View {",
+        "    emits {",
+        "        ConfirmDelete;",
+        "        CancelDelete;",
+        "    }",
+        "    var body: some View {",
+        "        AlertDialog(title: RCopy.confirmTitle) {",
+        "            Button(RCopy.deleteAction, role: .destructive, emit: ConfirmDelete)",
+        "            Button(RCopy.cancelAction, role: .cancel, emit: CancelDelete)",
+        "        }",
+        "    }",
+        "}",
+        "export screenflow ReviewFlow() {",
+        "    initial state editing;",
+        "    state confirming;",
+        "    at editing {",
+        "        show EditorView(isLocked: false) {",
+        "            Save -> become confirming;",
+        "            Cancel -> stay;",
+        "            DeleteTask(_) -> stay;",
+        "        }",
+        "    }",
+        "    at confirming {",
+        "        show ConfirmView() {",
+        "            ConfirmDelete -> become editing;",
+        "            CancelDelete -> become editing;",
+        "        }",
+        "    }",
+        "}",
+        "export guarantee ReviewContracts {",
+        "    at ReviewFlow.editing offers EditorView.Save direct;",
+        "    at ReviewFlow.editing offers EditorView.DeleteTask direct;",
+        "}",
+        "",
+    ], "\n")
+}
+
+fn semantic_compile(path: str, source: str) -> stebe.core.CompileOutput {
+    stebe.core.compile_program([stebe.core.SourceFileInput { path: path.clone(), source: source.clone() }])
+}
+
+test "semantic diff treats reordering controls, transitions, and contract clauses as a positive" {
+    let base = semantic_review_source()
+    let before = semantic_compile("/project/ReviewSemantics.stebe", base)
+    assert !before.diagnostics.has_errors()
+
+    let reordered_controls = base
+        .replace(
+            "            Button(RCopy.saveAction, emit: Save)\n            Button(RCopy.cancelAction, emit: Cancel)\n            Button(RCopy.deleteAction, emit: DeleteTask(\"task-a\"))\n                .disabled(isLocked)",
+            "            Button(RCopy.deleteAction, emit: DeleteTask(\"task-a\"))\n                .disabled(isLocked)\n            Button(RCopy.cancelAction, emit: Cancel)\n            Button(RCopy.saveAction, emit: Save)",
+        )
+    let controls_after = semantic_compile("/project/ReviewSemantics.stebe", reordered_controls)
+    assert !controls_after.diagnostics.has_errors()
+    let controls_diff = compare_programs(before.program, controls_after.program)
+    assert controls_diff.changed_controls.is_empty()
+    assert controls_diff.changed
+    assert !controls_diff.interface_changed
+
+    let reordered_transitions = base.replace(
+        "            Save -> become confirming;\n            Cancel -> stay;\n            DeleteTask(_) -> stay;",
+        "            Cancel -> stay;\n            DeleteTask(_) -> stay;\n            Save -> become confirming;",
+    )
+    let transitions_after = semantic_compile("/project/ReviewSemantics.stebe", reordered_transitions)
+    assert !transitions_after.diagnostics.has_errors()
+    let transitions_diff = compare_programs(before.program, transitions_after.program)
+    assert transitions_diff.changed_transitions.is_empty()
+    assert !transitions_diff.interface_changed
+
+    let reordered_contract = base.replace(
+        "    at ReviewFlow.editing offers EditorView.Save direct;\n    at ReviewFlow.editing offers EditorView.DeleteTask direct;",
+        "    at ReviewFlow.editing offers EditorView.DeleteTask direct;\n    at ReviewFlow.editing offers EditorView.Save direct;",
+    )
+    let contract_after = semantic_compile("/project/ReviewSemantics.stebe", reordered_contract)
+    assert !contract_after.diagnostics.has_errors()
+    let contract_diff = compare_programs(before.program, contract_after.program)
+    assert contract_diff.changed_guarantees.is_empty()
+    assert !contract_diff.interface_changed
+}
+
+test "semantic diff reports reversed control bindings by role and event" {
+    let base = semantic_review_source()
+    let before = semantic_compile("/project/ReviewSemantics.stebe", base)
+
+    let reversed_editor = base
+        .replace("Button(RCopy.saveAction, emit: Save)", "Button(RCopy.saveAction, emit: Cancel)")
+        .replace("Button(RCopy.cancelAction, emit: Cancel)", "Button(RCopy.cancelAction, emit: Save)")
+    let editor_after = semantic_compile("/project/ReviewSemantics.stebe", reversed_editor)
+    assert !editor_after.diagnostics.has_errors()
+    let editor_diff = compare_programs(before.program, editor_after.program)
+    assert editor_diff.interface_changed
+    assert editor_diff.changed_controls.len() == 2u64
+    for change in editor_diff.changed_controls {
+        assert change.before != change.after
+    }
+
+    let reversed_alert = base
+        .replace("role: .destructive, emit: ConfirmDelete", "role: .destructive, emit: CancelDelete")
+        .replace("role: .cancel, emit: CancelDelete", "role: .cancel, emit: ConfirmDelete")
+    let alert_after = semantic_compile("/project/ReviewSemantics.stebe", reversed_alert)
+    assert !alert_after.diagnostics.has_errors()
+    let alert_diff = compare_programs(before.program, alert_after.program)
+    assert alert_diff.interface_changed
+    assert alert_diff.changed_controls.len() == 2u64
+    let found_confirm = false
+    let found_cancel = false
+    for change in alert_diff.changed_controls {
+        if change.key == "ReviewSemantics.ConfirmView.ConfirmDelete" {
+            found_confirm = true
+            assert change.before.contains("destructive")
+            assert change.after.contains("cancellation")
+        }
+        if change.key == "ReviewSemantics.ConfirmView.CancelDelete" {
+            found_cancel = true
+            assert change.before.contains("cancellation")
+            assert change.after.contains("destructive")
+        }
+    }
+    assert found_confirm
+    assert found_cancel
+}
+
+test "semantic diff reports changed control subjects, conditions, and contracts" {
+    let base = semantic_review_source()
+    let before = semantic_compile("/project/ReviewSemantics.stebe", base)
+
+    let subject_after_source = base.replace("DeleteTask(\"task-a\")", "DeleteTask(\"task-b\")")
+    let subject_after = semantic_compile("/project/ReviewSemantics.stebe", subject_after_source)
+    assert !subject_after.diagnostics.has_errors()
+    let subject_diff = compare_programs(before.program, subject_after.program)
+    assert subject_diff.interface_changed
+    assert subject_diff.changed_controls.len() == 1u64
+    assert subject_diff.changed_controls[0].key == "ReviewSemantics.EditorView.DeleteTask"
+    assert subject_diff.changed_controls[0].before.contains("task-a")
+    assert subject_diff.changed_controls[0].after.contains("task-b")
+
+    let condition_after_source = base.replace(".disabled(isLocked)", ".disabled(!isLocked)")
+    let condition_after = semantic_compile("/project/ReviewSemantics.stebe", condition_after_source)
+    assert !condition_after.diagnostics.has_errors()
+    let condition_diff = compare_programs(before.program, condition_after.program)
+    assert condition_diff.interface_changed
+    assert condition_diff.changed_controls.len() == 1u64
+    assert condition_diff.changed_controls[0].key == "ReviewSemantics.EditorView.DeleteTask"
+    assert condition_diff.changed_controls[0].before != condition_diff.changed_controls[0].after
+
+    let contract_after_source = base.replace(
+        "at ReviewFlow.editing offers EditorView.Save direct;",
+        "at ReviewFlow.editing offers EditorView.Cancel direct;",
+    )
+    let contract_after = semantic_compile("/project/ReviewSemantics.stebe", contract_after_source)
+    assert !contract_after.diagnostics.has_errors()
+    let contract_diff = compare_programs(before.program, contract_after.program)
+    assert contract_diff.interface_changed
+    assert contract_diff.changed_guarantees.len() == 1u64
+    assert contract_diff.changed_guarantees[0].key == "ReviewSemantics.ReviewContracts"
+    assert contract_diff.changed_guarantees[0].before.contains("EditorView.Save")
+    assert contract_diff.changed_guarantees[0].after.contains("EditorView.Cancel")
+}

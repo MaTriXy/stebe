@@ -1,0 +1,72 @@
+namespace stebe.rules
+
+priv fn editor_check(source: str) -> ProjectCheck {
+    check_project([stebe.core.SourceFileInput { path: "Editor.stebe", source: source.clone() }], [], [], [])
+}
+
+priv fn editor_source() -> str {
+    std.text.join([
+        "module Editor;",
+        "export copydeck EditorCopy { keep = \"Done\"; stop = \"Cancel\"; }",
+        "export datastore EntryStore { command persist(commit value: Draft<String>); }",
+        "export struct EntryView: View {",
+        "    emits { Keep; Stop; }",
+        "    var body: some View {",
+        "        Text(EditorCopy.keep)",
+        "        .toolbar {",
+        "            ToolbarItem(placement: .confirmationAction) { Button(EditorCopy.keep, emit: Keep) }",
+        "            ToolbarItem(placement: .cancellationAction) { Button(EditorCopy.stop, emit: Stop) }",
+        "        }",
+        "    }",
+        "}",
+        "export struct PendingView: View { var body: some View { Text(EditorCopy.keep) } }",
+        "export screenflow EntryFlow() needs { EntryStore } {",
+        "    local draft: Draft<String>;",
+        "    on dirtyDismiss block;",
+        "    initial state editing;",
+        "    state working;",
+        "    at editing { show EntryView() { Keep -> become working; Stop -> discard draft, return; } }",
+        "    at working { show PendingView() {} }",
+        "    on enter working -> call EntryStore.persist(value: draft) { Ok -> return; };",
+        "}",
+    ], "\n")
+}
+
+test "editor checks follow operation and role, including delayed commits, independent of spelling" {
+    let source = editor_source()
+    let normal = editor_check(source)
+    assert normal.result is .Ok(_)
+    let translated = source.replace("\"Done\"", "\"Klaar\"").replace("\"Cancel\"", "\"Annuleren\"")
+    assert editor_check(translated).result is .Ok(_)
+    let reversed = source.replace("emit: Keep", "emit: Temp").replace("emit: Stop", "emit: Keep").replace("emit: Temp", "emit: Stop")
+    let wrong = editor_check(reversed)
+    assert wrong.result is .Err(_)
+    assert wrong.diagnostics.contains_code(stebe.core.DiagnosticCode.ControlRoleMismatch)
+    assert wrong.diagnostics.error_count() == 2u64
+}
+
+test "a rejected programme stays inspectable and cannot reach Swift generation" {
+    let source = editor_source().replace("state working;", "state working; state orphan;")
+        .replace("at working {", "at orphan { show PendingView() {} } at working {")
+    let rejected = editor_check(source)
+    assert rejected.result is .Err(_)
+    assert rejected.program().modules.len() == 1u64
+    assert rejected.diagnostics.contains_code(stebe.core.DiagnosticCode.UnreachableState)
+    assert rejected.proofs[0].reachability is stebe.verify.ProofVerdict.Violated
+    assert check_project([], [], [], []).result is .Err(_)
+}
+
+test "a stale copy lock, missing schema or forbidden host import stops the same compiler entry" {
+    let files = [stebe.core.SourceFileInput { path: "Editor.stebe", source: editor_source() }]
+    let locked = check_project(files, [], [stebe.core.CopyLockSpec { copy_key: "EditorCopy.keep", text: "Save" }], [])
+    assert locked.result is .Err(_)
+    assert locked.diagnostics.contains_code(stebe.core.DiagnosticCode.LockedCopyModified)
+    let missing = editor_check(editor_source().replace("module Editor;", "module Editor; import proto \"missing.proto\";"))
+    assert missing.result is .Err(_)
+    assert missing.diagnostics.contains_code(stebe.core.DiagnosticCode.InvalidProtoContract)
+    let bad_host = check_project(files, [], [], [HostSource {
+        name: "Store.swift", path: "Store.swift", source: "import SwiftUI", adapter: false,
+    }])
+    assert bad_host.result is .Err(_)
+    assert bad_host.diagnostics.contains_code(stebe.core.DiagnosticCode.SwiftBoundaryViolation)
+}

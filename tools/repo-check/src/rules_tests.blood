@@ -1,0 +1,134 @@
+/// Regression gates for repo-check rules: each rule catches its planted mutant and passes a valid alternative.
+namespace stebe.repo_check
+
+test "stringly discriminator catches kind/status: str declarations and accepts closed enums" {
+    let bad = std.text.join([
+        "struct State {",
+        "    pub kind: str,",
+        "    pub status: str = \"ready\"",
+        "}",
+        "",
+    ], "\n")
+    let violations = check_blood_source("packages/swift/src/emit.blood", bad)
+    assert violations.len() == 2u64
+    assert violations[0].rule == RuleId.StringlyDiscriminator
+    assert violations[0].line == 2u64
+    assert violations[1].rule == RuleId.StringlyDiscriminator
+    assert violations[1].line == 3u64
+
+    let good = std.text.join([
+        "struct State {",
+        "    pub kind: EmitKind,",
+        "    pub status: EmitStatus",
+        "}",
+        "",
+    ], "\n")
+    assert check_blood_source("packages/swift/src/emit.blood", good).is_empty()
+
+    // Decoders are the sole allowed owner for string discriminator decoding.
+    assert check_blood_source("packages/core/src/decode/hir.blood", "pub kind: str").is_empty()
+}
+
+test "raw diagnostic literal catches E_/W_ strings outside the owner and ignores comments" {
+    let bad = "let code = \"E_IMPORT_CYCLE\""
+    let violations = check_blood_source("packages/swift/src/emit.blood", bad)
+    assert violations.len() == 1u64
+    assert violations[0].rule == RuleId.RawDiagnosticLiteral
+    assert violations[0].line == 1u64
+
+    assert check_blood_source("packages/swift/src/emit.blood", "// \"E_IMPORT_CYCLE\"").is_empty()
+    assert check_blood_source("packages/swift/src/emit.blood", "let code = DiagnosticCode.ImportCycle").is_empty()
+    assert check_blood_source("packages/core/src/diagnostic.blood", bad).is_empty()
+    assert check_blood_source("packages/core/src/core_tests.blood", bad).is_empty()
+}
+
+test "forbidden stub catches prefix-guessed providers and historical markers, accepts typed roles" {
+    let prefix_guess = "if name.starts_with(\"PreviewWorld\") { return }"
+    let v1 = check_blood_source("packages/swift/src/emit.blood", prefix_guess)
+    assert v1.len() == 1u64
+    assert v1[0].rule == RuleId.ForbiddenStub
+
+    let marker = "let result = infer_prop_type(decl)"
+    let v2 = check_blood_source("packages/swift/src/emit.blood", marker)
+    assert v2.len() == 1u64
+    assert v2[0].rule == RuleId.ForbiddenStub
+    assert v2[0].line == 1u64
+
+    let good = std.text.join([
+        "let role = ControlRole.Confirmation",
+        "let kind = infer_control_role(control)",
+        "",
+    ], "\n")
+    assert check_blood_source("packages/swift/src/emit.blood", good).is_empty()
+}
+
+test "non-Blood tool catches literal interpreter commands and accepts Swift tooling" {
+    let bad = "let cmd = std.sys.command(\"python3\")"
+    let violations = check_blood_source("packages/swift/src/emit.blood", bad)
+    assert violations.len() == 1u64
+    assert violations[0].rule == RuleId.NonBloodTool
+    assert violations[0].line == 1u64
+
+    let bad_script = "let cmd = std.sys.command(\"env python3 lang/scripts/gen.py\")"
+    let v2 = check_blood_source("packages/swift/src/emit.blood", bad_script)
+    assert v2.len() == 1u64
+    assert v2[0].rule == RuleId.NonBloodTool
+
+    assert check_blood_source("packages/swift/src/emit.blood", "// python3 is not used here").is_empty()
+    assert check_blood_source("packages/swift/src/emit.blood", "let cmd = std.sys.command(\"swiftc\")").is_empty()
+}
+
+test "file policy rejects scripts and stray JavaScript, allows canvas JavaScript" {
+    let script = file_policy_violation("scripts/build.sh", "build.sh")
+    assert script is .Some(v) && v.rule == RuleId.NonBloodScript
+
+    let stray = file_policy_violation("web/app.js", "app.js")
+    assert stray is .Some(v) && v.rule == RuleId.StrayJavaScript
+
+    assert file_policy_violation("canvas/viewer.js", "viewer.js").is_none()
+    assert file_policy_violation("packages/core/src/main.blood", "main.blood").is_none()
+}
+
+test "devenv tool check rejects shell interpreters and accepts Blood toolchain" {
+    let bad = "{ packages = [ pkgs.python3 ]; }"
+    let v = devenv_violation("devenv.nix", bad)
+    assert v is .Some(violation) && violation.rule == RuleId.DevenvNonBloodTool
+
+    let good = "{ packages = [ blood ]; }"
+    assert devenv_violation("devenv.nix", good).is_none()
+}
+
+test "generated doc drift distinguishes missing from drifted and accepts exact match" {
+    let missing = doc_drift_violation("docs/ERROR_CODES.md", .None, "expected", "DiagnosticCode enum", "stebe gen-docs")
+    assert missing is .Some(v) && v.rule == RuleId.MissingGeneratedDoc
+
+    let drifted = doc_drift_violation("docs/ERROR_CODES.md", .Some("stale"), "expected", "DiagnosticCode enum", "stebe gen-docs")
+    assert drifted is .Some(v) && v.rule == RuleId.DriftedGeneratedDoc
+
+    let exact = doc_drift_violation("docs/ERROR_CODES.md", .Some("expected"), "expected", "DiagnosticCode enum", "stebe gen-docs")
+    assert exact.is_none()
+}
+
+test "rule catalog is generated from one spec per closed RuleId with unique slugs" {
+    let ids = rule_all_ids()
+    let catalog = rule_catalog_markdown()
+    let seen = Set.new<str>()
+    for id in ids {
+        let spec = rule_spec(id)
+        assert !spec.slug.is_empty()
+        assert !spec.guarantee.is_empty()
+        assert !spec.limit.is_empty()
+        assert seen.insert(move spec.slug)
+        assert catalog.contains(spec.guarantee)
+    }
+    assert catalog.contains("Total active rules: **${ids.len()}**.")
+}
+
+test "a proof requires a broken case in the same file, comments and string examples do not count" {
+    let source = "let m = verify.spec<Editor, State, Action>(editor)\n// verify.breaks(ignored)\nlet s = \"verify.breaks(fake)\""
+    let path = "packages/verify/src/editor_tests.blood"
+    let violations = check_blood_source(path, source)
+    assert violations.len() == 1
+    assert violations[0].rule == RuleId.MissingMutation
+    assert check_blood_source(path, "${source}\nverify.breaks(label, verdict, options).assert_caught()").is_empty()
+}

@@ -9,7 +9,7 @@ description: Write, verify, and lift native iOS UIs in Stebe.
 
 Stebe guide (offline)
 
-Views are verbatim SwiftUI (`struct TaskListView: View`, `Shape`, `Layout`, `ButtonStyle`, `ViewModifier`).
+Views use a checked SwiftUI subset (`struct TaskListView: View`, `Shape`, `Layout`, `ButtonStyle`, `ViewModifier`).
 Non-view primitives use ripgrep-clean keywords (`stebe guide keywords`).
 
 Commands:
@@ -39,10 +39,10 @@ Commands:
   guarantee          Declarative product obligation (offers, shows, preserves, enters)
   application        Thin composition root naming root screenflow and appworlds
 
-# Pure SwiftUI-Verbatim Views
+# Native SwiftUI views
 
 - Write ordinary SwiftUI: `struct TaskListView: View`, `if`, `if let`, `switch`, `ForEach`, `List`, `Button`, `Shape`, `Canvas`, `Layout`, `@GestureState`, ephemeral `@State private var`.
-- Zero capabilities in view position: `.task`, `.onAppear`, `@State`, `@AppStorage`, `.sheet`, `.alert` are rejected.
+- Route persistent effects and presentation through the flow. Keep ephemeral visual state local.
 - Declare `emits { Open from tasks; NewTask; }` and attach `emit: Open` to controls.
 - Dual numeric domains: free `Pt`/`Double` math inside `Shape`/`Canvas`/`Layout`; opaque `designsystem` tokens at view boundaries. Exhaustive `palette` maps `.proto` enums to WCAG-checked light/dark colours.
 
@@ -55,8 +55,18 @@ Commands:
 
 # Bidirectional SwiftUI <-> Stebe (`stebe lift`)
 
-- `stebe lift` parses any SwiftUI codebase via pinned SwiftSyntax without dropping comments or `#if` blocks.
+- `stebe lift` uses SwiftSyntax on a file or the Swift files directly inside one directory. Review the output and diagnostics.
 - Missing contracts become explicit typed holes: `?copy(...)`, `?token(...)`, `?state(...)`, `?effect(...)`, `?nav(...)`, `?view(...)`.
-- `stebe check --json` lists every remaining hole with a concrete fix; `stebe build` passes once 0 holes remain.
+- Resolve the holes and run the complete build. Host code, rendering and layout have their own checks.
 
-Registered diagnostic codes: **69** (see `docs/ERROR_CODES.md`).
+# Verification scope
+
+- CLI check and stdio MCP check validate the project, including schemas, host boundaries and copy locks. Inspect `swift_typechecked` separately. The agent check and `--no-swift` omit swiftc.
+- Reachability, recovery and modal safety describe each declared state graph. Queue safety remains unknown for enqueued operations. A graph result says nothing about network delivery or arbitrary host code.
+- `offers` checks the combined paths to enabled controls for every matching state. The compiler rejects an unestablished requirement. Native hit testing is separate.
+- Confirmation cannot directly discard an owned draft. Cancellation cannot enter a draft commit. The compiler reads explicit roles and toolbar placements. It does not interpret button text.
+- A row event declared `from` a collection carries its selected key. When a target has several equally typed parameters the check establishes inclusion only.
+- Proved means exhaustive within the named finite model. Bounded and Sampled describe limited evidence. Observed describes a measurement. Unknown means the check cannot decide. Violated means a property failed. Unrepresentable excludes the case by construction.
+- A normal build signs a Simulator app and captures Mac Catalyst previews. Run the native tests for real Simulator interactions.
+
+Registered diagnostic codes: **70** (see `docs/ERROR_CODES.md`).

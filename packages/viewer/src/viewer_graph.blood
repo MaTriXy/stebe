@@ -66,6 +66,16 @@ pub enum AccessModeRecord {
     Shortcut
 }
 
+/// Closed semantic role of a resolved control binding.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum ControlRoleRecord {
+    Ordinary
+    Confirmation
+    Cancellation
+    Destructive
+}
+
 /// Compiler-derived stacked screen state for one screenflow state.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -223,6 +233,19 @@ pub struct WitnessRecord {
     pub is_covered: bool,
 }
 
+/// Compiler-derived semantic binding of one control that offers an event.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ControlBindingRecord {
+    pub node_id: u64,
+    pub control_name: str,
+    pub role: ControlRoleRecord,
+    pub label_key: Option<str>,
+    pub subject: str,
+    pub condition: str,
+    pub source: CompilerSourceLocation,
+}
+
 /// Compiler-derived offered control/event projection for one view.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -232,6 +255,7 @@ pub struct OfferedControlRecord {
     pub view_name: str,
     pub event_name: str,
     pub control_names: Vec<str>,
+    pub resolved_controls: Vec<ControlBindingRecord>,
     pub source: CompilerSourceLocation,
 }
 
@@ -265,11 +289,12 @@ pub struct SemanticChangeRecord {
     pub after: str,
 }
 
-/// Compiler-derived semantic before/after diff across screens, transitions, controls, copy, and tokens.
+/// Compiler-derived semantic before/after diff across screens, transitions, controls, contracts, copy, and tokens.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct SemanticDiffReport {
     pub changed: bool,
+    pub interface_changed: bool,
     pub before_digest: str,
     pub after_digest: str,
     pub added_screens: Vec<str>,
@@ -287,6 +312,9 @@ pub struct SemanticDiffReport {
     pub added_design_tokens: Vec<str>,
     pub removed_design_tokens: Vec<str>,
     pub changed_design_tokens: Vec<SemanticChangeRecord>,
+    pub added_guarantees: Vec<str>,
+    pub removed_guarantees: Vec<str>,
+    pub changed_guarantees: Vec<SemanticChangeRecord>,
 }
 
 /// Internal view usage projection collected in one HIR walk.
@@ -462,6 +490,24 @@ fn access_mode_label(mode: AccessModeRecord) -> str {
     }
 }
 
+fn control_role_record(role: stebe.core.ControlRole) -> ControlRoleRecord {
+    match role {
+        stebe.core.ControlRole.Ordinary => ControlRoleRecord.Ordinary,
+        stebe.core.ControlRole.Confirmation => ControlRoleRecord.Confirmation,
+        stebe.core.ControlRole.Cancellation => ControlRoleRecord.Cancellation,
+        stebe.core.ControlRole.Destructive => ControlRoleRecord.Destructive,
+    }
+}
+
+fn control_role_label(role: ControlRoleRecord) -> str {
+    match role {
+        ControlRoleRecord.Ordinary => "ordinary",
+        ControlRoleRecord.Confirmation => "confirmation",
+        ControlRoleRecord.Cancellation => "cancellation",
+        ControlRoleRecord.Destructive => "destructive",
+    }
+}
+
 fn presentation_kind_record(style: stebe.core.PresentationStyle) -> TransitionKindRecord {
     match style {
         stebe.core.PresentationStyle.Sheet => TransitionKindRecord.PresentSheet,
@@ -491,42 +537,44 @@ fn transition_kind_label(kind: TransitionKindRecord) -> str {
     }
 }
 
+fn control_binding_signature(binding: ControlBindingRecord) -> str {
+    let label = if binding.label_key is .Some(lk) { lk.clone() } else { "" }
+    "${control_role_label(binding.role)} ${binding.control_name} ${label}(${binding.subject}), ${binding.condition}"
+}
+
 fn collect_offered_controls(program: stebe.core.Program) -> Vec<OfferedControlRecord> {
     let records: Vec<OfferedControlRecord> = []
     for m in program.modules {
         for v in m.views {
-            let declared_events: Vec<str> = []
-            for ev in v.emits {
-                push_unique(mut declared_events, ev.name)
-            }
-            let body_events: Vec<str> = []
-            let control_names_by_event = Map.new<str, Vec<str>>()
-            for node in v.body {
-                stebe.core.walk_view_expr(node, |n| {
-                    match n {
-                        stebe.core.ViewExpr.Control { name, emits_event, .. } => {
-                            if emits_event is .Some(ev) {
-                                push_unique(mut body_events, ev.clone())
-                                let existing = control_names_by_event.lookup(ev.clone()) ?? Vec.new<str>()
-                                push_unique(mut existing, name)
-                                control_names_by_event.insert(ev.clone(), existing)
-                            }
-                        },
-                        _ => {},
-                    }
-                })
-            }
             let all_events: Vec<str> = []
-            for ev in declared_events {
-                push_unique(mut all_events, ev)
+            for ev in v.emits {
+                push_unique(mut all_events, ev.name)
             }
-            for ev in body_events {
-                push_unique(mut all_events, ev)
+            let bindings_by_event = Map.new<str, Vec<ControlBindingRecord>>()
+            for rc in v.resolved_controls {
+                if rc.event.is_empty() { continue }
+                push_unique(mut all_events, rc.event)
+                let binding = ControlBindingRecord {
+                    node_id: rc.node.raw.to_u64(),
+                    control_name: rc.control_name.clone(),
+                    role: control_role_record(rc.role),
+                    label_key: rc.label_key.clone(),
+                    subject: stebe.core.control_subject(rc),
+                    condition: stebe.core.control_condition_signature(rc),
+                    source: locate_source(program, rc.span),
+                }
+                let existing = bindings_by_event.lookup(rc.event.clone()) ?? Vec.new<ControlBindingRecord>()
+                existing.push(binding)
+                bindings_by_event.insert(rc.event.clone(), existing)
             }
             all_events.sort()
             let source = locate_source(program, v.span)
             for ev in all_events {
-                let names = control_names_by_event.lookup(ev.clone()) ?? Vec.new<str>()
+                let bindings = bindings_by_event.lookup(ev.clone()) ?? Vec.new<ControlBindingRecord>()
+                let names: Vec<str> = []
+                for b in bindings {
+                    push_unique(mut names, b.control_name)
+                }
                 names.sort()
                 records.push(OfferedControlRecord {
                     control_key: "${m.name}.${v.name}.${ev}",
@@ -534,6 +582,7 @@ fn collect_offered_controls(program: stebe.core.Program) -> Vec<OfferedControlRe
                     view_name: v.name.clone(),
                     event_name: ev.clone(),
                     control_names: names,
+                    resolved_controls: bindings,
                     source: source.clone(),
                 })
             }
@@ -722,10 +771,11 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
             for st in sf.states {
                 let source_state_id = "${sf.name}.${st.name}"
                 let source_screen_site_id = state_screen_map.lookup(source_state_id.clone()) ?? st.name.clone()
-                let ti: u64 = 0u64
+                let trigger_counts = Map.new<str, u64>()
                 for tr in st.transitions {
-                    let edge_id = "${source_state_id}.${tr.trigger_event}.${ti}"
-                    ti = ti + 1u64
+                    let occurrence = trigger_counts.lookup(tr.trigger_event.clone()) ?? 0u64
+                    trigger_counts.insert(tr.trigger_event.clone(), occurrence + 1u64)
+                    let edge_id = "${source_state_id}.${tr.trigger_event}.${occurrence}"
                     let kind = TransitionKindRecord.Stay
                     let target_flow: Option<str> = .None
                     let target_state_id: Option<str> = .None
@@ -1052,8 +1102,12 @@ fn transition_signature(t: TransitionRecord) -> str {
 }
 
 fn control_signature(c: OfferedControlRecord) -> str {
-    let names = std.text.join(c.control_names, ",")
-    "${c.module}|${c.view_name}|${c.event_name}|${names}"
+    let bindings: Vec<str> = []
+    for binding in c.resolved_controls {
+        bindings.push(control_binding_signature(binding))
+    }
+    bindings.sort()
+    std.text.join(bindings, "; ")
 }
 
 fn copy_signature(c: CopyKeyRecord) -> str {
@@ -1069,6 +1123,22 @@ fn token_signature(t: DesignTokenRecord) -> str {
     let reduced = t.reduced_motion ?? ""
     let numeric = if t.numeric_value is .Some(n) { std.text.show(n) } else { "" }
     "${t.design_system}|${t.name}|${axis}|${t.value}|${dark}|${reduced}|${numeric}"
+}
+
+fn guarantee_clause_signature(c: GuaranteeClauseRecord) -> str {
+    let kind = guarantee_kind_label(c.kind)
+    let mode = access_mode_label(c.access_mode)
+    let state = if c.scope_state is .Some(s) { s.clone() } else { "" }
+    "${kind}|${c.scope_flow}|${state}|${c.subject}|${mode}"
+}
+
+fn guarantee_signature(g: GuaranteeRecord) -> str {
+    let clauses: Vec<str> = []
+    for c in g.clauses {
+        clauses.push(guarantee_clause_signature(c))
+    }
+    clauses.sort()
+    "${g.module}|${g.name}|${std.text.join(clauses, ";")}"
 }
 
 fn screen_signature_map(graph: ApplicationScreenGraph) -> Map<str, str> {
@@ -1107,6 +1177,14 @@ fn token_signature_map(graph: ApplicationScreenGraph) -> Map<str, str> {
     let out = Map.new<str, str>()
     for t in graph.design_tokens {
         out.insert(t.token_key.clone(), token_signature(t))
+    }
+    out
+}
+
+fn guarantee_signature_map(graph: ApplicationScreenGraph) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for g in graph.guarantees {
+        out.insert(g.guarantee_key.clone(), guarantee_signature(g))
     }
     out
 }
@@ -1156,16 +1234,18 @@ pub fn compare_programs(before: stebe.core.Program, after: stebe.core.Program) -
     let controls_diff = diff_signature_maps(control_signature_map(before_graph), control_signature_map(after_graph))
     let copy_diff = diff_signature_maps(copy_signature_map(before_graph), copy_signature_map(after_graph))
     let token_diff = diff_signature_maps(token_signature_map(before_graph), token_signature_map(after_graph))
+    let guarantee_diff = diff_signature_maps(guarantee_signature_map(before_graph), guarantee_signature_map(after_graph))
 
-    let changed = before_graph.semantic_digest != after_graph.semantic_digest
-        || !screens_diff.added.is_empty() || !screens_diff.removed.is_empty() || !screens_diff.changed.is_empty()
+    let changed = !screens_diff.added.is_empty() || !screens_diff.removed.is_empty() || !screens_diff.changed.is_empty()
         || !transitions_diff.added.is_empty() || !transitions_diff.removed.is_empty() || !transitions_diff.changed.is_empty()
         || !controls_diff.added.is_empty() || !controls_diff.removed.is_empty() || !controls_diff.changed.is_empty()
         || !copy_diff.added.is_empty() || !copy_diff.removed.is_empty() || !copy_diff.changed.is_empty()
         || !token_diff.added.is_empty() || !token_diff.removed.is_empty() || !token_diff.changed.is_empty()
+        || !guarantee_diff.added.is_empty() || !guarantee_diff.removed.is_empty() || !guarantee_diff.changed.is_empty()
 
     SemanticDiffReport {
-        changed: changed,
+        changed: changed || before_graph.semantic_digest != after_graph.semantic_digest,
+        interface_changed: changed,
         before_digest: before_graph.semantic_digest.clone(),
         after_digest: after_graph.semantic_digest.clone(),
         added_screens: screens_diff.added,
@@ -1183,5 +1263,8 @@ pub fn compare_programs(before: stebe.core.Program, after: stebe.core.Program) -
         added_design_tokens: token_diff.added,
         removed_design_tokens: token_diff.removed,
         changed_design_tokens: token_diff.changed,
+        added_guarantees: guarantee_diff.added,
+        removed_guarantees: guarantee_diff.removed,
+        changed_guarantees: guarantee_diff.changed,
     }
 }

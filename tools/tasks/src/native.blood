@@ -1,0 +1,50 @@
+/// Exercise the installed simulator app through XCTest, independently of generated events.
+namespace stebe.tasks
+
+priv fn example_installed(device: str, bundle: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/xcrun")
+    for arg in ["simctl", "get_app_container", device.clone(), bundle.clone(), "app"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.Process.run_status(cmd)?.status is .Code { code: 0u8 }
+}
+
+// Use a disposable bundle identity so tests cannot touch a developer's saved examples.
+priv fn isolate_example(app: str, identifier: str) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !run_step("/usr/bin/plutil", ["-replace", "CFBundleIdentifier", "-string", identifier.clone(), std.path.join(app, "Info.plist")])? { return false }
+    run_step("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", identifier.clone(), app.clone()])?
+}
+
+fn run_native(device: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let syncups = "dev.stebe.test.syncupsapplication"
+    let tasks = "dev.stebe.test.fieldtasksapplication"
+    if example_installed(device, syncups)? || example_installed(device, tasks)? {
+        std.sys.Stdio.eprintln("The test bundle is already installed on this simulator. Choose a simulator without a running test.")
+        return 1
+    }
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let compiler = std.r#test.TempDir.join(tmp, "stebe")?
+    let output = std.r#test.TempDir.join(tmp, "build")?
+    let derived = std.r#test.TempDir.join(tmp, "DerivedData")?
+    if !run_step(blood_bin()?, ["build", "--release", "stebe.driver.main", "-o", compiler.clone()])? { return 1 }
+    if !run_step(compiler, ["build", "examples/syncups", "--no-render", "--out", output.clone()])? { return 1 }
+    let empty = std.r#test.TempDir.join(tmp, "empty")?
+    copy_flat_dir("examples/field_tasks", empty)?
+    std.sys.write_text(std.path.join(empty, "default_tasks.textproto"), "")?
+    let task_out = std.r#test.TempDir.join(tmp, "task-build")?
+    if !run_step(compiler, ["build", empty, "--no-render", "--out", task_out.clone()])? { return 1 }
+    let task_app = std.path.join(task_out, "FieldTasksApplication.app")
+    let app = std.path.join(output, "SyncUpsApplication.app")
+    if !isolate_example(app, syncups)? || !isolate_example(task_app, tasks)? { return 1 }
+    if !run_step("/usr/bin/xcrun", ["simctl", "install", device.clone(), app])? { return 1 }
+    let installed = try run_step("/usr/bin/xcrun", ["simctl", "install", device.clone(), task_app])
+    let result = if installed is .Ok(true) { try run_step("/usr/bin/xcodebuild", [
+        "test", "-project", "tools/native-tests/SyncUpsUITests.xcodeproj", "-scheme", "SyncUpsUITests",
+        "-destination", "platform=iOS Simulator,id=${device}", "-derivedDataPath", derived,
+        "-parallel-testing-enabled", "NO",
+    ]) } else { installed }
+    let sync_removed = try run_step("/usr/bin/xcrun", ["simctl", "uninstall", device.clone(), syncups])
+    if installed is .Ok(true) && !run_step("/usr/bin/xcrun", ["simctl", "uninstall", device.clone(), tasks])? { return 1 }
+    if result is .Ok(true) && sync_removed is .Ok(true) { 0u8 } else { 1u8 }
+}

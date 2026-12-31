@@ -20,8 +20,8 @@ pub struct ReachableWitness {
 }
 
 /// Verify every screenflow and guarantee in a compiled Program.
-pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, stebe.core.DiagnosticSink) {
-    let verified: Vec<VerifiedScreenflow> = []
+pub fn verify_program(program: stebe.core.Program) -> (Vec<ScreenflowProofReport>, stebe.core.DiagnosticSink) {
+    let verified: Vec<ScreenflowProofReport> = []
     let sink = stebe.core.DiagnosticSink.new()
 
     // Collect view map for modal I/O checks and root application flows for ATL resting-state analysis
@@ -108,7 +108,7 @@ pub fn verify_program(program: stebe.core.Program) -> (Vec<VerifiedScreenflow>, 
             for d in report.violations {
                 sink.items.push(d.clone())
             }
-            verified.push(VerifiedScreenflow.mint_internal(sf.name, move report))
+            verified.push(move report)
         }
         for g in m.guarantees {
             verify_guarantee(g, program, views, mut sink)
@@ -329,9 +329,9 @@ priv fn verify_screenflow_with_roles(
     if n == 0u64 {
         return ScreenflowProofReport {
             flow_name: sf.name.clone(),
-            reachability: ProofVerdict.Proved { states: 0u64, edges: 0u64 },
-            atl_recovery: ProofVerdict.Proved { states: 0u64, edges: 0u64 },
-            modal_safety: ProofVerdict.Proved { states: 0u64, edges: 0u64 },
+            reachability: ProofVerdict.Unknown,
+            atl_recovery: ProofVerdict.Unknown,
+            modal_safety: ProofVerdict.Unknown,
             reachable_state_count: 0u64,
             violations: violations,
         }
@@ -733,7 +733,7 @@ priv fn verify_screenflow_with_roles(
     }
     ScreenflowProofReport {
         flow_name: sf.name.clone(),
-        reachability: ProofVerdict.Proved { states: r_count, edges: edge_count },
+        reachability: if r_count == n { ProofVerdict.Proved { states: r_count, edges: edge_count } } else { ProofVerdict.Violated },
         atl_recovery: if atl_ok { ProofVerdict.Proved { states: r_count, edges: edge_count } } else { ProofVerdict.Violated },
         modal_safety: if modal_ok { ProofVerdict.Proved { states: r_count, edges: edge_count } } else { ProofVerdict.Violated },
         async_queue_safety: if uses_serial_queue {
@@ -837,44 +837,7 @@ fn verify_guarantee(
             }
 
             if clause.kind == stebe.core.GuaranteeKind.Offers {
-                let require_direct = clause.access_mode == stebe.core.AccessMode.Direct
-                let satisfied = false
-                for st in sf.states {
-                    let state_matches = if clause.scope_state is .Some(sn) { st.name == sn } else { true }
-                    if !state_matches { continue }
-                    if st.rendered_view is .Some(rv) {
-                        if views.lookup(rv) is .Some(vdecl) {
-                            let sum = stebe.core.summarize_view_body(vdecl.body)
-                            let ev_pool = if require_direct { sum.direct_emitted_events } else { sum.emitted_events }
-                            for ev in ev_pool {
-                                if clause.subject == ev || clause.subject == "${rv}.${ev}" {
-                                    // Require a non-no-op transition handler (pure `stay` cannot satisfy a guaranteed action)
-                                    let active_handler = for tr in st.transitions {
-                                        if tr.trigger_event == ev {
-                                            if tr.effect is stebe.core.TransitionEffect.Stay {
-                                                break false
-                                            }
-                                            break true
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                    if active_handler {
-                                        satisfied = true
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !satisfied {
-                    let mode_msg = if require_direct { "direct (not hidden in `.contextMenu`/`.swipeActions`)" } else { "active" }
-                    sink.push(
-                        stebe.core.DiagnosticCode.GuaranteeViolated,
-                        program.spans.get(clause.span),
-                        "Guarantee `${g.name}` requires ${mode_msg} control `${clause.subject}` in `${clause.scope_flow}`, but no rendered control satisfies it.",
-                    )
-                }
+                check_offers_clause(g.name, clause, sf, program, views, mut sink)
             } else if clause.kind == stebe.core.GuaranteeKind.Shows {
                 let satisfied = false
                 for st in sf.states {

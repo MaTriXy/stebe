@@ -25,8 +25,7 @@ struct CompiledFlowModel {
 
 fn build_compiled_flow_model(src: str) -> (CompiledFlowModel, stebe.core.DiagnosticSink, stebe.core.DiagnosticSink) {
     let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "VerifiedFlow.stebe", source: src.clone() }])
-    let (verified, vsink) = verify_program(compiled.program)
-    for v in move verified { v.release() }
+    let (_, vsink) = verify_program(compiled.program)
     let sf = compiled.program.modules[0].screenflows[0].clone()
     let state_idx = Map.new<str, u64>()
     let init_idx: u64 = 0u64
@@ -233,7 +232,9 @@ test "Real compiled Stebe ScreenflowDecl is exhaustively Proved by Blood pkg/ver
     let (bad_model, bad_csink, _) = build_compiled_flow_model(bad_src)
     assert bad_csink.contains_code(stebe.core.DiagnosticCode.DraftNotDischarged)
     let sp_bad = verify.spec<CompiledFlowModel, CompiledFlowState, CompiledFlowOp>(move bad_model)
-    verify.breaks("leaked_draft_on_return", sp_bad.try_explore(.{}).verdict, .{}).assert_caught()
+    verify.breaks("leaked_draft_on_return", sp_bad.try_explore(.{}).verdict, .{
+        op: .Some("affine_draft"), kind: .Some(verify.FailureKind.Custom("leaked_draft_on_return")),
+    }).assert_caught()
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -374,12 +375,14 @@ impl verify.Named<EpochAuthorityOp> for EpochAuthorityModel {
     }
 }
 
-test "Blood pkg/verify exhaustively proves modalEpoch and activeTicket reject stale callbacks and catches unguarded mutant" {
+test "Blood pkg/verify explores the finite epoch model for stale callbacks and catches unguarded mutant" {
     let sp_safe = verify.spec<EpochAuthorityModel, EpochAuthorityState, EpochAuthorityOp>(EpochAuthorityModel { enforce_epochs: true })
     sp_safe.try_explore(.{}).verdict.assert_proved()
 
     let sp_unsafe = verify.spec<EpochAuthorityModel, EpochAuthorityState, EpochAuthorityOp>(EpochAuthorityModel { enforce_epochs: false })
-    verify.breaks("stale_callback_corrupted_state", sp_unsafe.try_explore(.{}).verdict, .{}).assert_caught()
+    verify.breaks("stale_callback_corrupted_state", sp_unsafe.try_explore(.{}).verdict, .{
+        op: .Some("epoch_authority"), kind: .Some(verify.FailureKind.Custom("stale_callback_corrupted_state")),
+    }).assert_caught()
 }
 
 test "ATL recovery catches hostile-server trap and approves user-controlled escape" {
@@ -410,11 +413,8 @@ test "ATL recovery catches hostile-server trap and approves user-controlled esca
         "",
     ], "\n")
     let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "TrapDemo.stebe", source: trap_src }])
-    let (verified, vsink) = verify_program(compiled.program)
+    let (_, vsink) = verify_program(compiled.program)
     assert vsink.contains_code(stebe.core.DiagnosticCode.DeadlockState)
-    for v in move verified {
-        v.release()
-    }
 }
 
 test "ATL reachability follows Err branches and catches hostile trap inside error-only state" {
@@ -446,11 +446,8 @@ test "ATL reachability follows Err branches and catches hostile trap inside erro
         "",
     ], "\n")
     let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "ErrTrapDemo.stebe", source: err_trap_src }])
-    let (verified, vsink) = verify_program(compiled.program)
+    let (_, vsink) = verify_program(compiled.program)
     assert vsink.contains_code(stebe.core.DiagnosticCode.DeadlockState)
-    for v in move verified {
-        v.release()
-    }
 }
 
 test "guarantee checker catches missing offered control and passes when present" {
@@ -471,11 +468,8 @@ test "guarantee checker catches missing offered control and passes when present"
         "",
     ], "\n")
     let compiled = stebe.core.compile_program([stebe.core.SourceFileInput { path: "GuaranteeDemo.stebe", source: src_missing }])
-    let (verified, vsink) = verify_program(compiled.program)
+    let (_, vsink) = verify_program(compiled.program)
     assert vsink.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
-    for v in move verified {
-        v.release()
-    }
 }
 
 test "ATL rejects pure Stay dead-end state and inter-flow push cycles, and witnesses map error worlds honestly" {
@@ -493,9 +487,8 @@ test "ATL rejects pure Stay dead-end state and inter-flow push cycles, and witne
         "",
     ], "\n")
     let c_stay = stebe.core.compile_program([stebe.core.SourceFileInput { path: "StayTrap.stebe", source: stay_trap }])
-    let (v_stay, s_stay) = verify_program(c_stay.program)
+    let (_, s_stay) = verify_program(c_stay.program)
     assert s_stay.contains_code(stebe.core.DiagnosticCode.DeadlockState)
-    for v in move v_stay { v.release() }
 
     let cycle_src = std.text.join([
         "module CycleDemo;",
@@ -506,9 +499,8 @@ test "ATL rejects pure Stay dead-end state and inter-flow push cycles, and witne
         "",
     ], "\n")
     let c_cyc = stebe.core.compile_program([stebe.core.SourceFileInput { path: "CycleDemo.stebe", source: cycle_src }])
-    let (v_cyc, s_cyc) = verify_program(c_cyc.program)
+    let (_, s_cyc) = verify_program(c_cyc.program)
     assert s_cyc.contains_code(stebe.core.DiagnosticCode.NavigationCycle)
-    for v in move v_cyc { v.release() }
 
     // Witness check: unreachable state is never covered, error-only state maps to failure world (not preview)
     let witness_src = std.text.join([
@@ -572,9 +564,8 @@ test "Guarantee direct, enters, preserves, DiscardDraft next_state reachability,
         "",
     ], "\n")
     let c_dir = stebe.core.compile_program([stebe.core.SourceFileInput { path: "DirectCheck.stebe", source: hidden_direct_src }])
-    let (v_dir, s_dir) = verify_program(c_dir.program)
+    let (_, s_dir) = verify_program(c_dir.program)
     assert s_dir.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
-    for v in move v_dir { v.release() }
 
     // 2. Guarantee `enters` rejects an unreachable declared state
     let unreach_enters_src = std.text.join([
@@ -591,9 +582,8 @@ test "Guarantee direct, enters, preserves, DiscardDraft next_state reachability,
         "",
     ], "\n")
     let c_ent = stebe.core.compile_program([stebe.core.SourceFileInput { path: "EntersCheck.stebe", source: unreach_enters_src }])
-    let (v_ent, s_ent) = verify_program(c_ent.program)
+    let (_, s_ent) = verify_program(c_ent.program)
     assert s_ent.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
-    for v in move v_ent { v.release() }
 
     // 3. Guarantee `preserves` rejects an in-flow transition that discards the preserved local
     let clobber_src = std.text.join([
@@ -611,11 +601,10 @@ test "Guarantee direct, enters, preserves, DiscardDraft next_state reachability,
         "",
     ], "\n")
     let c_pres = stebe.core.compile_program([stebe.core.SourceFileInput { path: "PreservesCheck.stebe", source: clobber_src }])
-    let (v_pres, s_pres) = verify_program(c_pres.program)
+    let (_, s_pres) = verify_program(c_pres.program)
     assert s_pres.contains_code(stebe.core.DiagnosticCode.GuaranteeViolated)
     // Also verify `cleared` IS reachable via `discard draft, become cleared` (no false E_UNREACHABLE_STATE!)
     assert !s_pres.contains_code(stebe.core.DiagnosticCode.UnreachableState)
-    for v in move v_pres { v.release() }
 
     // 4. Tabs cycle detection: TabRoot -> tab A -> push TabRoot
     let tab_cycle_src = std.text.join([
@@ -627,9 +616,8 @@ test "Guarantee direct, enters, preserves, DiscardDraft next_state reachability,
         "",
     ], "\n")
     let c_tab = stebe.core.compile_program([stebe.core.SourceFileInput { path: "TabCycle.stebe", source: tab_cycle_src }])
-    let (v_tab, s_tab) = verify_program(c_tab.program)
+    let (_, s_tab) = verify_program(c_tab.program)
     assert s_tab.contains_code(stebe.core.DiagnosticCode.NavigationCycle)
-    for v in move v_tab { v.release() }
 }
 
 test "ordinary tab screenflow with store actions and offline Dismiss passes ATL while missing Dismiss fails" {
@@ -660,9 +648,8 @@ test "ordinary tab screenflow with store actions and offline Dismiss passes ATL 
         "",
     ], "\n")
     let c_good = stebe.core.compile_program([stebe.core.SourceFileInput { path: "GoodTab.stebe", source: good_tab }])
-    let (v_good, s_good) = verify_program(c_good.program)
+    let (_, s_good) = verify_program(c_good.program)
     assert !s_good.contains_code(stebe.core.DiagnosticCode.DeadlockState)
-    for v in move v_good { v.release() }
 
     let bad_tab = std.text.join([
         "module BadTab;",
@@ -694,9 +681,8 @@ test "ordinary tab screenflow with store actions and offline Dismiss passes ATL 
         "",
     ], "\n")
     let c_bad = stebe.core.compile_program([stebe.core.SourceFileInput { path: "BadTab.stebe", source: bad_tab }])
-    let (v_bad, s_bad) = verify_program(c_bad.program)
+    let (_, s_bad) = verify_program(c_bad.program)
     assert s_bad.contains_code(stebe.core.DiagnosticCode.DeadlockState)
-    for v in move v_bad { v.release() }
 }
 
 test "pushed read-only screenflow uses native iOS back button unless back button is hidden" {
@@ -721,15 +707,13 @@ test "pushed read-only screenflow uses native iOS back button unless back button
         "",
     ], "\n")
     let c_ok = stebe.core.compile_program([stebe.core.SourceFileInput { path: "PushedReadOnly.stebe", source: base.clone() }])
-    let (v_ok, s_ok) = verify_program(c_ok.program)
+    let (_, s_ok) = verify_program(c_ok.program)
     assert !s_ok.contains_code(stebe.core.DiagnosticCode.DeadlockState)
-    for v in move v_ok { v.release() }
 
     let hidden = base.replace("Text(C.detail)", "Text(C.detail).navigationBarBackButtonHidden(true)")
     let c_hid = stebe.core.compile_program([stebe.core.SourceFileInput { path: "PushedReadOnly.stebe", source: hidden }])
-    let (v_hid, s_hid) = verify_program(c_hid.program)
+    let (_, s_hid) = verify_program(c_hid.program)
     assert s_hid.contains_code(stebe.core.DiagnosticCode.DeadlockState)
-    for v in move v_hid { v.release() }
 
     // Hiding the back button inside a reusable child view must also be caught
     let child_hidden = std.text.join([
@@ -756,9 +740,8 @@ test "pushed read-only screenflow uses native iOS back button unless back button
         "",
     ], "\n")
     let c_ch = stebe.core.compile_program([stebe.core.SourceFileInput { path: "ChildBackHidden.stebe", source: child_hidden }])
-    let (v_ch, s_ch) = verify_program(c_ch.program)
+    let (_, s_ch) = verify_program(c_ch.program)
     assert s_ch.contains_code(stebe.core.DiagnosticCode.DeadlockState)
-    for v in move v_ch { v.release() }
 
     // Inter-flow push cycle via Call -> Ok -> push must also be caught
     let call_cycle = std.text.join([
@@ -777,7 +760,6 @@ test "pushed read-only screenflow uses native iOS back button unless back button
         "",
     ], "\n")
     let c_cc = stebe.core.compile_program([stebe.core.SourceFileInput { path: "CallPushCycle.stebe", source: call_cycle }])
-    let (v_cc, s_cc) = verify_program(c_cc.program)
+    let (_, s_cc) = verify_program(c_cc.program)
     assert s_cc.contains_code(stebe.core.DiagnosticCode.NavigationCycle)
-    for v in move v_cc { v.release() }
 }

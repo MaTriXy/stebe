@@ -26,6 +26,18 @@ fn sample_proto_schema_source() -> str {
     ], "\n")
 }
 
+test "an empty textproto still creates the catalogue for the first item" {
+    let (_, fixtures, diagnostics) = parse_and_validate_proto_contracts([ProtoContractInput {
+        proto_path: "catalog.proto",
+        proto_source: "syntax = \"proto3\"; message Catalog { repeated string tasks = 1; }",
+        sample_path: "empty.textproto", sample_source: "", message_name: "Catalog", sample_name: "empty",
+    }])
+    assert !diagnostics.has_errors()
+    assert fixtures.len() == 1
+    assert fixtures[0].sample_name == "empty"
+    assert fixtures[0].fields.is_empty()
+}
+
 fn sample_proto_fixture_source() -> str {
     std.text.join([
         "# Valid fixture for field.v1.TaskCatalog",

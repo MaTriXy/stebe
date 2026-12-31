@@ -1,0 +1,153 @@
+/// Conditional availability checking for `offers` guarantees over the shared resolved controls.
+namespace stebe.verify
+
+fn offer_access_satisfies(access: stebe.core.AvailabilityAccess, mode: stebe.core.AccessMode) -> bool {
+    match mode {
+        stebe.core.AccessMode.Direct => {
+            match access {
+                stebe.core.AvailabilityAccess.Direct => true,
+                _ => false,
+            }
+        },
+        stebe.core.AccessMode.Menu => {
+            match access {
+                stebe.core.AvailabilityAccess.Direct => true,
+                stebe.core.AvailabilityAccess.Menu => true,
+                _ => false,
+            }
+        },
+        stebe.core.AccessMode.Swipe => {
+            match access {
+                stebe.core.AvailabilityAccess.Direct => true,
+                stebe.core.AvailabilityAccess.Swipe => true,
+                _ => false,
+            }
+        },
+        stebe.core.AccessMode.Shortcut => {
+            match access {
+                stebe.core.AvailabilityAccess.Hidden => false,
+                _ => true,
+            }
+        },
+    }
+}
+
+fn offer_subject_matches(subject: str, control: stebe.core.ResolvedControl) -> bool {
+    subject == control.event || subject == "${control.view_name}.${control.event}"
+}
+
+fn offer_event_has_active_handler(state: stebe.core.FlowStateDecl, event_name: str) -> bool {
+    let active = for tr in state.transitions {
+        if tr.trigger_event == event_name {
+            if tr.effect is stebe.core.TransitionEffect.Stay {
+                break false
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    active
+}
+
+fn offer_mode_msg(mode: stebe.core.AccessMode) -> str {
+    match mode {
+        stebe.core.AccessMode.Direct => "direct (not hidden in `.contextMenu`/`.swipeActions`)",
+        stebe.core.AccessMode.Menu => "menu",
+        stebe.core.AccessMode.Swipe => "swipe",
+        stebe.core.AccessMode.Shortcut => "shortcut",
+    }
+}
+
+pub fn check_offers_clause(
+    g_name: str,
+    clause: stebe.core.GuaranteeClause,
+    sf: stebe.core.ScreenflowDecl,
+    program: stebe.core.Program,
+    views: Map<str, stebe.core.ViewDecl>,
+    mut sink: stebe.core.DiagnosticSink,
+) {
+    let failed = false
+    let failure_state = ""
+    let failure_reason = ""
+
+    for st in sf.states {
+        if clause.scope_state is .Some(sn) && st.name != sn {
+            continue
+        }
+        if failed { continue }
+
+        let state_failed = false
+        let reason = ""
+
+        if st.rendered_view is .Some(rv) {
+            if views.lookup(rv) is .Some(vdecl) {
+                let controls = vdecl.resolved_controls
+                let domains = stebe.core.availability_domains_from_controls(controls)
+                let candidates: Vec<stebe.core.AvailabilityCondition> = []
+                let saw_subject = false
+                let saw_access = false
+                let saw_handler = false
+                let any_path_possible = false
+                let any_enabled_possible = false
+
+                for c in controls {
+                    if c.is_parameter || !offer_subject_matches(clause.subject, c) { continue }
+                    saw_subject = true
+                    if !offer_access_satisfies(c.access, clause.access_mode) { continue }
+                    saw_access = true
+                    let path_possible = !stebe.core.availability_condition_unsatisfiable(c.path, domains)
+                    let enabled_possible = !stebe.core.availability_condition_unsatisfiable(c.enabled, domains)
+                    if path_possible { any_path_possible = true }
+                    if enabled_possible { any_enabled_possible = true }
+                    if !offer_event_has_active_handler(st, c.event) { continue }
+                    saw_handler = true
+                    candidates.push(stebe.core.availability_and([c.path.clone(), c.enabled.clone()]))
+                }
+
+                let formula = stebe.core.availability_or(candidates)
+                if stebe.core.availability_counterexample(formula, domains) is .Some(witness) {
+                    state_failed = true
+                    if !saw_subject {
+                        reason = "no rendered control satisfies it."
+                    } else if !saw_access {
+                        reason = "only indirect or hidden controls satisfy it, not ${offer_mode_msg(clause.access_mode)}.".clone()
+                    } else if !saw_handler {
+                        reason = "no active non-noop transition handles the offered event."
+                    } else if stebe.core.availability_condition_unsatisfiable(formula, domains) {
+                        if !any_path_possible {
+                            reason = "the offered control is behind an impossible or vacuous condition."
+                        } else if !any_enabled_possible {
+                            reason = "the offered control is disabled or hidden in every context."
+                        } else {
+                            reason = "the offered control has no satisfiable context."
+                        }
+                    } else {
+                        reason = "coverage could not be established when ${witness}."
+                    }
+                }
+            } else {
+                state_failed = true
+                reason = "rendered view `${rv}` could not be resolved.".clone()
+            }
+        } else {
+            state_failed = true
+            reason = "state has no rendered view."
+        }
+
+        if state_failed {
+            failed = true
+            failure_state = st.name.clone()
+            failure_reason = reason
+        }
+    }
+
+    if failed {
+        let mode_text = offer_mode_msg(clause.access_mode)
+        sink.push(
+            stebe.core.DiagnosticCode.GuaranteeViolated,
+            program.spans.get(clause.span),
+            "Guarantee `${g_name}` requires ${mode_text} control `${clause.subject}` in `${clause.scope_flow}` (state `${failure_state}`), but ${failure_reason}",
+        )
+    }
+}

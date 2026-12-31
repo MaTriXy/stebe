@@ -1,0 +1,209 @@
+/// Focused operand-origin and keyed-row identity tests.
+namespace stebe.core
+
+priv fn identity_compile(src: str) -> CompileOutput {
+    compile_program([SourceFileInput { path: "IdentityCheck.stebe", source: src.clone() }])
+}
+
+priv fn identity_has_message(sink: DiagnosticSink, needle: str) -> bool {
+    for d in sink.items {
+        if d.message.contains(needle) { return true }
+    }
+    false
+}
+
+test "generic keyed rows accept row-key payloads and aliases, reject wrong same-type operands" {
+    let valid = std.text.join([
+        "module PlanPick;",
+        "export copydeck PlanCopy { pick = \"Pick\"; }",
+        "export struct PlanPickView: View {",
+        "    let plans: [Plan]",
+        "    emits {",
+        "        Choose(Id<Plan>) from plans;",
+        "    }",
+        "    var body: some View {",
+        "        List {",
+        "            ForEach(plans, id: \\.id) { plan in",
+        "                Button(PlanCopy.pick, emit: Choose(plan.id))",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "export struct MemberPickView: View {",
+        "    let members: [Member]",
+        "    emits {",
+        "        Pick(Id<Member>) from members;",
+        "    }",
+        "    var body: some View {",
+        "        ForEach(members, id: \\.memberId) { member in",
+        "            Button(PlanCopy.pick, emit: Pick(member.memberId))",
+        "        }",
+        "    }",
+        "}",
+        "export struct AliasPickView: View {",
+        "    let plans: [Plan]",
+        "    emits { Choose(Id<Plan>) from plans; }",
+        "    var body: some View {",
+        "        ForEach(plans, id: \\.id) { plan in",
+        "            let chosenId = plan.id;",
+        "            Button(PlanCopy.pick, emit: Choose(chosenId))",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out_valid = identity_compile(valid)
+    assert !out_valid.diagnostics.has_errors()
+
+    let wrong_param = valid.replace(
+        "let plans: [Plan]\n    emits {\n        Choose(Id<Plan>) from plans;",
+        "let plans: [Plan]\n    let selectedPlanId: Id<Plan>\n    emits {\n        Choose(Id<Plan>) from plans;",
+    ).replace(
+        "Button(PlanCopy.pick, emit: Choose(plan.id))",
+        "Button(PlanCopy.pick, emit: Choose(selectedPlanId))",
+    )
+    let out_param = identity_compile(wrong_param)
+    assert out_param.diagnostics.contains_code(DiagnosticCode.NominalIdMismatch)
+    assert identity_has_message(out_param.diagnostics, "not the selected row key")
+
+    let wrong_field = valid.replace(
+        "Button(PlanCopy.pick, emit: Choose(plan.id))",
+        "Button(PlanCopy.pick, emit: Choose(plan.otherId))",
+    )
+    let out_field = identity_compile(wrong_field)
+    assert out_field.diagnostics.contains_code(DiagnosticCode.NominalIdMismatch)
+
+    let wrong_collection = valid.replace(
+        "let plans: [Plan]\n    emits {\n        Choose(Id<Plan>) from plans;",
+        "let plans: [Plan]\n    let otherPlans: [Plan]\n    emits {\n        Choose(Id<Plan>) from plans;",
+    ).replace(
+        "ForEach(plans, id: \\.id) { plan in\n                Button(PlanCopy.pick, emit: Choose(plan.id))",
+        "ForEach(otherPlans, id: \\.id) { plan in\n                Button(PlanCopy.pick, emit: Choose(plan.id))",
+    )
+    let out_collection = identity_compile(wrong_collection)
+    assert out_collection.diagnostics.contains_code(DiagnosticCode.NominalIdMismatch)
+
+    let outside_row = valid.replace(
+        "    var body: some View {\n        List {\n            ForEach(plans, id: \\.id) { plan in\n                Button(PlanCopy.pick, emit: Choose(plan.id))\n            }\n        }\n    }",
+        "    var body: some View {\n        List {\n            Button(PlanCopy.pick, emit: Choose(plans[0].id))\n        }\n    }",
+    )
+    let out_outside = identity_compile(outside_row)
+    assert out_outside.diagnostics.contains_code(DiagnosticCode.NominalIdMismatch)
+}
+
+test "reusable child Action payloads preserve selected row origin through parameters and collections" {
+    let direct_child = std.text.join([
+        "module PlanRows;",
+        "export copydeck PlanCopy { pick = \"Pick\"; }",
+        "export struct PlanRowView: View {",
+        "    let plan: Plan",
+        "    let onPick: Action<Id<Plan>>",
+        "    var body: some View {",
+        "        Button(PlanCopy.pick, action: onPick(plan.id))",
+        "    }",
+        "}",
+        "export struct PlanBoardView: View {",
+        "    let plans: [Plan]",
+        "    emits { Choose(Id<Plan>) from plans; }",
+        "    var body: some View {",
+        "        List {",
+        "            ForEach(plans, id: \\.id) { plan in",
+        "                PlanRowView(plan: plan, onPick: emit Choose)",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+        "export struct PlanRowsView: View {",
+        "    let plans: [Plan]",
+        "    let onPick: Action<Id<Plan>>",
+        "    var body: some View {",
+        "        ForEach(plans, id: \\.id) { plan in",
+        "            Button(PlanCopy.pick, action: onPick(plan.id))",
+        "        }",
+        "    }",
+        "}",
+        "export struct PlanListView: View {",
+        "    let plans: [Plan]",
+        "    emits { Choose(Id<Plan>) from plans; }",
+        "    var body: some View {",
+        "        PlanRowsView(plans: plans, onPick: emit Choose)",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out_ok = identity_compile(direct_child)
+    assert !out_ok.diagnostics.has_errors()
+
+    let bad_child_projection = direct_child.replace("onPick(plan.id)", "onPick(plan.otherId)")
+    let out_proj = identity_compile(bad_child_projection)
+    assert out_proj.diagnostics.contains_code(DiagnosticCode.NominalIdMismatch)
+
+    let bad_collection_child = direct_child.replace(
+        "struct PlanListView: View {\n    let plans: [Plan]\n    emits { Choose(Id<Plan>) from plans; }",
+        "struct PlanListView: View {\n    let plans: [Plan]\n    let otherPlans: [Plan]\n    emits { Choose(Id<Plan>) from plans; }",
+    ).replace(
+        "PlanRowsView(plans: plans, onPick: emit Choose)",
+        "PlanRowsView(plans: otherPlans, onPick: emit Choose)",
+    )
+    let out_child_coll = identity_compile(bad_collection_child)
+    assert out_child_coll.diagnostics.contains_code(DiagnosticCode.NominalIdMismatch)
+    assert identity_has_message(out_child_coll.diagnostics, "declared `from plans`")
+}
+
+test "flow handlers preserve selected row payload origin into same-type call targets" {
+    let base = std.text.join([
+        "module PlanFlow;",
+        "export copydeck PlanCopy { pick = \"Pick\"; detail = \"Detail\"; }",
+        "export datastore PlanStore {",
+        "    query plans: [Plan];",
+        "    command choose(planId: Id<Plan>, label: String) fails { offline };",
+        "}",
+        "export struct PlanPickView: View {",
+        "    let plans: [Plan]",
+        "    emits { Choose(Id<Plan>) from plans; }",
+        "    var body: some View {",
+        "        ForEach(plans, id: \\.id) { plan in",
+        "            Button(PlanCopy.pick, emit: Choose(plan.id))",
+        "        }",
+        "    }",
+        "}",
+        "export struct PlanDetailView: View {",
+        "    let planId: Id<Plan>",
+        "    var body: some View { Text(PlanCopy.detail) }",
+        "}",
+        "export screenflow PlanDetailFlow(planId: Id<Plan>, note: String) {",
+        "    initial state viewing;",
+        "    at viewing { show PlanDetailView(planId: planId) {} }",
+        "}",
+        "export screenflow PlanRootFlow(flowPlanId: Id<Plan>) needs { PlanStore } {",
+        "    initial state listing;",
+        "    at listing {",
+        "        show PlanPickView(plans: PlanStore.plans) {",
+        "            Choose(planId) -> push PlanDetailFlow(planId: planId, note: PlanCopy.detail);",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ], "\n")
+    let out_ok = identity_compile(base)
+    assert !out_ok.diagnostics.has_errors()
+
+    // Same-type target slot gets a different flow parameter; payload still appears in another arg
+    // so the generic dropped-payload check alone would not identify this substitution.
+    let bad = base.replace(
+        "Choose(planId) -> push PlanDetailFlow(planId: planId, note: PlanCopy.detail);",
+        "Choose(planId) -> push PlanDetailFlow(planId: flowPlanId, note: planId);",
+    )
+    let out_bad = identity_compile(bad)
+    assert out_bad.diagnostics.contains_code(DiagnosticCode.NominalIdMismatch)
+    assert identity_has_message(out_bad.diagnostics, "requires the selected row item at payload position 1")
+
+    let bad_store = base.replace(
+        "Choose(planId) -> push PlanDetailFlow(planId: planId, note: PlanCopy.detail);",
+        "Choose(planId) -> call PlanStore.choose(planId: flowPlanId, label: planId);",
+    )
+    // Direct user-event call is separately rejected; still ensure the operand-origin diagnostic is emitted.
+    let out_store = identity_compile(bad_store)
+    assert out_store.diagnostics.contains_code(DiagnosticCode.NominalIdMismatch)
+    assert identity_has_message(out_store.diagnostics, "PlanStore.choose")
+}

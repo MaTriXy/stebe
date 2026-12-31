@@ -1,5 +1,5 @@
 /// Pure Blood workspace task runner replacing all shell scripts (`verify`, `package`, `demo`).
-/// Run via `blood run stebe.tasks.main -- verify | package [dest] | demo <outDir>`.
+/// Run via `blood run stebe.tasks.main -- verify | portable | native <simulator-udid> | package [dest] | demo <outDir>`.
 namespace stebe.tasks
 
 fn workspace_toolchain() -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -57,6 +57,28 @@ fn run_step(prog: str, args: [str]) -> bool needs { std.sys.Process, std.sys.Std
         std.sys.Stdio.eprintln("error: command failed (${prog})")
         false
     }
+}
+
+fn run_step_timed(prog: str, args: [str], label: str) -> (bool, u64) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if !out.stdout.is_empty() {
+        std.sys.Stdio.write_out(out.stdout)?
+    }
+    if !out.stderr.is_empty() {
+        std.sys.Stdio.eprintln(out.stderr)
+    }
+    let ok = out.status is .Code { code: 0u8 }
+    if ok {
+        std.sys.Stdio.write_out("timing: ${label}: ${out.elapsed_ms} ms\n")?
+    } else {
+        std.sys.Stdio.eprintln("error: command failed (${prog})")
+        std.sys.Stdio.write_out("timing: ${label}: ${out.elapsed_ms} ms (failed)\n")?
+    }
+    (ok, out.elapsed_ms)
 }
 
 fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -120,140 +142,12 @@ fn run_swift_e2e(app_out_dir: str, test_file: str, out_bin: str) -> bool needs {
     out.status is .Code { code: 0u8 }
 }
 
-fn copy_flat_dir(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(dst)?
-    let entries = std.sys.Fs.list(src)?
-    for e in entries {
-        if e.name.ends_with(".stebe") || e.name.ends_with(".swift") || e.name.ends_with(".proto") || e.name.ends_with(".textproto") {
-            let sp = std.path.join(src, e.name)
-            let dp = std.path.join(dst, e.name)
-            std.sys.Fs.write(dp, std.sys.Fs.read(sp)?)?
-        }
-    }
-}
-
-fn verify_incremental_soundness(
-    stebe_bin: str,
-    inc_src: str,
-    inc_out: str,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    copy_flat_dir("examples/syncups", inc_src)?
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app"])? { return false }
-
-    // 1. Alert captures must be distinct (catches silent missing-alert regressions).
-    let renders_dir = std.path.join(inc_out, "renders")
-    let a1 = std.sys.Fs.read(std.path.join(renders_dir, "SyncUpsDeleteAlertFlow.confirming__preview__iphone-17-pro__light__default__preview.reference.png"))?
-    let a2 = std.sys.Fs.read(std.path.join(renders_dir, "SyncUpsDeleteMeetingAlertFlow.confirming__preview__iphone-17-pro__light__default__preview.reference.png"))?
-    if a1.is_empty() || a2.is_empty() || a1 == a2 {
-        std.sys.Stdio.eprintln("error: alert captures are empty or identical (missing alert regression)")
-        return false
-    }
-
-    // 2. Edit copy -> --no-render -> build must still re-render the dirty screen (catches stale snapshot after --no-render).
-    let load_png = std.path.join(renders_dir, "SyncUpsRootFlow.loading__preview__iphone-17-pro__light__default__preview.reference.png")
-    let before_load = std.sys.Fs.read(load_png)?
-    let design_path = std.path.join(inc_src, "SyncUpsDesign.stebe")
-    let orig_design = std.sys.Fs.read_text(design_path)?
-    let edited_design = orig_design.replace("loadingLabel = \"Loading sync-ups\";", "loadingLabel = \"Fetching standups\";")
-    std.sys.write_text(design_path, edited_design)?
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app", "--no-render"])? { return false }
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone(), "--no-app"])? { return false }
-    let after_load = std.sys.Fs.read(load_png)?
-    if before_load == after_load {
-        std.sys.Stdio.eprintln("error: incremental build skipped rendering after --no-render copy edit")
-        return false
-    }
-
-    // 3. Real swiftc failure + revert on FULL `.app` build must NEVER corrupt the signed `.app` bundle or leave stale broken resources!
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
-    let app_bundle = std.path.join(inc_out, "SyncUpsApplication.app")
-    let store_path = std.path.join(inc_src, "SyncUpsStore.swift")
-    let orig_store = std.sys.Fs.read_text(store_path)?
-    let broken_design = edited_design.replace("loadingLabel = \"Fetching standups\";", "loadingLabel = \"BROKEN_MARKER\";")
-    std.sys.write_text(design_path, broken_design)?
-    std.sys.write_text(store_path, "${orig_store}\nlet brokenSwiftCompileError: Int = \"not_an_int\"\n")?
-    let bad_cmd = std.sys.command(stebe_bin)
-    for a in ["build", inc_src.clone(), "--out", inc_out.clone()] {
-        std.sys.arg(mut bad_cmd, a)
-    }
-    let bad_res = std.sys.Process.run_status(bad_cmd)?
-    if bad_res.status is .Code { code: 0 } {
-        std.sys.Stdio.eprintln("error: expected swiftc failure on broken store file")
-        return false
-    }
-    std.sys.write_text(design_path, edited_design)?
-    std.sys.write_text(store_path, orig_store)?
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
-    let cat_text = std.sys.Fs.read_text(std.path.join(inc_out, "copy_catalog.json"))?
-    let app_cat_text = std.sys.Fs.read_text(std.path.join(app_bundle, "copy_catalog.json"))?
-    if cat_text.contains("BROKEN_MARKER") || app_cat_text.contains("BROKEN_MARKER") {
-        std.sys.Stdio.eprintln("error: build after fail+revert left stale broken copy_catalog.json inside output or .app bundle")
-        return false
-    }
-    if !run_step("/usr/bin/codesign", ["--verify", "--strict", app_bundle.clone()])? {
-        std.sys.Stdio.eprintln("error: codesign --verify --strict failed on .app bundle after fail+revert")
-        return false
-    }
-
-    // 4. Palette value edit must update BOTH rendered PNG and signed .app/design_tokens.json via data-only repackage!
-    let app_tokens_path = std.path.join(app_bundle, "design_tokens.json")
-    let before_app_tokens = std.sys.Fs.read_text(app_tokens_path)?
-    let ready_png = std.path.join(renders_dir, "SyncUpsRootFlow.ready__preview__iphone-17-pro__light__default__preview.reference.png")
-    let before_ready_png = std.sys.Fs.read(ready_png)?
-    let palette_edited = edited_design.replace("case poppy fill #C83226 #FF8A7A", "case poppy fill #B82A1F #FF8A7A")
-    std.sys.write_text(design_path, palette_edited)?
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
-    let after_app_tokens = std.sys.Fs.read_text(app_tokens_path)?
-    let after_ready_png = std.sys.Fs.read(ready_png)?
-    if before_app_tokens == after_app_tokens || !after_app_tokens.contains("B82A1F") {
-        std.sys.Stdio.eprintln("error: palette value edit failed to update SyncUpsApplication.app/design_tokens.json")
-        return false
-    }
-    if before_ready_png == after_ready_png {
-        std.sys.Stdio.eprintln("error: palette value edit failed to re-render SyncUpsRootFlow.ready")
-        return false
-    }
-    if !run_step("/usr/bin/codesign", ["--verify", "--strict", app_bundle.clone()])? {
-        std.sys.Stdio.eprintln("error: codesign --verify --strict failed after data-only .app repackage")
-        return false
-    }
-
-    // 5. Malformed layout_audit.json must NEVER be accepted as up-to-date; build must re-audit and restore valid JSON!
-    let audit_path = std.path.join(inc_out, "layout_audit.json")
-    std.sys.write_text(audit_path, "{\"broken\":true}\n")?
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
-    let restored_audit = std.sys.Fs.read_text(audit_path)?
-    if !restored_audit.contains("\"total_screens\"") {
-        std.sys.Stdio.eprintln("error: build accepted malformed layout_audit.json as up-to-date instead of re-auditing")
-        return false
-    }
-
-    // 6. Corrupt, partial (light-only), or missing-required-field (`state_id` stripped) render_manifest.json must NEVER pass or truncate!
-    let manifest_path = std.path.join(renders_dir, "render_manifest.json")
-    std.sys.write_text(manifest_path, "[{\"screen_site_id\":\"SyncUpsRootFlow.ready\",\"appearance\":\"light\",\"scenario_id\":\"preview\",\"reference_png_path\":\"SyncUpsRootFlow.ready__preview__iphone-17-pro__light__default__preview.reference.png\"}]\n")?
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
-    let restored_manifest = std.sys.Fs.read_text(manifest_path)?
-    if !restored_manifest.contains("\"dark\"") || !restored_manifest.contains("failingPersistence") || !restored_manifest.contains("SyncUpsDeleteAlertFlow.confirming") {
-        std.sys.Stdio.eprintln("error: build accepted partial render_manifest.json instead of recapturing all (site, appearance, scenario) tuples")
-        return false
-    }
-    let stripped_state_id = restored_manifest.replace("\"state_id\"", "\"removed_state_id\"")
-    std.sys.write_text(manifest_path, stripped_state_id)?
-    if !run_step(stebe_bin, ["build", inc_src.clone(), "--out", inc_out.clone()])? { return false }
-    let restored_after_strip = std.sys.Fs.read_text(manifest_path)?
-    if !restored_after_strip.contains("\"state_id\"") || !restored_after_strip.contains("SyncUpsDeleteAlertFlow.confirming") {
-        std.sys.Stdio.eprintln("error: build accepted render_manifest.json with missing required state_id field")
-        return false
-    }
-    std.sys.Stdio.write_out("PASS: incremental build soundness (alerts, --no-render, fail+revert codesign, palette data-only .app repackage, malformed audit & corrupt manifest rejection) verified\n")?
-    true
-}
-
-fn run_verify() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+fn run_verify(portable: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let blood = blood_bin()?
     if !run_step(blood, ["check", "--all-errors"])? { return 1u8 }
     if !run_step(blood, ["lint"])? { return 1u8 }
-    if !run_step(blood, ["test"])? { return 1u8 }
+    let tests: Vec<str> = if portable { ["test", "--skip-tag", "xcode"] } else { ["test"] }
+    if !run_step(blood, tests)? { return 1u8 }
     if !run_step(blood, ["run", "stebe.repo_check.main"])? { return 1u8 }
 
     let tmp = std.r#test.TempDir.new()?
@@ -272,16 +166,23 @@ fn run_verify() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
     ]
     for ex in examples {
         if !run_step(stebe_bin, ["fmt", "--check", ex.clone()])? { return 1u8 }
-        if !run_step(stebe_bin, ["check", ex.clone()])? { return 1u8 }
+        let args: Vec<str> = ["check", ex.clone()]
+        if portable { args.push("--no-swift") }
+        if !run_step(stebe_bin, args)? { return 1u8 }
+    }
+    if portable {
+        std.sys.Stdio.write_out("ok: portable compiler checks passed. Swift compilation and native rendering require the Apple verification run.\n")?
+        return 0u8
     }
 
     let out_field = std.r#test.TempDir.join(tmp, "out_field_tasks")?
     let out_flighty = std.r#test.TempDir.join(tmp, "out_flighty")?
-    if !run_step(stebe_bin, ["build", "examples/field_tasks", "--out", out_field, "--typecheck"])? { return 1u8 }
-    if !run_step(stebe_bin, ["build", "examples/flighty", "--out", out_flighty, "--typecheck"])? { return 1u8 }
-
     let app_syncups = std.r#test.TempDir.join(tmp, "app_syncups")?
-    if !run_step(stebe_bin, ["build", "examples/syncups", "--out", app_syncups.clone()])? { return 1u8 }
+    let app_reminders = std.r#test.TempDir.join(tmp, "app_reminders")?
+
+    if !verify_reference_app_build(stebe_bin, ReferenceApp { dir: "examples/field_tasks", name: "FieldTasksApplication" }, out_field)? { return 1u8 }
+    if !verify_reference_app_build(stebe_bin, ReferenceApp { dir: "examples/flighty", name: "FlightyApplication" }, out_flighty)? { return 1u8 }
+    if !verify_reference_app_build(stebe_bin, ReferenceApp { dir: "examples/syncups", name: "SyncUpsApplication" }, app_syncups)? { return 1u8 }
     let plist_path = std.path.join(std.path.join(app_syncups, "SyncUpsApplication.app"), "Info.plist")
     let plist = std.sys.Fs.read_text(plist_path)?
     if !plist.contains("NSSpeechRecognitionUsageDescription") || !plist.contains("NSMicrophoneUsageDescription") {
@@ -289,8 +190,7 @@ fn run_verify() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
         return 1u8
     }
 
-    let app_reminders = std.r#test.TempDir.join(tmp, "app_reminders")?
-    if !run_step(stebe_bin, ["build", "examples/apple_reminders", "--out", app_reminders.clone()])? { return 1u8 }
+    if !verify_reference_app_build(stebe_bin, ReferenceApp { dir: "examples/apple_reminders", name: "RemindersApplication" }, app_reminders)? { return 1u8 }
     let rem_bin = std.path.join(std.path.join(app_reminders, "RemindersApplication.app"), "RemindersApplication")
     if !std.sys.Fs.exists(rem_bin)? {
         std.sys.Stdio.eprintln("error: RemindersApplication binary missing")
@@ -312,7 +212,7 @@ fn run_verify() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
         return 1u8
     }
 
-    std.sys.Stdio.write_out("ok: all Stebe Blood tests, repo-check, full .app + storyboard builds, Swift 6 E2E, and incremental soundness checks passed\n")?
+    std.sys.Stdio.write_out("ok: all Stebe Blood tests, repo-check, normal .app + storyboard builds for all four reference apps, Swift 6 E2E, clean-vs-incremental equivalence, timing, and incremental soundness checks passed\n")?
     0u8
 }
 
@@ -390,8 +290,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let verb = if args.is_empty() { "verify" } else { args[0] }
-        if verb == "verify" {
-            return run_verify()?
+        if verb == "verify" || verb == "portable" {
+            return run_verify(verb == "portable")?
+        }
+        if verb == "native" && args.len() == 2u64 {
+            return run_native(args[1])?
         }
         if verb == "package" {
             let dest = if args.len() > 1u64 { args[1] } else { "dist/stebe" }
@@ -404,7 +307,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             }
             return run_demo(args[1])?
         }
-        std.sys.Stdio.eprintln("usage: blood run stebe.tasks.main -- verify | package [dest] | demo <outDir>")
+        std.sys.Stdio.eprintln("usage: blood run stebe.tasks.main -- verify | portable | native <simulator-udid> | package [dest] | demo <outDir>")
         2u8
     }
 }
