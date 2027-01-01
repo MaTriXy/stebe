@@ -1897,7 +1897,7 @@ priv fn check_view_expr_list(
     for node in nodes {
         if node is ViewExpr.LetBinding { name, value, .. } {
             check_value_holes_only(value, spans, mut sink)
-            check_value_refs(value, owner_view_name, owner_emits, owner_actions, syms, active_vars, binding_names, state_names, spans, mut sink)
+            check_value_refs(value, owner_view_name, owner_emits, owner_actions, scope, active_vars, binding_names, state_names, spans, mut sink)
             active_vars.insert(name.clone(), "")
             scope.local_values.insert(name.clone(), value.clone())
         } else {
@@ -2145,8 +2145,11 @@ priv fn check_token_category(
     mut sink: DiagnosticSink,
 ) {
     match expr {
-        .Ident { name, .. } => {
+        .Ident { name, span: alias_span } => {
             if syms.local_values.lookup(name) is .Some(value) {
+                if value is .IntLit { .. } || value is .FloatLit { .. } {
+                    sink.push(code, spans.get(alias_span), "Local `${name}` provides a literal to `${site_label}`. Use a design token.")
+                }
                 let outer = syms.clone()
                 let _ = outer.local_values.remove(name)
                 check_token_category(value, outer, expected_a, expected_b, site_label, code, spans, mut sink)
