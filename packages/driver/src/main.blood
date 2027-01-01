@@ -105,14 +105,18 @@ fn load_host_sources(dir: str) -> Vec<stebe.rules.HostSource> needs { std.sys.Fs
     files
 }
 
-fn check_directory(dir: str, sources: [stebe.core.SourceFileInput], host: [stebe.rules.HostSource]) -> stebe.rules.ProjectCheck needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn check_directory(dir: str, sources: [stebe.core.SourceFileInput], host: [stebe.rules.HostSource]) -> stebe.rules.ProjectCheck needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    check_inputs(dir, sources, host, true)?
+}
+
+fn check_inputs(dir: str, sources: [stebe.core.SourceFileInput], host: [stebe.rules.HostSource], application: bool) -> stebe.rules.ProjectCheck needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let imports = stebe.core.compile_program(sources)
     let contracts = load_proto_contracts(dir, imports.program)?
-    stebe.rules.check_project(sources, contracts, load_copy_lock_specs(dir)?, host)
+    stebe.rules.check_target(sources, contracts, load_copy_lock_specs(dir)?, host, linked_modules()?, application)
 }
 
 /// Serve newline-delimited JSON-RPC 2.0 MCP requests for `dir` on stdio.
-fn serve_mcp(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+fn serve_mcp(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
     let server = stebe.mcp.StdioServer.new()
     server.set_project_dir(dir)
     let reader = std.io.StdinLineReader.new(std.io.Options.default())
@@ -177,14 +181,14 @@ fn check_cache_dir_for(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
     std.path.join(std.path.join(tmp_root, "stebe-check-cache-v2"), key)
 }
 
-priv fn run_check(dir: str, as_json: bool, skip_swift: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn run_check(dir: str, as_json: bool, skip_swift: bool, library: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let sources = stebe.mcp.load_stebe_sources(dir)?
     if sources.is_empty() {
         std.sys.Stdio.eprintln("error: no .stebe files found in ${dir}")
         return 1u8
     }
     let host = load_host_sources(dir)?
-    let out = check_directory(dir, sources, host)?
+    let out = check_inputs(dir, sources, host, !library)?
     report_check(out, host, sources.len(), dir, as_json, skip_swift)?
 }
 
@@ -210,6 +214,7 @@ priv fn report_check(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSourc
                 staged_pairs.push((file.name.clone(), file.source.clone()))
             }
             ck.update(compute_xcode_toolchain_key())
+            ck.update(hash_file_list("sim", build_inputs("STEBE_SIMULATOR_LIBRARIES", ".a")?)?)
             let check_key = blake3_hex_prefix(mut ck, 24u64)
             let cache_root = check_cache_dir_for(dir)
             std.sys.Fs.make_dir_all(cache_root)?
@@ -224,6 +229,7 @@ priv fn report_check(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSourc
                 let swift_paths = sync_emitted_swift_dir(swift_cache_dir, staged_pairs)?
                 let cfg = stebe.swift.TypecheckConfig.ios_simulator("StebeCheck")
                 cfg.incremental_dir = tc_inc_dir
+                cfg.include_paths = simulator_includes()
                 let tc = stebe.swift.typecheck_swift_sources(swift_paths, cfg)
                 if !tc.succeeded {
                     if std.sys.Fs.exists(ok_key_path)? {
@@ -861,10 +867,10 @@ priv fn run_parallel_app_and_prewarmed_storyboard(
     (.Some(built), captured)
 }
 
-priv fn run_build(dir: str, out_dir: str, do_typecheck_only: bool, do_app: bool, do_render: bool, allow_layout_errors: bool, emit_contact_sheet: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn run_build(dir: str, out_dir: str, library: bool, do_typecheck_only: bool, do_app: bool, do_render: bool, allow_layout_errors: bool, emit_contact_sheet: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let sources = stebe.mcp.load_stebe_sources(dir)?
     let host = load_host_sources(dir)?
-    let out = check_directory(dir, sources, host)?
+    let out = check_inputs(dir, sources, host, !library)?
     build_project(out, host, dir, out_dir, do_typecheck_only, do_app, do_render, allow_layout_errors, emit_contact_sheet)?
 }
 
@@ -900,9 +906,15 @@ priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSour
 
     let dev_env = std.sys.Env.var("STEBE_STORYBOARD_DEVICE") ?? ""
     let app_env = std.sys.Env.var("STEBE_STORYBOARD_APPEARANCES") ?? ""
-    let dt_env = std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
+    let dt_env = std.sys.Env.var("STEBE_STORYBOARD_TEXT_SIZE") ?? std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
     let use_oneshot_env = std.sys.Env.var("STEBE_USE_ONESHOT") ?? "0"
     let env_h = std.hash.Blake3.derive_key("stebe.build.renderenv.v2")
+    let assets = build_inputs("STEBE_RESOURCES", "")?
+    let resource_key = hash_file_list("resources", assets)?
+    let native_key = hash_file_list("native", build_inputs("STEBE_IOS_LIBRARIES", ".a")?)?
+    env_h.update(native_key)
+    env_h.update(resource_key)
+    env_h.update(std.sys.Env.var("STEBE_EXPLORE") ?? "")
     env_h.update(dev_env)
     env_h.update("\0")
     env_h.update(app_env)
@@ -915,6 +927,8 @@ priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSour
     let cur_render_env_key = blake3_hex_prefix(mut env_h, 24u64)
 
     let code_h = std.hash.Blake3.derive_key("stebe.build.code.v4")
+    let archives = build_inputs("STEBE_SIMULATOR_LIBRARIES", ".a")?
+    code_h.update(hash_file_list("sim", archives)?)
     code_h.update(toolchain_key)
     code_h.update("\0")
     let host_h = std.hash.Blake3.derive_key("stebe.build.hostswift.v1")
@@ -934,6 +948,7 @@ priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSour
         host_swift_bodies.push((sname.clone(), body.clone()))
     }
     let data_h = std.hash.Blake3.derive_key("stebe.build.data.v1")
+    data_h.update(resource_key)
     data_h.update(emitted.copy_catalog_json)
     data_h.update("\0")
     data_h.update(emitted.design_tokens_json)
@@ -1038,6 +1053,7 @@ priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSour
 
     if do_typecheck_only {
         let tc_cfg = stebe.swift.TypecheckConfig.ios_simulator("StebeApp")
+        tc_cfg.include_paths = simulator_includes()
         tc_cfg.incremental_dir = std.path.join(swift_build_root, "tc")
         let tc = stebe.swift.typecheck_swift_sources(swift_paths, tc_cfg)
         if !tc.succeeded {
@@ -1059,9 +1075,19 @@ priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSour
         app_bundle_path,
         swift_paths,
     )
+    app_req.include_paths = simulator_includes()
+    app_req.extra_flags = archives
     app_req.incremental_dir = std.path.join(swift_build_root, "app")
     app_req.bundle_resources = [copy_cat_out.clone(), token_cat_out.clone()]
 
+    for asset in assets {
+        let name = std.path.file_name(asset) ?? ""
+        if name == app_name || name == "Info.plist" || name == "copy_catalog.json" || name == "design_tokens.json" {
+            std.sys.Stdio.eprintln("error: conflicting resource ${name}")
+            return 1u8
+        }
+        app_req.bundle_resources.push(asset.clone())
+    }
     let need_app_compile = effective_app && !app_up_to_date && !(state.app_code_key == cur_code_key && app_bin_exists)
     let need_app_repackage = effective_app && !app_up_to_date && state.app_code_key == cur_code_key && app_bin_exists
     let need_render_phase = effective_render && !emitted.storyboard_host_swift.is_empty()
@@ -1094,7 +1120,10 @@ priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSour
         let host_swift_changed = state.render_host_swift_key != cur_host_swift_key
         let render_env_changed = state.render_env_key != cur_render_env_key
         let has_prev_manifest = manifest_valid
-        skip_render_noop = !host_swift_changed
+        // The frontend digest can stay identical while the emitter changes.
+        // Never reuse a previous image for different generated code.
+        let generated_changed = state.render_key != cur_emitted_key && !dirty_plan.all_screens_dirty && dirty_plan.dirty_screen_sites.is_empty()
+        skip_render_noop = !generated_changed && !host_swift_changed
             && !render_env_changed
             && has_prev_manifest
             && !dirty_plan.all_screens_dirty
@@ -1124,6 +1153,7 @@ priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSour
         }
         let sb_plan = match prepare_storyboard_prewarm_plan(StoryboardCaptureRequest {
             swift_dir: swift_dir.clone(),
+                resource_key: resource_key.clone(), native_key: native_key.clone(),
             storyboard_host: storyboard_host.clone(),
             out_dir: out_dir.clone(),
             exporter_dir: exporter_dir.clone(),
@@ -1172,6 +1202,7 @@ priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSour
             std.sys.Stdio.write_out("ok: built ${built.app_path} (${built.elapsed_ms}ms)\n")?
         } else if !effective_app && state.typecheck_code_key != cur_code_key {
             let tc_cfg = stebe.swift.TypecheckConfig.ios_simulator(app_name)
+            tc_cfg.include_paths = simulator_includes()
             tc_cfg.incremental_dir = std.path.join(swift_build_root, "tc")
             let tc = stebe.swift.typecheck_swift_sources(swift_paths, tc_cfg)
             if !tc.succeeded {
@@ -1188,6 +1219,7 @@ priv fn build_project(out: stebe.rules.ProjectCheck, host: [stebe.rules.HostSour
         if !rendered_already && !skip_render_noop {
             let captured = run_catalyst_storyboard(StoryboardCaptureRequest {
                 swift_dir: swift_dir.clone(),
+                resource_key: resource_key.clone(), native_key: native_key.clone(),
                 storyboard_host: storyboard_host,
                 out_dir: out_dir.clone(),
                 exporter_dir: exporter_dir,
@@ -1394,15 +1426,17 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
         if verb == "check" {
             let as_json = false
             let skip_swift = false
+            let library = false
             let dir = "."
             let i: u64 = 1u64
             while i < args.len() {
                 if args[i] == "--json" { as_json = true }
+                else if args[i] == "--library" { library = true }
                 else if args[i] == "--no-swift" { skip_swift = true }
                 else { dir = args[i] }
                 i = i + 1u64
             }
-            return run_check(dir, as_json, skip_swift)?
+            return run_check(dir, as_json, skip_swift, library)?
         }
         if verb == "mcp" {
             let dir = if args.len() > 1u64 { args[1] } else { "." }
@@ -1475,7 +1509,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
             if artifacts_dir.is_empty() {
                 artifacts_dir = std.path.join(project_dir, ".stebe-build")
                 if !file_exists_bool(std.path.join(artifacts_dir, "canvas_graph.json")) {
-                    let build_rc = run_build(project_dir, artifacts_dir, false, false, true, true, false)?
+                    let build_rc = run_build(project_dir, artifacts_dir, false, false, false, true, true, false)?
                     if build_rc != 0u8 { return build_rc }
                 }
             }
@@ -1545,6 +1579,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
             let dir = "."
             let out_dir = "dist/swift"
             let do_typecheck_only = false
+            let library = false
             let do_app = true
             let do_render = true
             let allow_layout_errors = false
@@ -1554,6 +1589,9 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
                 if args[i] == "--out" && i + 1u64 < args.len() {
                     out_dir = args[i + 1u64]
                     i = i + 2u64
+                } else if args[i] == "--library" {
+                    library = true
+                    i += 1
                 } else if args[i] == "--typecheck" {
                     do_typecheck_only = true
                     i = i + 1u64
@@ -1577,7 +1615,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.io.TooLong, http
                     i = i + 1u64
                 }
             }
-            return run_build(dir, out_dir, do_typecheck_only, do_app, do_render, allow_layout_errors, emit_contact_sheet)?
+            return run_build(dir, out_dir, library, do_typecheck_only, do_app && !library, do_render && !library, allow_layout_errors, emit_contact_sheet)?
         }
         if verb == "lift" {
             let swift_dir = "."

@@ -83,6 +83,14 @@ public enum StebeExportModalHook {
     public nonisolated(unsafe) static var wrapSheet: (@MainActor (AnyView) -> AnyView)?
 }
 
+/// Only active while a fresh isolated preview is mounted for a specific action.
+@MainActor
+enum PreviewDispatch {
+    static var visible: [String: @MainActor () -> Void]?
+    static var target: (String, String)?
+    static var perform: (@MainActor () -> Void)?
+}
+
 private struct StebeControlBounds: ViewModifier {
     @Environment(\.isEnabled) private var isEnabled
     // Join the anchor to this mounted instance only. The temporary ID never
@@ -90,10 +98,17 @@ private struct StebeControlBounds: ViewModifier {
     @State private var identifier = UUID().uuidString
     let controlID: String
     let recordID: String
+    let perform: (@MainActor () -> Void)?
 
     func body(content: Content) -> some View {
         content
             .accessibilityIdentifier(identifier)
+            .onAppear {
+                if isEnabled && recordID.isEmpty { PreviewDispatch.visible?[controlID] = perform }
+                if isEnabled, let target = PreviewDispatch.target, target == (controlID, recordID) {
+                    PreviewDispatch.perform = perform
+                }
+            }
             .transformAnchorPreference(key: StebeControlBoundsKey.self, value: .bounds) { value, anchor in
                 value.append(
                     StebeControlBoundsEntry(
@@ -164,9 +179,9 @@ public extension View {
     }
 
     @ViewBuilder
-    func stebeTrackControl(_ controlID: String, recordID: @autoclosure () -> String = "") -> some View {
+    func stebeTrackControl(_ controlID: String, recordID: @autoclosure () -> String = "", perform: (@MainActor () -> Void)? = nil) -> some View {
         #if STEBE_EXPORT_HOST
-        modifier(StebeControlBounds(controlID: controlID, recordID: recordID()))
+        modifier(StebeControlBounds(controlID: controlID, recordID: recordID(), perform: perform))
         #else
         self
         #endif

@@ -370,6 +370,8 @@ fn spawn_catalyst_daemon(config: DaemonSpawnConfig) -> bool needs { std.sys.Cloc
 
 /// Typed capture request preventing transposed path arguments.
 pub struct StoryboardCaptureRequest {
+    pub resource_key: str
+    pub native_key: str
     pub swift_dir: str
     pub storyboard_host: str
     pub out_dir: str
@@ -473,7 +475,7 @@ pub fn prepare_storyboard_prewarm_plan(
     let dylib_hash = hash_file_list("storyboard-dylib-v8:${sdk_ver}:", [dylib_src.clone()])?
     let core_hash = hash_file_list("storyboard-coredylib-v8:${sdk_ver}:", exp_files)?
     let shell_hash = hash_file_list("storyboard-shell-v8:${sdk_ver}:${core_hash}:", [shell_main_swift.clone(), info_plist.clone()])?
-    let preview_hash = hash_file_list("storyboard-preview-v8:${sdk_ver}:${dylib_hash}:${core_hash}:", app_inputs)?
+    let preview_hash = hash_file_list("storyboard-preview-v8:${sdk_ver}:${dylib_hash}:${core_hash}:${req.native_key}:", app_inputs)?
 
     let dylib_path = std.path.join(dylib_cache, "DynamicTypeAndCoreText-${dylib_hash}.dylib")
     let core_dir = std.path.join(core_cache, core_hash)
@@ -581,7 +583,7 @@ pub fn prepare_storyboard_prewarm_plan(
     // 4. Content-addressed full-render cache check
     let dev_env = std.sys.Env.var("STEBE_STORYBOARD_DEVICE") ?? ""
     let app_env = std.sys.Env.var("STEBE_STORYBOARD_APPEARANCES") ?? ""
-    let dt_env = std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
+    let dt_env = std.sys.Env.var("STEBE_STORYBOARD_TEXT_SIZE") ?? std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
     let no_cache = (std.sys.Env.var("STEBE_NO_RENDER_CACHE") ?? "0") == "1"
     let use_oneshot = (std.sys.Env.var("STEBE_USE_ONESHOT") ?? "0") == "1"
 
@@ -604,6 +606,8 @@ pub fn prepare_storyboard_prewarm_plan(
 
     let rh = std.hash.Blake3.derive_key("stebe.storyboard.renders.v7")
     rh.update("${preview_hash}:${copy_cat_hash}:${token_cat_hash}:${dev_env}:${app_env}:${dt_env}")
+    rh.update(req.resource_key)
+    rh.update(std.sys.Env.var("STEBE_EXPLORE") ?? "")
     let render_key = blake3_hex_prefix(mut rh, 24u64)
     let cached_renders = std.path.join(render_cache, render_key)
     let complete_marker = std.path.join(cached_renders, ".complete")
@@ -668,6 +672,7 @@ pub fn prepare_storyboard_prewarm_plan(
             std.sys.arg(mut ps, "-output-file-map")
             std.sys.arg(mut ps, ofm_path)
         }
+        link_storyboard(mut ps)?
         for ai in app_inputs { std.sys.arg(mut ps, ai) }
         std.sys.arg(mut ps, "-o")
         std.sys.arg(mut ps, raw_preview_dylib)
@@ -882,7 +887,7 @@ pub fn run_catalyst_storyboard_oneshot(
 
     let dylib_hash = hash_file_list("storyboard-dylib-v7:${sdk_ver}:", [dylib_src.clone()])?
     let core_hash = hash_file_list("storyboard-core-v8:${sdk_ver}:", exp_files)?
-    let host_hash = hash_file_list("storyboard-host-v8:${sdk_ver}:${dylib_hash}:${core_hash}:", host_hash_inputs)?
+    let host_hash = hash_file_list("storyboard-host-v8:${sdk_ver}:${dylib_hash}:${core_hash}:${req.native_key}:", host_hash_inputs)?
 
     let dylib_path = std.path.join(dylib_cache, "DynamicTypeAndCoreText-${dylib_hash}.dylib")
     let core_dir = std.path.join(core_cache, core_hash)
@@ -972,6 +977,7 @@ pub fn run_catalyst_storyboard_oneshot(
             std.sys.arg(mut hs, "-output-file-map")
             std.sys.arg(mut hs, ofm_path)
         }
+        link_storyboard(mut hs)?
         for ai in app_inputs { std.sys.arg(mut hs, ai) }
         std.sys.arg(mut hs, core_obj)
         std.sys.arg(mut hs, "-o")
@@ -992,7 +998,7 @@ pub fn run_catalyst_storyboard_oneshot(
     // 4. Content-addressed full-render cache (incorporates BOTH copy_catalog.json and design_tokens.json!)
     let dev_env = std.sys.Env.var("STEBE_STORYBOARD_DEVICE") ?? ""
     let app_env = std.sys.Env.var("STEBE_STORYBOARD_APPEARANCES") ?? ""
-    let dt_env = std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
+    let dt_env = std.sys.Env.var("STEBE_STORYBOARD_TEXT_SIZE") ?? std.sys.Env.var("STEBE_DYNAMIC_TYPE") ?? ""
     let no_cache = (std.sys.Env.var("STEBE_NO_RENDER_CACHE") ?? "0") == "1"
     let copy_cat_path = std.path.join(req.out_dir, "copy_catalog.json")
     let has_copy_cat = std.sys.Fs.exists(copy_cat_path)?
@@ -1017,6 +1023,8 @@ pub fn run_catalyst_storyboard_oneshot(
 
     let rh = std.hash.Blake3.derive_key("stebe.storyboard.renders.v6")
     rh.update("${host_hash}:${copy_cat_hash}:${token_cat_hash}:${dev_env}:${app_env}:${dt_env}")
+    rh.update(req.resource_key)
+    rh.update(std.sys.Env.var("STEBE_EXPLORE") ?? "")
     let render_key = blake3_hex_prefix(mut rh, 24u64)
     let cached_renders = std.path.join(render_cache, render_key)
     let complete_marker = std.path.join(cached_renders, ".complete")

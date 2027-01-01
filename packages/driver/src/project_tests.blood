@@ -75,3 +75,44 @@ test "Field Tasks must pass the tapped row's ID through a local binding" {
         assert broken.diagnostics.error_count() == 1
     }
 }
+
+test "the Field Tasks app cannot delegate UI ownership or conceal a dead command" {
+    provide { std.sys.Host } {
+        let dir = "examples/field_tasks"
+        let inputs = stebe.mcp.load_stebe_sources(dir)?
+        let host = load_host_sources(dir)?
+        let baseline = check_directory(dir, inputs, host)?
+        assert baseline.result is .Ok(_)
+        let button = "Button(FieldTaskCopy.newTaskAction, emit: CreateTask)"
+        for (original, changed, expected) in [
+            (button, "if tasks.isEmpty && !tasks.isEmpty { ${button} }", stebe.core.DiagnosticCode.DeadControl),
+            (".padding(FieldTaskDesign.m)", ".padding(FieldTaskDesign.card + FieldTaskDesign.xs)", stebe.core.DiagnosticCode.RawSpacingLiteral),
+            ("minHeight: FieldTaskDesign.tap", "minHeight: FieldTaskDesign.xs", stebe.core.DiagnosticCode.HitTargetBelowMinimum),
+            ("root: FieldTasksRootFlow();", "root: FieldTasksRootFlow(); root: FieldTasksRootFlow();", stebe.core.DiagnosticCode.InvalidApplicationRoot),
+        ] {
+            let modified = inputs.clone()
+            for source in mut modified { source.source = source.source.replace(original, changed) }
+            let check = check_directory(dir, modified, host)?
+            assert check.result is .Err(_)
+            assert check.diagnostics.contains_code(expected)
+        }
+        let mixed = host.clone()
+        mixed.push(stebe.rules.HostSource { name: "SecondRoot.swift", path: "SecondRoot.swift", source: "@main struct SecondRoot {}", adapter: true })
+        assert check_directory(dir, inputs, mixed)?.diagnostics.contains_code(stebe.core.DiagnosticCode.SwiftBoundaryViolation)
+    }
+}
+
+test "SyncUps edit cannot be relabelled as deletion even though both take the same entity" {
+    provide { std.sys.Host } {
+        let dir = "examples/syncups"
+        let inputs = stebe.mcp.load_stebe_sources(dir)?
+        let host = load_host_sources(dir)?
+        for source in mut inputs {
+            source.source = source.source.replace("Button(SyncUpCopy.editAction, emit: EditSyncUp(syncUp.id))",
+                "Button(SyncUpCopy.deleteAction, emit: EditSyncUp(syncUp.id))")
+        }
+        let check = check_directory(dir, inputs, host)?
+        assert check.result is .Err(_)
+        assert check.diagnostics.contains_code(stebe.core.DiagnosticCode.ActionIdentityMismatch)
+    }
+}

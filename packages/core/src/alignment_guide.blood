@@ -1,0 +1,140 @@
+/// SDK boundary for SwiftUI's two alignmentGuide overloads and ViewDimensions.
+namespace stebe.core
+
+/// A read of the value SwiftUI supplies while measuring a view.
+@derive(Copy)
+pub enum DimensionRead {
+    Width
+    Height
+    Guide { guide: NativeAlignment, explicit: bool }
+}
+
+/// The built-in guides distinguish the two otherwise ambiguous centre lines.
+@derive(Copy, Eq)
+pub enum NativeAlignment {
+    Leading
+    HorizontalCenter
+    Trailing
+    ListRowSeparatorLeading
+    ListRowSeparatorTrailing
+    Top
+    VerticalCenter
+    Bottom
+    FirstTextBaseline
+    LastTextBaseline
+}
+
+priv fn NativeAlignment.spelling(guide: NativeAlignment) -> str {
+    match guide {
+        .Leading => ".leading",
+        .HorizontalCenter => "HorizontalAlignment.center",
+        .Trailing => ".trailing",
+        .ListRowSeparatorLeading => ".listRowSeparatorLeading",
+        .ListRowSeparatorTrailing => ".listRowSeparatorTrailing",
+        .Top => ".top",
+        .VerticalCenter => "VerticalAlignment.center",
+        .Bottom => ".bottom",
+        .FirstTextBaseline => ".firstTextBaseline",
+        .LastTextBaseline => ".lastTextBaseline",
+    }
+}
+
+/// Canonical SwiftUI spelling shared by the two directions of the bridge.
+pub fn DimensionRead.suffix(read: DimensionRead) -> str {
+    match read {
+        .Width => ".width",
+        .Height => ".height",
+        .Guide { guide, explicit } => {
+            let label = if explicit { "explicit: " } else { "" }
+            "[${label}${guide.spelling()}]"
+        },
+    }
+}
+
+priv fn decode_alignment(axis: str, member: str) -> Option<NativeAlignment> {
+    if axis.is_empty() || axis == "HorizontalAlignment" {
+        match member {
+            "leading" => return .Some(.Leading),
+            "center" if !axis.is_empty() => return .Some(.HorizontalCenter),
+            "trailing" => return .Some(.Trailing),
+            "listRowSeparatorLeading" => return .Some(.ListRowSeparatorLeading),
+            "listRowSeparatorTrailing" => return .Some(.ListRowSeparatorTrailing),
+            _ => {},
+        }
+    }
+    if axis.is_empty() || axis == "VerticalAlignment" {
+        match member {
+            "top" => return .Some(.Top),
+            "center" if !axis.is_empty() => return .Some(.VerticalCenter),
+            "bottom" => return .Some(.Bottom),
+            "firstTextBaseline" => return .Some(.FirstTextBaseline),
+            "lastTextBaseline" => return .Some(.LastTextBaseline),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn native_alignment(expr: ViewValueExpr) -> Option<NativeAlignment> {
+    match expr {
+        .DotShorthand { name, .. } => decode_alignment("", name),
+        .MemberPath { segments, .. } if segments.len() == 2u64 => decode_alignment(segments[0], segments[1]),
+        _ => .None,
+    }
+}
+
+fn Parser.parse_dimension(mut p: Parser, parameter: str, start: u32, mut spans: SpanTable, mut sink: DiagnosticSink) -> ViewValueExpr {
+    let read: Option<DimensionRead> = .None
+    if p.eat(.LBracket) {
+        let explicit = token_text(p.source, p.peek()) == "explicit"
+        let labelled = !explicit || p.eat(.Ident) && p.eat(.Colon)
+        let key = p.parse_view_primary_expr(mut spans, mut sink)
+        if p.eat(.RBracket) && labelled && native_alignment(key) is .Some(guide) {
+            read = .Some(.Guide { guide, explicit })
+        }
+    } else if p.eat(.Dot) {
+        let field = p.bump()
+        read = match token_text(p.source, field) {
+            "width" => .Some(.Width),
+            "height" => .Some(.Height),
+            _ => .None,
+        }
+    }
+    let span = p.span_of(start, p.last_end, mut spans)
+    let .Some(value) = read else {
+        sink.push(.ParseError, spans.get(span), "Expected a ViewDimensions read such as `${parameter}.width`, `${parameter}.height` or `${parameter}[VerticalAlignment.center]`. Qualify `.center` with its axis.")
+        return .Unknown { span }
+    }
+    .Dimension { parameter: parameter.clone(), read: value, span }
+}
+
+// Keep computeValue in the ordinary argument tree for purity, token and dependency checks.
+fn Parser.parse_modifier_args(mut p: Parser, modifier: Token, mut spans: SpanTable, mut sink: DiagnosticSink) -> Vec<ViewCallArg> {
+    if modifier.kind != .KwAlignmentGuide { return p.parse_call_args(mut spans, mut sink) }
+    let args: Vec<ViewCallArg> = []
+    let opened = p.eat(.LParen)
+    if opened && p.peek().kind != .RParen {
+        let start = p.peek().start
+        let target = p.parse_view_value_expr(mut spans, mut sink)
+        let span = p.span_of(start, p.last_end, mut spans)
+        if native_alignment(target).is_none() {
+            sink.push(.ParseError, spans.get(span), "Expected a SwiftUI alignment such as `.leading` or `.firstTextBaseline`. Qualify `.center` with its axis.")
+        }
+        args.push(ViewCallArg { label: .None, value: target, span })
+    }
+    let inline = p.eat(.Comma)
+    let valid = if inline {
+        let label = p.bump()
+        token_text(p.source, label) == "computeValue" && p.eat(.Colon)
+    } else { p.eat(.RParen) }
+    if p.peek().kind == .LBrace {
+        let closure = p.parse_pure_closure(true, mut spans, mut sink)
+        let span = closure.span
+        args.push(ViewCallArg { label: .Some("computeValue"), value: .Closure { closure, span }, span })
+    }
+    if (inline && !p.eat(.RParen)) || !valid || args.len() != 2u64 || p.peek().kind == .LBrace {
+        sink.push(.ParseError, SourceSpan { file: p.file, start: modifier.start, end: p.last_end },
+            "Expected `.alignmentGuide(.leading) { $$0[.trailing] }` with one guide and one pure computation.")
+    }
+    args
+}

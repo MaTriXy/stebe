@@ -17,6 +17,7 @@ struct Parser {
     next_view_id: u32
     next_flow_id: u32
     next_state_id: u32
+    dimension_parameter: Option<str> = .None
     in_condition_head: bool
 }
 
@@ -456,6 +457,10 @@ fn Parser.parse_gesture_closure(mut p: Parser, mut spans: SpanTable, mut sink: D
 }
 
 fn Parser.parse_value_closure(mut p: Parser, mut spans: SpanTable, mut sink: DiagnosticSink) -> ValueClosure {
+    p.parse_pure_closure(false, mut spans, mut sink)
+}
+
+fn Parser.parse_pure_closure(mut p: Parser, dimensions: bool, mut spans: SpanTable, mut sink: DiagnosticSink) -> ValueClosure {
     let lbrace = p.peek()
     let _ = p.eat(TokenKind.LBrace)
     let saved = p.pos
@@ -477,6 +482,8 @@ fn Parser.parse_value_closure(mut p: Parser, mut spans: SpanTable, mut sink: Dia
         params = []
     }
     let body: Vec<ViewValueExpr> = []
+    let previous = p.dimension_parameter.clone()
+    p.dimension_parameter = if dimensions { .Some(if params.is_empty() { "$$0" } else { params[0].clone() }) } else { .None }
     if p.peek().kind != TokenKind.RBrace && p.peek().kind != TokenKind.Eof {
         let expr = p.parse_view_value_expr(mut spans, mut sink)
         body.push(expr)
@@ -493,6 +500,7 @@ fn Parser.parse_value_closure(mut p: Parser, mut spans: SpanTable, mut sink: Dia
         }
     }
     let _ = p.eat(TokenKind.RBrace)
+    p.dimension_parameter = previous
     ValueClosure {
         params: params,
         body: body,
@@ -597,6 +605,7 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
             let nt = p.bump()
             let num_txt = token_text(p.source, nt)
             let segs: Vec<str> = ["$$${num_txt}"]
+            if p.dimension_parameter == .Some(segs[0].clone()) { return p.parse_dimension(segs[0], d.start, mut spans, mut sink) }
             let end_b = nt.end
             while p.eat(TokenKind.Dot) {
                 let (seg, st) = p.expect_ident_like(mut sink)
@@ -682,6 +691,7 @@ fn Parser.parse_view_primary_expr(mut p: Parser, mut spans: SpanTable, mut sink:
             )
         }
         let segs: Vec<str> = [token_text(p.source, first)]
+        if p.dimension_parameter == .Some(segs[0].clone()) { return p.parse_dimension(segs[0], first.start, mut spans, mut sink) }
         let end_b = first.end
         while p.eat(TokenKind.Dot) {
             let (seg, st) = p.expect_ident_like(mut sink)
@@ -1202,7 +1212,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
             let has_parens = false
             if p.peek().kind == TokenKind.LParen {
                 has_parens = true
-                margs = p.parse_call_args(mut spans, mut sink)
+                margs = p.parse_modifier_args(mtok, mut spans, mut sink)
             }
             let mchildren: Vec<ViewExpr> = []
             let mraw_clos: Option<str> = .None
@@ -1361,7 +1371,7 @@ fn Parser.parse_view_stmt(mut p: Parser, mut spans: SpanTable, mut sink: Diagnos
         let has_parens = false
         if p.peek().kind == TokenKind.LParen {
             has_parens = true
-            margs = p.parse_call_args(mut spans, mut sink)
+            margs = p.parse_modifier_args(mtok, mut spans, mut sink)
         }
         let mchildren: Vec<ViewExpr> = []
         let mraw_clos: Option<str> = .None
@@ -2063,11 +2073,13 @@ fn Parser.parse_view_struct(mut p: Parser, is_exported: bool, doc: Option<str>, 
                             let (c, _) = p.expect_ident_like(mut sink)
                             from_coll = .Some(c)
                         }
+                        let action = p.parse_action_identity(mut sink)
                         let _ = p.eat(TokenKind.Semicolon)
                         emits.push(EmittedEventDecl {
                             name: ev,
                             from_collection: from_coll,
                             payload_type: payload,
+                            action: move action,
                             span: p.span_of(ev_tok.start, p.peek().start, mut spans),
                         })
                     }
@@ -3005,6 +3017,9 @@ fn Parser.parse_application(mut p: Parser, is_exported: bool, doc: Option<str>, 
             }
             let (field, _) = p.expect_ident_like(mut sink)
             if field == "root" {
+                if !root_flow.is_empty() {
+                    sink.push(.InvalidApplicationRoot, SourceSpan { file: p.file, start: tok.start, end: tok.end }, "Duplicate application root.")
+                }
                 let _ = p.eat(TokenKind.Colon)
                 let _ = p.eat(TokenKind.Arrow)
                 let (rf, _) = p.expect_ident_like(mut sink)

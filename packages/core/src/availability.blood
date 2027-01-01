@@ -55,9 +55,11 @@ pub enum AvailabilityCondition {
 pub struct ActionForward {
     pub slot: str
     pub arguments: Vec<ViewCallArg>
+    pub let_conditions: Map<str, AvailabilityCondition>
 }
 
 pub struct ResolvedControl {
+    pub button: Option<ButtonPresentation> = .None
     pub forwarding: Option<ActionForward> = .None
     pub is_parameter: bool = false
     pub aliases: Map<str, str> = Map.new<str, str>()
@@ -185,6 +187,7 @@ fn avail_args_key(args: Vec<ViewCallArg>, aliases: Map<str, str>) -> str {
 
 pub fn availability_expr_key(val: ViewValueExpr, aliases: Map<str, str>) -> str {
     match val {
+        ViewValueExpr.Dimension { parameter, read, .. } => "${parameter}${read.suffix()}",
         ViewValueExpr.Ident { name, .. } => aliases.lookup(name.clone()) ?? name.clone(),
         ViewValueExpr.MemberPath { segments, .. } => avail_member_key(segments, aliases),
         ViewValueExpr.DotShorthand { name, .. } => ".${name}",
@@ -402,6 +405,18 @@ fn avail_binary_condition(
     aliases: Map<str, str>,
     let_conditions: Map<str, AvailabilityCondition>,
 ) -> AvailabilityCondition {
+    if avail_int_value(lhs) is .Some(a) && avail_int_value(rhs) is .Some(b) {
+        let result = match op {
+            .Eq => a == b,
+            .NotEq => a != b,
+            .Lt => a < b,
+            .LtEq => a <= b,
+            .Gt => a > b,
+            .GtEq => a >= b,
+            _ => return availability_atom(.Unsupported { text: availability_expr_key(val, aliases) }),
+        }
+        return if result { availability_true() } else { availability_false() }
+    }
     if op == BinaryOp.And {
         return availability_condition_and(
             availability_expr_condition(lhs, aliases, let_conditions),
@@ -1010,6 +1025,53 @@ fn avail_walk_modifiers(
     }
 }
 
+priv fn control_availability(active: ControlWalkContext, modifiers: [ViewModifierCall]) -> (AvailabilityCondition, AvailabilityAccess) {
+    let self_enabled = active.enabled.clone()
+    let self_hidden = false
+    for m in modifiers {
+        if m.name == "disabled" {
+            if m.args.is_empty() {
+                self_enabled = availability_false()
+            } else {
+                let dcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                self_enabled = availability_and([self_enabled.clone(), availability_not(dcond)])
+            }
+        } else if m.name == "allowsHitTesting" {
+            if !m.args.is_empty() {
+                let hcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                self_enabled = availability_and([self_enabled.clone(), hcond])
+            }
+        } else if m.name == "hidden" {
+            if m.args.is_empty() {
+                self_hidden = true
+            } else {
+                let hcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                self_enabled = availability_and([self_enabled.clone(), hcond])
+            }
+        } else if m.name == "opacity" {
+            if m.args.is_empty() {
+                self_hidden = true
+            } else {
+                let vis = avail_opacity_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
+                match vis {
+                    AvailabilityCondition.False => { self_hidden = true },
+                    AvailabilityCondition.True => {},
+                    _ => { self_enabled = availability_and([self_enabled.clone(), vis]) },
+                }
+            }
+        }
+    }
+    if self_hidden {
+        self_enabled = availability_false()
+    }
+    let node_access = if self_hidden {
+        AvailabilityAccess.Hidden
+    } else {
+        active.access
+    }
+    (self_enabled, node_access)
+}
+
 fn avail_walk_view_nodes(
     nodes: [ViewExpr],
     ctx: ControlWalkContext,
@@ -1040,49 +1102,7 @@ fn avail_walk_view_nodes(
                 }
             },
             ViewExpr.Control { id, name, args, emits_event, children, extra_closures, modifiers, span, .. } => {
-                let self_enabled = active.enabled.clone()
-                let self_hidden = false
-                for m in modifiers {
-                    if m.name == "disabled" {
-                        if m.args.is_empty() {
-                            self_enabled = availability_false()
-                        } else {
-                            let dcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
-                            self_enabled = availability_and([self_enabled.clone(), availability_not(dcond)])
-                        }
-                    } else if m.name == "allowsHitTesting" {
-                        if !m.args.is_empty() {
-                            let hcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
-                            self_enabled = availability_and([self_enabled.clone(), hcond])
-                        }
-                    } else if m.name == "hidden" {
-                        if m.args.is_empty() {
-                            self_hidden = true
-                        } else {
-                            let hcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
-                            self_enabled = availability_and([self_enabled.clone(), hcond])
-                        }
-                    } else if m.name == "opacity" {
-                        if m.args.is_empty() {
-                            self_hidden = true
-                        } else {
-                            let vis = avail_opacity_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
-                            match vis {
-                                AvailabilityCondition.False => { self_hidden = true },
-                                AvailabilityCondition.True => {},
-                                _ => { self_enabled = availability_and([self_enabled.clone(), vis]) },
-                            }
-                        }
-                    }
-                }
-                if self_hidden {
-                    self_enabled = availability_false()
-                }
-                let node_access = if self_hidden {
-                    AvailabilityAccess.Hidden
-                } else {
-                    active.access
-                }
+                let (self_enabled, node_access) = control_availability(active, modifiers)
                 let toolbar_role: Option<ControlRole> = if name == "ToolbarItem" {
                     avail_toolbar_role(args)
                 } else {
@@ -1091,6 +1111,7 @@ fn avail_walk_view_nodes(
                 let child_role = toolbar_role ?? active.role
                 let self_role = avail_explicit_role(args) ?? active.role
                 let label_key = avail_extract_label_key(args, children, extra_closures, modifiers)
+                let button: Option<ButtonPresentation> = if name == "Button" { .Some(button_presentation(args, children, modifiers)) } else { .None }
                 let row = avail_last_row(active.rows)
                 if emits_event is .Some(ev) {
                     let payload: Vec<ViewCallArg> = []
@@ -1100,7 +1121,7 @@ fn avail_walk_view_nodes(
                         }
                     }
                     out.push(ResolvedControl {
-                        event: ev.clone(),
+                        button: button.clone(), event: ev.clone(),
                         aliases: active.aliases.clone(),
                         node: id,
                         control_name: name.clone(),
@@ -1142,8 +1163,8 @@ fn avail_walk_view_nodes(
                         _ => continue,
                     }
                     out.push(ResolvedControl {
-                        event: move event, is_parameter: parameter, aliases: active.aliases.clone(),
-                        forwarding: .Some(ActionForward { slot: slot.clone(), arguments: args.clone() }),
+                        button: button.clone(), event: move event, is_parameter: parameter, aliases: active.aliases.clone(),
+                        forwarding: .Some(ActionForward { slot: slot.clone(), arguments: args.clone(), let_conditions: active.let_conditions.clone() }),
                         node: id, control_name: name.clone(), view_name: active.view_name.clone(),
                         span: arg.span, args: move payload, label_key: label_key.clone(),
                         role: self_role, access: node_access, path: active.path.clone(),
@@ -1247,29 +1268,7 @@ fn avail_walk_view_nodes(
                     },
                     _ => availability_atom(AvailabilityAtom.CollectionNonEmpty { name: collection_key.clone() }),
                 }
-                let self_enabled = active.enabled.clone()
-                let self_hidden = false
-                for m in modifiers {
-                    if m.name == "disabled" {
-                        if m.args.is_empty() {
-                            self_enabled = availability_false()
-                        } else {
-                            let dcond = availability_expr_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
-                            self_enabled = availability_and([self_enabled.clone(), availability_not(dcond)])
-                        }
-                    } else if m.name == "hidden" {
-                        if m.args.is_empty() { self_hidden = true }
-                    } else if m.name == "opacity" && !m.args.is_empty() {
-                        let vis = avail_opacity_condition(m.args[0].value.clone(), active.aliases, active.let_conditions)
-                        match vis {
-                            AvailabilityCondition.False => { self_hidden = true },
-                            AvailabilityCondition.True => {},
-                            _ => { self_enabled = availability_and([self_enabled.clone(), vis]) },
-                        }
-                    }
-                }
-                if self_hidden { self_enabled = availability_false() }
-                let node_access = if self_hidden { AvailabilityAccess.Hidden } else { active.access }
+                let (self_enabled, node_access) = control_availability(active, modifiers)
                 let idk: Option<str> = match id_keypath {
                     .Some(ViewValueExpr.KeyPath { segments, .. }) => .Some(std.text.join(segments, ".")),
                     .Some(kp) => .Some(availability_expr_key(kp, active.aliases)),

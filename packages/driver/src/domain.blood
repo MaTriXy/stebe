@@ -1,0 +1,40 @@
+/// Build inputs shared by native typechecking, application and storyboard.
+namespace stebe.driver
+
+fn build_inputs(variable: str, suffix: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var(variable) ?? ""
+    let paths: Vec<str> = []
+    if dir.is_empty() { return paths }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with(".") || !entry.name.ends_with(suffix) { continue }
+        paths.push(std.path.join(dir, entry.name))
+    }
+    paths.sort()
+    paths
+}
+
+fn linked_modules() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("STEBE_SIMULATOR_LIBRARIES") ?? ""
+    let names: Vec<str> = []
+    if !dir.is_empty() {
+        for entry in std.sys.Fs.list(std.path.join(dir, "Modules"))? {
+            if entry.name.ends_with(".swiftmodule") {
+                names.push(entry.name[0..entry.name.len() - 12u64].clone())
+            }
+        }
+    }
+    names
+}
+
+fn simulator_includes() -> Vec<str> needs { std.sys.Env } {
+    let dir = std.sys.Env.var("STEBE_SIMULATOR_LIBRARIES") ?? ""
+    if dir.is_empty() { [] } else { [std.path.join(dir, "Modules")] }
+}
+
+fn link_storyboard(mut cmd: std.sys.Command) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("STEBE_IOS_LIBRARIES") ?? ""
+    if dir.is_empty() { return }
+    std.sys.arg(mut cmd, "-I")
+    std.sys.arg(mut cmd, std.path.join(dir, "Modules"))
+    for path in build_inputs("STEBE_IOS_LIBRARIES", ".a")? { std.sys.arg(mut cmd, path) }
+}

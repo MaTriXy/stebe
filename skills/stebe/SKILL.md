@@ -13,8 +13,8 @@ Views use a checked SwiftUI subset (`struct TaskListView: View`, `Shape`, `Layou
 Non-view primitives use ripgrep-clean keywords (`stebe guide keywords`).
 
 Commands:
-  stebe check [--json] DIR              Pure type, proto, purity, and screenflow check
-  stebe build DIR --out OUT [--typecheck] Verify, emit SwiftUI + graph, optional iOS swiftc check
+  stebe check [--json] [--library] DIR              Pure type, proto, purity, and screenflow check
+  stebe build DIR --out OUT [--library] [--typecheck] Verify, emit SwiftUI + graph, optional iOS swiftc check
   stebe lift SWIFT_DIR --out OUT        Oneshot convert SwiftUI -> Stebe with typed holes
   stebe serve DIR [--port 8080]         Live Ring 4 spatial canvas + copy-edit/comment APIs
   stebe mcp DIR                         Native stdio MCP server (cached FacetStore + impact)
@@ -43,7 +43,8 @@ Commands:
 
 - Write ordinary SwiftUI: `struct TaskListView: View`, `if`, `if let`, `switch`, `ForEach`, `List`, `Button`, `Shape`, `Canvas`, `Layout`, `@GestureState`, ephemeral `@State private var`.
 - Route persistent effects and presentation through the flow. Keep ephemeral visual state local.
-- Declare `emits { Open from tasks; NewTask; }` and attach `emit: Open` to controls.
+- Declare `emits { Open(Id<Task>) from tasks; NewTask label Copy.add icon Design.plus; Delete label Copy.delete role .destructive; }`. Use the same keys in `Button(Copy.add, emit: NewTask)` or `Button(emit: NewTask) { Image(systemName: Design.plus) }.accessibilityLabel(Copy.add)`.
+- The role follows the native button or toolbar placement (`.cancel`, `.confirmation`, `.destructive`). A row button showing the record itself can use `Button(emit: Open(task.id)) { Text(task.title) }`.
 - Dual numeric domains: free `Pt`/`Double` math inside `Shape`/`Canvas`/`Layout`; opaque `designsystem` tokens at view boundaries. Exhaustive `palette` maps `.proto` enums to WCAG-checked light/dark colours.
 
 # TORSM Screenflows
@@ -69,4 +70,4 @@ Commands:
 - Proved means exhaustive within the named finite model. Bounded and Sampled describe limited evidence. Observed describes a measurement. Unknown means the check cannot decide. Violated means a property failed. Unrepresentable excludes the case by construction.
 - A normal build signs a Simulator app and captures Mac Catalyst previews. Run the native tests for real Simulator interactions.
 
-Registered diagnostic codes: **70** (see `docs/ERROR_CODES.md`).
+Registered diagnostic codes: **73** (see `docs/ERROR_CODES.md`).

@@ -203,6 +203,7 @@ priv struct SymbolAccess {
 }
 
 priv struct SymbolTables {
+    local_values: Map<str, ViewValueExpr> = Map.new<str, ViewValueExpr>()
     current_module: str
     copy_decks: Map<str, Set<str>>
     copy_templates: Map<str, str>
@@ -580,7 +581,9 @@ fn check_all_modules(modules: [ModuleHir], schemas: [ProtoSchema], spans: SpanTa
         }
         for v in m.views {
             check_view_purity(v, syms, spans, mut sink)
+            check_control_reachability(v, spans, mut sink)
             check_view_operand_identities(v, spans, mut sink)
+            check_action_identities(v, syms, spans, mut sink)
         }
         for sf in m.screenflows {
             check_screenflow_soundness(sf, m.name, access, views, interfaces, failures, enum_cases, flows, proto_fields, spans, mut sink)
@@ -1777,6 +1780,7 @@ priv fn is_allowed_pure_view_call(name: str, owner_emits: Set<str>, owner_action
         || name == "RotateGesture" || name == "SpatialTapGesture"
         || name == "Circle" || name == "Capsule" || name == "Rectangle" || name == "RoundedRectangle"
         || name == "Ellipse" || name == "UnevenRoundedRectangle" || name == "Path" || name == "GridItem"
+        || name == "AnyLayout" || name == "HStackLayout" || name == "VStackLayout" || name == "ZStackLayout"
         || name == "AnyTransition" || name == "Color" || name == "Image" || name == "Text" || name == "Label"
         || name == "Id" || name == "Ref" || name == "Draft" || name == "Optional" || name == "Array" || name == "Set"
         || name == "stebeFormatIsoDate"
@@ -1823,7 +1827,7 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
     }
     let view_syms = syms.clone()
     view_syms.view_helper_funcs = helper_funcs
-    check_view_expr_list(v.body, is_drawing, false, false, view_syms.default_surface_key, v.name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, view_syms, var_types, binding_names, state_names, spans, mut sink)
+    check_view_expr_list(v.body, is_drawing, false, view_syms.default_surface_key, v.name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, view_syms, var_types, binding_names, state_names, spans, mut sink)
     check_list_row_buttons(v.body, false, v.name, spans, mut sink)
 
     let sum = summarize_view_body(v.body)
@@ -1874,7 +1878,6 @@ fn check_view_purity(v: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink
 priv fn check_view_expr_list(
     nodes: [ViewExpr],
     is_drawing: bool,
-    in_dead_branch: bool,
     in_button: bool,
     inherited_bg_key: Option<str>,
     owner_view_name: str,
@@ -1890,13 +1893,15 @@ priv fn check_view_expr_list(
     mut sink: DiagnosticSink,
 ) {
     let active_vars = var_types.clone()
+    let scope = syms.clone()
     for node in nodes {
         if node is ViewExpr.LetBinding { name, value, .. } {
             check_value_holes_only(value, spans, mut sink)
             check_value_refs(value, owner_view_name, owner_emits, owner_actions, syms, active_vars, binding_names, state_names, spans, mut sink)
             active_vars.insert(name.clone(), "")
+            scope.local_values.insert(name.clone(), value.clone())
         } else {
-            check_view_expr_node(node, is_drawing, in_dead_branch, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, active_vars, binding_names, state_names, spans, mut sink)
+            check_view_expr_node(node, is_drawing, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, scope, active_vars, binding_names, state_names, spans, mut sink)
         }
     }
 }
@@ -2139,6 +2144,22 @@ priv fn check_token_category(
     spans: SpanTable,
     mut sink: DiagnosticSink,
 ) {
+    match expr {
+        .Ident { name, .. } => {
+            if syms.local_values.lookup(name) is .Some(value) {
+                let outer = syms.clone()
+                let _ = outer.local_values.remove(name)
+                check_token_category(value, outer, expected_a, expected_b, site_label, code, spans, mut sink)
+            }
+        },
+        .Binary { operands, .. } | .Unary { operands, .. } => {
+            for part in operands { check_token_category(part, syms, expected_a, expected_b, site_label, code, spans, mut sink) }
+        },
+        .Ternary { parts, .. } => {
+            for i in 1..parts.len() { check_token_category(parts[i], syms, expected_a, expected_b, site_label, code, spans, mut sink) }
+        },
+        _ => {},
+    }
     if expr is ViewValueExpr.MemberPath { segments, span } && segments.len() == 2u64 {
         let key = "${segments[0]}.${segments[1]}"
         if syms.design_token_categories.lookup(key) is .Some(actual) {
@@ -2291,6 +2312,17 @@ fn check_value_refs(
                 )
             }
             if callee.len() == 1u64 {
+                if callee[0] == "HStackLayout" || callee[0] == "VStackLayout" || callee[0] == "RoundedRectangle" {
+                    for arg in args {
+                        if arg.label == .Some("spacing") || arg.label == .Some("cornerRadius") {
+                            let category = if arg.label == .Some("spacing") { TokenCategory.Space } else { TokenCategory.Radius }
+                            if arg.value is .IntLit { .. } || arg.value is .FloatLit { .. } {
+                                sink.push(.RawSpacingLiteral, spans.get(arg.span), "Use a design token for this layout argument.")
+                            }
+                            check_token_category(arg.value, syms, category, .None, callee[0], .RawSpacingLiteral, spans, mut sink)
+                        }
+                    }
+                }
                 if !is_allowed_pure_view_call(callee[0], owner_emits, owner_actions, syms) {
                     sink.push(
                         DiagnosticCode.ViewSideEffectForbidden,
@@ -2383,53 +2415,9 @@ fn check_value_refs(
     }
 }
 
-fn eval_const_int(expr: ViewValueExpr) -> Option<i64> {
-    match expr {
-        ViewValueExpr.IntLit { value, .. } => .Some(value),
-        _ => .None,
-    }
-}
-
-fn eval_const_bool(expr: ViewValueExpr) -> Option<bool> {
-    match expr {
-        ViewValueExpr.BoolLit { value, .. } => .Some(value),
-        ViewValueExpr.Unary { op, operands, .. } => {
-            if op == UnaryOp.Not && operands.len() == 1u64 {
-                if eval_const_bool(operands[0]) is .Some(b) { return .Some(!b) }
-            }
-            .None
-        },
-        ViewValueExpr.Binary { op, operands, .. } => {
-            if operands.len() != 2u64 { return .None }
-            if op == BinaryOp.And {
-                if eval_const_bool(operands[0]) is .Some(a) && eval_const_bool(operands[1]) is .Some(b) {
-                    return .Some(a && b)
-                }
-            } else if op == BinaryOp.Or {
-                if eval_const_bool(operands[0]) is .Some(a) && eval_const_bool(operands[1]) is .Some(b) {
-                    return .Some(a || b)
-                }
-            } else if eval_const_int(operands[0]) is .Some(a) && eval_const_int(operands[1]) is .Some(b) {
-                if op == BinaryOp.Eq { return .Some(a == b) }
-                if op == BinaryOp.NotEq { return .Some(a != b) }
-                if op == BinaryOp.Lt { return .Some(a < b) }
-                if op == BinaryOp.LtEq { return .Some(a <= b) }
-                if op == BinaryOp.Gt { return .Some(a > b) }
-                if op == BinaryOp.GtEq { return .Some(a >= b) }
-            } else if eval_const_bool(operands[0]) is .Some(a) && eval_const_bool(operands[1]) is .Some(b) {
-                if op == BinaryOp.Eq { return .Some(a == b) }
-                if op == BinaryOp.NotEq { return .Some(a != b) }
-            }
-            .None
-        },
-        _ => .None,
-    }
-}
-
 priv fn check_view_expr_node(
     node: ViewExpr,
     is_drawing: bool,
-    in_dead_branch: bool,
     in_button: bool,
     inherited_bg_key: Option<str>,
     owner_view_name: str,
@@ -2489,7 +2477,7 @@ priv fn check_view_expr_node(
                     inner_vars.insert(bare, elem_ty.clone())
                 }
             }
-            check_view_expr_list(body, is_drawing, in_dead_branch, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(body, is_drawing, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
             for m in modifiers {
                 let cls = classify_sdk_modifier(m.name)
                 match cls {
@@ -2522,7 +2510,7 @@ priv fn check_view_expr_node(
                     let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, is_drawing, in_dead_branch, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, is_drawing, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, inner_vars, binding_names, state_names, spans, mut sink)
             }
         },
         ViewExpr.If { binding_name, condition, guards, then_branch, else_branch, .. } => {
@@ -2542,17 +2530,14 @@ priv fn check_view_expr_node(
                 check_value_holes_only(g, spans, mut sink)
                 check_value_refs(g, owner_view_name, owner_emits, owner_actions, syms, then_vars, binding_names, state_names, spans, mut sink)
             }
-            let cb: Option<bool> = if guards.is_empty() { eval_const_bool(condition) } else { .None }
-            let then_dead = in_dead_branch || cb == .Some(false)
-            let else_dead = in_dead_branch || cb == .Some(true)
-            check_view_expr_list(then_branch, is_drawing, then_dead, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, then_vars, binding_names, state_names, spans, mut sink)
-            check_view_expr_list(else_branch, is_drawing, else_dead, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(then_branch, is_drawing, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, then_vars, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(else_branch, is_drawing, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
         },
         ViewExpr.Switch { subject, cases, .. } => {
             check_value_holes_only(subject, spans, mut sink)
             check_value_refs(subject, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
             for c in cases {
-                check_view_expr_list(c.body, is_drawing, in_dead_branch, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(c.body, is_drawing, in_button, inherited_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
         ViewExpr.Control { name, args, emits_event, raw_closure_body, raw_action_body, children, extra_closures, modifiers, span, .. } => {
@@ -2572,23 +2557,9 @@ priv fn check_view_expr_node(
                     )
                 }
             }
-            if in_dead_branch && emits_event is .Some(ev) {
-                sink.push(
-                    DiagnosticCode.DeadControl,
-                    spans.get(span),
-                    "Control `${name}` emitting `${ev}` is inside a statically unreachable constant branch (`if false` / dead `else`).",
-                )
-            }
             if name == "Button" {
                 for a in args {
                     if a.label is .Some("action") {
-                        if in_dead_branch {
-                            sink.push(
-                                DiagnosticCode.DeadControl,
-                                spans.get(span),
-                                "`Button(action: ...)` is inside a statically unreachable constant branch (`if false` / dead `else`).",
-                            )
-                        }
                         check_action_value(
                             a.value, .None, "Button(action:)", owner_view_name,
                             owner_emits, owner_emit_payloads, owner_actions,
@@ -2670,13 +2641,6 @@ priv fn check_view_expr_node(
                             ai = ai + 1u64
                         }
                         if matched_arg is .Some(ma) {
-                            if in_dead_branch {
-                                sink.push(
-                                    DiagnosticCode.DeadControl,
-                                    spans.get(ma.span),
-                                    "Action argument `${ep.name}` on `${name}` is inside a statically unreachable constant branch.",
-                                )
-                            }
                             check_action_value(
                                 ma.value, action_payload_type(ep.type_name), "${name}(${ep.name}:)",
                                 owner_view_name, owner_emits, owner_emit_payloads, owner_actions,
@@ -2995,6 +2959,8 @@ priv fn check_view_expr_node(
                             check_token_category(ma.value, syms, TokenCategory.Space, .None, ".padding(...)", DiagnosticCode.RawSpacingLiteral, spans, mut sink)
                         } else if m.name == "cornerRadius" {
                             check_token_category(ma.value, syms, TokenCategory.Radius, .None, ".cornerRadius(...)", DiagnosticCode.RawSpacingLiteral, spans, mut sink)
+                        } else if child_in_button && m.name == "frame" && (ma.label == .Some("minWidth") || ma.label == .Some("minHeight")) {
+                            check_token_category(ma.value, syms, TokenCategory.HitTarget, .None, "button minimum frame", DiagnosticCode.HitTargetBelowMinimum, spans, mut sink)
                         } else if m.name == "frame" || m.name == "offset" {
                             check_token_category(ma.value, syms, TokenCategory.Space, .Some(TokenCategory.HitTarget), ".${m.name}(...)", DiagnosticCode.RawSpacingLiteral, spans, mut sink)
                         }
@@ -3065,23 +3031,6 @@ priv fn check_view_expr_node(
                         }
                     }
                 }
-                if emits_event is .Some(ev) {
-                    let const_disabled = (m.name == "hidden" && m.args.is_empty())
-                        || (m.name == "disabled" && m.args.len() == 1u64 && eval_const_bool(m.args[0].value) == .Some(true))
-                        || (m.name == "allowsHitTesting" && m.args.len() == 1u64 && eval_const_bool(m.args[0].value) == .Some(false))
-                        || (m.name == "opacity" && m.args.len() == 1u64 && match m.args[0].value {
-                            ViewValueExpr.IntLit { value: 0i64, .. } => true,
-                            ViewValueExpr.FloatLit { raw, .. } => raw == "0.0" || raw == "0",
-                            _ => false,
-                        })
-                    if const_disabled {
-                        sink.push(
-                            DiagnosticCode.DeadControl,
-                            spans.get(m.span),
-                            "Control `${name}` emitting `${ev}` is permanently unreachable via constant `.${m.name}`.",
-                        )
-                    }
-                }
                 if m.gesture_closure is .Some(gc) {
                     let allow_act = m.name != "onChanged" && m.name != "updating"
                     check_gesture_stmts(gc.stmts, ".${m.name}", allow_act, owner_view_name, owner_emits, owner_actions, syms, var_types, binding_names, state_names, spans, mut sink)
@@ -3091,12 +3040,12 @@ priv fn check_view_expr_node(
                     let m_mode = if m.name == "onDelete" || m.name == "onMove" { SnippetCheckMode.ViewAction } else { SnippetCheckMode.GestureClosure }
                     check_pure_swift_drawing_snippet(msp.file, msp.start, rc, m.name, m_mode, binding_names, state_names, mut sink)
                 }
-                check_view_expr_list(m.children, child_drawing, in_dead_branch, in_button, effective_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(m.children, child_drawing, in_button, effective_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             }
 
-            check_view_expr_list(children, child_drawing, in_dead_branch, child_in_button, effective_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+            check_view_expr_list(children, child_drawing, child_in_button, effective_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             for ec in extra_closures {
-                check_view_expr_list(ec.children, child_drawing, in_dead_branch, child_in_button, effective_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
+                check_view_expr_list(ec.children, child_drawing, child_in_button, effective_bg_key, owner_view_name, owner_emits, owner_emit_payloads, owner_actions, view_builder_names, syms, var_types, binding_names, state_names, spans, mut sink)
             }
         },
     }
@@ -4815,6 +4764,14 @@ fn check_application_soundness(
     let visited = Set.new<str>()
     collect_transitive_required_ifaces(app.root_flow, flows, stores, mut visited, mut required_ifaces)
 
+    for (name, flow) in flows.entries() {
+        if !visited.contains(name) {
+            sink.push(.UnmountedUI, spans.get(flow.span), "Screenflow `${name}` is disconnected from the application root.")
+        }
+        if name == app.root_flow && !flow.params.is_empty() {
+            sink.push(.InvalidApplicationRoot, spans.get(flow.span), "A root flow cannot require arguments.")
+        }
+    }
     let resolved: Vec<ResolvedWorld> = []
     for w in app.worlds {
         let visiting = Set.new<str>()
@@ -5005,7 +4962,7 @@ pub fn compute_module_interface_digest(m: ModuleHir) -> ContentDigest {
             b.push_bool(inp.is_binding)
             b.push_bool(inp.is_view_builder)
         }
-        for ev in v.emits { b.push_str(ev.name); b.push_str(ev.payload_type ?? "") }
+        hash_event_interface(v.emits, mut b)
     }
     b.push_u64(m.screenflows.len())
     for sf in m.screenflows {
@@ -5029,6 +4986,11 @@ pub fn compute_module_interface_digest(m: ModuleHir) -> ContentDigest {
 
 fn hash_value_expr(val: ViewValueExpr, mut b: DigestBuilder) {
     match val {
+        ViewValueExpr.Dimension { parameter, read, .. } => {
+            b.push_u64(21u64)
+            b.push_str(parameter)
+            b.push_str(read.suffix())
+        },
         ViewValueExpr.Ident { name, .. } => { b.push_u64(1u64); b.push_str(name) },
         ViewValueExpr.MemberPath { segments, .. } => {
             b.push_u64(2u64)
@@ -5192,6 +5154,7 @@ fn hash_view_nodes(nodes: [ViewExpr], mut b: DigestBuilder) {
                 b.push_u64(modifiers.len())
                 for m in modifiers {
                     b.push_str(m.name)
+                    hash_call_args(m.args, mut b)
                     if m.raw_closure is .Some(rc) { b.push_str(rc) }
                     if m.gesture_closure is .Some(gc) { hash_gesture_stmts(gc.stmts, mut b) }
                     hash_view_nodes(m.children, mut b)

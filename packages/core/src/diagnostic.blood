@@ -66,11 +66,14 @@ pub enum DiagnosticCode {
     DraftNotDischarged
     GuaranteeViolated
     ControlRoleMismatch
+    ActionIdentityMismatch
     ImplicitAsyncOverlap
     UnownedQueueFailure
     InvalidSerialGroupRef
     InvalidReadonlyQueryRef
     // Interfaces, worlds, and schemas
+    InvalidApplicationRoot
+    UnmountedUI
     MissingPreviewWorld
     LiveWorldUsesPreviewProvider
     MissingCapabilityProvider
@@ -152,10 +155,13 @@ pub fn diagnostic_all_codes() -> Vec<DiagnosticCode> {
         DiagnosticCode.DraftNotDischarged,
         DiagnosticCode.GuaranteeViolated,
         DiagnosticCode.ControlRoleMismatch,
+        DiagnosticCode.ActionIdentityMismatch,
         DiagnosticCode.ImplicitAsyncOverlap,
         DiagnosticCode.UnownedQueueFailure,
         DiagnosticCode.InvalidSerialGroupRef,
         DiagnosticCode.InvalidReadonlyQueryRef,
+        DiagnosticCode.InvalidApplicationRoot,
+        DiagnosticCode.UnmountedUI,
         DiagnosticCode.MissingPreviewWorld,
         DiagnosticCode.LiveWorldUsesPreviewProvider,
         DiagnosticCode.MissingCapabilityProvider,
@@ -426,6 +432,11 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             summary: "A confirmation discards a draft or a cancellation commits it.",
             default_fix: "Check the control’s semantic role and the event handler in the enclosing flow.",
         },
+        DiagnosticCode.ActionIdentityMismatch => DiagnosticMeta {
+            code: code, id: "E_ACTION_IDENTITY_MISMATCH", severity: Severity.Error,
+            summary: "A button lacks a declared action or uses a different copy key, icon or role.",
+            default_fix: "Declare the event’s label, optional icon and role in `emits` and use those symbols on the button.",
+        },
         DiagnosticCode.GuaranteeViolated => DiagnosticMeta {
             code: code, id: "E_GUARANTEE_VIOLATED", severity: Severity.Error,
             summary: "Declared `guarantee` (`offers`, `shows`, `preserves`, `enters`) failed in a reachable context.",
@@ -450,6 +461,16 @@ pub fn diagnostic_meta(code: DiagnosticCode) -> DiagnosticMeta {
             code: code, id: "E_INVALID_READONLY_QUERY_REF", severity: Severity.Error,
             summary: "`query Store.slot(...)` targets an operation not declared `readonly query` on the datastore.",
             default_fix: "Declare `readonly query <slot>(...) -> <ReturnType> [fails ...];` on the datastore.",
+        },
+        DiagnosticCode.InvalidApplicationRoot => DiagnosticMeta {
+            code: code, id: "E_APPLICATION_ROOT", severity: Severity.Error,
+            summary: "The project target and Stebe application entry point disagree.",
+            default_fix: "Declare one application rooted at a parameterless screenflow. Use --library for modules without an application.",
+        },
+        DiagnosticCode.UnmountedUI => DiagnosticMeta {
+            code: code, id: "E_UNMOUNTED_UI", severity: Severity.Error,
+            summary: "An application screenflow or view is disconnected from the root, or a state has no screen.",
+            default_fix: "Mount the view from a reachable state or component and connect child flows through tabs, pushes or presentations.",
         },
         DiagnosticCode.MissingPreviewWorld => DiagnosticMeta {
             code: code, id: "E_MISSING_PREVIEW_WORLD", severity: Severity.Error,

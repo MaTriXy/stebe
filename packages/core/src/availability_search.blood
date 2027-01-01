@@ -7,6 +7,26 @@ priv struct Fact {
     value: bool
 }
 
+// A single argument can supply alternative buttons in a child. Reject that
+// binding only if none of its sites can be reached and enabled together.
+priv fn check_control_reachability(view: ViewDecl, spans: SpanTable, mut sink: DiagnosticSink) {
+    let domains = availability_domains_from_controls(view.resolved_controls)
+    let possible = Set.new<SpanId>()
+    for site in view.resolved_controls {
+        if possible.contains(site.span) { continue }
+        let condition = availability_condition_and(site.path, site.enabled)
+        if !availability_condition_unsatisfiable(condition, domains) {
+            let _ = possible.insert(site.span)
+        }
+    }
+    for site in view.resolved_controls {
+        if possible.insert(site.span) {
+            sink.push(DiagnosticCode.DeadControl, spans.get(site.span),
+                "`${view.name}.${site.event}` has an unreachable `${site.control_name}`. Its branch conditions and interaction modifiers cannot all hold at once.")
+        }
+    }
+}
+
 priv enum Evaluation {
     Known { value: bool }
     Split { atom: AvailabilityAtom }

@@ -1,0 +1,227 @@
+/// Link each static button to its declared event before Swift emission.
+namespace stebe.core
+
+fn Parser.parse_action_symbol(mut p: Parser, mut sink: DiagnosticSink) -> ActionSymbol {
+    let (owner, first) = p.expect_ident_like(mut sink)
+    if !first.kind.is_contextual_ident() || !p.eat(.Dot) || !p.peek().kind.is_contextual_ident() {
+        sink.push(.ParseError, SourceSpan { file: p.file, start: first.start, end: p.peek().end },
+            "Expected a qualified action symbol such as Copy.add or Design.plus.")
+        return ActionSymbol { owner: owner, member: "" }
+    }
+    let (member, _) = p.expect_ident_like(mut sink)
+    ActionSymbol { owner: owner, member: member }
+}
+
+fn Parser.parse_action_identity(mut p: Parser, mut sink: DiagnosticSink) -> Option<ActionIdentity> {
+    if !p.eat(.KwLabel) { return .None }
+    let label = p.parse_action_symbol(mut sink)
+    let icon: Option<ActionSymbol> = .None
+    if p.eat(.KwIcon) { icon = .Some(p.parse_action_symbol(mut sink)) }
+    let role = ControlRole.Ordinary
+    if p.eat(.KwRole) {
+        let start = p.peek().start
+        let dot = p.eat(.Dot)
+        let token = p.bump()
+        role = match token.kind {
+            .KwDestructive => ControlRole.Destructive,
+            .KwCancel => ControlRole.Cancellation,
+            .KwConfirmation => ControlRole.Confirmation,
+            _ => ControlRole.Ordinary,
+        }
+        if !dot || role == ControlRole.Ordinary {
+            sink.push(.ParseError, SourceSpan { file: p.file, start: start, end: token.end },
+                "Expected .destructive, .cancel or .confirmation after role.")
+        }
+    }
+    let operation: Option<ActionSymbol> = if p.eat(.KwCall) { .Some(p.parse_action_symbol(mut sink)) } else { .None }
+    let aligned = p.eat(.KwAligned)
+    .Some(ActionIdentity { label: label, icon: icon, role: role, operation: operation, aligned: aligned })
+}
+
+priv fn ActionSymbol.qualified(symbol: ActionSymbol) -> str {
+    "${symbol.owner}.${symbol.member}"
+}
+
+/// Canonical source spelling for a declared button presentation, also used by Swift IR lift.
+pub fn ActionIdentity.source(action: ActionIdentity) -> str {
+    let text = "label ${action.label.qualified()}"
+    if action.icon is .Some(icon) { text.push(" icon ${icon.qualified()}") }
+    text.push(match action.role {
+        .Ordinary => "",
+        .Confirmation => " role .confirmation",
+        .Cancellation => " role .cancel",
+        .Destructive => " role .destructive",
+    })
+    if action.operation is .Some(target) { text.push(" call ${target.qualified()}") }
+    if action.aligned { text.push(" aligned") }
+    text
+}
+
+priv fn hash_event_interface(events: [EmittedEventDecl], mut b: DigestBuilder) {
+    b.push_u64(events.len())
+    for event in events {
+        b.push_str(event.name)
+        b.push_str(event.payload_type ?? "")
+        b.push_str(event.from_collection ?? "")
+        b.push_bool(event.action.is_some())
+        if event.action is .Some(action) {
+            b.push_str(action.label.qualified())
+            b.push_bool(action.icon.is_some())
+            if action.icon is .Some(icon) { b.push_str(icon.qualified()) }
+            b.push_bool(action.aligned)
+            b.push_str("${action.role}")
+            if action.operation is .Some(target) { b.push_str(target.qualified()) }
+        }
+    }
+}
+
+/// A reusable button can receive its title or symbol through an input.
+pub enum ActionSource {
+    Member { symbol: ActionSymbol }
+    Input { name: str }
+    Dynamic
+}
+
+/// References on the actual control. A gesture has no button presentation.
+pub struct ButtonPresentation {
+    pub labels: Vec<ActionSource> = []
+    pub icons: Vec<ActionSource> = []
+}
+
+priv fn action_source(value: ViewValueExpr) -> ActionSource {
+    match value {
+        .Call { callee, args, .. } if callee.len() == 1 && args.len() == 1 => return action_source(args[0].value),
+        .MemberPath { segments, .. } | .Call { callee: segments, .. } => {
+            if segments.len() == 2 {
+                return .Member { symbol: ActionSymbol { owner: segments[0].clone(), member: segments[1].clone() } }
+            }
+        },
+        .Ident { name, .. } => return .Input { name: name.clone() },
+        _ => {},
+    }
+    .Dynamic
+}
+
+priv fn bind_presentation(mut face: ButtonPresentation, params: [ParamSpec], args: [ViewCallArg]) {
+    bind_sources(mut face.labels, params, args)
+    bind_sources(mut face.icons, params, args)
+}
+
+priv fn bind_sources(mut sources: Vec<ActionSource>, params: [ParamSpec], args: [ViewCallArg]) {
+    for source in mut sources {
+        for i in 0..params.len() {
+            if source is .Input { name } && name == params[i].name {
+                if argument_for(params, args, i) is .Some(arg) { source = action_source(arg.value) }
+                break
+            }
+            if source is .Member { symbol } && symbol.owner == params[i].name {
+                if argument_for(params, args, i) is .Some(arg) && arg.value is .Ident { name, .. } {
+                    source = .Member { symbol: ActionSymbol { owner: name.clone(), member: symbol.member.clone() } }
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn collect_button_arguments(mut face: ButtonPresentation, args: [ViewCallArg]) {
+    for arg in args {
+        if arg.label.is_none() {
+            face.labels.push(action_source(arg.value))
+        } else if arg.label == .Some("systemImage") || arg.label == .Some("systemName") {
+            face.icons.push(action_source(arg.value))
+        }
+    }
+}
+
+priv fn button_presentation(args: [ViewCallArg], children: [ViewExpr], modifiers: [ViewModifierCall]) -> ButtonPresentation {
+    let face = ButtonPresentation {}
+    collect_button_arguments(mut face, args)
+    walk_view_exprs(children) { node =>
+        if node is .Control { name, args: inner, .. } {
+            if name == "Text" || name == "Label" || name == "Image" {
+                collect_button_arguments(mut face, inner)
+            }
+        }
+    }
+    for m in modifiers {
+        if m.name == "accessibilityLabel" { collect_button_arguments(mut face, m.args) }
+    }
+    face
+}
+
+priv fn check_action_symbols(action: ActionIdentity, syms: SymbolTables, span: SourceSpan, mut sink: DiagnosticSink) {
+    check_symbol_visibility(action.label.owner, syms.current_module, syms.access, span, mut sink)
+    if !syms.copy_templates.contains(action.label.qualified()) {
+        sink.push(.ActionIdentityMismatch, span, "Action label `${action.label.qualified()}` must name a copydeck entry.")
+    }
+    if action.icon is .Some(icon) {
+        check_symbol_visibility(icon.owner, syms.current_module, syms.access, span, mut sink)
+        if syms.design_token_categories.lookup(icon.qualified()) != .Some(TokenCategory.Icon) {
+            sink.push(.ActionIdentityMismatch, span, "Action icon `${icon.qualified()}` must name an icon token.")
+        }
+    }
+}
+
+priv fn matches_action(face: ButtonPresentation, role: ControlRole, action: ActionIdentity) -> bool {
+    if role != action.role { return false }
+    let has_title = false
+    for label in face.labels {
+        if label is .Member { symbol } {
+            if symbol != action.label { return false }
+            has_title = true
+        } else if label is .Input { .. } { return false }
+    }
+    for icon in face.icons {
+        let .Member { symbol } = icon else { return false }
+        if action.icon != .Some(symbol.clone()) { return false }
+    }
+    has_title
+}
+
+priv fn shows_record(face: ButtonPresentation, site: ResolvedControl, event: EmittedEventDecl) -> bool {
+    let .Some(collection) = event.from_collection else { return false }
+    if face.labels.is_empty() { return false }
+    let .Member { symbol } = face.labels[0] else { return false }
+    for row in site.rows {
+        if row.collection == collection && symbol.owner == row.item_name { return true }
+    }
+    false
+}
+
+priv fn check_action_identities(view: ViewDecl, syms: SymbolTables, spans: SpanTable, mut sink: DiagnosticSink) {
+    let names = Set.new<str>()
+    for event in view.emits {
+        let declaration = spans.get(event.span)
+        if !names.insert(event.name.clone()) {
+            sink.push(.DuplicateSymbol, declaration, "Duplicate event `${view.name}.${event.name}`.")
+        }
+        if event.action is .Some(action) { check_action_symbols(action, syms, declaration, mut sink) }
+        // Distinct commands on the same row have indistinguishable payload
+        // types. The event identity has to survive a redesign or translation.
+        let competing = for other in view.emits {
+            if other.name != event.name && event.from_collection.is_some() && other.from_collection == event.from_collection { break true }
+        } else { false }
+        let has_button = false
+        let has_icon = false
+        for site in view.resolved_controls {
+            if site.is_parameter || site.event != event.name { continue }
+            let .Some(face) = site.button else { continue }
+            has_button = true
+            if !face.icons.is_empty() { has_icon = true }
+            if event.action is .Some(action) {
+                if !matches_action(face, site.role, action) {
+                    sink.push(.ActionIdentityMismatch, spans.get(site.span),
+                        "Button emitting `${view.name}.${event.name}` must use `${action.source()}`.")
+                }
+            } else if competing && !shows_record(face, site, event) {
+                sink.push(.ActionIdentityMismatch, spans.get(site.span),
+                    "Declare the button’s copydeck label, optional icon token and role on `${event.name}` in `${view.name}.emits`.")
+            }
+        }
+        if event.action is .Some(action) && (!has_button || (action.icon.is_some() && !has_icon)) {
+            sink.push(.ActionIdentityMismatch, declaration,
+                "No button presents the declared `${action.source()}` for `${view.name}.${event.name}`.")
+        }
+    }
+}

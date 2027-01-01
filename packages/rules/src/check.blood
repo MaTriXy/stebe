@@ -47,6 +47,27 @@ pub fn check_project(
     locks: [stebe.core.CopyLockSpec],
     host: [HostSource],
 ) -> ProjectCheck {
+    check_target(files, contracts, locks, host, [], true)
+}
+
+pub fn check_library(
+    files: [stebe.core.SourceFileInput],
+    contracts: [stebe.core.ProtoContractInput],
+    locks: [stebe.core.CopyLockSpec],
+    host: [HostSource],
+) -> ProjectCheck {
+    check_target(files, contracts, locks, host, [], false)
+}
+
+/// The CLI checks a complete application unless explicitly compiling a library.
+pub fn check_target(
+    files: [stebe.core.SourceFileInput],
+    contracts: [stebe.core.ProtoContractInput],
+    locks: [stebe.core.CopyLockSpec],
+    host: [HostSource],
+    domain_modules: [str],
+    application: bool,
+) -> ProjectCheck {
     let compiled = stebe.core.compile_program_with_contracts(files, contracts)
     let program = compiled.program
     let sink = compiled.diagnostics
@@ -75,6 +96,66 @@ pub fn check_project(
             }
         }
     }
+    if !application {
+        for m in program.modules {
+            for app in m.applications {
+                sink.push(.InvalidApplicationRoot, program.spans.get(app.span), "An application cannot use library-only checking.")
+            }
+        }
+    }
+    if application && !program.modules.is_empty() {
+        let roots: u64 = 0
+        let tokens: u64 = 0
+        let mounted = Set.new<str>()
+        let pending: Vec<str> = []
+        let views = Map.new<str, stebe.core.ViewDecl>()
+        for m in program.modules {
+            roots += m.applications.len()
+            for ds in m.design_systems { tokens += ds.entries.len() }
+            for v in m.views { views.insert(v.name.clone(), v.clone()) }
+            for flow in m.screenflows {
+                for state in flow.states {
+                    if state.rendered_view is .Some(view) { if mounted.insert(view.clone()) { pending.push(view.clone()) } }
+                }
+            }
+        }
+        let start = stebe.core.SourceSpan { file: program.modules[0].file, start: 0, end: 0 }
+        if pending.is_empty() {
+            sink.push(.UnmountedUI, start, "The application has no states displaying a screen.")
+        }
+        if roots != 1 {
+            sink.push(.InvalidApplicationRoot, start, "Expected one Stebe application, found ${roots}. An embedded component is not an application.")
+        }
+        while !pending.is_empty() {
+            let name = pending.pop() ?? ""
+            if views.get_view(name) is .Some(view) {
+                for child in stebe.core.summarize_view_body(view.body).control_names {
+                    if views.contains(child) && mounted.insert(child.clone()) { pending.push(child.clone()) }
+                }
+            }
+        }
+        for m in program.modules {
+            for v in m.views {
+                if v.conformance != stebe.core.ViewConformance.View { continue }
+                if !mounted.contains(v.name) {
+                    sink.push(.UnmountedUI, program.spans.get(v.span), "View `${v.name}` has no path from a declared screen.")
+                }
+                for input in v.inputs {
+                    if input.type_name == "Font" || input.type_name == "Color" || input.type_name == "CGFloat" {
+                        let code = match input.type_name {
+                            "Font" => stebe.core.DiagnosticCode.RawFontLiteral,
+                            "Color" => stebe.core.DiagnosticCode.RawColorLiteral,
+                            _ => stebe.core.DiagnosticCode.RawSpacingLiteral,
+                        }
+                        sink.push(code, program.spans.get(input.span), "External style input `${v.name}.${input.name}` loses its design category. Use the application's typed design tokens.")
+                    }
+                }
+            }
+        }
+        if tokens == 0 && !views.is_empty() {
+            sink.push(.InvalidApplicationRoot, start, "Declare the application design system in Stebe. A Swift style provider cannot be audited.")
+        }
+    }
     stebe.core.check_copy_locks(program, locks, mut sink)
     let declared = Set.new<str>()
     let names = Set.new<str>()
@@ -87,7 +168,7 @@ pub fn check_project(
                 file: fid, start: 0u32, end: 0u32,
             }, "Duplicate Swift source filename `${file.name}`.")
         }
-        stebe.core.check_swift_boundary_file(fid, file.path, file.source, file.adapter, mut sink)
+        stebe.core.check_swift_boundary_file(fid, file.path, file.source, file.adapter, domain_modules, mut sink)
         stebe.core.collect_swift_declared_types(file.source, mut declared)
     }
     stebe.core.check_appworld_providers(program, declared, mut sink)

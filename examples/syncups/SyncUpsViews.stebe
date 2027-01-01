@@ -115,7 +115,7 @@ export struct SyncUpsListView: View {
     emits {
         OpenSyncUp(Id<SyncUp>) from syncUps;
         AddSyncUp;
-        EditSyncUp(Id<SyncUp>) from syncUps;
+        EditSyncUp(Id<SyncUp>) from syncUps label SyncUpCopy.editAction;
         RetryQueue;
         DiscardQueue;
     }
@@ -209,7 +209,7 @@ export struct SyncUpsDetailView: View {
         EditSyncUp;
         DeleteSyncUp;
         OpenMeeting(Id<Meeting>) from meetings;
-        DeleteMeeting(Id<Meeting>) from meetings;
+        DeleteMeeting(Id<Meeting>) from meetings label SyncUpCopy.deleteAction role .destructive;
     }
     var body: some View {
         List {
@@ -236,7 +236,7 @@ export struct SyncUpsDetailView: View {
                     .padding(.vertical, SyncUpDesign.xs)
                     .foregroundStyle(syncUp.theme.paletteInk)
                     .background(syncUp.theme.paletteFill)
-                    .clipShape(RoundedRectangle(cornerRadius: SyncUpDesign.xs))
+                    .clipShape(RoundedRectangle(cornerRadius: SyncUpDesign.smallCorner))
                 }
             }
             if !meetings.isEmpty {
@@ -546,26 +546,6 @@ export struct SyncUpsTranscriptView: View {
     }
 }
 
-/// Confirmation screen shown after speech permission is granted before recording starts.
-export struct SyncUpsReadyToRecordView: View {
-    emits {
-        StartRecording;
-        CancelStart;
-    }
-    var body: some View {
-        ContentUnavailableView {
-            Label(SyncUpCopy.readyToRecordTitle, systemImage: SyncUpDesign.mic)
-        } actions: {
-            Button(SyncUpCopy.startRecording, emit: StartRecording)
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            Button(SyncUpCopy.cancelAction, emit: CancelStart)
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-        }
-    }
-}
-
 /// Alert content explaining speech permission was denied with continue, settings, and cancel actions.
 export struct SyncUpsSpeechDeniedView: View {
     emits {
@@ -614,21 +594,6 @@ export struct SyncUpsSpeechRestrictedView: View {
     }
 }
 
-/// Saving indicator with an explicit discard escape while a meeting write settles.
-export struct SyncUpsSavingView: View {
-    emits {
-        DiscardRecording;
-    }
-    var body: some View {
-        VStack(spacing: SyncUpDesign.m) {
-            ProgressView(SyncUpCopy.savingLabel)
-            Button(SyncUpCopy.discardAction, emit: DiscardRecording)
-            .buttonStyle(.bordered)
-        }
-        .padding(SyncUpDesign.m)
-    }
-}
-
 /// Recovery screen when saving a meeting fails with a retryable persistence error.
 export struct SyncUpsUnsavedView: View {
     emits {
@@ -665,18 +630,6 @@ export struct SyncUpsOrphanedView: View {
             Button(SyncUpCopy.discardAction, emit: DiscardRecording)
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-        }
-    }
-}
-
-/// Recovery alert shown inside end-meeting confirmation when the parent sync-up was removed.
-export struct SyncUpsOrphanedAlertView: View {
-    emits {
-        DiscardRecording;
-    }
-    var body: some View {
-        AlertDialog(title: SyncUpCopy.orphanedMeetingTitle) {
-            Button(SyncUpCopy.discardAction, role: .cancel, emit: DiscardRecording)
         }
     }
 }

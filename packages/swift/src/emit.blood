@@ -74,6 +74,7 @@ priv struct DesignTokensDocumentJson {
 
 fn lower_value_expr(expr: stebe.core.ViewValueExpr) -> ExprIr {
     match expr {
+        stebe.core.ViewValueExpr.Dimension { parameter, read, .. } => ExprIr.Dimension { parameter: parameter.clone(), read: read },
         stebe.core.ViewValueExpr.Ident { name, .. } => ExprIr.Ident { name: name.clone() },
         stebe.core.ViewValueExpr.MemberPath { segments, .. } => ExprIr.Member { segments: segments.clone() },
         stebe.core.ViewValueExpr.DotShorthand { name, .. } => ExprIr.Dot { name: name.clone() },
@@ -1977,7 +1978,7 @@ public extension View {
         self
     }
 
-    func stebeTrackControl(_ controlID: String, recordID: @autoclosure () -> String = "") -> some View {
+    func stebeTrackControl(_ controlID: String, recordID: @autoclosure () -> String = "", perform: (@MainActor () -> Void)? = nil) -> some View {
         self
     }
 
@@ -2177,6 +2178,30 @@ public struct StebeRuntimeViewStyleSpec: Sendable {
     public let radiusToken: String
     public let minHitToken: String
 }
+
+public enum StebeResources {
+    public static func url(_ name: String) -> URL? {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else { return nil }
+        #if STEBE_EXPORT_HOST
+        if let root = ProcessInfo.processInfo.environment["STEBE_RESOURCES"], !root.isEmpty {
+            return URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent(name)
+        }
+        #endif
+        return Bundle.main.url(forResource: name, withExtension: nil)
+    }
+}
+
+#if canImport(UIKit)
+public extension Image {
+    init(resourceFile name: String) {
+        if let url = StebeResources.url(name), let photo = UIImage(contentsOfFile: url.path) {
+            self.init(uiImage: photo)
+        } else {
+            self.init(systemName: "photo")
+        }
+    }
+}
+#endif
 
 public enum StebeCopyCatalogLoader {
     public static func defaultCatalogData() -> Data? {
@@ -2456,6 +2481,10 @@ fn render_hex_color(raw: str, mut out: std.bytes.Bytes) {
 
 fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
     match expr {
+        ExprIr.Dimension { parameter, read } => {
+            out.push_str(swift_ident(parameter))
+            out.push_str(read.suffix())
+        },
         ExprIr.Ident { name } => out.push_str(swift_ident(name)),
         ExprIr.Member { segments } => {
             let i: u64 = 0u64
@@ -3187,6 +3216,13 @@ fn render_swift_node(
                             out.push_str(", recordID: stebeRowRecordID(")
                             out.push_str(swift_ident(ri))
                             out.push_byte(41u8)
+                        }
+                        for arg in args {
+                            if arg.label == .Some("action") {
+                                out.push_str(", perform: { ")
+                                render_button_action_stmt(arg.expr, copy_decks, mut out)
+                                out.push_str(" }")
+                            }
                         }
                         out.push_str(")\n")
                     } else if is_reusable_view {
@@ -7856,6 +7892,74 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
             out.push_str(" */\n")
         }
     }
+    let idle: Vec<str> = []
+    for m in program.modules {
+        for store in m.data_stores {
+            if !all_ifaces.contains(store.name) { continue }
+            for group in store.serial_groups {
+                let queue = "${lower_camel(store.name)}.${group.name}Queue"
+                idle.push("(!${queue}.isRunning && (${queue}.pendingCount == 0 || ${queue}.hasFailure))")
+            }
+        }
+    }
+    if !idle.is_empty() {
+        out.push_str("        StebeExporterJobRegistry.previewIdle = { ")
+        out.push_str(std.text.join(idle, " && "))
+        out.push_str(" }\n")
+    }
+    out.push_str("        StebeExporterJobRegistry.tabSites = [")
+    for module in program.modules {
+        for flow in module.screenflows {
+            if !tab_host_by_child.contains(flow.name) { continue }
+            for state in flow.states {
+                if state.is_initial && state.rendered_view.is_some() {
+                    push_swift_string(mut out, "${flow.name}.${state.name}")
+                    out.push_str(", ")
+                }
+            }
+        }
+    }
+    out.push_str("]\n")
+    out.push_str("        StebeExporterJobRegistry.actionTitles = [:]\n")
+    for module in program.modules {
+        for view in module.views {
+            for event in view.emits {
+                if event.action is .Some(action) && event.payload_type.is_none() {
+                    for deck_module in program.modules {
+                        for deck in deck_module.copy_decks {
+                            if deck.name != action.label.owner { continue }
+                            for entry in deck.entries {
+                                if entry.key == action.label.member && entry.params.is_empty() {
+                                    for site in view.resolved_controls {
+                                        if site.event != event.name { continue }
+                                        out.push_str("        StebeExporterJobRegistry.actionTitles[")
+                                    push_swift_string(mut out, "${view.name}.${site.control_name}#${site.node.raw}")
+                                    out.push_str("] = ${swift_ident(deck.name)}.shared.${swift_ident(entry.key)}\n")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.push_str("        StebeExporterJobRegistry.trailingGuides = [")
+    for module in program.modules {
+        for view in module.views {
+            for event in view.emits {
+                if event.action is .Some(action) && action.aligned {
+                    for site in view.resolved_controls {
+                        if site.event == event.name {
+                            push_swift_string(mut out, "${view.name}.${site.control_name}#${site.node.raw}")
+                            out.push_str(", ")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.push_str("]\n")
     // Preload preview store using root flow's initial on-enter call if zero-arg.
     for m in program.modules {
         for sf in m.screenflows {

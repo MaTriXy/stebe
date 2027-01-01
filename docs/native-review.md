@@ -61,7 +61,7 @@ checkout containing the canvas, with the Stebe CLI on PATH, run the
 following commands. Substitute your project, result and output locations.
 
 ```sh
-stebe build Views --no-app --out build
+stebe build Views --library --out build
 mkdir -p board
 cp build/canvas_graph.json board/
 xcrun xcresulttool export attachments --path Run.xcresult --output-path exported

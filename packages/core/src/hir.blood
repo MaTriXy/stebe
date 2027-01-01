@@ -287,11 +287,28 @@ pub struct CapabilityDecl {
     pub span: SpanId
 }
 
+/// A qualified reference to a member of a copy deck or design system.
+@derive(Eq, Hash)
+pub struct ActionSymbol {
+    pub owner: str
+    pub member: str
+}
+
+/// The button presentations permitted for one emitted event, independent of localisation.
+pub struct ActionIdentity {
+    pub label: ActionSymbol
+    pub icon: Option<ActionSymbol>
+    pub role: ControlRole
+    pub operation: Option<ActionSymbol>
+    pub aligned: bool
+}
+
 /// One declared event emitted by a pure View.
 pub struct EmittedEventDecl {
     pub name: str
     pub from_collection: Option<str>
     pub payload_type: Option<str>
+    pub action: Option<ActionIdentity>
     pub span: SpanId
 }
 
@@ -346,7 +363,7 @@ pub struct GestureClosure {
     pub span: SpanId
 }
 
-/// Parsed pure expression closure attached to collection postfix calls (`.filter { $0.isDone }`, `.map { x in x.title }`).
+/// A pure SwiftUI value computation, including collection transforms and alignment guides.
 pub struct ValueClosure {
     pub params: Vec<str>
     pub body: Vec<ViewValueExpr>
@@ -355,6 +372,7 @@ pub struct ValueClosure {
 
 /// Closed expression AST for view arguments (zero raw unparsed expression strings).
 pub enum ViewValueExpr {
+    Dimension { parameter: str, read: DimensionRead, span: SpanId }
     Ident { name: str, span: SpanId }
     MemberPath { segments: Vec<str>, span: SpanId }
     DotShorthand { name: str, span: SpanId }

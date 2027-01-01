@@ -9,7 +9,7 @@ public enum RenderDynamicTypePreset: String, Codable, Sendable, CaseIterable {
     case accessibilityXxl = "accessibility_xxl"
 
     public static let requested: Self = {
-        let key = ProcessInfo.processInfo.environment["STEBE_STORYBOARD_TEXT_SIZE"] ?? Self.default.rawValue
+        let key = ProcessInfo.processInfo.environment["STEBE_STORYBOARD_TEXT_SIZE"] ?? ProcessInfo.processInfo.environment["STEBE_DYNAMIC_TYPE"] ?? Self.default.rawValue
         guard let size = Self(rawValue: key) else {
             FileHandle.standardError.write(Data("Unknown storyboard text size.\n".utf8))
             exit(1)

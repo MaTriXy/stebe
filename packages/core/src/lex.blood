@@ -74,6 +74,8 @@ pub enum TokenKind {
     KwApplication
 
     // SwiftUI-verbatim & flow keywords
+    KwAlignmentGuide
+    KwAligned
     KwLet
     KwVar
     KwFunc
@@ -111,6 +113,10 @@ pub enum TokenKind {
     KwNotify
     KwLink
     KwFrom
+    KwLabel
+    KwIcon
+    KwRole
+    KwConfirmation
     KwOffers
     KwShows
     KwPreserves
@@ -180,7 +186,7 @@ pub fn TokenKind.is_legacy(kind: TokenKind) -> bool {
 /// True for `Ident` and soft Stebe keywords that are valid variable/property names inside SwiftUI expressions (e.g. `on ? 1.0 : 0.5`, `state`, `message`).
 pub fn TokenKind.is_contextual_ident(kind: TokenKind) -> bool {
     match kind {
-        TokenKind.Ident => true,
+        TokenKind.Ident | TokenKind.KwAlignmentGuide | TokenKind.KwAligned => true,
         TokenKind.KwModule | TokenKind.KwImport | TokenKind.KwExport | TokenKind.KwProto
         | TokenKind.KwScreenflow | TokenKind.KwDesignsystem | TokenKind.KwPalette
         | TokenKind.KwViewstyle | TokenKind.KwCopydeck | TokenKind.KwDatastore
@@ -192,6 +198,7 @@ pub fn TokenKind.is_contextual_ident(kind: TokenKind) -> bool {
         | TokenKind.KwPop | TokenKind.KwBecome | TokenKind.KwStay | TokenKind.KwCall
         | TokenKind.KwDiscard | TokenKind.KwEnqueue | TokenKind.KwRetry | TokenKind.KwSerial | TokenKind.KwReadonly | TokenKind.KwAfter | TokenKind.KwNotify | TokenKind.KwLink
         | TokenKind.KwFrom | TokenKind.KwOffers | TokenKind.KwShows | TokenKind.KwPreserves
+        | TokenKind.KwLabel | TokenKind.KwIcon | TokenKind.KwRole | TokenKind.KwConfirmation
         | TokenKind.KwEnters | TokenKind.KwDirect | TokenKind.KwNeeds | TokenKind.KwFails
         | TokenKind.KwQuery | TokenKind.KwCommand | TokenKind.KwRequest | TokenKind.KwCommit
         | TokenKind.KwSeed | TokenKind.KwSheet | TokenKind.KwAlert | TokenKind.KwDialog
@@ -220,6 +227,8 @@ fn is_ident_continue(b: u8) -> bool {
 }
 
 fn classify_keyword(word: str) -> TokenKind {
+    if word == "aligned" { return TokenKind.KwAligned }
+    if word == "alignmentGuide" { return TokenKind.KwAlignmentGuide }
     if word == "module" { return TokenKind.KwModule }
     if word == "import" { return TokenKind.KwImport }
     if word == "export" { return TokenKind.KwExport }
@@ -275,6 +284,10 @@ fn classify_keyword(word: str) -> TokenKind {
     if word == "notify" { return TokenKind.KwNotify }
     if word == "link" { return TokenKind.KwLink }
     if word == "from" { return TokenKind.KwFrom }
+    if word == "label" { return TokenKind.KwLabel }
+    if word == "icon" { return TokenKind.KwIcon }
+    if word == "role" { return TokenKind.KwRole }
+    if word == "confirmation" { return TokenKind.KwConfirmation }
     if word == "offers" { return TokenKind.KwOffers }
     if word == "shows" { return TokenKind.KwShows }
     if word == "preserves" { return TokenKind.KwPreserves }

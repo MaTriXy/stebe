@@ -80,3 +80,65 @@ All three checks can pass while creating a task still takes too long.
 Try the journey in the running app. If a redesign makes it faster, keep
 the same promises and run the checks again. Judge the design by the task
 someone can finish.
+
+## Whole applications and reusable components
+
+The normal check and build targets require a Stebe application. Even a
+typecheck or a build without rendering validates the root. Unmounted views,
+missing design systems, separate Swift entry points and handwritten SwiftUI
+in the checked host fail the build. Use `--library` explicitly for reusable
+modules. A library cannot declare an application. A Swift project outside
+this build can still embed the generated components. Stebe cannot certify
+that project's UI.
+
+### Two actions on the same row
+
+For example, a list may let you schedule a visit or save a place. Both
+operations accept the same ID. The event declaration can bind each operation
+to the title, icon and role on its button.
+
+```stebe
+emits {
+    Schedule(Id<Place>) from places label Copy.schedule call Visits.schedule aligned;
+    Save(Id<Place>) from places label Copy.save icon Design.bookmark call Visits.save;
+}
+```
+
+A button labelled with Copy.schedule must emit Schedule for the selected row.
+The handler for Schedule must reach Visits.schedule. Translating the title
+keeps the identity intact. A different handler, a different row or an
+impossible guard produces a source diagnostic. Competing commands enqueued
+from one collection require explicit bindings. A button opening the selected
+record can display its title directly. The compiler does not infer a product
+decision from the text or verify Swift implementations of commands.
+
+The optional `aligned` constraint compares the trailing edges of repeated
+controls at the same site in the initial native viewport. An offset above
+two points fails the optical build. This measures actual layout after
+SwiftUI chooses widths. It makes no claim about rows outside the sample.
+The text report and Redline show the same measurement. An inferred alignment
+without a declaration is advisory.
+
+### Reviewing actions
+
+With `STEBE_EXPLORE=1`, the native build can execute enabled generated button
+handlers against **isolated preview providers**. Use disposable, side-effect-free
+providers. Each branch starts from a fresh preview and uses the mounted
+control's record identity. The browser's Actions view compares the source
+and result. For serial commands, the exporter waits for the queue and
+reprojects the committed store into the current screen and related tabs.
+When exactly one newly available labelled local control is registered, it
+can also show that follow-up. This samples up to two distinct records per
+control site in the initial viewport. It does not simulate physical hit
+testing, prove discovery, or verify every animation or asynchronous outcome.
+
+### Swift domain packages
+
+Set STEBE_SIMULATOR_LIBRARIES and STEBE_IOS_LIBRARIES to matching product
+directories with a Modules directory and static archives. The compiler
+uses the simulator modules to resolve imports. SwiftUI and UIKit remain
+forbidden in the host. Linked modules are trusted domain implementations.
+Set STEBE_RESOURCES to a flat directory of bundled data and pictures.
+Reference a picture with `Image(resourceFile: row.photo)`. The ordinary build
+uses these inputs for the app and Catalyst storyboard, including cache
+invalidation. Never serve the source or build folder containing private assets.

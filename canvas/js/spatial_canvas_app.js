@@ -1,3 +1,4 @@
+import { bindActionPreview } from './action_preview.js'
 import { showNativeReview } from './native_review.js'
 import { locationState, restore } from './navigation.js'
 import { $, button, count, escape, icon, mobile } from './ui.js'
@@ -60,7 +61,7 @@ function showBuildStatus() {
 // Review APIs belong to the served project. An extra bundle can have
 // completely different screens and copy keys.
 function hasProjectReview() {
-  return !!(catalog?.live || model?.live) && !model?.basePath?.startsWith('./extra/')
+  return !catalog?.readOnly && !!(catalog?.live || model?.live) && !model?.basePath?.startsWith('./extra/')
 }
 
 function watch() {
@@ -212,6 +213,7 @@ async function load(params = new URLSearchParams(location.search), options = {})
       restore(params,model,state,focusInspection)
     }
     draw(options.camera)
+    bindActionPreview(model, state.focus, params)
     await syncRevision(model?.graph?.buildId || '')
     startPolling()
   } catch (error) {

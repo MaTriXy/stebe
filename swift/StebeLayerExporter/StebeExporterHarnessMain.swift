@@ -26,6 +26,10 @@ public struct ExporterSessionPlan {
 }
 
 public enum StebeExporterJobRegistry {
+    @MainActor public static var actionTitles: [String: String] = [:]
+    @MainActor public static var tabSites: Set<String> = []
+    @MainActor public static var trailingGuides: Set<String> = []
+    @MainActor public static var previewIdle: (() -> Bool)?
     public nonisolated(unsafe) static var sessionPlanner: (@MainActor (UIWindow) -> ExporterSessionPlan)?
     public nonisolated(unsafe) static var renderJobsProvider: (@MainActor () -> [ScreenRenderJob])?
     public nonisolated(unsafe) static var asyncRenderJobsProvider: (@MainActor () async -> [ScreenRenderJob])?
@@ -140,6 +144,7 @@ private struct StebePreferenceCaptureView: View {
                             originPt: globalOrigin,
                             typographicRectPt: unionRect,
                             windowRectPt: windowRect,
+                            firstBaselineY: anchored.layout.first.map { globalOrigin.y + $0.typographicBounds.origin.y },
                             lineCount: anchored.layout.count,
                             isTruncated: truncated
                         )
@@ -1065,6 +1070,126 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
         window.rootViewController = nil
     }
 
+    // A branch starts from a fresh isolated provider, never from another
+    // branch's changes. Only controls present and enabled in both mounts qualify.
+    private func explore(_ job: ScreenRenderJob, boxes: inout ProtoRenderedScreenElementBoxes) {
+        guard ProcessInfo.processInfo.environment["STEBE_EXPLORE"] == "1",
+              job.scenarioId == "preview", let window = phoneWindow else { return }
+        var records: [String: Set<String>] = [:]
+        for index in boxes.elements.indices {
+            let item = boxes.elements[index]
+            guard item.is_interactive, item.scroll_step_index == 0, !item.control_id.isEmpty,
+                  records[item.control_id, default: []].count < 2,
+                  records[item.control_id, default: []].insert(item.record_id).inserted else { continue }
+            autoreleasepool {
+                let world = loadJobsFromRegistry()
+                guard let fresh = world.first(where: { $0.artifactStem == job.artifactStem }) else { return }
+                window.rootViewController?.dismiss(animated: false)
+                window.rootViewController = nil
+                PreviewDispatch.perform = nil
+                PreviewDispatch.target = (item.control_id, item.record_id)
+                defer {
+                    PreviewDispatch.target = nil
+                    PreviewDispatch.perform = nil
+                    PreviewDispatch.visible = nil
+                }
+                let host = LiveVariantEnvironmentHost(box: envBox, collector: LiveCaptureCollectorBox(), content: fresh.viewBuilder())
+                window.rootViewController = UIHostingController(rootView: host)
+                window.makeKeyAndVisible()
+                settleHierarchyLayout(on: window, duration: 0.045)
+                guard let invoke = PreviewDispatch.perform else { return }
+                UIView.performWithoutAnimation { invoke() }
+                let queued = StebeExporterJobRegistry.previewIdle?() == false
+                let deadline = Date(timeIntervalSinceNow: 5)
+                while StebeExporterJobRegistry.previewIdle?() == false && Date() < deadline {
+                    settleHierarchyLayout(on: window, duration: 0.02)
+                }
+                guard StebeExporterJobRegistry.previewIdle?() != false else {
+                    fputs("E_CAPTURE_ACTION: preview store did not settle\n", stderr)
+                    exit(1)
+                }
+                if queued {
+                    // Read the committed world from the identical isolated provider.
+                    // SwiftUI can coalesce invalidations inside the export run loop.
+                    // Navigation actions keep their mounted stack and selection.
+                    PreviewDispatch.target = nil
+                    window.rootViewController = nil
+                    PreviewDispatch.visible = [:]
+                    let updated = LiveVariantEnvironmentHost(box: envBox, collector: LiveCaptureCollectorBox(), content: fresh.viewBuilder())
+                    window.rootViewController = UIHostingController(rootView: updated)
+                    window.makeKeyAndVisible()
+                    boxes.elements[index].reprojected = true
+                }
+                settleHierarchyLayout(on: window, duration: queued ? 0.05 : 0.35)
+                settleHierarchyLayout(on: window, duration: 0.08)
+                let name = "\(job.artifactStem).action-\(index).png"
+                guard let shot = exporter.compositeNativeWindowsImage(primaryWindow: window, scale: CGFloat(job.deviceProfile.pixelScale)),
+                      let data = shot.pngData() else { return }
+                do {
+                    try data.write(to: outputDirectoryUrl.appendingPathComponent(name), options: .atomic)
+                    boxes.elements[index].action_preview = name
+                    if queued {
+                        // One newly offered local command can be followed without
+                        // inventing a route or identifying it by its English label.
+                        let priorSites = Set(boxes.elements.map(\.control_id))
+                        let offered = (PreviewDispatch.visible ?? [:]).filter {
+                            !priorSites.contains($0.key) && StebeExporterJobRegistry.actionTitles[$0.key] != nil
+                        }
+                        PreviewDispatch.visible = nil
+                        var related: [ActionProjection] = []
+                        for destination in world where destination.screenSiteId != job.screenSiteId &&
+                            StebeExporterJobRegistry.tabSites.contains(destination.screenSiteId) &&
+                            destination.appearance == job.appearance && destination.scenarioId == job.scenarioId {
+                            window.rootViewController = nil
+                            let next = LiveVariantEnvironmentHost(box: envBox, collector: LiveCaptureCollectorBox(), content: destination.viewBuilder())
+                            window.rootViewController = UIHostingController(rootView: next)
+                            window.makeKeyAndVisible()
+                            settleHierarchyLayout(on: window, duration: 0.06)
+                            let file = "\(job.artifactStem).action-\(index)-\(related.count).png"
+                            guard let image = exporter.compositeNativeWindowsImage(primaryWindow: window, scale: CGFloat(job.deviceProfile.pixelScale)),
+                                  let png = image.pngData() else { continue }
+                            try png.write(to: outputDirectoryUrl.appendingPathComponent(file), options: .atomic)
+                            related.append(ActionProjection(site: destination.screenSiteId, image: file))
+                        }
+                        boxes.elements[index].related_previews = related
+                        if offered.count == 1, let (key, _) = offered.first {
+                            window.rootViewController = nil
+                            PreviewDispatch.target = (key, "")
+                            PreviewDispatch.perform = nil
+                            @MainActor func mount() {
+                                let view = LiveVariantEnvironmentHost(box: envBox, collector: LiveCaptureCollectorBox(), content: fresh.viewBuilder())
+                                window.rootViewController = UIHostingController(rootView: view)
+                                window.makeKeyAndVisible()
+                                settleHierarchyLayout(on: window, duration: 0.06)
+                            }
+                            mount()
+                            guard let follow = PreviewDispatch.perform else { return }
+                            follow()
+                            let limit = Date(timeIntervalSinceNow: 5)
+                            while StebeExporterJobRegistry.previewIdle?() == false && Date() < limit {
+                                settleHierarchyLayout(on: window, duration: 0.02)
+                            }
+                            guard StebeExporterJobRegistry.previewIdle?() == true else { return }
+                            window.rootViewController = nil
+                            mount()
+                            let file = "\(job.artifactStem).action-\(index)-next.png"
+                            if let image = exporter.compositeNativeWindowsImage(primaryWindow: window, scale: CGFloat(job.deviceProfile.pixelScale)),
+                               let png = image.pngData() {
+                                try png.write(to: outputDirectoryUrl.appendingPathComponent(file), options: .atomic)
+                                boxes.elements[index].follow_up_name = StebeExporterJobRegistry.actionTitles[key]
+                                boxes.elements[index].follow_up_image = file
+                            }
+                        }
+                    }
+                } catch {
+                    fputs("E_CAPTURE_ACTION: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+        }
+        activeMountedStateGroupKey = ""
+    }
+
     private func writeArtifacts(result: ExportedScreenFragmentResult, job: ScreenRenderJob, jobIndex: Int) {
         let stem = job.artifactStem
         let htmlFilename = "\(stem).fragment.html"
@@ -1079,7 +1204,9 @@ public final class StebeExporterSceneDelegate: UIResponder, UIWindowSceneDelegat
 
         let writeHtml = !job.nativeOnly && !result.fragmentHtml.isEmpty
         let fragmentHtml = result.fragmentHtml
-        let elementBoxes = result.elementBoxes
+        var measured = result.elementBoxes
+        explore(job, boxes: &measured)
+        let elementBoxes = measured
         let preEncodedPng = result.referencePngData
         let cgImage = result.referenceImage?.cgImage
         let imageScale = result.referenceImage?.scale ?? 2.0

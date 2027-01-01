@@ -1,7 +1,7 @@
 namespace stebe.rules
 
 priv fn editor_check(source: str) -> ProjectCheck {
-    check_project([stebe.core.SourceFileInput { path: "Editor.stebe", source: source.clone() }], [], [], [])
+    check_library([stebe.core.SourceFileInput { path: "Editor.stebe", source: source.clone() }], [], [], [])
 }
 
 priv fn editor_source() -> str {
@@ -53,18 +53,18 @@ test "a rejected programme stays inspectable and cannot reach Swift generation" 
     assert rejected.program().modules.len() == 1u64
     assert rejected.diagnostics.contains_code(stebe.core.DiagnosticCode.UnreachableState)
     assert rejected.proofs[0].reachability is stebe.verify.ProofVerdict.Violated
-    assert check_project([], [], [], []).result is .Err(_)
+    assert check_library([], [], [], []).result is .Err(_)
 }
 
 test "a stale copy lock, missing schema or forbidden host import stops the same compiler entry" {
     let files = [stebe.core.SourceFileInput { path: "Editor.stebe", source: editor_source() }]
-    let locked = check_project(files, [], [stebe.core.CopyLockSpec { copy_key: "EditorCopy.keep", text: "Save" }], [])
+    let locked = check_library(files, [], [stebe.core.CopyLockSpec { copy_key: "EditorCopy.keep", text: "Save" }], [])
     assert locked.result is .Err(_)
     assert locked.diagnostics.contains_code(stebe.core.DiagnosticCode.LockedCopyModified)
     let missing = editor_check(editor_source().replace("module Editor;", "module Editor; import proto \"missing.proto\";"))
     assert missing.result is .Err(_)
     assert missing.diagnostics.contains_code(stebe.core.DiagnosticCode.InvalidProtoContract)
-    let bad_host = check_project(files, [], [], [HostSource {
+    let bad_host = check_library(files, [], [], [HostSource {
         name: "Store.swift", path: "Store.swift", source: "import SwiftUI", adapter: false,
     }])
     assert bad_host.result is .Err(_)

@@ -77,6 +77,9 @@ struct ElementBox: Decodable {
     let is_interactive: Bool?
     let component_instance_id: String?
     let control_id: String?
+    let trailing_guide: Bool?
+    let layout_frame_pt: RectPt?
+    let first_baseline_y_pt: Double?
     let copy_key: String?
     let record_id: String?
     let scroll_step_index: UInt32?
@@ -1094,7 +1097,7 @@ func auditScreen(
             ))
         }
     }
-    let dominantRails = clusters
+    var dominantRails = clusters
         .filter { $0.count >= 2 }
         .map {
             Rail(
@@ -1331,6 +1334,40 @@ func auditScreen(
                 fix: "if this is a single-line badge, give it more room or move it below the title",
                 scrollStepIndex: 0
             ))
+        }
+    }
+
+    // The compiler provides a stable source site for every repeated button.
+    // Compare records in a column, never two columns of a grid or different
+    // sites that happen to have similar labels. Keep visual bounds separate
+    // from the enlarged hit rectangle supplied by the accessibility system.
+    let repeated = Dictionary(grouping: initialElements.filter {
+        $0.is_interactive == true && $0.control_id?.isEmpty == false && $0.record_id?.isEmpty == false
+    }, by: { $0.control_id ?? "" })
+    for site in repeated.keys.sorted() {
+        let group = repeated[site] ?? []
+        guard group.count >= 2, Set(group.map(\.record_id)).count == group.count else { continue }
+        let frames = group.map { $0.layout_frame_pt ?? $0.frame_pt }
+        let ordered = frames.sorted { $0.y < $1.y }
+        let required = group.contains { $0.trailing_guide == true }
+        if !required {
+            guard !zip(ordered, ordered.dropFirst()).contains(where: { $0.maxY > $1.y + 1 }),
+                  frames.allSatisfy({ $0.width < W * 0.4 && abs($0.width - frames[0].width) < 1 }) else { continue }
+        }
+        let trailing = frames.map(\.maxX).sorted()
+        let x = trailing[trailing.count / 2]
+        let aligned = group.indices.filter { abs(frames[$0].maxX - x) <= 1 }
+        guard required || aligned.count >= 2 else { continue }
+        dominantRails.append(Rail(x: x, count: aligned.count, minY: ordered.first!.y, maxY: ordered.last!.maxY,
+                                  memberNodeIds: aligned.map { group[$0].node_id }))
+        for i in group.indices where abs(frames[i].maxX - x) > 2 {
+            let delta = abs(frames[i].maxX - x)
+            findings.append(OpticalFinding(severity: required ? .error : .warn, code: "CONTROL_RAIL_DRIFT", rect: frames[i],
+                affectedNodeId: group[i].node_id, affectedComponentName: componentName(group[i]),
+                detail: "\(site) trailing edge differs by \(Int(delta.rounded()))pt between rows",
+                measuredValue: "\(frames[i].maxX)pt", expectedValue: "\(x)pt",
+                fix: "Keep the primary action on a common axis when an accessory appears.",
+                scrollStepIndex: 0, controlID: site))
         }
     }
 
@@ -1944,7 +1981,7 @@ func makeMissingCaptureAudit(
     )
 }
 
-let redlineVersion = auditorKeyFlag.isEmpty ? "redline-v4" : "redline-v4:\(auditorKeyFlag)"
+let redlineVersion = auditorKeyFlag.isEmpty ? "redline-v5" : "redline-v5:\(auditorKeyFlag)"
 
 struct CachedRedlineScreen: Codable {
     let redline_version: String

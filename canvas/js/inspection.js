@@ -8,7 +8,7 @@ function titleForFinding(f) {
     NARROW_TEXT_COLUMN:'Narrow text', LOW_VISIBLE_CONTRAST:'Faint text', SMALL_HIT_TARGET:'Small control', SMALL_ACCESSIBILITY_FRAME:'Small accessibility frame',
     E_CAPTURE_BLIND:'Incomplete capture', E_MISSING_EXPECTED_TEXT:'Expected text missing',
     MISSING_COMPONENT_ATTRIBUTION:'Component not measured', UNATTRIBUTED_TEXT_PLACEHOLDER:'Unidentified text',
-    RAIL_DRIFT:'Off grid', ICON_TEXT_MISALIGNED:'Icon and label misaligned', ICON_OFF_FIRST_LINE:'Icon off first line',
+    RAIL_DRIFT:'Off grid', CONTROL_RAIL_DRIFT:'Misaligned actions', ICON_TEXT_MISALIGNED:'Icon and label misaligned', ICON_OFF_FIRST_LINE:'Icon off first line',
     TEXT_TRUNCATED:'Truncated text', TEXT_CLIPPED:'Clipped text', TEXT_OVERLAP:'Text overlaps',
     EXCESSIVE_RAILS:'Inconsistent alignment', WRAPPED_BADGE:'Wrapped badge', DIVIDER_OFF_RAIL:'Misaligned divider',
     BAR_OVERLAP:'Bar overlaps content', LAYOUT_JUMP:'Layout jump', E_MISSING_CAPTURE:'Missing capture',

@@ -246,6 +246,9 @@ fn collect_summary_node(node: ViewExpr, in_indirect: bool, mut summary: ViewWalk
 
 priv fn collect_value_holes(val: ViewValueExpr, collect_gesture_emits: bool, is_direct: bool, mut summary: ViewWalkSummary) {
     match val {
+        ViewValueExpr.Closure { closure, .. } => {
+            for vb in closure.body { collect_value_holes(vb, false, false, mut summary) }
+        },
         ViewValueExpr.Hole { hole } => { summary.holes.push(hole.clone()) },
         ViewValueExpr.BindingPath { segments, .. } => {
             if !segments.is_empty() && !summary.referenced_bindings.contains(segments[0]) {

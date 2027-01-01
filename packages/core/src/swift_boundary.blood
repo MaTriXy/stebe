@@ -121,7 +121,15 @@ fn tok_is_member(ts: [SwiftTok], idx: u64) -> bool {
     idx > 0u64 && ts[idx - 1u64].text == "."
 }
 
-fn swift_import_allowed(name: str, is_adapter: bool) -> bool {
+/// Domain modules and OS adapters never own the application or its UI.
+pub fn is_swift_ui_module(name: str) -> bool {
+    name == "SwiftUI" || name == "SwiftUICore" || name == "UIKit" || name == "UIKitCore"
+        || name == "AppKit" || name == "WatchKit" || name == "WidgetKit"
+}
+
+fn swift_import_allowed(name: str, is_adapter: bool, domain_modules: [str]) -> bool {
+    if is_swift_ui_module(name) { return false }
+    for module in domain_modules { if name == module { return true } }
     if name.starts_with("_DarwinFoundation") { return true }
     if name == "Swift" || name == "Foundation" || name == "Observation"
         || name == "Darwin" || name == "CoreFoundation" || name == "_Concurrency"
@@ -235,7 +243,8 @@ fn check_swift_inheritance(file: FileId, path: str, ts: [SwiftTok], start: u64, 
             else if !in_inherits {
                 if word != "." && !tok_is_member(ts, i) { return }
             } else if !tok_at(ts, i + 1u64, ".") {
-                if word == "View" || word == "ViewModifier" || word == "Shape" || word == "InsettableShape"
+                if word == "App" || word == "Scene" || word == "UIApplicationDelegate" || word == "UIWindowSceneDelegate"
+                    || word == "View" || word == "ViewModifier" || word == "Shape" || word == "InsettableShape"
                     || word == "UIView" || word == "UIViewController" || word == "UIViewRepresentable"
                     || word == "UIViewControllerRepresentable" || word == "NSView" || word == "NSViewController" {
                     let type_name = if start + 1u64 < ts.len() { ts[start + 1u64].text } else { "" }
@@ -258,6 +267,7 @@ pub fn check_swift_boundary_file(
     path: str,
     source: str,
     is_adapter: bool,
+    domain_modules: [str],
     mut sink: DiagnosticSink,
 ) {
     let ts = tokenize_swift(source)
@@ -289,7 +299,7 @@ pub fn check_swift_boundary_file(
                 next_idx = next_idx + 1u64
             }
             let mod_name = ts[next_idx].text
-            if !swift_import_allowed(mod_name, is_adapter) {
+            if !swift_import_allowed(mod_name, is_adapter, domain_modules) {
                 sink.push(
                     DiagnosticCode.SwiftBoundaryViolation,
                     sp,
@@ -298,8 +308,15 @@ pub fn check_swift_boundary_file(
             }
         }
 
-        // 3. SwiftUI property wrappers in hand-written Swift
+        // 3. Only the generated composition root can define an executable entry point.
         if i > 0u64 && ts[i - 1u64].text == "@" {
+            if word == "main" || word == "UIApplicationMain" || word == "NSApplicationMain" {
+                sink.push(
+                    DiagnosticCode.SwiftBoundaryViolation,
+                    sp,
+                    "Hand-written Swift `${path}` defines an entry point with `@${word}`. Declare the application root in `.stebe`.",
+                )
+            }
             if word == "State" || word == "Binding" || word == "Environment" || word == "ViewBuilder"
                 || word == "StateObject" || word == "ObservedObject" || word == "EnvironmentObject"
                 || word == "FocusState" || word == "AppStorage" || word == "SceneStorage" {

@@ -291,6 +291,8 @@ public struct CapturedTextLayoutEntry: Sendable, Equatable {
     public let originPt: CGPoint
     public let typographicRectPt: CGRect
     public let windowRectPt: CGRect
+    public let firstBaselineY: CGFloat?
+    var firstBaselinePt: Double? { firstBaselineY.map { ProtoNumberFormatter.round2(Double($0)) } }
     public let lineCount: Int
     public let isTruncated: Bool
 
@@ -298,12 +300,14 @@ public struct CapturedTextLayoutEntry: Sendable, Equatable {
         originPt: CGPoint,
         typographicRectPt: CGRect,
         windowRectPt: CGRect,
+        firstBaselineY: CGFloat?,
         lineCount: Int,
         isTruncated: Bool
     ) {
         self.originPt = originPt
         self.typographicRectPt = typographicRectPt
         self.windowRectPt = windowRectPt
+        self.firstBaselineY = firstBaselineY
         self.lineCount = lineCount
         self.isTruncated = isTruncated
     }
@@ -563,6 +567,11 @@ public struct ProtoSourceCodeLocation: Codable, Sendable {
     }
 }
 
+public struct ActionProjection: Codable, Sendable {
+    let site: String
+    let image: String
+}
+
 public struct ProtoRenderedElementBox: Codable, Sendable {
     public var node_id: String
     public var parent_node_id: String
@@ -584,6 +593,16 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
     public var component_instance_id: String
     public var control_id: String
     public var record_id: String
+    // A List may expand the accessibility target to the entire row.
+    // Keep the original SwiftUI layout bounds for optical comparisons.
+    public var trailing_guide: Bool?
+    public var action_preview: String?
+    public var follow_up_name: String?
+    public var follow_up_image: String?
+    public var related_previews: [ActionProjection]?
+    public var reprojected: Bool?
+    public var layout_frame_pt: ProtoRectPoints?
+    public var first_baseline_y_pt: Double?
     public var scroll_step_index: UInt32
 
     public init(
@@ -607,6 +626,9 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
         component_instance_id: String = "",
         control_id: String = "",
         record_id: String = "",
+        trailing_guide: Bool? = nil,
+        layout_frame_pt: ProtoRectPoints? = nil,
+        first_baseline_y_pt: Double? = nil,
         scroll_step_index: UInt32 = 0
     ) {
         self.node_id = node_id
@@ -629,6 +651,9 @@ public struct ProtoRenderedElementBox: Codable, Sendable {
         self.component_instance_id = component_instance_id
         self.control_id = control_id
         self.record_id = record_id
+        self.trailing_guide = trailing_guide
+        self.layout_frame_pt = layout_frame_pt
+        self.first_baseline_y_pt = first_baseline_y_pt
         self.scroll_step_index = scroll_step_index
     }
 }
@@ -1111,6 +1136,7 @@ struct HarvestedViewMetadata {
     let isInteractive: Bool
     let isImageOnly: Bool
     let isInsideTabBar: Bool
+    let isInsideToolbar: Bool
     let uiLabelText: String?
     let uiLabelFontSizePt: Double
     let uiLabelIntrinsicWidthPt: Double
@@ -1237,7 +1263,8 @@ enum ViewAndAccessibilityMetadataHarvester {
                 || traits.contains(.keyboardKey)
         }
 
-        func walkView(_ view: UIView, insideTabBar: Bool = false) {
+        func walkView(_ view: UIView, insideTabBar: Bool = false, insideToolbar: Bool = false) {
+            let inToolbar = insideToolbar || view is UINavigationBar || view is UIToolbar
             guard !view.isHidden, view.alpha > 0.001 else { return }
             let viewClassName = String(describing: type(of: view))
             let isInTabBar = insideTabBar || (view is UITabBar) || viewClassName.contains("UITabBar") || viewClassName.contains("PlatterTabBar")
@@ -1312,6 +1339,7 @@ enum ViewAndAccessibilityMetadataHarvester {
                         isInteractive: interactive,
                         isImageOnly: imageOnly,
                         isInsideTabBar: isInTabBar,
+                        isInsideToolbar: inToolbar,
                         uiLabelText: labelText,
                         uiLabelFontSizePt: labelFontSizePt,
                         uiLabelIntrinsicWidthPt: labelIntrinsicWidthPt,
@@ -1326,14 +1354,14 @@ enum ViewAndAccessibilityMetadataHarvester {
             if view is UIStepper { return }
 
             // Walk UIKit / SwiftUI accessibilityElements (SwiftUI puts .accessibilityIdentifier on AccessibilityNode here!)
-            harvestAccessibilityChildren(of: view, containerView: view, insideTabBar: isInTabBar)
+            harvestAccessibilityChildren(of: view, containerView: view, insideTabBar: isInTabBar, insideToolbar: inToolbar)
 
             for subview in view.subviews {
-                walkView(subview, insideTabBar: isInTabBar)
+                walkView(subview, insideTabBar: isInTabBar, insideToolbar: inToolbar)
             }
         }
 
-        func harvestAccessibilityChildren(of container: NSObject, containerView: UIView, insideTabBar: Bool) {
+        func harvestAccessibilityChildren(of container: NSObject, containerView: UIView, insideTabBar: Bool, insideToolbar: Bool) {
             let elements: [Any]
             if let explicit = container.accessibilityElements, !explicit.isEmpty {
                 elements = explicit
@@ -1404,6 +1432,7 @@ enum ViewAndAccessibilityMetadataHarvester {
                             isInteractive: interactive,
                             isImageOnly: traits.contains(.image) && !traits.contains(.staticText),
                             isInsideTabBar: insideTabBar,
+                            isInsideToolbar: insideToolbar,
                             uiLabelText: nil,
                             uiLabelFontSizePt: 0,
                             uiLabelIntrinsicWidthPt: 0,
@@ -1413,7 +1442,7 @@ enum ViewAndAccessibilityMetadataHarvester {
                     )
                 }
 
-                harvestAccessibilityChildren(of: obj, containerView: containerView, insideTabBar: insideTabBar)
+                harvestAccessibilityChildren(of: obj, containerView: containerView, insideTabBar: insideTabBar, insideToolbar: insideToolbar)
             }
         }
 
@@ -1517,7 +1546,7 @@ public final class LiveLayerToHtmlFragmentExporter {
         exportNativeOnly(window: window, job: job, collector: collector)
     }
 
-    private func compositeNativeWindowsImage(primaryWindow: UIWindow, scale: CGFloat) -> UIImage? {
+    func compositeNativeWindowsImage(primaryWindow: UIWindow, scale: CGFloat) -> UIImage? {
         let windows = ViewAndAccessibilityMetadataHarvester.visibleCompositeWindows(for: primaryWindow)
         for w in windows {
             prepareLayerScales(w.layer, scale: scale)
@@ -1732,6 +1761,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                 originPt: windowRect(CGRect(origin: entry.originPt, size: .zero)).origin,
                 typographicRectPt: entry.typographicRectPt,
                 windowRectPt: windowRect(entry.windowRectPt),
+                firstBaselineY: entry.firstBaselineY.map { windowRect(CGRect(x: entry.originPt.x, y: $0, width: 0, height: 0)).minY },
                 lineCount: entry.lineCount,
                 isTruncated: entry.isTruncated
             )
@@ -2306,7 +2336,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                             isFixedChrome: isTabChrome || (matchedItem?.isInsideTabBar == true)
                                 || (isRectInsideFixedChrome(reportedBoxRect) && (layer.delegate is UILabel || layerClassName == "_UILabelLayer" || layerClassName == "_UIMultiLayer"))
                         ),
-                        control_id: meta?.controlId ?? ""
+                        control_id: meta?.controlId ?? "",
+                        first_baseline_y_pt: layoutIndex.flatMap { initialTextLayouts[$0].firstBaselinePt }
                     )
                 )
                 if hasText {
@@ -2352,13 +2383,19 @@ public final class LiveLayerToHtmlFragmentExporter {
                 $0.isInteractive && !$0.isInsideTabBar && $0.accessibilityIdentifier != nil
             }, by: { $0.accessibilityIdentifier! })
             for ctrl in controls where !ctrl.controlId.isEmpty {
-                let inToolbar = ctrl.controlId.contains(".ToolbarButton.")
-                var r = windowRect(ctrl.framePt)
-                // List and Form can extend a button across its entire row.
-                // Toolbar anchors can be local to a separate hosting view.
-                if let matches = byIdentifier[ctrl.accessibilityIdentifier], matches.count == 1,
-                   let frame = matches.first?.frameInWindowPt,
-                   inToolbar || frame.insetBy(dx: -1, dy: -1).contains(r) {
+                let layout = windowRect(ctrl.framePt)
+                var r = layout
+                // A toolbar uses its own hosting space. UIKit can expose
+                // both a button and its enclosing item with the same ID.
+                let matches = byIdentifier[ctrl.accessibilityIdentifier] ?? []
+                let bars = matches.filter(\.isInsideToolbar)
+                let inToolbar = !bars.isEmpty
+                if let outer = bars.first(where: { item in
+                    bars.allSatisfy { item.frameInWindowPt.insetBy(dx: -1, dy: -1).contains($0.frameInWindowPt) }
+                }) {
+                    r = outer.frameInWindowPt
+                } else if matches.count == 1, let frame = matches.first?.frameInWindowPt,
+                          frame.insetBy(dx: -1, dy: -1).contains(layout) {
                     r = frame
                 }
                 let centre = CGPoint(x: r.midX, y: r.midY)
@@ -2386,6 +2423,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                         component_instance_id: ctrl.componentInstanceId,
                         control_id: ctrl.controlId,
                         record_id: ctrl.recordId,
+                        trailing_guide: StebeExporterJobRegistry.trailingGuides.contains(ctrl.controlId),
+                        layout_frame_pt: inToolbar || r == layout ? nil : ProtoRectPoints(rect: layout),
                         scroll_step_index: step
                     )
                 )
@@ -2696,6 +2735,7 @@ public final class LiveLayerToHtmlFragmentExporter {
                                     is_clipped: false,
                                     component_instance_id: tt.componentInstanceId,
                                     control_id: "",
+                                    first_baseline_y_pt: index.flatMap { layouts[$0].firstBaselinePt },
                                     scroll_step_index: stepIdx
                                 )
                             )
@@ -2887,7 +2927,8 @@ public final class LiveLayerToHtmlFragmentExporter {
                     design_token_names: trackedTextMatch?.designTokens ?? [],
                     source_location: nil,
                     is_clipped: entryClipped,
-                    component_instance_id: trackedTextMatch?.componentInstanceId ?? ""
+                    component_instance_id: trackedTextMatch?.componentInstanceId ?? "",
+                    first_baseline_y_pt: entry.firstBaselinePt
                 )
             )
             emittedTextRects.append(r)
@@ -2963,7 +3004,7 @@ public final class LiveLayerToHtmlFragmentExporter {
             // A floating toolbar can cover a scrolling row. Its native
             // spoken label is independent of the text underneath.
             let owner = initialTrackedControls.first { $0.accessibilityIdentifier == item.accessibilityIdentifier }
-            let isToolbarButton = owner?.controlId.contains(".ToolbarButton.") == true
+            let isToolbarButton = owner != nil && item.isInsideToolbar
             let boxText = (!isToolbarButton && (overlapsEmittedText || (item.isImageOnly && item.uiLabelText == nil)))
                 ? ""
                 : (item.uiLabelText ?? item.accessibilityLabel).trimmingCharacters(in: .whitespacesAndNewlines)
