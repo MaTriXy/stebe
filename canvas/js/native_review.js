@@ -130,8 +130,10 @@ export function showNativeReview({graph, observed, hasTree, root}, entry, catalo
     return (transitions.get(frame.id) || []).map(next => {
       const {x,y,width,height} = next.control
       if (![x,y,width,height].every(Number.isFinite)) return ''
+      // Accessibility bounds can include clipped artwork and neighbouring
+      // controls. Mark the centre without covering the rest of the screen.
       return `<button class="record-target" data-target="${e(next.id)}" data-pane="${pane}"
-        style="left:${100*x}%;top:${100*y}%;width:${100*width}%;height:${100*height}%"
+        style="left:${100*(x+width/2)}%;top:${100*(y+height/2)}%;width:${100*width}%;height:${100*height}%"
         title="${e(next.action)}" aria-label="Follow ${e(next.action)}"></button>`
     }).join('')
   }
