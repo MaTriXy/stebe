@@ -57,6 +57,12 @@ function showBuildStatus() {
   bar.hidden = !parts.length
 }
 
+// Review APIs belong to the served project. An extra bundle can have
+// completely different screens and copy keys.
+function hasProjectReview() {
+  return !!(catalog?.live || model?.live) && !model?.basePath?.startsWith('./extra/')
+}
+
 function watch() {
   events = new EventSource('./api/events')
   for (const name of ['connected','build_started','build_updated','build_failed']) {
@@ -68,6 +74,7 @@ function watch() {
       if (live.buildId && live.buildId !== buildId) start().catch(fail)
     })
   }
+  if (!hasProjectReview()) return
   events.addEventListener('comments_updated', event => {
     try {
       review.comments = JSON.parse(event.data)
@@ -174,7 +181,7 @@ async function load(params = new URLSearchParams(location.search), options = {})
     if (controller.signal.aborted) return
     model = next
     previous = null
-    const rev = await loadReviewState(!!(catalog?.live || model?.live))
+    const rev = await loadReviewState(hasProjectReview())
     if (controller.signal.aborted) return
     review.live = rev.live && !catalog?.readOnly
     review.comments = rev.comments
