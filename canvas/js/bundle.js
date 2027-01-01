@@ -101,7 +101,7 @@ async function measurementJson(url, signal) {
   }
 }
 
-export async function loadBundle(basePath, preference, signal, params = new URLSearchParams(), live = false) {
+export async function loadBundle(basePath, preference, signal, params = new URLSearchParams(), live = false, hasRecordings = true) {
   let root = directory(basePath || (live ? './artifacts' : '.'))
   let loaded = await readGraphAt(root, signal)
   if (!loaded?.graph && !basePath && !live) {
@@ -111,7 +111,15 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
   }
   const graph = loaded?.graph
   const layoutFailed = loaded?.layoutFailed || false
-  if (!graph?.screenSites.length) throw Error('No compiled screen graph found.')
+  const observed = hasRecordings ? await jsonNormalized(new URL('review.json', root), signal) : null
+  if (observed && (observed.version !== 1 || !Array.isArray(observed.journeys))) {
+    throw Error('Unsupported recording format.')
+  }
+  if (!graph && !observed) throw Error('No compiled screen graph or recordings found.')
+  const hasTree = !!graph?.screenSites?.length
+  if (!hasTree || ['recordings','coverage'].includes(params.get('view'))) {
+    return { graph, observed, hasTree, root, nativeReview: true }
+  }
   const asset = makeAsset(graph, root)
   const appearances = new Set(graph.renderedFragments.map(f => f.appearance))
   const appearance = graph.lockedAppearance ||
@@ -198,7 +206,7 @@ export async function loadBundle(basePath, preference, signal, params = new URLS
     }
   }
   return {
-    graph, screens, loadScreen, asset, appearance, live, worlds, world, locked: !!graph.lockedAppearance || appearances.size < 2,
+    graph, observed, screens, loadScreen, asset, appearance, live, worlds, world, locked: !!graph.lockedAppearance || appearances.size < 2,
     measurements, layoutFailed, errorCount: outdated ? 0 : audit?.errorCount || 0,
     auditError: outdated ? 'Audit is from a different build.' : !audit ? 'Layout audit unavailable.' : '',
   }

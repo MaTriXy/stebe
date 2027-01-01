@@ -547,6 +547,16 @@ fn extract_emitted_event_ir(ev: stebe.core.EmittedEventDecl) -> EmittedEventIr {
     EmittedEventIr { name: ev.name.clone(), payload_type: ptype }
 }
 
+priv fn lower_machine_tab(tab: stebe.core.FlowTabDecl) -> MachineTabIr {
+    MachineTabIr {
+        name: tab.name.clone(),
+        title_expr: if tab.title_expr is .Some(v) { .Some(lower_value_expr(v)) } else { .None },
+        icon_expr: if tab.icon_expr is .Some(v) { .Some(lower_value_expr(v)) } else { .None },
+        child_flow: tab.child_flow.clone(),
+        args: lower_call_args(tab.args),
+    }
+}
+
 /// Lower one Stebe ModuleHir into a typed FileIr.
 pub fn lower_module_to_swift_ir(m: stebe.core.ModuleHir, mut hole_count: u64) -> FileIr {
     lower_module_to_swift_ir_with_locs(m, .None, mut hole_count)
@@ -718,17 +728,7 @@ priv fn lower_module_to_swift_ir_with_locs(m: stebe.core.ModuleHir, locs: Option
             })
         }
         let mtabs: Vec<MachineTabIr> = []
-        for td in sf.tab_decls {
-            let tex: Option<ExprIr> = if td.title_expr is .Some(v) { .Some(lower_value_expr(v)) } else { .None }
-            let iex: Option<ExprIr> = if td.icon_expr is .Some(v) { .Some(lower_value_expr(v)) } else { .None }
-            mtabs.push(MachineTabIr {
-                name: td.name.clone(),
-                title_expr: tex,
-                icon_expr: iex,
-                child_flow: td.child_flow.clone(),
-                args: lower_call_args(td.args),
-            })
-        }
+        for td in sf.tab_decls { mtabs.push(lower_machine_tab(td)) }
         machines.push(MachineIr {
             name: sf.name.clone(),
             source_loc: resolve_span_loc(locs, sf.span),
@@ -2653,6 +2653,20 @@ fn render_swift_expr(expr: ExprIr, copy_decks: Vec<str>, mut out: std.bytes.Byte
     }
 }
 
+priv fn render_tab_label(tab: MachineTabIr, copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
+    out.push_str(if tab.icon_expr.is_some() { " label: { Label(" } else { " label: { Text(" })
+    if tab.title_expr is .Some(title) {
+        render_swift_expr(title, copy_decks, mut out)
+    } else {
+        push_swift_string(mut out, tab.name)
+    }
+    if tab.icon_expr is .Some(icon) {
+        out.push_str(", systemImage: ")
+        render_swift_expr(icon, copy_decks, mut out)
+    }
+    out.push_str(") }\n")
+}
+
 fn render_modifier_args(args: Vec<ArgIr>, mod_name: str, copy_decks: Vec<str>, mut out: std.bytes.Bytes) {
     out.push_byte(40u8)
     let i: u64 = 0u64
@@ -3297,20 +3311,20 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
         out.push_str("()\n")
         for e in cd.entries {
             if e.params.is_empty() {
-                out.push_str("    public var ")
-                out.push_str(swift_ident(e.key))
-                out.push_str(": String = \"\"\n")
+                let name = swift_ident(e.key)
+                if name == e.key {
+                    out.push_str("    public var $name: String = \"\"\n")
+                } else {
+                    // @Observable prefixes stored identifiers with _, which breaks backtick escapes.
+                    let storage = "_tpl_${e.key}"
+                    out.push_str("    private var $storage: String = \"\"\n")
+                    out.push_str("    public var $name: String { get { $storage } set { $storage = newValue } }\n")
+                }
             } else if e.plural_one is .Some(_) {
-                out.push_str("    private var _tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str("_one: String = \"\"\n")
-                out.push_str("    private var _tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str("_other: String = \"\"\n")
+                out.push_str("    private var _tpl_${e.key}_one: String = \"\"\n")
+                out.push_str("    private var _tpl_${e.key}_other: String = \"\"\n")
             } else {
-                out.push_str("    private var _tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str(": String = \"\"\n")
+                out.push_str("    private var _tpl_${e.key}: String = \"\"\n")
             }
         }
         out.push_str("    public init() {\n        if let data = StebeCopyCatalogLoader.defaultCatalogData() {\n            applyCatalogJSON(data)\n        }\n    }\n")
@@ -3335,20 +3349,15 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str("        let template = ")
                 if ptype == "Int" || ptype == "UInt64" || ptype == "Int64" {
                     out.push_str(pname)
-                    out.push_str(" == 1 ? self._tpl_")
+                    out.push_str(" == 1")
                 } else {
                     out.push_str("String(describing: ")
                     out.push_str(pname)
-                    out.push_str(") == \"1\" ? self._tpl_")
+                    out.push_str(") == \"1\"")
                 }
-                out.push_str(swift_ident(e.key))
-                out.push_str("_one : self._tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str("_other\n")
+                out.push_str(" ? self._tpl_${e.key}_one : self._tpl_${e.key}_other\n")
             } else {
-                out.push_str("        let template = self._tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_byte(10u8)
+                out.push_str("        let template = self._tpl_${e.key}\n")
             }
             out.push_str("        var rendered = template\n")
             for p in e.params {
@@ -3367,16 +3376,10 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
                 out.push_str(swift_ident(e.key))
                 out.push_str(" = \"\"\n")
             } else if e.plural_one is .Some(_) {
-                out.push_str("        self._tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str("_one = \"\"\n")
-                out.push_str("        self._tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str("_other = \"\"\n")
+                out.push_str("        self._tpl_${e.key}_one = \"\"\n")
+                out.push_str("        self._tpl_${e.key}_other = \"\"\n")
             } else {
-                out.push_str("        self._tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str(" = \"\"\n")
+                out.push_str("        self._tpl_${e.key} = \"\"\n")
             }
         }
         out.push_str("        if let data = StebeCopyCatalogLoader.defaultCatalogData() {\n            applyCatalogJSON(data)\n        }\n    }\n")
@@ -3391,20 +3394,14 @@ fn render_copy_decks(file: FileIr, mut out: std.bytes.Bytes) {
             } else if e.plural_one is .Some(_) {
                 out.push_str("        if let v = entries[")
                 push_swift_string(mut out, "${e.key}#one")
-                out.push_str("] { self._tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str("_one = v }\n")
+                out.push_str("] { self._tpl_${e.key}_one = v }\n")
                 out.push_str("        if let v = entries[")
                 push_swift_string(mut out, "${e.key}#other")
-                out.push_str("] { self._tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str("_other = v }\n")
+                out.push_str("] { self._tpl_${e.key}_other = v }\n")
             } else {
                 out.push_str("        if let v = entries[")
                 push_swift_string(mut out, e.key)
-                out.push_str("] { self._tpl_")
-                out.push_str(swift_ident(e.key))
-                out.push_str(" = v }\n")
+                out.push_str("] { self._tpl_${e.key} = v }\n")
             }
         }
         out.push_str("    }\n")
@@ -7021,23 +7018,14 @@ fn render_machines(file: FileIr, mut out: std.bytes.Bytes) {
                     pass_args.push((cp.name.clone(), abuf.to_str() ?? ""))
                     ci = ci + 1u64
                 }
-                out.push_str("            Tab(")
-                if tb.title_expr is .Some(tex) {
-                    render_swift_expr(tex, file.known_copy_decks, mut out)
-                } else {
-                    push_swift_string(mut out, tb.name)
-                }
-                if tb.icon_expr is .Some(iex) {
-                    out.push_str(", systemImage: ")
-                    render_swift_expr(iex, file.known_copy_decks, mut out)
-                }
-                out.push_str(", value: ")
+                out.push_str("            Tab(value: ")
                 out.push_str(swift_ident("${m.name}Machine"))
                 out.push_str(".TabId.")
                 out.push_str(swift_ident(lower_camel(tb.name)))
                 out.push_str(") {\n                ")
                 render_child_host_call(file, tb.child_flow, pass_args, .None, .None, .None, mut out)
-                out.push_str("\n            }\n")
+                out.push_str("\n            }")
+                render_tab_label(tb, file.known_copy_decks, mut out)
             }
             out.push_str("        }\n")
             out.push_str("        .environment(\\.stebeTabSwitch, tabSwitchCoordinator)\n")
@@ -8039,17 +8027,7 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                         push_swift_string(mut out, active_tab_name)
                         out.push_str(")) {\n")
                         for tb in host_sf.tab_decls {
-                            out.push_str("                                Tab(")
-                            if tb.title_expr is .Some(tex) {
-                                render_swift_expr(lower_value_expr(tex), all_copy_deck_names, mut out)
-                            } else {
-                                push_swift_string(mut out, tb.name)
-                            }
-                            if tb.icon_expr is .Some(iex) {
-                                out.push_str(", systemImage: ")
-                                render_swift_expr(lower_value_expr(iex), all_copy_deck_names, mut out)
-                            }
-                            out.push_str(", value: ")
+                            out.push_str("                                Tab(value: ")
                             push_swift_string(mut out, tb.name)
                             out.push_str(") {\n")
                             if tb.name == active_tab_name {
@@ -8059,7 +8037,8 @@ fn render_storyboard_host_file(program: stebe.core.Program) -> str {
                             } else {
                                 out.push_str("                                    Color.clear\n")
                             }
-                            out.push_str("                                }\n")
+                            out.push_str("                                }")
+                            render_tab_label(lower_machine_tab(tb), all_copy_deck_names, mut out)
                         }
                         out.push_str("                            }\n")
                     } else {

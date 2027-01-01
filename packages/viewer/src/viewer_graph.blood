@@ -20,6 +20,7 @@ pub enum TransitionKindRecord {
     Push
     Pop
     ResetToRoot
+    SelectTab
     Return
     PresentSheet
     PresentAlert
@@ -87,6 +88,7 @@ pub struct StackedStateRecord {
     pub display_title: str,
     pub is_initial: bool,
     pub is_terminal: bool,
+    pub is_covered: bool,
     pub rendered_view: Option<str>,
     pub world_name: str,
     pub source: CompilerSourceLocation,
@@ -104,6 +106,7 @@ pub struct ScreenRecord {
     pub view_name: Option<str>,
     pub world_name: str,
     pub is_covered: bool,
+    pub used_component_names: Vec<str>,
     pub used_copy_symbols: Vec<str>,
     pub used_design_tokens: Vec<str>,
     pub source: CompilerSourceLocation,
@@ -259,6 +262,19 @@ pub struct OfferedControlRecord {
     pub source: CompilerSourceLocation,
 }
 
+/// A View outside every screen tree. Its Swift host and navigation are unknown.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UnplacedViewRecord {
+    pub module: str,
+    pub view_name: str,
+    pub source_location: CanvasSourceLocation,
+    pub event_names: Vec<str>,
+    pub used_component_names: Vec<str>,
+    pub used_copy_symbols: Vec<str>,
+    pub used_design_token_names: Vec<str>,
+}
+
 /// Whole-application compiler-derived graph served at `/api/graph`.
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -267,7 +283,10 @@ pub struct ApplicationScreenGraph {
     pub app_identifier: str,
     pub build_id: str,
     pub semantic_digest: str,
+    pub root_flow: str,
     pub entry_screen_site_id: str,
+    pub entry_state_id: str,
+    pub unplaced_views: Vec<UnplacedViewRecord>,
     pub screens: Vec<ScreenRecord>,
     pub stacked_states: Vec<StackedStateRecord>,
     pub transitions: Vec<TransitionRecord>,
@@ -319,18 +338,9 @@ pub struct SemanticDiffReport {
 
 /// Internal view usage projection collected in one HIR walk.
 struct ViewUsageRecord {
+    components: Vec<str>,
     copy_symbols: Vec<str>,
     token_names: Vec<str>,
-}
-
-/// Internal state lookup row used to resolve transition destinations.
-struct StateLookupRecord {
-    flow_name: str,
-    state_name: str,
-    view_name: Option<str>,
-    is_initial: bool,
-    is_terminal: bool,
-    span: stebe.core.SpanId,
 }
 
 /// Resolve a compiler span into a file/line/column location.
@@ -350,74 +360,29 @@ pub fn locate_source(program: stebe.core.Program, span_id: stebe.core.SpanId) ->
     }
 }
 
-fn append_value_reference(value: stebe.core.ViewValueExpr, mut out: Vec<str>) {
-    match value {
-        stebe.core.ViewValueExpr.Ident { name, .. } => { out.push(name.clone()) },
-        stebe.core.ViewValueExpr.MemberPath { segments, .. } => {
-            out.push(std.text.join(segments, "."))
-        },
-        stebe.core.ViewValueExpr.DotShorthand { name, .. } => { out.push(name.clone()) },
-        stebe.core.ViewValueExpr.BindingPath { segments, .. } => {
-            out.push(std.text.join(segments, "."))
-        },
-        stebe.core.ViewValueExpr.Call { callee, args, .. } => {
-            out.push(std.text.join(callee, "."))
-            for arg in args {
-                append_value_reference(arg.value, mut out)
+/// Include every nested component in the screens affected by an edit.
+priv fn screen_usage(view_name: str, views: Map<str, ViewUsageRecord>) -> ViewUsageRecord {
+    let used = ViewUsageRecord { components: [], copy_symbols: [], token_names: [] }
+    let pending: Vec<str> = [view_name.clone()]
+    while (try pending.pop()) is .Ok(name) {
+        let .Some(view) = views.get_view(name) else { continue }
+        for child in view.components {
+            if child != view_name && !used.components.contains(child) {
+                used.components.push(child.clone())
+                pending.push(child.clone())
             }
-        },
-        stebe.core.ViewValueExpr.Unary { operands, .. } => {
-            for op in operands { append_value_reference(op, mut out) }
-        },
-        stebe.core.ViewValueExpr.Binary { operands, .. } => {
-            for op in operands { append_value_reference(op, mut out) }
-        },
-        stebe.core.ViewValueExpr.ArrayLit { elements, .. } => {
-            for el in elements { append_value_reference(el, mut out) }
-        },
-        _ => {},
+        }
+        for key in view.copy_symbols {
+            if !used.copy_symbols.contains(key) { used.copy_symbols.push(key.clone()) }
+        }
+        for token in view.token_names {
+            if !used.token_names.contains(token) { used.token_names.push(token.clone()) }
+        }
     }
-}
-
-fn append_node_reference(node: stebe.core.ViewExpr, mut out: Vec<str>) {
-    match node {
-        stebe.core.ViewExpr.Control { name, args, modifiers, .. } => {
-            out.push(name.clone())
-            for arg in args {
-                append_value_reference(arg.value, mut out)
-            }
-            for modifier in modifiers {
-                for arg in modifier.args {
-                    append_value_reference(arg.value, mut out)
-                }
-            }
-        },
-        stebe.core.ViewExpr.If { condition, guards, .. } => {
-            append_value_reference(condition, mut out)
-            for g in guards { append_value_reference(g, mut out) }
-        },
-        stebe.core.ViewExpr.LetBinding { value, .. } => {
-            append_value_reference(value, mut out)
-        },
-        stebe.core.ViewExpr.Switch { subject, .. } => {
-            append_value_reference(subject, mut out)
-        },
-        stebe.core.ViewExpr.ForEach { collection, id_keypath, .. } => {
-            append_value_reference(collection, mut out)
-            if id_keypath is .Some(kp) {
-                append_value_reference(kp, mut out)
-            }
-        },
-        stebe.core.ViewExpr.Hole { .. } => {},
-    }
-}
-
-fn collect_view_references(view: stebe.core.ViewDecl) -> Vec<str> {
-    let refs: Vec<str> = []
-    for node in view.body {
-        stebe.core.walk_view_expr(node, |n| { append_node_reference(n, mut refs) })
-    }
-    refs
+    used.components.sort()
+    used.copy_symbols.sort()
+    used.token_names.sort()
+    used
 }
 
 fn push_unique(mut items: Vec<str>, value: str) {
@@ -525,6 +490,7 @@ fn transition_kind_label(kind: TransitionKindRecord) -> str {
         TransitionKindRecord.Push => "push",
         TransitionKindRecord.Pop => "pop",
         TransitionKindRecord.ResetToRoot => "resetToRoot",
+        TransitionKindRecord.SelectTab => "selectTab",
         TransitionKindRecord.Return => "return",
         TransitionKindRecord.PresentSheet => "presentSheet",
         TransitionKindRecord.PresentAlert => "presentAlert",
@@ -595,8 +561,10 @@ fn collect_offered_controls(program: stebe.core.Program) -> Vec<OfferedControlRe
 pub fn derive_application_screen_graph(program: stebe.core.Program) -> ApplicationScreenGraph {
     let copy_key_set = Set.new<str>()
     let token_key_set = Set.new<str>()
+    let declared_views = Set.new<str>()
 
     for m in program.modules {
+        for v in m.views { let _ = declared_views.insert(v.name.clone()) }
         for cd in m.copy_decks {
             for entry in cd.entries {
                 copy_key_set.insert("${cd.name}.${entry.key}")
@@ -612,12 +580,18 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
     let view_usage_map = Map.new<str, ViewUsageRecord>()
     for m in program.modules {
         for v in m.views {
-            let refs = collect_view_references(v)
+            let summary = stebe.core.summarize_view_body(v.body)
             let usage = ViewUsageRecord {
+                components: [],
                 copy_symbols: [],
                 token_names: [],
             }
-            for r in refs {
+            for name in summary.control_names {
+                if name != v.name && declared_views.contains(name) {
+                    usage.components.push(name.clone())
+                }
+            }
+            for r in summary.referenced_copy_keys {
                 if copy_key_set.contains(r.clone()) {
                     push_unique(mut usage.copy_symbols, r)
                 }
@@ -631,110 +605,112 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
         }
     }
 
-    let state_lookup = Map.new<str, StateLookupRecord>()
-    let flow_initial_state = Map.new<str, str>()
-    for m in program.modules {
-        for sf in m.screenflows {
-            for st in sf.states {
-                let state_id = "${sf.name}.${st.name}"
-                let record = StateLookupRecord {
-                    flow_name: sf.name.clone(),
-                    state_name: st.name.clone(),
-                    view_name: st.rendered_view.clone(),
-                    is_initial: st.is_initial,
-                    is_terminal: st.is_terminal,
-                    span: st.span,
-                }
-                state_lookup.insert(state_id.clone(), record)
-                if st.is_initial {
-                    flow_initial_state.insert(sf.name.clone(), st.name.clone())
-                }
-            }
-        }
+    let witness_records: Vec<WitnessRecord> = []
+    let witness_index = Map.new<str, u64>()
+    for w in stebe.verify.derive_reachable_witnesses(program) {
+        witness_index.insert("${w.flow_name}.${w.state_name}", witness_records.len())
+        witness_records.push(WitnessRecord {
+            flow_name: w.flow_name.clone(),
+            state_name: w.state_name.clone(),
+            view_name: w.view_name.clone(),
+            world_name: w.world_name.clone(),
+            is_covered: w.is_covered,
+        })
     }
 
-    let witnesses = stebe.verify.derive_reachable_witnesses(program)
+    // Declarations define the graph. The verifier annotates it, including states
+    // for which it has no witness. A nonvisual state is never a screen.
     let stacked_states: Vec<StackedStateRecord> = []
     let screens: Vec<ScreenRecord> = []
     let screen_index = Map.new<str, u64>()
     let state_screen_map = Map.new<str, str>()
-
-    for witness in witnesses {
-        let state_id = "${witness.flow_name}.${witness.state_name}"
-        let screen_site_id = if witness.view_name is .Some(vn) { vn.clone() } else { state_id.clone() }
-        state_screen_map.insert(state_id.clone(), screen_site_id.clone())
-        let lookup_opt = state_lookup.lookup(state_id.clone())
-        let is_initial = if lookup_opt is .Some(row) { row.is_initial } else { false }
-        let is_terminal = if lookup_opt is .Some(row) { row.is_terminal } else { false }
-        let rendered_view = witness.view_name.clone()
-        let state_source = if lookup_opt is .Some(row) {
-            locate_source(program, row.span)
-        } else {
-            CompilerSourceLocation { file: "", line: 0u64, column: 0u64 }
-        }
-
-        // Screen site grouping is keyed by the rendered view (or flow.state when no view exists).
-        let existing_idx_opt = screen_index.lookup(screen_site_id.clone())
-        if existing_idx_opt is .Some(idx) {
-            if witness.is_covered {
-                screens[idx].is_covered = true
+    let flow_initial_state = Map.new<str, str>()
+    let flow_initial_screen = Map.new<str, str>()
+    let first_tab = Map.new<str, str>()
+    let tab_flows = Map.new<str, str>()
+    for m in program.modules {
+        for sf in m.screenflows {
+            if !sf.tab_decls.is_empty() {
+                first_tab.insert(sf.name.clone(), sf.tab_decls[0].child_flow.clone())
             }
-            if !screens[idx].state_ids.contains(state_id.clone()) {
-                screens[idx].state_ids.push(state_id.clone())
+            for tab in sf.tab_decls {
+                tab_flows.insert("${sf.name}.${tab.name}", tab.child_flow.clone())
+                tab_flows.insert(tab.name.clone(), tab.child_flow.clone())
             }
-        } else {
-            let usage_opt: Option<ViewUsageRecord> = if witness.view_name is .Some(vn) { view_usage_map.lookup(vn.clone()) } else { Option.None }
-            let copy_symbols = if usage_opt is .Some(usage) { usage.copy_symbols.clone() } else { Vec.new<str>() }
-            let token_names = if usage_opt is .Some(usage) { usage.token_names.clone() } else { Vec.new<str>() }
-            let display_title = if witness.view_name is .Some(vn) { vn.clone() } else { state_id.clone() }
-            let state_ids_vec: Vec<str> = []
-            state_ids_vec.push(state_id.clone())
-            screen_index.insert(screen_site_id.clone(), screens.len())
-            screens.push(ScreenRecord {
-                screen_site_id: screen_site_id.clone(),
-                screen_id: state_id.clone(),
-                display_title: display_title,
-                flow_name: witness.flow_name.clone(),
-                state_ids: state_ids_vec,
-                view_name: witness.view_name.clone(),
-                world_name: witness.world_name.clone(),
-                is_covered: witness.is_covered,
-                used_copy_symbols: copy_symbols,
-                used_design_tokens: token_names,
-                source: CompilerSourceLocation { file: "", line: 0u64, column: 0u64 },
-            })
+            for st in sf.states {
+                let state_id = "${sf.name}.${st.name}"
+                let world = ""
+                let covered = false
+                if witness_index.lookup(state_id) is .Some(i) {
+                    world = witness_records[i].world_name.clone()
+                    covered = witness_records[i].is_covered
+                }
+                if st.is_initial { flow_initial_state.insert(sf.name.clone(), state_id.clone()) }
+                stacked_states.push(StackedStateRecord {
+                    screen_site_id: (st.rendered_view ?? "").clone(),
+                    flow_name: sf.name.clone(),
+                    state_name: st.name.clone(),
+                    state_id: state_id.clone(),
+                    display_title: st.name.clone(),
+                    is_initial: st.is_initial,
+                    is_terminal: st.is_terminal,
+                    is_covered: covered,
+                    rendered_view: st.rendered_view.clone(),
+                    world_name: world.clone(),
+                    source: locate_source(program, st.span),
+                })
+                let .Some(name) = st.rendered_view else { continue }
+                state_screen_map.insert(state_id.clone(), name.clone())
+                if st.is_initial { flow_initial_screen.insert(sf.name.clone(), name.clone()) }
+                if screen_index.lookup(name) is .Some(idx) {
+                    screens[idx].is_covered = screens[idx].is_covered && covered
+                    screens[idx].state_ids.push(state_id.clone())
+                    continue
+                }
+                let usage = screen_usage(name, view_usage_map)
+                screen_index.insert(name.clone(), screens.len())
+                screens.push(ScreenRecord {
+                    screen_site_id: name.clone(),
+                    screen_id: state_id.clone(),
+                    display_title: name.clone(),
+                    flow_name: sf.name.clone(),
+                    state_ids: [state_id.clone()],
+                    view_name: st.rendered_view.clone(),
+                    world_name: world,
+                    is_covered: covered,
+                    used_component_names: usage.components,
+                    used_copy_symbols: usage.copy_symbols,
+                    used_design_tokens: usage.token_names,
+                    source: locate_source(program, st.span),
+                })
+            }
         }
-
-        // Stacked state record is always derived from the same reachable witness.
-        stacked_states.push(StackedStateRecord {
-            screen_site_id: screen_site_id.clone(),
-            flow_name: witness.flow_name.clone(),
-            state_name: witness.state_name.clone(),
-            state_id: state_id.clone(),
-            display_title: witness.state_name.clone(),
-            is_initial: is_initial,
-            is_terminal: is_terminal,
-            rendered_view: rendered_view,
-            world_name: witness.world_name.clone(),
-            source: state_source.clone(),
-        })
     }
 
-    // Populate spans/locations directly from HIR now that screen grouping is built.
+    let placed_components = Set.new<str>()
+    for screen in screens {
+        for name in screen.used_component_names { let _ = placed_components.insert(name.clone()) }
+    }
+    let unplaced_views: Vec<UnplacedViewRecord> = []
     for m in program.modules {
         for v in m.views {
-            if screen_index.lookup(v.name.clone()) is .Some(idx) {
+            if screen_index.lookup(v.name) is .Some(idx) {
                 screens[idx].source = locate_source(program, v.span)
+            } else if v.conformance == stebe.core.ViewConformance.View && !placed_components.contains(v.name) {
+                let .Some(usage) = view_usage_map.get_view(v.name) else { continue }
+                let events: Vec<str> = []
+                for ev in v.emits { events.push(ev.name.clone()) }
+                unplaced_views.push(UnplacedViewRecord {
+                    module: m.name.clone(),
+                    view_name: v.name.clone(),
+                    source_location: canvas_loc(locate_source(program, v.span)),
+                    event_names: events,
+                    used_component_names: usage.components.clone(),
+                    used_copy_symbols: usage.copy_symbols.clone(),
+                    used_design_token_names: usage.token_names.clone(),
+                })
             }
         }
-    }
-
-    let flow_initial_screen = Map.new<str, str>()
-    for flow_name in flow_initial_state.keys_view() {
-        let initial_state = flow_initial_state.get_str(flow_name.clone()) ?? ""
-        let state_id = "${flow_name}.${initial_state}"
-        let screen_id = state_screen_map.lookup(state_id.clone()) ?? state_id
-        flow_initial_screen.insert(flow_name.clone(), screen_id)
     }
 
     let transitions: Vec<TransitionRecord> = []
@@ -770,7 +746,7 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
             }
             for st in sf.states {
                 let source_state_id = "${sf.name}.${st.name}"
-                let source_screen_site_id = state_screen_map.lookup(source_state_id.clone()) ?? st.name.clone()
+                let source_screen_site_id = state_screen_map.lookup(source_state_id.clone()) ?? ""
                 let trigger_counts = Map.new<str, u64>()
                 for tr in st.transitions {
                     let occurrence = trigger_counts.lookup(tr.trigger_event.clone()) ?? 0u64
@@ -800,15 +776,20 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                         stebe.core.TransitionEffect.Push { child_flow, .. } => {
                             kind = TransitionKindRecord.Push
                             target_flow = .Some(child_flow.clone())
-                            let init_state = flow_initial_state.lookup(child_flow.clone()) ?? ""
-                            if !init_state.is_empty() {
-                                target_state_id = .Some(init_state.clone())
-                            }
+                            target_state_id = flow_initial_state.lookup(child_flow)
                             target_screen_site_id = flow_initial_screen.lookup(child_flow.clone())
                         },
                         stebe.core.TransitionEffect.Pop => { kind = TransitionKindRecord.Pop },
                         stebe.core.TransitionEffect.ResetToRoot => { kind = TransitionKindRecord.ResetToRoot },
-                        stebe.core.TransitionEffect.SelectTab { .. } => { kind = TransitionKindRecord.Stay },
+                        stebe.core.TransitionEffect.SelectTab { host_flow, tab_name } => {
+                            kind = TransitionKindRecord.SelectTab
+                            let key = if host_flow is .Some(host) { "${host}.${tab_name}" } else { tab_name.clone() }
+                            if tab_flows.lookup(key) is .Some(child) {
+                                target_flow = .Some(child.clone())
+                                target_state_id = flow_initial_state.lookup(child)
+                                target_screen_site_id = flow_initial_screen.lookup(child)
+                            }
+                        },
                         stebe.core.TransitionEffect.Return { value } => {
                             kind = TransitionKindRecord.Return
                             return_value = match value {
@@ -822,10 +803,7 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                         stebe.core.TransitionEffect.Present { style, child_flow, return_arms, .. } => {
                             kind = presentation_kind_record(style)
                             target_flow = .Some(child_flow.clone())
-                            let init_state = flow_initial_state.lookup(child_flow.clone()) ?? ""
-                            if !init_state.is_empty() {
-                                target_state_id = .Some(init_state.clone())
-                            }
+                            target_state_id = flow_initial_state.lookup(child_flow)
                             target_screen_site_id = flow_initial_screen.lookup(child_flow.clone())
                             has_cancel_arm = !return_arms.is_empty() || style == stebe.core.PresentationStyle.Sheet
                         },
@@ -857,10 +835,7 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
                         stebe.core.TransitionEffect.Notify { child_flow } => {
                             kind = TransitionKindRecord.Notify
                             target_flow = .Some(child_flow.clone())
-                            let init_state = flow_initial_state.lookup(child_flow.clone()) ?? ""
-                            if !init_state.is_empty() {
-                                target_state_id = .Some(init_state.clone())
-                            }
+                            target_state_id = flow_initial_state.lookup(child_flow)
                             target_screen_site_id = flow_initial_screen.lookup(child_flow.clone())
                         },
                         stebe.core.TransitionEffect.DiscardDraft { draft_name: dn, next_state } => {
@@ -1026,39 +1001,25 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
         }
     }
 
-    let witness_records: Vec<WitnessRecord> = []
-    for w in stebe.verify.derive_reachable_witnesses(program) {
-        witness_records.push(WitnessRecord {
-            flow_name: w.flow_name.clone(),
-            state_name: w.state_name.clone(),
-            view_name: w.view_name.clone(),
-            world_name: w.world_name.clone(),
-            is_covered: w.is_covered,
-        })
-    }
-
-    let offered_controls = collect_offered_controls(program)
-
-    // Entry screen site comes from the first application root flow's initial state.
+    // The Swift tab host selects its first declared tab at launch.
     let app_identifier = if !program.modules.is_empty() { program.modules[0].name.clone() } else { "stebe.application" }
-    let entry_screen_site_id = ""
+    let root = ""
     for m in program.modules {
-        for app in m.applications {
-            app_identifier = app.name.clone()
-            if flow_initial_screen.lookup(app.root_flow.clone()) is .Some(site) {
-                entry_screen_site_id = site.clone()
-            }
+        if !m.applications.is_empty() {
+            app_identifier = m.applications[0].name.clone()
+            root = m.applications[0].root_flow.clone()
+            break
         }
     }
-    if entry_screen_site_id.is_empty() {
-        if flow_initial_screen.len() > 0u64 {
-            for k in flow_initial_screen.keys_view() {
-                entry_screen_site_id = flow_initial_screen.get_str(k.clone()) ?? ""
-                break
-            }
-        } else if !screens.is_empty() {
-            entry_screen_site_id = screens[0].screen_site_id.clone()
-        }
+    let root_flow = root.clone()
+    let seen = Set.new<str>()
+    while seen.insert(root.clone()) {
+        let .Some(child) = first_tab.lookup(root) else { break }
+        root = child
+    }
+    let entry_screen_site_id = (flow_initial_screen.lookup(root) ?? "").clone()
+    let entry_state_id = if entry_screen_site_id.is_empty() { "" } else {
+        (flow_initial_state.lookup(root) ?? "").clone()
     }
 
     ApplicationScreenGraph {
@@ -1066,7 +1027,10 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
         app_identifier: app_identifier,
         build_id: program.semantic_digest.to_hex(),
         semantic_digest: program.semantic_digest.to_hex(),
+        root_flow: root_flow,
         entry_screen_site_id: entry_screen_site_id,
+        entry_state_id: entry_state_id,
+        unplaced_views: unplaced_views,
         screens: screens,
         stacked_states: stacked_states,
         transitions: transitions,
@@ -1076,7 +1040,7 @@ pub fn derive_application_screen_graph(program: stebe.core.Program) -> Applicati
         app_worlds: app_worlds,
         guarantees: guarantees,
         witnesses: witness_records,
-        offered_controls: offered_controls,
+        offered_controls: collect_offered_controls(program),
     }
 }
 

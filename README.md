@@ -82,6 +82,8 @@ CI runs the portable checks, Blood's private-path scan and, for proposed merges,
 
 ## Documentation
 
+[Review native host screens and compare recordings](docs/native-review.md) alongside the compiler’s screen graph.
+
 - [docs/invariants.md](docs/invariants.md): compiler package DAG, purity boundaries, and PR bar
 - [docs/style.md](docs/style.md): naming conventions and keyword design
 - [docs/defaults.md](docs/defaults.md): defaults, trusted computing base, and deliberate omissions

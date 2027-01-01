@@ -18,12 +18,14 @@ struct CanvasAppManifestEntry {
     priv id: str,
     priv name: str,
     priv base_path: str,
+    priv has_recordings: bool,
 }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 struct CanvasAppsManifest {
     priv live: bool,
+    priv read_only: bool,
     priv apps: Vec<CanvasAppManifestEntry>,
 }
 
@@ -187,27 +189,32 @@ fn sha256_hex_bytes(data: [u8]) -> str {
     out.to_str() ?? ""
 }
 
-fn asset_cache_control_for_file(req: http.Request, root_dir: str, sub_path: str) -> str needs { std.sys.Fs } {
-    let hash_param = match query_param(req, "h") {
-        .Some(value) => value.lower(),
-        .None => return "no-store",
+priv fn serve_asset(req: http.Request, root_dir: str, path: str, move index: Option<str>) -> http.Response needs { std.sys.Fs } {
+    let root = std.path.OsPath.from_str(root_dir)
+    let options = http.FileOptions { index: index, cache_control: .Some("no-store") }
+    let response = http.serve_file(root, path, req, options)
+    let .Some(hash) = query_param(req, "h") else { return response }
+    if hash.len() < 8u64 || hash.len() > 64u64 { return response }
+
+    // Hash only bytes opened by the static server, including for partial or bodyless replies.
+    let digest = if response.status == 200u16 && req.method() is .Get {
+        sha256_hex_bytes(response.body.as_bytes())
+    } else if response.status == 206u16 || response.status == 304u16 || response.status == 200u16 {
+        let full = req.clone()
+        full.head.method = .Get
+        full.head.headers.len = 0u32
+        full.head.header_count = 0u32
+        full.head.header_mask = 0u8
+        let file = http.serve_file(root, path, full, options)
+        if file.status != 200u16 { return response }
+        sha256_hex_bytes(file.body.as_bytes())
+    } else {
+        return response
     }
-    if hash_param.len() < 8u64 {
-        return "no-store"
+    if digest.starts_with(hash.lower()) {
+        return response.with_header("Cache-Control", "public, max-age=31536000, immutable")
     }
-    let rel = if sub_path.starts_with("/") { sub_path[1..sub_path.len()].clone() } else { sub_path.clone() }
-    if rel.is_empty() || rel.contains("..") {
-        return "no-store"
-    }
-    let full = std.path.join(root_dir, rel)
-    let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(full)
-    if bytes_opt is .Some(bytes) {
-        let actual = sha256_hex_bytes(bytes)
-        if actual.starts_with(hash_param) {
-            return "public, max-age=31536000, immutable"
-        }
-    }
-    "no-store"
+    response
 }
 
 fn changes_graph_path_for_app(config: ServeConfig, app_id: str) -> str {
@@ -689,31 +696,40 @@ pub struct ExtraAppConfig {
     pub dir: str,
 }
 
-fn handle_apps_manifest(app_name: str, before_dir: str, before_name: str, extra_apps: [ExtraAppConfig]) -> http.Response {
+priv fn has_recordings(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let found: Option<bool> = try std.sys.Fs.exists(std.path.join(dir, "review.json"))
+    found ?? false
+}
+
+fn handle_apps_manifest(config: ServeConfig) -> http.Response needs { std.sys.Fs } {
     let entries: Vec<CanvasAppManifestEntry> = [
         CanvasAppManifestEntry {
             id: "current",
-            name: if app_name.is_empty() { "Current Build" } else { app_name.clone() },
+            name: if config.app_name.is_empty() { "Current Build" } else { config.app_name.clone() },
             base_path: "./artifacts",
+            has_recordings: has_recordings(config.artifacts_dir),
         },
     ]
-    for ex in extra_apps {
+    for ex in config.extra_apps {
         if !ex.id.is_empty() && !ex.dir.is_empty() {
             entries.push(CanvasAppManifestEntry {
                 id: ex.id.clone(),
                 name: if ex.name.is_empty() { ex.id.clone() } else { ex.name.clone() },
                 base_path: "./extra/${ex.id}",
+                has_recordings: has_recordings(ex.dir),
             })
         }
     }
-    if !before_dir.is_empty() {
+    if !config.before_dir.is_empty() {
         entries.push(CanvasAppManifestEntry {
             id: "before",
-            name: if before_name.is_empty() { "Before" } else { before_name.clone() },
+            name: if config.before_name.is_empty() { "Before" } else { config.before_name.clone() },
             base_path: "./before",
+            has_recordings: has_recordings(config.before_dir),
         })
     }
-    json_ok(200u16, CanvasAppsManifest { live: true, apps: entries })
+    json_ok(200u16, CanvasAppsManifest { live: true, read_only: config.is_read_only(), apps: entries })
 }
 
 fn handle_extra_asset(req: http.Request, extra_apps: [ExtraAppConfig]) -> http.Response needs { std.sys.Fs } {
@@ -752,16 +768,7 @@ fn handle_prefixed_asset(req: http.Request, prefix: str, root_dir: str) -> http.
     } else {
         path
     }
-    let cache_control = asset_cache_control_for_file(req, root_dir, sub)
-    http.serve_file(
-        std.path.OsPath.from_str(root_dir),
-        sub,
-        req,
-        http.FileOptions {
-            index: .None,
-            cache_control: .Some(cache_control),
-        },
-    )
+    serve_asset(req, root_dir, sub, .None)
 }
 
 fn handle_static_asset(req: http.Request, canvas_dir: str) -> http.Response needs { std.sys.Fs } {
@@ -770,16 +777,7 @@ fn handle_static_asset(req: http.Request, canvas_dir: str) -> http.Response need
     } catch {
         std.Malformed { at: _ } => "/",
     }
-    let cache_control = asset_cache_control_for_file(req, canvas_dir, path)
-    http.serve_file(
-        std.path.OsPath.from_str(canvas_dir),
-        path,
-        req,
-        http.FileOptions {
-            index: .Some("index.html"),
-            cache_control: .Some(cache_control),
-        },
-    )
+    serve_asset(req, canvas_dir, path, .Some("index.html"))
 }
 
 /// Configuration bundle for serving the Stebe spatial canvas and rendered artifacts.
@@ -791,16 +789,20 @@ pub struct ServeConfig {
     pub app_name: str,
     pub before_name: str,
     pub extra_apps: Vec<ExtraAppConfig> = [],
-    pub bind_addr: str = "127.0.0.1",
+    pub bind_addr: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
     pub write_token: str = "",
     pub read_only: bool = false,
 }
 
+priv fn ServeConfig.is_read_only(config: ServeConfig) -> bool {
+    config.read_only || (config.bind_addr != std.sys.Ipv4Addr.LOCALHOST && config.write_token.is_empty())
+}
+
 fn authorize_write(req: http.Request, config: ServeConfig) -> Option<http.Response> {
-    if config.read_only {
-        return .Some(json_error(403u16, "viewer server is running in read-only mode"))
-    }
-    if config.bind_addr == "0.0.0.0" && config.write_token.is_empty() {
+    if config.is_read_only() {
+        if config.read_only {
+            return .Some(json_error(403u16, "viewer server is running in read-only mode"))
+        }
         return .Some(json_error(403u16, "remote bind refuses unauthenticated writes; configure --write-token-file or bind to 127.0.0.1"))
     }
     if !config.write_token.is_empty() {
@@ -821,13 +823,12 @@ fn handle_viewer_request_with_tracker(
     if http.unmatched_response(req) is .Some(answer) {
         return answer
     }
-    let rid = req.route_id()
-    if rid == 13u32 || rid == 14u32 || rid == 15u32 || rid == 17u32 || rid == 18u32 || rid == 20u32 {
+    if !(req.method() is .Get | .Head) {
         if authorize_write(req, config) is .Some(denied) {
             return denied
         }
     }
-    match rid {
+    match req.route_id() {
         10u32 => handle_health(config.project_dir),
         11u32 => handle_graph(config.project_dir),
         12u32 => handle_comments_get(config.project_dir),
@@ -839,7 +840,7 @@ fn handle_viewer_request_with_tracker(
         18u32 => handle_copy_unlock(req, config.project_dir),
         19u32 => handle_copy_locks(config.project_dir),
         20u32 => handle_copy_edit(req, config.project_dir, config.artifacts_dir),
-        22u32 => handle_apps_manifest(config.app_name, config.before_dir, config.before_name, config.extra_apps),
+        22u32 => handle_apps_manifest(config),
         23u32 => handle_events(),
         24u32 => handle_prefixed_asset(req, "/artifacts", config.artifacts_dir),
         25u32 => handle_prefixed_asset(req, "/before", config.before_dir),
@@ -906,18 +907,17 @@ pub layer SpatialCanvasServer(config: ServeConfig): http.App needs { std.sys.Fs,
 }
 
 /// Serve the spatial canvas UI, rendered screen bundles (with optional Before comparison), and live review APIs.
-/// Defaults to `127.0.0.1:port` (loopback). Remote `0.0.0.0` binds require `--write-token-file` or `--read-only` for mutations.
+/// Defaults to loopback. Writes on any other bind address require a bearer token.
 pub fn serve_workspace(
     config: ServeConfig,
     port: u16,
 ) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
-    let bind_ip = if config.bind_addr == "0.0.0.0" { http.ANY_ADDR } else { http.LOOPBACK }
-    let shown_host = if config.bind_addr == "0.0.0.0" { "0.0.0.0" } else { "127.0.0.1" }
+    let shown_host = config.bind_addr.text()
     let auth_mode = if config.read_only {
         "read-only"
     } else if !config.write_token.is_empty() {
         "bearer-auth"
-    } else if config.bind_addr == "0.0.0.0" {
+    } else if config.is_read_only() {
         "remote-writes-blocked"
     } else {
         "loopback"
@@ -926,14 +926,14 @@ pub fn serve_workspace(
     provide { SpatialCanvasServer(config.clone()) } {
         http.serve_with(
             port,
-            http.ServeOptions { addr: bind_ip },
+            http.ServeOptions { addr: config.bind_addr.bits() },
             |_ms: u64| -> http.TickAction { http.TickAction.Continue },
         )?
     }
     0u8
 }
 
-/// Serve the spatial canvas UI and live compiler-derived review APIs on `0.0.0.0:port`.
+/// Serve the spatial canvas UI and live compiler-derived review APIs on loopback.
 pub fn serve_dir(project_dir: str, canvas_dir: str, port: u16) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
     serve_workspace(ServeConfig {
         project_dir: project_dir.clone(),

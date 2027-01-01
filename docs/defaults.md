@@ -1,6 +1,7 @@
 # Stebe Defaults, Trust Boundaries, and Deliberate Omissions
 
 Status: normative. Written by AI on 2026.12.28 by model gemini-4-neon.
+Viewer bind settings updated by AI on 2027.01.01 by model gpt-6.3-astra.
 Modelled on Blood's `docs/blood-defaults.md` and Modem's rule that grep cannot find code that does not exist: this file states what Stebe does by default, what it costs, how to override it, and what is deliberately absent.
 
 ## Compiler & Toolchain Defaults
@@ -18,7 +19,7 @@ Modelled on Blood's `docs/blood-defaults.md` and Modem's rule that grep cannot f
 | **Native capture host** | Mac Catalyst | Selected phases are mounted with preview data. | Use the native task for iPhone Simulator interactions. |
 | **Design token enforcement** | Nominal tokens (`ColorToken`, `TypeToken`, `Space`, `Radius`, `Stroke`, `MotionToken`, `Copy`, `IconToken`, `HitTarget`) at view boundaries | Raw hex, raw spacing, raw fonts, and raw UI strings fail typecheck. | Inside pure `Shape`/`Canvas`/`Layout`/`Shader` math, `Pt`/`Double` arithmetic is free with a one-way `token.pt` bridge; custom `Layout` geometry is explicitly outside spacing-token enforcement. |
 | **SDK surface classification** | Extracted automatically from installed iOS SDK symbol graph + explicit semantic classifier for interaction/time/authority modifiers | Unknown new SDK modifiers fail closed until classified. | Update semantic classification table in `stebe.swift/sdk_surface.blood`. |
-| **Viewer bind address** | `127.0.0.1` with `0600` bearer token | Prevents unauthenticated file writes from LAN. | Explicit opt-in flag with auth for Tailscale remote viewing. |
+| **Viewer bind address** | `127.0.0.1` | Anyone who can reach the listener can read the viewer APIs and the contents of the configured static directories. Use a dedicated `--artifacts` directory for review. | `--host` accepts an IPv4 address or `localhost`. All addresses except `127.0.0.1` block writes unless you set `--write-token-file`. `--read-only` blocks writes even with a token. |
 
 ## Explicit Trusted Computing Base (TCB)
 

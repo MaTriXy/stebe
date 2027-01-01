@@ -8,6 +8,10 @@ pub struct RenderManifestEntry {
     pub screen_site_id: str,
     pub state_id: str,
     pub device_profile_id: str,
+    @std.Json(omit_empty)
+    pub device_profile: Option<CanvasDeviceProfile> = .None,
+    @std.Json(omit_empty)
+    pub thumbnail_png_path: str = "",
     pub appearance: str,
     pub dynamic_type_size: str,
     pub scenario_id: str,
@@ -77,6 +81,53 @@ pub struct CanvasStackedState {
     pub model_state_summary: str,
 }
 
+/// A preview is a sample. Neither a capture nor a static edge proves a traversal.
+@derive(Copy, Eq, std.Json)
+pub enum CanvasCoverage {
+    @std.Json(rename: "GRAPH_COVERAGE_STATUS_UNVERIFIED")
+    Unverified
+    @std.Json(rename: "GRAPH_COVERAGE_STATUS_DECLARED_IN_SOURCE_CODE")
+    Declared
+    @std.Json(rename: "GRAPH_COVERAGE_STATUS_PARTIALLY_CHECKED_WITHIN_LIMIT")
+    Partial
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CanvasGapKind {
+    NoWitness
+    MissingCapture
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CanvasWarningCode {
+    MissingScreens
+    MissingEntry
+    UnplacedViews
+    InvalidManifest
+    UnmatchedCapture
+    MissingCaptures
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CanvasCoverageGap {
+    pub screen_site_id: str,
+    pub state_id: str,
+    pub unverified_kind: CanvasGapKind,
+    pub reason: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CanvasPresentationWarning {
+    pub code: CanvasWarningCode,
+    pub title: str,
+    pub detail: str,
+    pub suggested_fix: str = "",
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct CanvasScreenSite {
@@ -92,9 +143,25 @@ pub struct CanvasScreenSite {
     pub used_component_names: Vec<str>,
     pub used_copy_symbols: Vec<str>,
     pub used_design_token_names: Vec<str>,
-    pub coverage_status: str,
-    pub unverified_sites: Vec<str>,
+    pub coverage_status: CanvasCoverage,
+    pub unverified_sites: Vec<CanvasCoverageGap>,
     pub unresolved_symbol_references: Vec<str>,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum CanvasNavigation {
+    @std.Json(rename: "NAVIGATION_TRANSITION_KIND_PUSH")
+    Push
+    @std.Json(rename: "NAVIGATION_TRANSITION_KIND_SHEET")
+    Sheet
+    @std.Json(rename: "NAVIGATION_TRANSITION_KIND_POPOVER")
+    Popover
+    @std.Json(rename: "NAVIGATION_TRANSITION_KIND_DISMISS")
+    Dismiss
+    @std.Json(rename: "NAVIGATION_TRANSITION_KIND_TAB_SWITCH")
+    TabSwitch
+    @std.Json(rename: "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE")
+    StateChange
 }
 
 @derive(std.Json)
@@ -108,9 +175,9 @@ pub struct CanvasTransitionEdge {
     pub target_state_id: str,
     pub action_name: str,
     pub human_label: str,
-    pub transition_kind: str,
+    pub transition_kind: CanvasNavigation,
     pub is_cycle_back_edge: bool,
-    pub coverage_status: str,
+    pub coverage_status: CanvasCoverage,
     pub verification_source: str,
     pub scenario_id: str,
     pub unavailable_in_sample: bool,
@@ -169,7 +236,7 @@ pub struct CanvasBundleGraph {
     pub build_id: str,
     pub source_tree_hash: str,
     pub render_backend: str,
-    pub overall_coverage_status: str,
+    pub overall_coverage_status: CanvasCoverage,
     pub device_profiles: Vec<CanvasDeviceProfile>,
     pub dynamic_type_presets: Vec<CanvasDynamicTypePreset>,
     pub regions: Vec<CanvasRegion>,
@@ -181,11 +248,12 @@ pub struct CanvasBundleGraph {
     pub design_tokens: Vec<CanvasDesignToken>,
     pub available_scenario_ids: Vec<str>,
     pub rendered_fragments: Vec<CanvasRenderedFragment>,
-    pub unverified_sites: Vec<str>,
+    pub unverified_sites: Vec<CanvasCoverageGap>,
     pub journeys: Vec<str>,
     pub layout_audit_json_path: str,
     pub entry_screen_site_id: str,
-    pub presentation_warnings: Vec<str>,
+    pub presentation_warnings: Vec<CanvasPresentationWarning>,
+    pub unplaced_views: Vec<UnplacedViewRecord>,
 }
 
 fn split_camel_title(raw: str) -> str {
@@ -225,7 +293,7 @@ fn clean_screen_title(flow_name: str, state_name: str, view_name: Option<str>) -
         split_camel_title(flow_name)
     }
     let st = split_camel_title(state_name)
-    if base.lower().contains(st.lower()) || state_name == "ready" || state_name == "detail" || state_name == "overview" || state_name == "transcript" {
+    if base.lower().contains(st.lower()) {
         base
     } else {
         "${base} · ${st}"
@@ -237,7 +305,7 @@ fn versioned_render_asset(path: str, content_hash: str, build_id: str) -> str {
     if content_hash.is_empty() {
         return "${path}?v=${build_id}"
     }
-    let prefix = if content_hash.len() > 12u64 { content_hash[0..12u64].clone() } else { content_hash.clone() }
+    let prefix = content_hash[0..content_hash.floor_char_boundary(std.num.min(12u64, content_hash.len()))]
     "${path}?h=${prefix}"
 }
 
@@ -251,63 +319,25 @@ fn canvas_loc(src: CompilerSourceLocation) -> CanvasSourceLocation {
     }
 }
 
-fn canvas_transition_kind_name(kind: TransitionKindRecord) -> str {
-    match kind {
-        TransitionKindRecord.Push => "NAVIGATION_TRANSITION_KIND_PUSH",
-        TransitionKindRecord.PresentSheet => "NAVIGATION_TRANSITION_KIND_SHEET",
-        TransitionKindRecord.PresentFullScreenCover => "NAVIGATION_TRANSITION_KIND_SHEET",
-        TransitionKindRecord.PresentPopover => "NAVIGATION_TRANSITION_KIND_POPOVER",
-        TransitionKindRecord.PresentAlert => "NAVIGATION_TRANSITION_KIND_SHEET",
-        TransitionKindRecord.PresentDialog => "NAVIGATION_TRANSITION_KIND_SHEET",
-        TransitionKindRecord.Pop => "NAVIGATION_TRANSITION_KIND_DISMISS",
-        TransitionKindRecord.Return => "NAVIGATION_TRANSITION_KIND_DISMISS",
-        TransitionKindRecord.ResetToRoot => "NAVIGATION_TRANSITION_KIND_DISMISS",
-        TransitionKindRecord.Become => "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE",
-        _ => "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE",
-    }
+priv fn render_path(path: str) -> str {
+    if path.trim().is_empty() { return "" }
+    if path.starts_with("renders/") { path.clone() } else { "renders/${path}" }
 }
 
-fn default_device_profile(profile_id: str) -> CanvasDeviceProfile {
-    if profile_id == "iphone13_mini" || profile_id == "iphone12_mini" {
-        return CanvasDeviceProfile {
-            profile_id: profile_id.clone(),
-            display_name: "iPhone 13 mini",
-            logical_width_pt: 375.0,
-            logical_height_pt: 812.0,
-            pixel_scale: 3.0,
-            corner_radius_pt: 44.0,
-            safe_area_insets_pt: CanvasEdgeInsets { top: 50.0, leading: 0.0, bottom: 34.0, trailing: 0.0 },
-            top_cutout_kind: "notch",
-        }
-    }
-    CanvasDeviceProfile {
-        profile_id: if profile_id.is_empty() { "iphone17_pro" } else { profile_id.clone() },
-        display_name: "iPhone 17 Pro",
-        logical_width_pt: 402.0,
-        logical_height_pt: 874.0,
-        pixel_scale: 3.0,
-        corner_radius_pt: 55.0,
-        safe_area_insets_pt: CanvasEdgeInsets { top: 62.0, leading: 0.0, bottom: 34.0, trailing: 0.0 },
-        top_cutout_kind: "dynamic_island",
-    }
-}
-
-fn infer_presentation_kind_from_edges(
+priv fn infer_presentation_kind_from_edges(
     site_id: str,
-    state_name: str,
     is_entry: bool,
+    is_transient: bool,
     edges: [CanvasTransitionEdge],
 ) -> str {
     if is_entry { return "root_screen" }
-    if state_name == "loading" || state_name == "checkingSpeech" {
-        return "transient_state"
-    }
+    if is_transient { return "transient_state" }
     for e in edges {
         if e.target_screen_site_id == site_id {
-            if e.transition_kind == "NAVIGATION_TRANSITION_KIND_SHEET" || e.transition_kind == "NAVIGATION_TRANSITION_KIND_POPOVER" {
+            if e.transition_kind == CanvasNavigation.Sheet || e.transition_kind == CanvasNavigation.Popover {
                 return "modal_sheet"
             }
-            if e.transition_kind == "NAVIGATION_TRANSITION_KIND_PUSH" {
+            if e.transition_kind == CanvasNavigation.Push {
                 return "pushed_screen"
             }
         }
@@ -315,24 +345,25 @@ fn infer_presentation_kind_from_edges(
     "mode_state"
 }
 
-fn choose_canvas_entry_site(program: stebe.core.Program, fallback: str) -> str {
-    let root_flow = ""
-    for m in program.modules {
-        for app in m.applications {
-            if root_flow.is_empty() { root_flow = app.root_flow.clone() }
-        }
+priv fn declared_edge(
+    source: str, target: str, kind: CanvasNavigation, event: str, label: str, index: u64,
+) -> CanvasTransitionEdge {
+    CanvasTransitionEdge {
+        edge_id: "e-${index + 1}",
+        source_screen_site_id: source.clone(),
+        source_state_id: "",
+        trigger_node_id: event.clone(),
+        target_screen_site_id: target.clone(),
+        target_state_id: "",
+        action_name: event.clone(),
+        human_label: label.clone(),
+        transition_kind: kind,
+        is_cycle_back_edge: kind == .Dismiss,
+        coverage_status: .Declared,
+        verification_source: "static_ast_only",
+        scenario_id: "",
+        unavailable_in_sample: false,
     }
-    for m in program.modules {
-        for sf in m.screenflows {
-            if sf.name != root_flow { continue }
-            for st in sf.states {
-                if st.is_initial {
-                    return "${sf.name}.${st.name}"
-                }
-            }
-        }
-    }
-    fallback.clone()
 }
 
 /// Build the rich `canvas_graph.json` structure consumed directly by `canvas/js/bundle.js`.
@@ -343,73 +374,133 @@ pub fn build_canvas_bundle_graph(
     has_layout_audit: bool,
 ) -> CanvasBundleGraph {
     let base = derive_application_screen_graph(program)
-    let entry_site = choose_canvas_entry_site(program, base.entry_screen_site_id)
+    let entry_site = base.entry_state_id.clone()
+    let warnings: Vec<CanvasPresentationWarning> = []
+    let sites = Set.new<str>()
+    let flow_initial = Map.new<str, str>()
+    for st in base.stacked_states {
+        if st.rendered_view.is_none() { continue }
+        let _ = sites.insert(st.state_id.clone())
+        if st.is_initial { flow_initial.insert(st.flow_name.clone(), st.state_id.clone()) }
+    }
+    if sites.is_empty() {
+        warnings.push(CanvasPresentationWarning {
+            code: .MissingScreens,
+            title: "No screens declared",
+            detail: "No screenflow state shows a view. Stebe cannot infer navigation from Swift hosts.",
+        })
+    } else if entry_site.is_empty() {
+        warnings.push(CanvasPresentationWarning {
+            code: .MissingEntry,
+            title: "No application entry screen",
+            detail: "The application root has no initial screen to display.",
+        })
+    }
+    if !base.unplaced_views.is_empty() {
+        warnings.push(CanvasPresentationWarning {
+            code: .UnplacedViews,
+            title: "Views outside the screen graph",
+            detail: "These views have no known screen or navigation context in Stebe.",
+        })
+    }
 
-    let manifest_entries: Vec<RenderManifestEntry> = if render_manifest_json.trim().is_empty() {
-        []
-    } else {
-        let decoded: Option<Vec<RenderManifestEntry>> = try std.json.decode<Vec<RenderManifestEntry>>(render_manifest_json)
-        decoded ?? []
+    let manifest_entries: Vec<RenderManifestEntry> = []
+    if !render_manifest_json.trim().is_empty() {
+        if (try std.json.decode<Vec<RenderManifestEntry>>(render_manifest_json)) is .Ok(entries) {
+            manifest_entries = entries
+        } else {
+            warnings.push(CanvasPresentationWarning {
+                code: .InvalidManifest,
+                title: "Cannot read the capture manifest",
+                detail: "The screen graph is available without native previews.",
+            })
+        }
     }
 
     let rendered_fragments: Vec<CanvasRenderedFragment> = []
-    let seen_scenarios = Set.new<str>()
     let scenarios: Vec<str> = []
-    let seen_devices = Set.new<str>()
     let devices: Vec<CanvasDeviceProfile> = []
-
+    let seen_devices = Set.new<str>()
+    let presets: Vec<CanvasDynamicTypePreset> = []
+    let seen_presets = Set.new<str>()
+    let unmatched = false
     for me in manifest_entries {
-        let png = match me.reference_png_path {
-            .Some(p) => if p.starts_with("renders/") { p.clone() } else { "renders/${p}" },
-            .None => "",
+        let png = render_path(me.reference_png_path ?? "")
+        if !sites.contains(me.screen_site_id) || me.scenario_id.trim().is_empty()
+            || me.state_id.trim().is_empty() || me.device_profile_id.trim().is_empty()
+            || me.appearance.trim().is_empty() || me.dynamic_type_size.trim().is_empty() || png.is_empty() {
+            unmatched = true
+            continue
         }
-        let versioned_png = versioned_render_asset(png, me.content_hash, build_id)
-        let boxes = if me.element_boxes_json_path.starts_with("renders/") {
-            me.element_boxes_json_path.clone()
-        } else {
-            "renders/${me.element_boxes_json_path}"
+        if me.device_profile is .Some(profile) {
+            if profile.profile_id != me.device_profile_id {
+                unmatched = true
+                continue
+            }
+            if seen_devices.insert(profile.profile_id.clone()) { devices.push(profile.clone()) }
         }
-        let scen = if me.scenario_id.is_empty() { "preview" } else { me.scenario_id.clone() }
-        let dev_id = if me.device_profile_id.is_empty() { "iphone17_pro" } else { me.device_profile_id.clone() }
-        if seen_scenarios.insert(scen.clone()) { scenarios.push(scen.clone()) }
-        if seen_devices.insert(dev_id.clone()) { devices.push(default_device_profile(dev_id)) }
+        if seen_presets.insert(me.dynamic_type_size.clone()) {
+            presets.push(CanvasDynamicTypePreset {
+                preset_id: me.dynamic_type_size.clone(),
+                display_name: split_camel_title(me.dynamic_type_size),
+            })
+        }
+        push_unique(mut scenarios, me.scenario_id)
+        let thumb = if me.thumbnail_png_path.is_empty() { png.clone() } else { render_path(me.thumbnail_png_path) }
         rendered_fragments.push(CanvasRenderedFragment {
             screen_site_id: me.screen_site_id.clone(),
-            state_id: if me.state_id.is_empty() { scen.clone() } else { me.state_id.clone() },
-            device_profile_id: dev_id,
-            appearance: if me.appearance.is_empty() { "light" } else { me.appearance.clone() },
-            dynamic_type_size: if me.dynamic_type_size.is_empty() { "large" } else { me.dynamic_type_size.clone() },
-            scenario_id: scen,
-            element_boxes_json_path: boxes,
-            reference_png_path: versioned_png.clone(),
-            thumbnail_png_path: versioned_png,
+            state_id: me.state_id.clone(),
+            device_profile_id: me.device_profile_id.clone(),
+            appearance: me.appearance.clone(),
+            dynamic_type_size: me.dynamic_type_size.clone(),
+            scenario_id: me.scenario_id.clone(),
+            element_boxes_json_path: render_path(me.element_boxes_json_path),
+            reference_png_path: versioned_render_asset(png, me.content_hash, build_id),
+            thumbnail_png_path: versioned_render_asset(thumb, me.content_hash, build_id),
             content_hash: me.content_hash.clone(),
         })
     }
-    if scenarios.is_empty() { scenarios.push("preview") }
-    if devices.is_empty() { devices.push(default_device_profile("iphone17_pro")) }
-
-    let primary_scenario = scenarios[0].clone()
-    let screen_copy_map = Map.new<str, Vec<str>>()
-    let screen_token_map = Map.new<str, Vec<str>>()
-    for sc in base.screens {
-        screen_copy_map.insert(sc.screen_site_id.clone(), sc.used_copy_symbols.clone())
-        screen_token_map.insert(sc.screen_site_id.clone(), sc.used_design_tokens.clone())
+    if unmatched {
+        warnings.push(CanvasPresentationWarning {
+            code: .UnmatchedCapture,
+            title: "Some captures could not be used",
+            detail: "A capture had no matching screen, incomplete dimensions or no reference image.",
+        })
     }
 
-    // Build transition edges keyed by exact `<Flow>.<State>` site IDs directly from Program HIR:
-    // - Honest HIR direction (loading -> ready, never reversed!)
-    // - Explicit return/exit back-edges from pushed/presented sheets & alerts back to their callers
-    // - Compiler-derived reusable component inventory and per-screen component usage
-    // - Honest per-site coverage derived from `stebe.verify.derive_reachable_witnesses` + rendered captures
-    let flow_initial = Map.new<str, str>()
+    let screen_by_view = Map.new<str, u64>()
+    let reusable_components: Vec<str> = []
+    for i in 0..base.screens.len() {
+        let screen = base.screens[i]
+        screen_by_view.insert(screen.screen_site_id.clone(), i)
+        for child in screen.used_component_names { push_unique(mut reusable_components, child) }
+    }
+    for view in base.unplaced_views {
+        for child in view.used_component_names { push_unique(mut reusable_components, child) }
+    }
+    reusable_components.sort()
+
+    let regions: Vec<CanvasRegion> = []
+    let tab_regions = Map.new<str, str>()
+    let transient_sites = Set.new<str>()
     let flow_return_callers = Map.new<str, Vec<str>>()
     for m in program.modules {
         for sf in m.screenflows {
-            for st in sf.states {
-                if st.is_initial {
-                    flow_initial.insert(sf.name.clone(), "${sf.name}.${st.name}")
+            for tab in sf.tab_decls {
+                let .Some(site) = flow_initial.lookup(tab.child_flow) else { continue }
+                let region_id = "${sf.name}.${tab.name}"
+                if sf.name == base.root_flow {
+                    tab_regions.insert(tab.child_flow.clone(), region_id.clone())
+                    regions.push(CanvasRegion {
+                        region_id: region_id,
+                        display_title: split_camel_title(tab.name),
+                        region_kind: "main_tab",
+                        root_screen_site_ids: [site.clone()],
+                    })
                 }
+            }
+            for st in sf.states {
+                if st.rendered_view.is_none() { continue }
                 let src_site = "${sf.name}.${st.name}"
                 if sf.dirty_dismiss is .Some(stebe.core.DirtyDismissPolicy.Confirm { alert_flow, .. }) {
                     let existing = flow_return_callers.lookup(alert_flow.clone()) ?? []
@@ -435,122 +526,90 @@ pub fn build_canvas_bundle_graph(
         }
     }
 
-    let declared_views = Set.new<str>()
-    for m in program.modules {
-        for v in m.views {
-            let _ = declared_views.insert(v.name.clone())
-        }
-    }
-    let view_used_components = Map.new<str, Vec<str>>()
-    let reusable_set = Set.new<str>()
-    let reusable_components: Vec<str> = []
-    for m in program.modules {
-        for v in m.views {
-            let sum = stebe.core.summarize_view_body(v.body)
-            let used: Vec<str> = []
-            for cname in sum.control_names {
-                if cname != v.name && declared_views.contains(cname) {
-                    if !used.contains(cname) { used.push(cname.clone()) }
-                    if reusable_set.insert(cname.clone()) { reusable_components.push(cname.clone()) }
-                }
-            }
-            view_used_components.insert(v.name.clone(), used)
-        }
-    }
-    reusable_components.sort()
-
-    // Honest coverage from `stebe.verify.derive_reachable_witnesses` + rendered captures
-    let reachable_witness_sites = Set.new<str>()
-    for w in stebe.verify.derive_reachable_witnesses(program) {
-        let _ = reachable_witness_sites.insert("${w.flow_name}.${w.state_name}")
-    }
-    let captured_sites = Set.new<str>()
-    for rf in rendered_fragments {
-        if !rf.reference_png_path.is_empty() {
-            let _ = captured_sites.insert(rf.screen_site_id.clone())
-        }
-    }
-    let has_captures = !rendered_fragments.is_empty()
-
+    // HIR transitions hold for every world. A rendered endpoint doesn't establish
+    // that a person exercised the control in any particular sample.
     let edges: Vec<CanvasTransitionEdge> = []
     let seen_edges = Set.new<str>()
-    let edge_seq: u64 = 0u64
+    for tr in base.transitions {
+        if tr.transition_kind != .SelectTab { continue }
+        let .Some(target) = tr.target_state_id else { continue }
+        if sites.contains(tr.source_state_id) && sites.contains(target) {
+            edges.push(declared_edge(tr.source_state_id, target, .TabSwitch, tr.trigger_event, split_camel_title(tr.trigger_event), edges.len()))
+        }
+    }
     for m in program.modules {
         for sf in m.screenflows {
             let return_callers = flow_return_callers.lookup(sf.name.clone()) ?? []
             for st in sf.states {
+                if st.rendered_view.is_none() { continue }
                 let src_site = "${sf.name}.${st.name}"
                 for tr in st.transitions {
-                    let label = if tr.trigger_event == "enter" {
-                        "On enter"
-                    } else {
-                        split_camel_title(tr.trigger_event)
-                    }
-                    let targets: Vec<(str, str, str, bool)> = []
+                    let label = if tr.is_user_controlled { split_camel_title(tr.trigger_event) } else { "On enter" }
+                    let targets: Vec<(str, CanvasNavigation, str)> = []
                     match tr.effect {
                         stebe.core.TransitionEffect.Become { target_state } => {
-                            targets.push(("${sf.name}.${target_state}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
+                            targets.push(("${sf.name}.${target_state}", CanvasNavigation.StateChange, label.clone()))
                         },
                         stebe.core.TransitionEffect.Push { child_flow, .. } => {
                             let tgt = flow_initial.lookup(child_flow.clone()) ?? ""
                             if !tgt.is_empty() {
-                                targets.push((tgt, "NAVIGATION_TRANSITION_KIND_PUSH", label.clone(), false))
+                                targets.push((tgt, CanvasNavigation.Push, label.clone()))
                             }
                         },
                         stebe.core.TransitionEffect.Present { child_flow, style, .. } => {
                             let tgt = flow_initial.lookup(child_flow.clone()) ?? ""
                             let tk = if style == stebe.core.PresentationStyle.Popover {
-                                "NAVIGATION_TRANSITION_KIND_POPOVER"
+                                CanvasNavigation.Popover
                             } else {
-                                "NAVIGATION_TRANSITION_KIND_SHEET"
+                                CanvasNavigation.Sheet
                             }
                             if !tgt.is_empty() {
-                                targets.push((tgt, tk, label.clone(), false))
+                                targets.push((tgt, tk, label.clone()))
                             }
                         },
                         stebe.core.TransitionEffect.Pop
                         | stebe.core.TransitionEffect.Return { .. } => {
                             for caller in return_callers {
-                                targets.push((caller.clone(), "NAVIGATION_TRANSITION_KIND_DISMISS", label.clone(), true))
+                                targets.push((caller.clone(), CanvasNavigation.Dismiss, label.clone()))
                             }
                         },
                         stebe.core.TransitionEffect.DiscardDraft { next_state, .. } => {
                             if next_state is .Some(ns) {
-                                targets.push(("${sf.name}.${ns}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
+                                targets.push(("${sf.name}.${ns}", CanvasNavigation.StateChange, label.clone()))
                             } else {
                                 for caller in return_callers {
-                                    targets.push((caller.clone(), "NAVIGATION_TRANSITION_KIND_DISMISS", label.clone(), true))
+                                    targets.push((caller.clone(), CanvasNavigation.Dismiss, label.clone()))
                                 }
                             }
                         },
                         stebe.core.TransitionEffect.Call { ok_target, err_arms, .. } => {
                             match ok_target {
                                 stebe.core.CallOutcomeTarget.Become { target_state } => {
-                                    targets.push(("${sf.name}.${target_state}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
+                                    targets.push(("${sf.name}.${target_state}", CanvasNavigation.StateChange, label.clone()))
                                 },
                                 stebe.core.CallOutcomeTarget.Return { .. } | stebe.core.CallOutcomeTarget.Pop => {
                                     for caller in return_callers {
-                                        targets.push((caller.clone(), "NAVIGATION_TRANSITION_KIND_DISMISS", label.clone(), true))
+                                        targets.push((caller.clone(), CanvasNavigation.Dismiss, label.clone()))
                                     }
                                 },
                                 stebe.core.CallOutcomeTarget.DiscardDraft { next_state, .. } => {
                                     if next_state is .Some(ns) {
-                                        targets.push(("${sf.name}.${ns}", "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE", label.clone(), false))
+                                        targets.push(("${sf.name}.${ns}", CanvasNavigation.StateChange, label.clone()))
                                     } else {
                                         for caller in return_callers {
-                                            targets.push((caller.clone(), "NAVIGATION_TRANSITION_KIND_DISMISS", label.clone(), true))
+                                            targets.push((caller.clone(), CanvasNavigation.Dismiss, label.clone()))
                                         }
                                     }
                                 },
                                 stebe.core.CallOutcomeTarget.Present { child_flow, style, .. } => {
                                     let tgt = flow_initial.lookup(child_flow.clone()) ?? ""
                                     let tk = if style == stebe.core.PresentationStyle.Popover {
-                                        "NAVIGATION_TRANSITION_KIND_POPOVER"
+                                        CanvasNavigation.Popover
                                     } else {
-                                        "NAVIGATION_TRANSITION_KIND_SHEET"
+                                        CanvasNavigation.Sheet
                                     }
                                     if !tgt.is_empty() {
-                                        targets.push((tgt, tk, label.clone(), false))
+                                        targets.push((tgt, tk, label.clone()))
                                     }
                                 },
                                 _ => {},
@@ -558,7 +617,7 @@ pub fn build_canvas_bundle_graph(
                             for arm in err_arms {
                                 let err_lbl = "${label} (${split_camel_title(arm.case_name)})"
                                 let err_tgt = ""
-                                let err_kind = "NAVIGATION_TRANSITION_KIND_WITHIN_SCREEN_STATE_CHANGE"
+                                let err_kind = CanvasNavigation.StateChange
                                 match arm.target {
                                     stebe.core.CallOutcomeTarget.Become { target_state } => {
                                         err_tgt = "${sf.name}.${target_state}"
@@ -566,61 +625,27 @@ pub fn build_canvas_bundle_graph(
                                     stebe.core.CallOutcomeTarget.Present { child_flow, style, .. } => {
                                         err_tgt = flow_initial.lookup(child_flow.clone()) ?? ""
                                         err_kind = if style == stebe.core.PresentationStyle.Popover {
-                                            "NAVIGATION_TRANSITION_KIND_POPOVER"
+                                            CanvasNavigation.Popover
                                         } else {
-                                            "NAVIGATION_TRANSITION_KIND_SHEET"
+                                            CanvasNavigation.Sheet
                                         }
                                     },
                                     _ => {},
                                 }
-                                if !err_tgt.is_empty() && err_tgt != src_site {
-                                    let dedup_e = "${src_site}|err_${arm.case_name}|${err_tgt}"
-                                    if seen_edges.insert(dedup_e) {
-                                        edge_seq = edge_seq + 1u64
-                                        edges.push(CanvasTransitionEdge {
-                                            edge_id: "e-${edge_seq}",
-                                            source_screen_site_id: src_site.clone(),
-                                            source_state_id: primary_scenario.clone(),
-                                            trigger_node_id: tr.trigger_event.clone(),
-                                            target_screen_site_id: err_tgt,
-                                            target_state_id: primary_scenario.clone(),
-                                            action_name: tr.trigger_event.clone(),
-                                            human_label: err_lbl,
-                                            transition_kind: err_kind,
-                                            is_cycle_back_edge: false,
-                                            coverage_status: "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED",
-                                            verification_source: "stebe_torsm",
-                                            scenario_id: primary_scenario.clone(),
-                                            unavailable_in_sample: false,
-                                        })
-                                    }
+                                if !err_tgt.is_empty() {
+                                    targets.push((err_tgt, err_kind, err_lbl))
                                 }
                             }
                         },
                         _ => {},
                     }
                     for tup in move targets {
-                        let (tgt_site, tk, elbl, is_back) = tup
-                        if tgt_site.is_empty() || tgt_site == src_site { continue }
-                        let dedup = "${src_site}|${tr.trigger_event}|${tgt_site}"
+                        let (tgt_site, tk, elbl) = tup
+                        if !sites.contains(tgt_site) || tgt_site == src_site { continue }
+                        if !tr.is_user_controlled { let _ = transient_sites.insert(src_site.clone()) }
+                        let dedup = "${src_site}|${tr.trigger_event}|${elbl}|${tgt_site}"
                         if !seen_edges.insert(dedup) { continue }
-                        edge_seq = edge_seq + 1u64
-                        edges.push(CanvasTransitionEdge {
-                            edge_id: "e-${edge_seq}",
-                            source_screen_site_id: src_site.clone(),
-                            source_state_id: primary_scenario.clone(),
-                            trigger_node_id: tr.trigger_event.clone(),
-                            target_screen_site_id: tgt_site.clone(),
-                            target_state_id: primary_scenario.clone(),
-                            action_name: tr.trigger_event.clone(),
-                            human_label: elbl.clone(),
-                            transition_kind: tk.clone(),
-                            is_cycle_back_edge: is_back,
-                            coverage_status: "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED",
-                            verification_source: "stebe_torsm",
-                            scenario_id: primary_scenario.clone(),
-                            unavailable_in_sample: false,
-                        })
+                        edges.push(declared_edge(src_site, tgt_site, tk, tr.trigger_event, elbl, edges.len()))
                     }
                 }
             }
@@ -628,12 +653,17 @@ pub fn build_canvas_bundle_graph(
     }
 
     let screen_sites: Vec<CanvasScreenSite> = []
-    let unverified_all: Vec<str> = []
+    let unverified_all: Vec<CanvasCoverageGap> = []
+    let missing_captures: u64 = 0
+    let has_sample = false
+    let has_main_region = false
     for st in base.stacked_states {
-        if st.rendered_view.is_none() { continue }
-        let site_id = "${st.flow_name}.${st.state_name}"
-        let is_entry = site_id == entry_site
-        let pkind = infer_presentation_kind_from_edges(site_id, st.state_name, is_entry, edges)
+        let .Some(swift_name) = st.rendered_view else { continue }
+        let site_id = st.state_id.clone()
+        let tab = tab_regions.lookup(st.flow_name)
+        if tab.is_none() { has_main_region = true }
+        let is_root = site_id == entry_site || (st.is_initial && tab.is_some())
+        let pkind = infer_presentation_kind_from_edges(site_id, is_root, transient_sites.contains(site_id), edges)
         let title = clean_screen_title(st.flow_name, st.state_name, st.rendered_view)
         let callers: Vec<str> = []
         for e in edges {
@@ -643,45 +673,61 @@ pub fn build_canvas_bundle_graph(
                 }
             }
         }
-        let used_copy = screen_copy_map.lookup(st.screen_site_id.clone()) ?? []
-        let used_tokens = screen_token_map.lookup(st.screen_site_id.clone()) ?? []
-        let swift_name = if st.rendered_view is .Some(rv) { rv.clone() } else { st.flow_name.clone() }
-        let used_comps = view_used_components.lookup(swift_name.clone()) ?? []
-        let is_reachable = reachable_witness_sites.contains(site_id)
-        let is_captured = !has_captures || captured_sites.contains(site_id)
-        let site_cov = if is_reachable && is_captured {
-            "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED"
-        } else if is_reachable {
-            "GRAPH_COVERAGE_STATUS_PARTIAL"
-        } else {
-            "GRAPH_COVERAGE_STATUS_UNVERIFIED"
+        let .Some(index) = screen_by_view.lookup(st.screen_site_id) else { continue }
+        let screen = base.screens[index]
+        let states: Vec<CanvasStackedState> = []
+        let matched = false
+        for capture in rendered_fragments {
+            if capture.screen_site_id != site_id { continue }
+            // The storyboard host keys both capture dimensions by the sampled world.
+            if st.is_covered && st.world_name == capture.scenario_id && st.world_name == capture.state_id {
+                matched = true
+            }
+            let duplicate = for state in states {
+                if state.scenario_id == capture.scenario_id && state.state_id == capture.state_id { break true }
+            } else { false }
+            if duplicate { continue }
+            states.push(CanvasStackedState {
+                state_id: capture.state_id.clone(),
+                display_title: split_camel_title(capture.scenario_id),
+                state_group: st.flow_name.clone(),
+                is_default_state: states.is_empty(),
+                scenario_id: capture.scenario_id.clone(),
+                model_state_summary: site_id.clone(),
+            })
         }
-        let site_unverified: Vec<str> = []
-        if !is_reachable || !is_captured {
-            site_unverified.push(site_id.clone())
-            if !unverified_all.contains(site_id) { unverified_all.push(site_id.clone()) }
+        let site_unverified: Vec<CanvasCoverageGap> = []
+        if states.is_empty() { missing_captures += 1 }
+        if matched {
+            has_sample = true
+        } else {
+            let gap = CanvasCoverageGap {
+                screen_site_id: site_id.clone(),
+                state_id: st.world_name.clone(),
+                unverified_kind: if !st.is_covered { .NoWitness } else { .MissingCapture },
+                reason: if !st.is_covered {
+                    "No sample world demonstrates a route to this state."
+                } else {
+                    "The sample world has no native preview for this state."
+                },
+            }
+            site_unverified.push(gap.clone())
+            unverified_all.push(gap)
         }
         screen_sites.push(CanvasScreenSite {
             screen_site_id: site_id,
             display_title: title,
-            region_id: "main",
-            swift_type_name: swift_name,
+            region_id: (tab ?? "main").clone(),
+            swift_type_name: swift_name.clone(),
             presentation_kind: pkind,
             source_location: canvas_loc(st.source),
             caller_screen_site_ids: callers,
             participating_flow_ids: [st.flow_name.clone()],
-            stacked_states: [CanvasStackedState {
-                state_id: primary_scenario.clone(),
-                display_title: split_camel_title(primary_scenario),
-                state_group: st.flow_name.clone(),
-                is_default_state: true,
-                scenario_id: primary_scenario.clone(),
-                model_state_summary: "${st.flow_name}.${st.state_name}",
-            }],
-            used_component_names: used_comps,
-            used_copy_symbols: used_copy,
-            used_design_token_names: used_tokens,
-            coverage_status: site_cov,
+            stacked_states: states,
+            used_component_names: screen.used_component_names.clone(),
+            used_copy_symbols: screen.used_copy_symbols.clone(),
+            used_design_token_names: screen.used_design_tokens.clone(),
+            coverage_status: if matched { .Partial } else if !st.is_covered { .Unverified } else { .Declared },
             unverified_sites: site_unverified,
             unresolved_symbol_references: [],
         })
@@ -737,10 +783,28 @@ pub fn build_canvas_bundle_graph(
         })
     }
 
-    let overall_cov = if unverified_all.is_empty() {
-        "GRAPH_COVERAGE_STATUS_EXHAUSTIVELY_CHECKED"
+    if missing_captures > 0 {
+        warnings.push(CanvasPresentationWarning {
+            code: .MissingCaptures,
+            title: "Missing native previews",
+            detail: "Screens without a capture: ${missing_captures} of ${screen_sites.len()}.",
+        })
+    }
+    let overall_cov: CanvasCoverage = if entry_site.is_empty() {
+        .Unverified
+    } else if has_sample {
+        .Partial
     } else {
-        "GRAPH_COVERAGE_STATUS_PARTIAL"
+        .Declared
+    }
+
+    if has_main_region {
+        regions.push(CanvasRegion {
+            region_id: "main",
+            display_title: split_camel_title(base.app_identifier),
+            region_kind: "root_flow",
+            root_screen_site_ids: if !regions.is_empty() || entry_site.is_empty() { [] } else { [entry_site.clone()] },
+        })
     }
 
     CanvasBundleGraph {
@@ -749,16 +813,11 @@ pub fn build_canvas_bundle_graph(
         app_display_name: split_camel_title(base.app_identifier),
         build_id: build_id.clone(),
         source_tree_hash: base.semantic_digest.clone(),
-        render_backend: "mac-catalyst",
+        render_backend: if rendered_fragments.is_empty() { "" } else { "stebe_lang_native_catalyst" },
         overall_coverage_status: overall_cov,
         device_profiles: devices,
-        dynamic_type_presets: [CanvasDynamicTypePreset { preset_id: "default", display_name: "Default" }],
-        regions: [CanvasRegion {
-            region_id: "main",
-            display_title: split_camel_title(base.app_identifier),
-            region_kind: "root",
-            root_screen_site_ids: [entry_site.clone()],
-        }],
+        dynamic_type_presets: presets,
+        regions: regions,
         screen_sites: screen_sites,
         transition_edges: edges,
         named_flows: [],
@@ -771,6 +830,7 @@ pub fn build_canvas_bundle_graph(
         journeys: [],
         layout_audit_json_path: if has_layout_audit { "layout_audit.json" } else { "" },
         entry_screen_site_id: entry_site,
-        presentation_warnings: [],
+        presentation_warnings: warnings,
+        unplaced_views: base.unplaced_views.clone(),
     }
 }

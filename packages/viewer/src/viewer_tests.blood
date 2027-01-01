@@ -537,6 +537,37 @@ test "HTTP server routes graph, copy edit, locks, comments, health, and static c
     }
 }
 
+test "SyncUps views remain inspectable before their Swift host moves into Stebe" {
+    provide { std.sys.Host } {
+        let inputs: Vec<stebe.core.SourceFileInput> = []
+        for module in ["SyncUpsDesign", "SyncUpsDomain", "SyncUpsViews"] {
+            let path = "examples/syncups/${module}.stebe"
+            inputs.push(stebe.core.SourceFileInput { path: path.clone(), source: std.sys.Fs.read_text(path)? })
+        }
+        let out = stebe.core.compile_program(inputs)
+        assert !out.diagnostics.has_errors()
+        let bundle = build_canvas_bundle_graph(out.program, "views", "", false)
+        assert bundle.overall_coverage_status == .Unverified
+        assert bundle.entry_screen_site_id.is_empty()
+        assert bundle.regions.is_empty()
+        assert bundle.screen_sites.is_empty()
+        assert bundle.transition_edges.is_empty()
+        assert bundle.rendered_fragments.is_empty()
+        assert bundle.available_scenario_ids.is_empty()
+        let found = false
+        for view in bundle.unplaced_views {
+            if view.view_name == "SyncUpsListView" {
+                assert view.source_location.relative_file_path == "examples/syncups/SyncUpsViews.stebe"
+                assert view.event_names.contains("AddSyncUp")
+                assert view.used_copy_symbols.contains("SyncUpCopy.newSyncUp")
+                assert view.used_design_token_names.contains("SyncUpDesign.plus")
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
 test "build_canvas_bundle_graph emits CanvasReusableComponent objects and transition edges matching canvas JS schema" {
     let src = std.text.join([
         "module CanvasSchema;",
@@ -566,6 +597,10 @@ test "build_canvas_bundle_graph emits CanvasReusableComponent objects and transi
     let out = stebe.core.compile_program([stebe.core.SourceFileInput { path: "CanvasSchema.stebe", source: src }])
     assert !out.diagnostics.has_errors()
     let bundle = build_canvas_bundle_graph(out.program, "b-test", "", false)
+    assert bundle.entry_screen_site_id.is_empty()
+    assert bundle.regions[0].root_screen_site_ids.is_empty()
+    assert bundle.overall_coverage_status == .Unverified
+    assert bundle.unplaced_views.is_empty()
     assert bundle.reusable_components.len() == 1u64
     assert bundle.reusable_components[0].component_name == "RowTile"
     assert bundle.reusable_components[0].used_in_screen_site_ids.len() == 2u64
@@ -575,43 +610,51 @@ test "build_canvas_bundle_graph emits CanvasReusableComponent objects and transi
     assert bundle.transition_edges.len() >= 2u64
 }
 
-test "build_canvas_bundle_graph emits per-screen content-hashed asset URLs" {
-    let src = std.text.join([
-        "module HashUrls;",
-        "export copydeck C { title = \"Home\"; }",
-        "export struct HomeView: View {",
-        "    var body: some View { Text(C.title) }",
-        "}",
-        "export struct OtherView: View {",
-        "    var body: some View { Text(C.title) }",
-        "}",
-        "export screenflow RootFlow() {",
-        "    initial state ready;",
-        "    at ready { show HomeView() { } }",
-        "}",
-        "export screenflow OtherFlow() {",
-        "    initial state ready;",
-        "    at ready { show OtherView() { } }",
-        "}",
-        "",
-    ], "\n")
-    let out = stebe.core.compile_program([stebe.core.SourceFileInput { path: "HashUrls.stebe", source: src }])
+test "Field Tasks distinguishes captured states, uncovered failures and missing previews" {
+    let out = compile_source("FieldTasks.stebe", sample_source())
     assert !out.diagnostics.has_errors()
+    let source_only = build_canvas_bundle_graph(out.program, "source", "", false)
+    assert source_only.entry_screen_site_id == "FieldTasksRootFlow.ready"
+    assert source_only.overall_coverage_status == .Declared
+    assert source_only.unverified_sites.len() == source_only.screen_sites.len()
+    for edge in source_only.transition_edges { assert edge.coverage_status == .Declared }
+
     let manifest = r#"[
-      {"screen_site_id":"RootFlow.ready","state_id":"ready","device_profile_id":"iphone-17-pro","appearance":"light","dynamic_type_size":"default","scenario_id":"preview","element_boxes_json_path":"RootFlow.ready.element_boxes.json","reference_png_path":"RootFlow.ready.reference.png","content_hash":"a075f7c09ccb3d70888a9e588e3403ba21c42ffa5864fe4f63e7a4f837c2cd1c"},
-      {"screen_site_id":"OtherFlow.ready","state_id":"ready","device_profile_id":"iphone-17-pro","appearance":"light","dynamic_type_size":"default","scenario_id":"preview","element_boxes_json_path":"OtherFlow.ready.element_boxes.json","reference_png_path":"OtherFlow.ready.reference.png","content_hash":""}
+      {
+        "screen_site_id":"FieldTasksRootFlow.ready","state_id":"preview","scenario_id":"preview",
+        "device_profile_id":"iphone-12-mini","appearance":"light","dynamic_type_size":"default",
+        "device_profile":{
+          "profileId":"iphone-12-mini","displayName":"iPhone 12 mini",
+          "logicalWidthPt":375,"logicalHeightPt":812,"pixelScale":3,"cornerRadiusPt":44,
+          "safeAreaInsetsPt":{"top":50,"leading":0,"bottom":34,"trailing":0},"topCutoutKind":"notch"
+        },
+        "element_boxes_json_path":"FieldTasksRootFlow.ready.element_boxes.json",
+        "reference_png_path":"FieldTasksRootFlow.ready.reference.png",
+        "thumbnail_png_path":"FieldTasksRootFlow.ready.thumbnail.png",
+        "content_hash":"a075f7c09ccb3d70888a9e588e3403ba21c42ffa5864fe4f63e7a4f837c2cd1c"
+      },
+      {"screen_site_id":"FieldTasksRootFlow.offlineError","state_id":"preview","device_profile_id":"iphone-17-pro","appearance":"light","dynamic_type_size":"default","scenario_id":"preview","element_boxes_json_path":"FieldTasksRootFlow.offlineError.element_boxes.json","reference_png_path":"FieldTasksRootFlow.offlineError.reference.png","content_hash":""}
     ]"#
     let bundle = build_canvas_bundle_graph(out.program, "build-7", manifest, false)
+    assert bundle.overall_coverage_status == .Partial
+    assert bundle.unverified_sites.len() == 2
+    for site in bundle.screen_sites {
+        if site.screen_site_id == "FieldTasksRootFlow.ready" { assert site.coverage_status == .Partial }
+        if site.screen_site_id == "FieldTasksRootFlow.loading" { assert site.coverage_status == .Declared }
+        if site.screen_site_id == "FieldTasksRootFlow.offlineError" { assert site.coverage_status == .Unverified }
+    }
     assert bundle.rendered_fragments.len() == 2u64
     assert bundle.rendered_fragments[0].content_hash == "a075f7c09ccb3d70888a9e588e3403ba21c42ffa5864fe4f63e7a4f837c2cd1c"
-    assert bundle.rendered_fragments[0].reference_png_path == "renders/RootFlow.ready.reference.png?h=a075f7c09ccb"
-    assert bundle.rendered_fragments[0].thumbnail_png_path == "renders/RootFlow.ready.reference.png?h=a075f7c09ccb"
-    assert bundle.rendered_fragments[0].element_boxes_json_path == "renders/RootFlow.ready.element_boxes.json"
+    assert bundle.rendered_fragments[0].reference_png_path == "renders/FieldTasksRootFlow.ready.reference.png?h=a075f7c09ccb"
+    assert bundle.device_profiles[0].display_name == "iPhone 12 mini"
+    assert bundle.rendered_fragments[0].thumbnail_png_path == "renders/FieldTasksRootFlow.ready.thumbnail.png?h=a075f7c09ccb"
+    assert bundle.rendered_fragments[0].element_boxes_json_path == "renders/FieldTasksRootFlow.ready.element_boxes.json"
     assert bundle.rendered_fragments[1].content_hash == ""
-    assert bundle.rendered_fragments[1].reference_png_path == "renders/OtherFlow.ready.reference.png?v=build-7"
+    assert bundle.rendered_fragments[1].reference_png_path == "renders/FieldTasksRootFlow.offlineError.reference.png?v=build-7"
+    assert bundle.rendered_fragments[1].thumbnail_png_path == bundle.rendered_fragments[1].reference_png_path
     let encoded = std.json.encode(bundle)
     assert encoded.contains("\"contentHash\":\"a075f7c09ccb3d70888a9e588e3403ba21c42ffa5864fe4f63e7a4f837c2cd1c\"")
-    assert encoded.contains("\"referencePngPath\":\"renders/RootFlow.ready.reference.png?h=a075f7c09ccb\"")
+    assert encoded.contains("\"referencePngPath\":\"renders/FieldTasksRootFlow.ready.reference.png?h=a075f7c09ccb\"")
 }
 
 test "diff_changes reports incremental per-screen hash deltas and structural reloads" {

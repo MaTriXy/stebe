@@ -1,3 +1,4 @@
+import { showNativeReview } from './native_review.js'
 import { locationState, restore } from './navigation.js'
 import { $, button, count, escape, icon, mobile } from './ui.js'
 import { discoverApps, journeys, loadBundle, patchBundle } from './bundle.js'
@@ -27,7 +28,7 @@ const review = {
 }
 
 function updateReviewHeader() {
-  const show = !!review.live
+  const show = !!review.live && !catalog?.readOnly
   $('#commentsBtn').hidden = !show
   $('#copyBtn').hidden = !show
   const openCount = (review.comments || []).filter(c => c.status !== 'resolved').length
@@ -155,8 +156,14 @@ async function load(params = new URLSearchParams(location.search), options = {})
   notice.textContent = 'Loading screens…'
   if (!selected) $('#appMenu b').textContent = entry?.name || ''
   try {
-    const next = await loadBundle(selected?.basePath || entry?.basePath,preference,controller.signal,params,catalog?.live)
+    const next = await loadBundle(selected?.basePath || entry?.basePath,preference,controller.signal,params,catalog?.live,selected ? true : entry?.hasRecordings)
     if (controller.signal.aborted) return
+    if (next.nativeReview) {
+      model = null
+      showNativeReview(next, entry, catalog)
+      return
+    }
+    $('#observations').hidden = !next.observed
     if (selected && next.graph.buildId !== selected.buildId) throw Error('Profile changed. Reload the preview.')
     next.profile = selected
     next.basePath = selected?.basePath || entry?.basePath || ''
@@ -169,7 +176,7 @@ async function load(params = new URLSearchParams(location.search), options = {})
     previous = null
     const rev = await loadReviewState(!!(catalog?.live || model?.live))
     if (controller.signal.aborted) return
-    review.live = rev.live
+    review.live = rev.live && !catalog?.readOnly
     review.comments = rev.comments
     review.copy = rev.copy
     review.status = ''
@@ -203,7 +210,7 @@ async function load(params = new URLSearchParams(location.search), options = {})
   } catch (error) {
     if (!controller.signal.aborted) fail(error)
   } finally {
-    if (!events && (catalog?.live || model?.live)) watch()
+    if (model && !events && (catalog?.live || model?.live)) watch()
   }
 }
 
@@ -652,7 +659,12 @@ $('#appearance').onclick = () => {
   preference = model.appearance === 'dark' ? 'light' : 'dark'
   reloadPresentation()
 }
-app.onchange = () => load(new URLSearchParams())
+$('#observations').onclick = () => {
+  const params = new URLSearchParams(location.search)
+  params.set('view','recordings')
+  location.search = params
+}
+app.onchange = () => { location.search = new URLSearchParams({app: app.value}) }
 profile.onchange = reloadPresentation
 $('#context').onchange = e => {
   if (e.target.id === 'routes' || e.target.id === 'uses') return selectScreen(model.screens[e.target.value])
